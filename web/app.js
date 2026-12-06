@@ -24,6 +24,7 @@ const state = {
     selectedIdx: 0,
   },
   // Remote Port Preview split-pane (tunneled over Iroh /wisp/tunnel/1)
+  tunnels: [],
   preview: {
     open: false,
     nodeId: null,
@@ -520,16 +521,37 @@ function extractLoopbackPorts(text) {
 
 function collectSessionPorts(sessionId) {
   const events = state.eventsBySession.get(sessionId) || [];
+  const session = state.sessions.get(sessionId);
   const byPort = new Map();
+
+  // Include any active Iroh port tunnels already open to this session's owner node
+  if (session && Array.isArray(state.tunnels)) {
+    for (const t of state.tunnels) {
+      if (
+        t.node_id === session.owner_node ||
+        (session.owner_name && t.node_name === session.owner_name)
+      ) {
+        byPort.set(t.remote_port, {
+          port: t.remote_port,
+          subpath: "/",
+          label: t.label || null,
+          activeTunnel: true,
+        });
+      }
+    }
+  }
+
   let accAssistant = "";
   for (const ev of events) {
     const k = ev.kind;
     if (k.type === "port_exposed") {
+      const prev = byPort.get(k.port);
       byPort.set(k.port, {
         port: k.port,
         subpath: "/",
-        label: k.label || null,
+        label: k.label || (prev && prev.label) || null,
         explicit: true,
+        activeTunnel: prev ? prev.activeTunnel : false,
       });
     } else if (k.type === "message_delta" && k.channel === "assistant") {
       accAssistant += k.text;
@@ -544,6 +566,16 @@ function collectSessionPorts(sessionId) {
     if (!byPort.has(hit.port)) byPort.set(hit.port, hit);
   }
   return Array.from(byPort.values());
+}
+
+async function refreshTunnels() {
+  try {
+    const list = await api("/api/tunnels");
+    state.tunnels = Array.isArray(list) ? list : [];
+    updatePreviewButtonBadge();
+  } catch {
+    // Non-fatal if daemon is briefly unreachable
+  }
 }
 
 function updatePreviewButtonBadge() {
@@ -566,7 +598,8 @@ function renderPreviewDetectedChips(ports) {
     chip.type = "button";
     chip.className = "chip";
     chip.style.cssText = "font-family:var(--font-mono);font-size:11px;padding:2px 8px;";
-    chip.textContent = p.label ? `:${p.port} (${p.label})` : `:${p.port}`;
+    const prefix = p.activeTunnel ? "● " : "";
+    chip.textContent = p.label ? `${prefix}:${p.port} (${p.label})` : `${prefix}:${p.port}`;
     chip.onclick = () => openRemotePreview(nodeId, nodeName, p.port, p.subpath || "/");
     holder.appendChild(chip);
   }
@@ -613,6 +646,7 @@ async function openRemotePreview(nodeId, nodeName, port, subpath = "/") {
     el("link-preview-tab").href = previewUrl;
     el("preview-iframe").src = previewUrl;
     statusEl.innerHTML = `Iroh tunnel active · local TCP <a href="${escapeHtml(tunnel.local_url)}" target="_blank" rel="noopener"><code>${escapeHtml(tunnel.local_url)}</code></a> → @${escapeHtml(tunnel.node_name)}:${tunnel.remote_port}`;
+    refreshTunnels();
   } catch (err) {
     statusEl.textContent = `Tunnel error: ${err.message}`;
     showToast(`Failed opening preview tunnel: ${err.message}`);
@@ -2056,6 +2090,7 @@ async function boot() {
     state.info = await api("/api/info");
     renderDrivers();
     await refreshPeers();
+    await refreshTunnels();
     const sessions = await api("/api/sessions");
     for (const s of sessions) {
       state.sessions.set(s.session_id, s);
