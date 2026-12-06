@@ -1,10 +1,14 @@
+use crate::teleport::{
+    Tier1StateEnvelope, encode_pi_session_dir, find_file_recursive, home_dir, normalize_path_str,
+    remap_workspace_in_jsonl,
+};
 use crate::{
     AgentDriver, DriverCapabilities, DriverEvent, DriverHandle, DriverStartContext, binary_in_path,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -15,13 +19,27 @@ use wisp_proto::{ApprovalDecision, DeltaChannel, PromptMode, new_turn_id};
 /// Subprocess adapter driving Pi (`pi.dev`) via `pi --mode rpc` stdio JSON-RPC.
 pub struct PiDriver {
     pub binary: String,
+    /// Optional override for `PI_CODING_AGENT_DIR` (defaults to env or `~/.pi/agent`).
+    pub config_dir: Option<PathBuf>,
 }
 
 impl Default for PiDriver {
     fn default() -> Self {
         Self {
             binary: std::env::var("WISP_PI_BIN").unwrap_or_else(|_| "pi".into()),
+            config_dir: None,
         }
+    }
+}
+
+impl PiDriver {
+    fn effective_agent_dir(&self) -> PathBuf {
+        if let Some(ref dir) = self.config_dir {
+            return dir.clone();
+        }
+        std::env::var("PI_CODING_AGENT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home_dir().join(".pi").join("agent"))
     }
 }
 
@@ -96,7 +114,7 @@ impl AgentDriver for PiDriver {
 
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
-            description: "Pi coding agent (pi.dev) via `pi --mode rpc` (native steer, followUp, extensions)",
+            description: "Pi coding agent (pi.dev) via `pi --mode rpc` (native steer, followUp, Tier-1 teleport)",
             structured_events: true,
             approvals: true,
             mid_turn_steer: true,
@@ -119,6 +137,9 @@ impl AgentDriver for PiDriver {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        if let Some(ref cfg_dir) = self.config_dir {
+            cmd.env("PI_CODING_AGENT_DIR", cfg_dir);
+        }
         if let Some(native_id) = &ctx.native_session_id {
             cmd.args(["--session", native_id]);
         }
@@ -145,6 +166,15 @@ impl AgentDriver for PiDriver {
             .take()
             .ok_or_else(|| anyhow!("failed to open pi stdout"))?;
 
+        let handle = PiHandle {
+            stdin: Arc::new(Mutex::new(stdin)),
+            child: Arc::new(Mutex::new(child)),
+        };
+
+        // Query initial state immediately so Pi reports its `sessionFile` / `sessionId`
+        // for durable NativeSessionBound tracking and Tier-1 teleport.
+        let _ = handle.write_json(&json!({ "type": "get_state" })).await;
+
         let (event_tx, event_rx) = mpsc::channel(256);
 
         let tx_out = event_tx.clone();
@@ -161,6 +191,25 @@ impl AgentDriver for PiDriver {
                     continue;
                 };
                 match val.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "response" => {
+                        if val.get("command").and_then(Value::as_str) == Some("get_state")
+                            && val.get("success").and_then(Value::as_bool) == Some(true)
+                        {
+                            if let Some(data) = val.get("data") {
+                                let native_id = data
+                                    .get("sessionFile")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| data.get("sessionId").and_then(Value::as_str));
+                                if let Some(nid) = native_id {
+                                    let _ = tx_out
+                                        .send(DriverEvent::NativeSessionBound {
+                                            native_id: nid.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                    }
                     "message_update" => {
                         if let Some(ev) = val.get("assistantMessageEvent") {
                             let sub = ev.get("type").and_then(Value::as_str).unwrap_or("");
@@ -274,12 +323,67 @@ impl AgentDriver for PiDriver {
                 .await;
         });
 
-        Ok((
-            Box::new(PiHandle {
-                stdin: Arc::new(Mutex::new(stdin)),
-                child: Arc::new(Mutex::new(child)),
-            }),
-            event_rx,
-        ))
+        Ok((Box::new(handle), event_rx))
+    }
+
+    async fn export_native_state(
+        &self,
+        native_id: &str,
+        workspace_path: &Path,
+    ) -> Result<Option<Vec<u8>>> {
+        let direct = PathBuf::from(native_id);
+        let found = if direct.is_file() {
+            Some(direct)
+        } else {
+            let sessions_dir = self.effective_agent_dir().join("sessions");
+            find_file_recursive(&sessions_dir, &|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.ends_with(".jsonl") && n.contains(native_id))
+                    .unwrap_or(false)
+            })
+        };
+
+        let Some(path) = found else {
+            return Ok(None);
+        };
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("session.jsonl")
+            .to_string();
+        let jsonl = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading Pi session file {}", path.display()))?;
+        let env = Tier1StateEnvelope {
+            version: 1,
+            driver: "pi".into(),
+            native_id: native_id.to_string(),
+            filename,
+            old_workspace: normalize_path_str(workspace_path),
+            jsonl,
+        };
+        Ok(Some(env.encode()?))
+    }
+
+    async fn import_native_state(
+        &self,
+        data: &[u8],
+        old_workspace: &Path,
+        new_workspace: &Path,
+    ) -> Result<String> {
+        let env = Tier1StateEnvelope::decode(data)?;
+        if env.driver != "pi" {
+            bail!("expected pi Tier-1 state envelope, got '{}'", env.driver);
+        }
+        let remapped = remap_workspace_in_jsonl(&env.jsonl, old_workspace, new_workspace);
+        let target_dir = self
+            .effective_agent_dir()
+            .join("sessions")
+            .join(encode_pi_session_dir(new_workspace));
+        std::fs::create_dir_all(&target_dir)?;
+        let target_file = target_dir.join(&env.filename);
+        std::fs::write(&target_file, remapped)
+            .with_context(|| format!("writing remapped Pi session {}", target_file.display()))?;
+        Ok(target_file.display().to_string())
     }
 }

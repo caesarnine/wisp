@@ -7,8 +7,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wisp_daemon::DaemonConfig;
 use wisp_net::NetMode;
 use wisp_proto::{
-    ApprovalDecision, EventKind, EventRecord, MigrationAck, PeerInfo, PromptMode, SessionSummary,
-    WsClientMessage, WsServerMessage,
+    ApprovalDecision, EventKind, EventRecord, MigrationAck, PeerInfo, PortTunnelInfo, PromptMode,
+    SessionSummary, WsClientMessage, WsServerMessage,
 };
 
 #[derive(Parser)]
@@ -142,6 +142,25 @@ enum Commands {
     },
     /// Hibernate a warm session process to cold state.
     Hibernate { session_id: String },
+    /// Open an authenticated P2P port tunnel over Iroh `/wisp/tunnel/1` to a loopback port on a remote node.
+    Forward {
+        /// Target node name or Iroh EndpointId prefix (omit for local node).
+        node: String,
+        /// Loopback port listening on the target node (e.g., 3000, 5173).
+        remote_port: u16,
+        /// Optional local port on this machine (0 or omit for automatic free port).
+        #[arg(long)]
+        local_port: Option<u16>,
+        /// Optional label for the tunnel.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List active P2P port tunnels (or close one with `--close <tunnel_id>`).
+    Tunnels {
+        /// Optional tunnel_id to close.
+        #[arg(long)]
+        close: Option<String>,
+    },
     /// Replay (and optionally follow live) a session's durable event log.
     Logs {
         session_id: String,
@@ -495,9 +514,14 @@ async fn main() -> Result<()> {
                 .error_for_status()?
                 .json()
                 .await?;
+            let tier = if ack.tier1_teleported {
+                "Tier-1 native teleport"
+            } else {
+                "Tier-2 checkpoint"
+            };
             println!(
-                "Moved {} -> '{}' (gen {}, seq {})",
-                ack.session_id, ack.target_node_name, ack.new_generation, ack.last_seq
+                "Moved {} -> '{}' (gen {}, seq {}, {})",
+                ack.session_id, ack.target_node_name, ack.new_generation, ack.last_seq, tier
             );
         }
         Commands::Hibernate { session_id } => {
@@ -509,6 +533,71 @@ async fn main() -> Result<()> {
                 .json()
                 .await?;
             println!("Session {} is now {}", sum.session_id, sum.state.as_str());
+        }
+        Commands::Forward {
+            node,
+            remote_port,
+            local_port,
+            label,
+        } => {
+            let info: PortTunnelInfo = http
+                .post(format!("{base}/api/tunnels"))
+                .json(&serde_json::json!({
+                    "node": node,
+                    "remote_port": remote_port,
+                    "local_port": local_port,
+                    "label": label,
+                }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!(
+                "Tunnel {} active: {} -> @{}:{} (Web preview: {}{})",
+                info.tunnel_id,
+                info.local_url,
+                info.node_name,
+                info.remote_port,
+                base,
+                info.preview_path
+            );
+        }
+        Commands::Tunnels { close } => {
+            if let Some(id) = close {
+                http.delete(format!("{base}/api/tunnels/{id}"))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                println!("Closed tunnel {id}");
+            } else {
+                let list: Vec<PortTunnelInfo> = http
+                    .get(format!("{base}/api/tunnels"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                if list.is_empty() {
+                    println!("No active port tunnels. Run `wisp forward <node> <port>`.");
+                } else {
+                    println!(
+                        "{:<32} {:<14} {:<10} {:<26} {}",
+                        "TUNNEL ID", "NODE", "REMOTE", "LOCAL URL", "WEB PREVIEW"
+                    );
+                    for t in list {
+                        println!(
+                            "{:<32} {:<14} {:<10} {:<26} {}{}",
+                            t.tunnel_id,
+                            t.node_name,
+                            t.remote_port,
+                            t.local_url,
+                            base,
+                            t.preview_path
+                        );
+                    }
+                }
+            }
         }
         Commands::Logs {
             session_id,

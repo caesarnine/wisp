@@ -64,12 +64,18 @@ impl DaemonConfig {
 }
 
 pub async fn start_daemon(config: DaemonConfig) -> Result<(SocketAddr, Arc<Supervisor>)> {
+    start_daemon_with_drivers(config, Arc::new(DriverRegistry::default())).await
+}
+
+pub async fn start_daemon_with_drivers(
+    config: DaemonConfig,
+    drivers: Arc<DriverRegistry>,
+) -> Result<(SocketAddr, Arc<Supervisor>)> {
     let secret_key = load_or_generate_secret_key(&config.key_path)?;
     let endpoint_id = secret_key.public().to_string();
 
     let store = Arc::new(Store::open(&config.db_path)?);
     let blobs = Arc::new(BlobStore::open(config.data_dir.join("blobs"))?);
-    let drivers = Arc::new(DriverRegistry::default());
     let supervisor = Supervisor::new_with_data_dir(
         endpoint_id,
         config.node_name.clone(),

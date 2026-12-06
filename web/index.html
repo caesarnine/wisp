@@ -183,6 +183,14 @@
 
             <div class="header-controls">
               <button
+                id="btn-preview"
+                class="btn btn-ghost"
+                type="button"
+                title="Preview a web server running on a local port on this session's node via Iroh tunnel"
+              >
+                Preview
+              </button>
+              <button
                 id="btn-msg-peer"
                 class="btn btn-ghost"
                 type="button"
@@ -225,148 +233,215 @@
             </div>
           </header>
 
-          <div
-            id="timeline"
-            class="timeline"
-            role="log"
-            aria-label="Session event timeline"
-          ></div>
-
-          <section
-            id="approval-dock"
-            class="approval-dock hidden"
-            aria-label="Pending approvals"
-          ></section>
-
-          <form id="composer" class="composer">
-            <div id="quick-chips" class="quick-chips hidden">
-              <button
-                type="button"
-                class="chip"
-                data-prompt="Inspect the repository layout and summarize architecture"
-              >
-                Inspect workspace
-              </button>
-              <button
-                type="button"
-                class="chip"
-                data-prompt="Run bash deploy check on staging environment"
-              >
-                Trigger approval flow
-              </button>
-              <button
-                type="button"
-                class="chip chip-subtle"
-                id="chip-mention-help"
-                title="Address any agent on any paired Iroh node"
-              >
-                @ Address any node/agent
-              </button>
-            </div>
-
-            <div class="composer-wrap">
-              <!-- Inline @node/agent autocomplete popover -->
+          <div class="session-body">
+            <div class="session-main">
               <div
-                id="mention-popover"
-                class="mention-popover hidden"
-                role="listbox"
-                aria-label="Address agent or node"
-              >
-                <div class="mention-popover-head">
-                  <span>Address any agent across your mesh</span>
-                  <span class="mono-subtle">↑↓ · ↵ / Tab · Esc</span>
-                </div>
-                <div id="mention-list" class="mention-list"></div>
-              </div>
+                id="timeline"
+                class="timeline"
+                role="log"
+                aria-label="Session event timeline"
+              ></div>
 
-              <div class="composer-box">
-                <!-- Active Route Banner when targeting another node/session via @ -->
-                <div id="composer-route" class="composer-route hidden">
-                  <div class="route-left">
-                    <span class="route-badge" id="route-badge-text">↪ @server-1 / Agent</span>
-                    <div id="route-kind-switch" class="mini-switch" role="radiogroup">
-                      <button
-                        type="button"
-                        class="mini-btn active"
-                        data-route-kind="direct"
-                        title="Send prompt directly to the target agent"
-                      >
-                        Direct
-                      </button>
-                      <button
-                        type="button"
-                        class="mini-btn"
-                        data-route-kind="envelope"
-                        title="Send durable AgentEnvelope from active session"
-                      >
-                        Envelope
-                      </button>
-                    </div>
-                    <label id="route-ws-label" class="route-ws-toggle hidden">
-                      <input id="route-attach-ws" type="checkbox" />
-                      <span>+ workspace diff</span>
-                    </label>
-                  </div>
+              <section
+                id="approval-dock"
+                class="approval-dock hidden"
+                aria-label="Pending approvals"
+              ></section>
+
+              <form id="composer" class="composer">
+                <div id="quick-chips" class="quick-chips hidden">
                   <button
-                    id="btn-clear-route"
                     type="button"
-                    class="text-btn"
-                    title="Return to active session"
+                    class="chip"
+                    data-prompt="Inspect the repository layout and summarize architecture"
                   >
-                    ✕ Reset
+                    Inspect workspace
+                  </button>
+                  <button
+                    type="button"
+                    class="chip"
+                    data-prompt="Run bash deploy check on staging environment"
+                  >
+                    Trigger approval flow
+                  </button>
+                  <button
+                    type="button"
+                    class="chip chip-subtle"
+                    id="chip-mention-help"
+                    title="Address any agent on any paired Iroh node"
+                  >
+                    @ Address any node/agent
                   </button>
                 </div>
 
-                <textarea
-                  id="prompt-input"
-                  rows="2"
-                  placeholder="Message this agent, or type @ to address any agent on any node... (Ctrl+Enter to send)"
-                  aria-label="Prompt input"
-                ></textarea>
+                <div class="composer-wrap">
+                  <!-- Inline @node/agent autocomplete popover -->
+                  <div
+                    id="mention-popover"
+                    class="mention-popover hidden"
+                    role="listbox"
+                    aria-label="Address agent or node"
+                  >
+                    <div class="mention-popover-head">
+                      <span>Address any agent across your mesh</span>
+                      <span class="mono-subtle">↑↓ · ↵ / Tab · Esc</span>
+                    </div>
+                    <div id="mention-list" class="mention-list"></div>
+                  </div>
 
-                <div class="composer-bar">
-                  <div class="composer-bar-left">
-                    <div class="mode-switch" role="radiogroup" aria-label="Prompt delivery mode">
+                  <div class="composer-box">
+                    <!-- Active Route Banner when targeting another node/session via @ -->
+                    <div id="composer-route" class="composer-route hidden">
+                      <div class="route-left">
+                        <span class="route-badge" id="route-badge-text">↪ @server-1 / Agent</span>
+                        <div id="route-kind-switch" class="mini-switch" role="radiogroup">
+                          <button
+                            type="button"
+                            class="mini-btn active"
+                            data-route-kind="direct"
+                            title="Send prompt directly to the target agent"
+                          >
+                            Direct
+                          </button>
+                          <button
+                            type="button"
+                            class="mini-btn"
+                            data-route-kind="envelope"
+                            title="Send durable AgentEnvelope from active session"
+                          >
+                            Envelope
+                          </button>
+                        </div>
+                        <label id="route-ws-label" class="route-ws-toggle hidden">
+                          <input id="route-attach-ws" type="checkbox" />
+                          <span>+ workspace diff</span>
+                        </label>
+                      </div>
                       <button
-                        id="mode-follow-up"
+                        id="btn-clear-route"
                         type="button"
-                        class="mode-btn active"
-                        data-mode="follow_up"
+                        class="text-btn"
+                        title="Return to active session"
                       >
-                        Follow-Up
-                      </button>
-                      <button
-                        id="mode-steer"
-                        type="button"
-                        class="mode-btn"
-                        data-mode="steer"
-                        title="Inject mid-turn steering note"
-                      >
-                        Steer
+                        ✕ Reset
                       </button>
                     </div>
-                    <button
-                      id="btn-composer-mention"
-                      type="button"
-                      class="btn btn-ghost btn-compact"
-                      title="Address another agent or spawn on a remote node (@)"
-                    >
-                      @ Target
-                    </button>
-                    <button
-                      id="btn-share-file"
-                      type="button"
-                      class="btn btn-ghost btn-compact"
-                      title="Share a workspace file as a BLAKE3 artifact"
-                    >
-                      Share File
-                    </button>
+
+                    <textarea
+                      id="prompt-input"
+                      rows="2"
+                      placeholder="Message this agent, or type @ to address any agent on any node... (Ctrl+Enter to send)"
+                      aria-label="Prompt input"
+                    ></textarea>
+
+                    <div class="composer-bar">
+                      <div class="composer-bar-left">
+                        <div class="mode-switch" role="radiogroup" aria-label="Prompt delivery mode">
+                          <button
+                            id="mode-follow-up"
+                            type="button"
+                            class="mode-btn active"
+                            data-mode="follow_up"
+                          >
+                            Follow-Up
+                          </button>
+                          <button
+                            id="mode-steer"
+                            type="button"
+                            class="mode-btn"
+                            data-mode="steer"
+                            title="Inject mid-turn steering note"
+                          >
+                            Steer
+                          </button>
+                        </div>
+                        <button
+                          id="btn-composer-mention"
+                          type="button"
+                          class="btn btn-ghost btn-compact"
+                          title="Address another agent or spawn on a remote node (@)"
+                        >
+                          @ Target
+                        </button>
+                        <button
+                          id="btn-share-file"
+                          type="button"
+                          class="btn btn-ghost btn-compact"
+                          title="Share a workspace file as a BLAKE3 artifact"
+                        >
+                          Share File
+                        </button>
+                      </div>
+                      <button id="btn-send" class="btn btn-primary" type="submit">Send</button>
+                    </div>
                   </div>
-                  <button id="btn-send" class="btn btn-primary" type="submit">Send</button>
                 </div>
-              </div>
+              </form>
             </div>
-          </form>
+
+            <!-- Live Remote Port Preview Split-Pane (tunneled over Iroh /wisp/tunnel/1) -->
+            <aside
+              id="preview-pane"
+              class="preview-pane hidden"
+              aria-label="Remote web preview"
+            >
+              <header class="preview-toolbar">
+                <form id="form-preview-port" class="preview-port-form">
+                  <span id="preview-node-badge" class="meta-tag">@node</span>
+                  <span class="mono-subtle">:</span>
+                  <input
+                    id="preview-port-input"
+                    type="number"
+                    min="1"
+                    max="65535"
+                    placeholder="3000"
+                    aria-label="Remote loopback port"
+                  />
+                  <button type="submit" class="btn btn-primary btn-xs">Open</button>
+                </form>
+                <div class="preview-actions">
+                  <button
+                    id="btn-preview-refresh"
+                    type="button"
+                    class="icon-btn"
+                    title="Reload preview"
+                  >
+                    ↻
+                  </button>
+                  <a
+                    id="link-preview-tab"
+                    class="btn btn-ghost btn-compact"
+                    href="#"
+                    target="_blank"
+                    rel="noopener"
+                    title="Open preview in new browser tab"
+                  >
+                    ↗ Tab
+                  </a>
+                  <button
+                    id="btn-preview-close"
+                    type="button"
+                    class="icon-btn"
+                    title="Close preview drawer"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </header>
+              <div id="preview-meta-bar" class="preview-meta-bar">
+                <span id="preview-tunnel-status" class="mono-subtle">
+                  Enter a port running on this node to tunnel over Iroh /wisp/tunnel/1
+                </span>
+                <div id="preview-detected-chips" class="preview-chips"></div>
+              </div>
+              <iframe
+                id="preview-iframe"
+                class="preview-iframe"
+                title="Remote node web preview"
+                src="about:blank"
+              ></iframe>
+            </aside>
+          </div>
         </section>
       </main>
     </div>

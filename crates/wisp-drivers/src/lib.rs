@@ -2,6 +2,7 @@ pub mod claude;
 pub mod codex;
 pub mod mock;
 pub mod pi;
+pub mod teleport;
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -196,6 +197,9 @@ impl DriverRegistry {
 }
 
 pub(crate) fn binary_in_path(bin: &str) -> bool {
+    if Path::new(bin).is_file() {
+        return true;
+    }
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };

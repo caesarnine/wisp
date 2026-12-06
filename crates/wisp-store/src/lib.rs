@@ -1004,6 +1004,8 @@ impl Store {
         target_node_id: &str,
         target_node_name: &str,
         resolved_workspace: &str,
+        imported_native_id: Option<&str>,
+        extra_note: Option<&str>,
     ) -> Result<(MigrationAck, SessionSummary, Vec<EventRecord>)> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1035,10 +1037,10 @@ impl Store {
             "INSERT INTO sessions (
                 session_id, thread_id, title, generation, driver, native_session_id,
                 workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, 'cold', NULL, ?8, ?9, ?10)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'cold', NULL, ?9, ?10, ?11)
              ON CONFLICT(session_id) DO UPDATE SET
                 generation = excluded.generation,
-                native_session_id = NULL,
+                native_session_id = excluded.native_session_id,
                 workspace_path = excluded.workspace_path,
                 state = 'cold',
                 moved_to_endpoint = NULL,
@@ -1051,6 +1053,7 @@ impl Store {
                 bundle.session.title,
                 new_generation as i64,
                 bundle.session.driver,
+                imported_native_id,
                 resolved_workspace,
                 bundle.session.repo_url,
                 policy_json,
@@ -1101,17 +1104,21 @@ impl Store {
         )?;
         emitted.push(mig_ev);
 
-        let patch_note = if bundle.workspace_patch.is_some() {
-            " Uncommitted workspace patch was carried over."
+        let patch_note = if bundle.workspace_delta.is_some() || bundle.workspace_patch.is_some() {
+            " Workspace delta was transferred over Iroh."
         } else {
             ""
         };
+        let extra = extra_note
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" {s}"))
+            .unwrap_or_default();
         let (note_ev, mut summary) = append_event_tx(
             &tx,
             &bundle.session.session_id,
             EventKind::MigrationNote {
                 text: format!(
-                    "Session migrated from '{}' to '{}' (gen {}) at {}. Any ephemeral local processes from the prior machine are no longer running.{patch_note}",
+                    "Session migrated from '{}' to '{}' (gen {}) at {}. Any ephemeral local processes from the prior machine are no longer running.{patch_note}{extra}",
                     bundle.from_node_name, target_node_name, new_generation, resolved_workspace
                 ),
             },
@@ -1129,6 +1136,7 @@ impl Store {
             last_seq: summary.last_seq,
             target_node: target_node_id.to_string(),
             target_node_name: target_node_name.to_string(),
+            tier1_teleported: imported_native_id.is_some(),
         };
         Ok((ack, summary, emitted))
     }

@@ -1,11 +1,14 @@
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 use wisp_drivers::{
     DriverEvent, DriverHandle, DriverRegistry, DriverStartContext, McpInjectionContext,
@@ -13,10 +16,11 @@ use wisp_drivers::{
 use wisp_net::{NetNode, RpcHandler};
 use wisp_proto::{
     ActorRef, AgentEnvelope, ApprovalDecision, BlobAttachment, DeliveryPriority, EndpointId,
-    EventKind, EventRecord, MigrationAck, MigrationBundle, NodeInfo, PairingTicket, PeerInfo,
-    PeerRole, PendingApproval, PromptMode, RpcRequest, RpcResponse, SessionId, SessionPolicy,
-    SessionState, SessionSummary, TargetRef, ThreadId, ThreadStatus, WorkspaceDeltaRef,
-    WorkspaceSpec, WsServerMessage, new_approval_id, new_message_id, now_ms,
+    EventKind, EventRecord, MigrationAck, MigrationBundle, NativeStateRef, NodeInfo,
+    PairingTicket, PeerInfo, PeerRole, PendingApproval, PortTunnelInfo, PromptMode, RpcRequest,
+    RpcResponse, SessionId, SessionPolicy, SessionState, SessionSummary, TargetRef, ThreadId,
+    ThreadStatus, WorkspaceDeltaRef, WorkspaceSpec, WsServerMessage, new_approval_id,
+    new_message_id, now_ms,
 };
 use wisp_store::{ApprovalResolveOutcome, Store};
 use wisp_workspace::{
@@ -27,6 +31,11 @@ use wisp_workspace::{
 enum SessionOwner {
     Local,
     Remote(EndpointId),
+}
+
+struct ActiveTunnel {
+    info: PortTunnelInfo,
+    task: JoinHandle<()>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -57,6 +66,8 @@ pub struct Supervisor {
     pairing_tokens: Mutex<HashMap<String, (PeerRole, i64)>>,
     online_peers: RwLock<HashSet<EndpointId>>,
     watched_peers: Mutex<HashSet<EndpointId>>,
+    /// Active local TCP listeners forwarding traffic to remote nodes over `/wisp/tunnel/1`.
+    tunnels: RwLock<HashMap<String, ActiveTunnel>>,
 }
 
 impl Supervisor {
@@ -108,6 +119,7 @@ impl Supervisor {
             pairing_tokens: Mutex::new(HashMap::new()),
             online_peers: RwLock::new(HashSet::new()),
             watched_peers: Mutex::new(HashSet::new()),
+            tunnels: RwLock::new(HashMap::new()),
         });
 
         if let Ok(local_sessions) = sup.list_local_sessions() {
@@ -1650,6 +1662,28 @@ impl Supervisor {
                 let attachment = self.publish_artifact_scoped(session_id, path, true).await?;
                 Ok(serde_json::to_value(attachment)?)
             }
+            "wisp_expose_port" => {
+                let port = args
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| anyhow!("missing or invalid 'port' (1..=65535)"))?;
+                let label = args
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                let ev = self.expose_session_port(session_id, port, label.clone())?;
+                Ok(json!({
+                    "status": "exposed",
+                    "port": port,
+                    "label": label,
+                    "node_id": self.node_id,
+                    "node_name": self.node_name,
+                    "preview_path": format!("/preview/{}/{}/", self.node_id, port),
+                    "event_seq": ev.seq,
+                }))
+            }
             "wisp_thread_status" => {
                 let all = self.list_sessions()?;
                 let thread_sessions: Vec<SessionSummary> = all
@@ -1882,6 +1916,167 @@ impl Supervisor {
         Ok(tagged)
     }
 
+    // ── Remote Port Tunnels & Previews (`/wisp/tunnel/1`) ────────────────────
+
+    pub fn expose_session_port(
+        &self,
+        session_id: &str,
+        port: u16,
+        label: Option<String>,
+    ) -> Result<EventRecord> {
+        let (ev, sum) = self.store.append_event(
+            session_id,
+            EventKind::PortExposed {
+                port,
+                label,
+                protocol: "http".into(),
+            },
+            None,
+        )?;
+        self.emit_local(ev.clone(), sum);
+        Ok(ev)
+    }
+
+    pub async fn list_tunnels(&self) -> Vec<PortTunnelInfo> {
+        let mut out: Vec<PortTunnelInfo> = self
+            .tunnels
+            .read()
+            .await
+            .values()
+            .map(|t| t.info.clone())
+            .collect();
+        out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        out
+    }
+
+    pub async fn close_tunnel(&self, tunnel_id: &str) -> Result<bool> {
+        if let Some(active) = self.tunnels.write().await.remove(tunnel_id) {
+            active.task.abort();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Open (or reuse) a local loopback TCP forwarder (`127.0.0.1:<local_port>`) that tunnels
+    /// traffic to `127.0.0.1:<remote_port>` on the specified local or paired remote Iroh node.
+    pub async fn open_port_tunnel(
+        self: &Arc<Self>,
+        target_node_query: Option<&str>,
+        remote_port: u16,
+        desired_local_port: Option<u16>,
+        label: Option<String>,
+    ) -> Result<PortTunnelInfo> {
+        if remote_port == 0 {
+            bail!("remote_port must be 1..=65535");
+        }
+
+        let target_peer = match target_node_query.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(q) => self.resolve_peer_query(q).await?,
+            None => None,
+        };
+
+        let (target_node_id, target_node_name, peer_addr_json, is_remote) = match target_peer {
+            Some(peer) => (peer.endpoint_id, peer.label, peer.addr_json, true),
+            None => (self.node_id.clone(), self.node_name.clone(), None, false),
+        };
+
+        // Reuse an existing tunnel for the same (node, remote_port) if no conflicting local port was requested.
+        {
+            let guard = self.tunnels.read().await;
+            if let Some(existing) = guard.values().find(|t| {
+                t.info.node_id == target_node_id
+                    && t.info.remote_port == remote_port
+                    && desired_local_port
+                        .map(|p| p == 0 || p == t.info.local_port)
+                        .unwrap_or(true)
+            }) {
+                return Ok(existing.info.clone());
+            }
+        }
+
+        let bind_port = desired_local_port.unwrap_or(0);
+        let listener = TcpListener::bind(("127.0.0.1", bind_port))
+            .await
+            .with_context(|| format!("binding local tunnel port 127.0.0.1:{bind_port}"))?;
+        let local_port = listener.local_addr()?.port();
+        let tunnel_id = format!("tun_{}", ulid::Ulid::new().to_string().to_lowercase());
+        let info = PortTunnelInfo {
+            tunnel_id: tunnel_id.clone(),
+            node_id: target_node_id.clone(),
+            node_name: target_node_name.clone(),
+            remote_port,
+            local_port,
+            local_url: format!("http://127.0.0.1:{local_port}/"),
+            preview_path: format!("/preview/{target_node_id}/{remote_port}/"),
+            label,
+            created_at_ms: now_ms(),
+        };
+
+        let sup = Arc::clone(self);
+        let tid_log = tunnel_id.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((inbound, _)) = listener.accept().await else {
+                    break;
+                };
+                let sup_conn = Arc::clone(&sup);
+                let target_id = target_node_id.clone();
+                let addr_json = peer_addr_json.clone();
+                let tid = tid_log.clone();
+                tokio::spawn(async move {
+                    if !is_remote {
+                        let Ok(outbound) = TcpStream::connect(("127.0.0.1", remote_port)).await
+                        else {
+                            return;
+                        };
+                        let (mut r1, mut w1) = inbound.into_split();
+                        let (mut r2, mut w2) = outbound.into_split();
+                        let c1 = async {
+                            let _ = tokio::io::copy(&mut r1, &mut w2).await;
+                            let _ = w2.shutdown().await;
+                        };
+                        let c2 = async {
+                            let _ = tokio::io::copy(&mut r2, &mut w1).await;
+                            let _ = w1.shutdown().await;
+                        };
+                        tokio::join!(c1, c2);
+                        return;
+                    }
+
+                    let Some(net) = sup_conn.net.read().await.clone() else {
+                        return;
+                    };
+                    match net
+                        .open_tunnel_stream(&target_id, addr_json.as_deref(), remote_port)
+                        .await
+                    {
+                        Ok((mut send, mut recv)) => {
+                            let (mut tcp_r, mut tcp_w) = inbound.into_split();
+                            let tcp_to_quic = async {
+                                let _ = tokio::io::copy(&mut tcp_r, &mut send).await;
+                                let _ = send.finish();
+                            };
+                            let quic_to_tcp = async {
+                                let _ = tokio::io::copy(&mut recv, &mut tcp_w).await;
+                                let _ = tcp_w.shutdown().await;
+                            };
+                            tokio::join!(tcp_to_quic, quic_to_tcp);
+                        }
+                        Err(err) => {
+                            debug!(tunnel = %tid, remote_port, ?err, "iroh tunnel stream failed");
+                        }
+                    }
+                });
+            }
+        });
+
+        self.tunnels
+            .write()
+            .await
+            .insert(tunnel_id, ActiveTunnel { info: info.clone(), task });
+        Ok(info)
+    }
+
     // ── Live Session Migration (`wisp move`) ─────────────────────────────────
 
     pub async fn move_session(
@@ -1911,6 +2106,37 @@ impl Supervisor {
             None
         };
 
+        // Tier-1 native state export (lossless driver transcript/session teleport over `/wisp/blob/1`)
+        let native_state = if let Some(ref native_id) = row.summary.native_session_id {
+            if let Some(driver) = self.drivers.get(&row.summary.driver) {
+                match driver.export_native_state(native_id, &ws_path).await {
+                    Ok(Some(bytes)) => match self.blobs.put_bytes(&bytes) {
+                        Ok(meta) => Some(NativeStateRef {
+                            source_node: self.node_id.clone(),
+                            driver: row.summary.driver.clone(),
+                            native_id: native_id.clone(),
+                            old_workspace: row.summary.workspace_path.clone(),
+                            blob_hash: meta.hash,
+                            bytes: meta.bytes,
+                        }),
+                        Err(err) => {
+                            warn!(session_id, ?err, "failed storing Tier-1 native state blob");
+                            None
+                        }
+                    },
+                    Ok(None) => None,
+                    Err(err) => {
+                        warn!(session_id, ?err, "Tier-1 native export failed; falling back to Tier-2");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let bundle = MigrationBundle {
             from_node: self.node_id.clone(),
             from_node_name: self.node_name.clone(),
@@ -1921,6 +2147,7 @@ impl Supervisor {
             target_workspace_hint,
             workspace_patch: None,
             workspace_delta,
+            native_state,
         };
 
         let resp = match self
@@ -2001,11 +2228,53 @@ impl Supervisor {
 
         let resolved_ws_str = resolved_ws.display().to_string();
 
+        // Attempt Tier-1 native state teleport (fetch blob over `/wisp/blob/1` & remap paths)
+        let mut imported_native_id: Option<String> = None;
+        let mut tier1_note: Option<String> = None;
+        if let Some(ref ns) = bundle.native_state {
+            if let Some(driver) = self.drivers.get(&ns.driver) {
+                match self.read_blob_bytes(&ns.blob_hash, Some(&ns.source_node)).await {
+                    Ok(bytes) => {
+                        match driver
+                            .import_native_state(&bytes, Path::new(&ns.old_workspace), &resolved_ws)
+                            .await
+                        {
+                            Ok(new_native_id) => {
+                                info!(
+                                    session_id = %bundle.session.session_id,
+                                    driver = %ns.driver,
+                                    native_id = %new_native_id,
+                                    "Tier-1 native state teleported over Iroh"
+                                );
+                                tier1_note = Some(format!(
+                                    "Tier-1 native state teleported ({} · blake3:{} · native session restored).",
+                                    ns.driver,
+                                    &ns.blob_hash[..ns.blob_hash.len().min(12)]
+                                ));
+                                imported_native_id = Some(new_native_id);
+                            }
+                            Err(err) => {
+                                warn!(?err, "Tier-1 import failed; using Tier-2 checkpoint fallback");
+                                tier1_note = Some(format!(
+                                    "Tier-1 import fell back to Tier-2 checkpoint ({err})."
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(?err, "fetching Tier-1 native state blob failed; using Tier-2 fallback");
+                    }
+                }
+            }
+        }
+
         let (ack, summary, emitted) = self.store.import_migrated_session(
             &bundle,
             &self.node_id,
             &self.node_name,
             &resolved_ws_str,
+            imported_native_id.as_deref(),
+            tier1_note.as_deref(),
         )?;
         let _ = self.store.upsert_directory_summary(&summary);
         for ev in emitted {

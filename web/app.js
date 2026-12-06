@@ -23,6 +23,15 @@ const state = {
     items: [],
     selectedIdx: 0,
   },
+  // Remote Port Preview split-pane (tunneled over Iroh /wisp/tunnel/1)
+  preview: {
+    open: false,
+    nodeId: null,
+    nodeName: null,
+    port: null,
+    subpath: "/",
+    tunnel: null,
+  },
 };
 
 const el = (id) => document.getElementById(id);
@@ -495,6 +504,129 @@ function renderSessionList() {
   }
 }
 
+function extractLoopbackPorts(text) {
+  if (!text) return [];
+  const regex = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{2,5})(\/[^\s)`"'<>]*)?/gi;
+  const seen = new Map();
+  let match;
+  while ((match = regex.exec(text)) !== null) {
+    const port = Number(match[1]);
+    if (port >= 1 && port <= 65535 && !seen.has(port)) {
+      seen.set(port, { port, subpath: match[2] || "/", label: null });
+    }
+  }
+  return Array.from(seen.values());
+}
+
+function collectSessionPorts(sessionId) {
+  const events = state.eventsBySession.get(sessionId) || [];
+  const byPort = new Map();
+  let accAssistant = "";
+  for (const ev of events) {
+    const k = ev.kind;
+    if (k.type === "port_exposed") {
+      byPort.set(k.port, {
+        port: k.port,
+        subpath: "/",
+        label: k.label || null,
+        explicit: true,
+      });
+    } else if (k.type === "message_delta" && k.channel === "assistant") {
+      accAssistant += k.text;
+    } else if (k.type === "turn_completed") {
+      for (const hit of extractLoopbackPorts(accAssistant)) {
+        if (!byPort.has(hit.port)) byPort.set(hit.port, hit);
+      }
+      accAssistant = "";
+    }
+  }
+  for (const hit of extractLoopbackPorts(accAssistant)) {
+    if (!byPort.has(hit.port)) byPort.set(hit.port, hit);
+  }
+  return Array.from(byPort.values());
+}
+
+function updatePreviewButtonBadge() {
+  const btn = el("btn-preview");
+  if (!btn || !state.activeSessionId) return;
+  const ports = collectSessionPorts(state.activeSessionId);
+  btn.textContent = ports.length > 0 ? `Preview (${ports.length})` : "Preview";
+  renderPreviewDetectedChips(ports);
+}
+
+function renderPreviewDetectedChips(ports) {
+  const holder = el("preview-detected-chips");
+  if (!holder) return;
+  holder.innerHTML = "";
+  const active = state.sessions.get(state.activeSessionId);
+  const nodeId = state.preview.nodeId || (active && active.owner_node) || "";
+  const nodeName = state.preview.nodeName || (active && active.owner_name) || "local";
+  for (const p of ports) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "chip";
+    chip.style.cssText = "font-family:var(--font-mono);font-size:11px;padding:2px 8px;";
+    chip.textContent = p.label ? `:${p.port} (${p.label})` : `:${p.port}`;
+    chip.onclick = () => openRemotePreview(nodeId, nodeName, p.port, p.subpath || "/");
+    holder.appendChild(chip);
+  }
+}
+
+async function openRemotePreview(nodeId, nodeName, port, subpath = "/") {
+  const pane = el("preview-pane");
+  if (!pane) return;
+  const active = state.sessions.get(state.activeSessionId);
+  const resolvedNodeId = nodeId || (active && active.owner_node) || (state.info && state.info.node_id) || "";
+  const resolvedNodeName = nodeName || (active && active.owner_name) || (state.info && state.info.node_name) || "local";
+
+  state.preview.open = true;
+  state.preview.nodeId = resolvedNodeId;
+  state.preview.nodeName = resolvedNodeName;
+  pane.classList.remove("hidden");
+  el("preview-node-badge").textContent = `@${resolvedNodeName}`;
+  renderPreviewDetectedChips(collectSessionPorts(state.activeSessionId));
+
+  const targetPort = Number(port);
+  if (!targetPort || targetPort < 1 || targetPort > 65535) {
+    el("preview-port-input").focus();
+    return;
+  }
+
+  state.preview.port = targetPort;
+  state.preview.subpath = subpath || "/";
+  el("preview-port-input").value = String(targetPort);
+  const statusEl = el("preview-tunnel-status");
+  statusEl.textContent = `Opening authenticated Iroh /wisp/tunnel/1 to @${resolvedNodeName}:${targetPort}…`;
+
+  try {
+    const tunnel = await api("/api/tunnels", {
+      method: "POST",
+      body: JSON.stringify({
+        node: resolvedNodeId,
+        remote_port: targetPort,
+        label: `preview@${resolvedNodeName}`,
+      }),
+    });
+    state.preview.tunnel = tunnel;
+    const cleanSub = (subpath || "/").replace(/^\/+/, "");
+    const previewUrl = `${tunnel.preview_path}${cleanSub}`;
+    el("link-preview-tab").href = previewUrl;
+    el("preview-iframe").src = previewUrl;
+    statusEl.innerHTML = `Iroh tunnel active · local TCP <a href="${escapeHtml(tunnel.local_url)}" target="_blank" rel="noopener"><code>${escapeHtml(tunnel.local_url)}</code></a> → @${escapeHtml(tunnel.node_name)}:${tunnel.remote_port}`;
+  } catch (err) {
+    statusEl.textContent = `Tunnel error: ${err.message}`;
+    showToast(`Failed opening preview tunnel: ${err.message}`);
+  }
+}
+
+function closeRemotePreview() {
+  state.preview.open = false;
+  const pane = el("preview-pane");
+  if (pane) pane.classList.add("hidden");
+  const frame = el("preview-iframe");
+  if (frame) frame.src = "about:blank";
+}
+
 function renderActiveHeader() {
   const s = state.sessions.get(state.activeSessionId);
   if (!s) {
@@ -523,6 +655,7 @@ function renderActiveHeader() {
   } else {
     chips.classList.add("hidden");
   }
+  updatePreviewButtonBadge();
 }
 
 function renderTimeline() {
@@ -616,6 +749,23 @@ function renderTimeline() {
           <div class="entry-text">${escapeHtml(b.assistant || (b.reasoning ? "" : "…"))}</div>
         </article>
       `;
+      const detected = extractLoopbackPorts(b.assistant);
+      if (detected.length > 0) {
+        const active = state.sessions.get(state.activeSessionId);
+        const ownerNode = active ? active.owner_node : "";
+        const ownerName = (active && active.owner_name) || "local";
+        const pillBar = document.createElement("div");
+        pillBar.className = "port-pills";
+        for (const p of detected) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "port-pill";
+          btn.textContent = `↗ Preview @${ownerName}:${p.port}${p.subpath !== "/" ? p.subpath : ""}`;
+          btn.onclick = () => openRemotePreview(ownerNode, ownerName, p.port, p.subpath);
+          pillBar.appendChild(btn);
+        }
+        wrap.querySelector(".entry-assistant").appendChild(pillBar);
+      }
     } else if (b.kind === "tool") {
       const status = b.output === null ? "running…" : b.is_error ? "error" : "ok";
       const outSection =
@@ -680,6 +830,25 @@ function renderTimeline() {
         const ownerNode = active ? active.owner_node : "";
         const href = `/api/blobs/${encodeURIComponent(k.blob_hash)}?node=${encodeURIComponent(ownerNode)}`;
         wrap.innerHTML = `<div class="entry-system">#${ev.seq} Shared artifact <strong>${escapeHtml(k.name)}</strong> (${k.bytes} B · ${escapeHtml(k.mime || "application/octet-stream")}) · <a href="${href}" target="_blank" rel="noopener"><code>blake3:${escapeHtml(k.blob_hash.slice(0, 12))}</code></a></div>`;
+      } else if (k.type === "port_exposed") {
+        const active = state.sessions.get(state.activeSessionId);
+        const ownerNode = active ? active.owner_node : "";
+        const ownerName = (active && active.owner_name) || "local";
+        const lbl = k.label ? ` · ${escapeHtml(k.label)}` : "";
+        wrap.innerHTML = `
+          <div class="entry-port-card">
+            <div>
+              <strong>Remote preview available</strong>
+              <span class="mono-subtle"> · @${escapeHtml(ownerName)}:${k.port}${lbl} · #${ev.seq}</span>
+            </div>
+          </div>
+        `;
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "btn btn-primary btn-xs";
+        openBtn.textContent = `Open Preview :${k.port}`;
+        openBtn.onclick = () => openRemotePreview(ownerNode, ownerName, k.port, "/");
+        wrap.querySelector(".entry-port-card").appendChild(openBtn);
       } else if (k.type === "error") {
         wrap.innerHTML = `<div class="entry-error">#${ev.seq} Error: ${escapeHtml(k.message)}</div>`;
       } else if (k.type === "approval_requested") {
@@ -702,6 +871,7 @@ function renderTimeline() {
     container.appendChild(wrap);
   }
 
+  updatePreviewButtonBadge();
   if (wasNearBottom) {
     container.scrollTop = container.scrollHeight;
   }
@@ -1203,6 +1373,12 @@ function buildPaletteItems(rawQuery) {
   if (state.activeSessionId) {
     actions.unshift(
       {
+        title: "Open Remote Web Preview (tunnel port over Iroh)",
+        sub: "/wisp/tunnel/1",
+        keywords: "preview port tunnel localhost web server",
+        run: () => el("btn-preview").click(),
+      },
+      {
         title: "Move active session to another node",
         sub: "live migration",
         keywords: "move migrate transfer node",
@@ -1686,6 +1862,51 @@ function wireEvents() {
   };
 
   // Header controls
+  el("btn-preview").onclick = () => {
+    if (!state.activeSessionId) return;
+    if (state.preview.open) {
+      closeRemotePreview();
+      return;
+    }
+    const active = state.sessions.get(state.activeSessionId);
+    const ports = collectSessionPorts(state.activeSessionId);
+    const initialPort = ports.length > 0 ? ports[0].port : null;
+    const initialSubpath = ports.length > 0 ? ports[0].subpath : "/";
+    openRemotePreview(
+      active ? active.owner_node : null,
+      active ? active.owner_name : null,
+      initialPort,
+      initialSubpath
+    );
+  };
+
+  el("form-preview-port").onsubmit = (e) => {
+    e.preventDefault();
+    const port = Number(el("preview-port-input").value);
+    if (!port || port < 1 || port > 65535) {
+      showToast("Enter a valid port number (1–65535)");
+      return;
+    }
+    const active = state.sessions.get(state.activeSessionId);
+    openRemotePreview(
+      state.preview.nodeId || (active && active.owner_node),
+      state.preview.nodeName || (active && active.owner_name),
+      port,
+      "/"
+    );
+  };
+
+  el("btn-preview-refresh").onclick = () => {
+    const frame = el("preview-iframe");
+    if (frame && frame.src && frame.src !== "about:blank") {
+      const url = new URL(frame.src, location.origin);
+      url.searchParams.set("_wisp_reload", String(Date.now()));
+      frame.src = url.toString();
+    }
+  };
+
+  el("btn-preview-close").onclick = () => closeRemotePreview();
+
   el("btn-interrupt").onclick = async () => {
     if (!state.activeSessionId) return;
     try {

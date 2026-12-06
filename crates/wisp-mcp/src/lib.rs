@@ -263,6 +263,19 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "wisp_expose_port",
+            "description": "Announce a local web server or dev preview port running on your node so the operator's laptop/Web UI can open it over an authenticated Iroh tunnel without SSH or public ports.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535, "description": "Loopback TCP port listening on this node (e.g., 3000, 5173, 8080)" },
+                    "label": { "type": "string", "description": "Optional human-readable label (e.g., 'Vite Dev Server', 'Storybook')" }
+                },
+                "required": ["port"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "wisp_thread_status",
             "description": "Inspect the current thread's peer sessions across nodes, remaining turn/hop budget, and session permissions.",
             "inputSchema": {

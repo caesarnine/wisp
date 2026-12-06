@@ -22,8 +22,12 @@ cargo run -p wisp-cli -- peers
 cargo run -p wisp-cli -- spawn --node server-1 --driver mock --title "Staging Check" --prompt "Run bash deploy check"
 cargo run -p wisp-cli -- ls
 
-# Live-migrate a session from laptop -> server-1 (streams uncommitted git diff over Iroh /wisp/blob/1)
+# Live-migrate a session from laptop -> server-1 (Tier-1 native state teleport + git diff over Iroh /wisp/blob/1)
 cargo run -p wisp-cli -- move <session_id> --to server-1
+
+# Forward a remote server's localhost preview port to your laptop over encrypted Iroh /wisp/tunnel/1
+cargo run -p wisp-cli -- forward server-1 5173
+cargo run -p wisp-cli -- tunnels
 
 # Send an inter-agent envelope with your uncommitted git diff + untracked files attached
 cargo run -p wisp-cli -- msg <from_session> <to_session> "Please review my auth diff" --attach-workspace
@@ -43,16 +47,17 @@ When spawning native CLI drivers (`claude`, `codex`, `pi`), `wisp` automatically
 - `wisp_spawn` — spawn a local or remote peer agent (with optional `attach_workspace: true`)
 - `wisp_send` / `wisp_reply` — send durable, auto-waking inter-agent envelopes (with optional `attach_workspace: true`)
 - `wisp_share_artifact` — publish a file into the BLAKE3 blob store
+- `wisp_expose_port` — announce a local dev preview port so clients can open it via Iroh `/wisp/tunnel/1`
 - `wisp_thread_status` — inspect thread membership and remaining hop/turn budgets
 
 ## Workspace Crates
 
-- `wisp-proto` — Canonical commands, events, envelopes, pairing tickets, migration bundles, and Iroh RPC/blob frames.
+- `wisp-proto` — Canonical commands, events, envelopes, pairing tickets, migration bundles, and Iroh RPC/blob/tunnel frames.
 - `wisp-store` — SQLite WAL event log, atomic approvals, inbox/outbox, peer ACLs, session directory, forking, and migration.
 - `wisp-workspace` — Content-addressed BLAKE3 `BlobStore`, git-aware workspace delta packing (`git diff HEAD --binary`, unpushed `commits.bundle`, untracked files), and isolated `git worktree` materialization.
-- `wisp-net` — Iroh 1.6 `Endpoint` + `Router` (`ALPN: /wisp/rpc/1` and authenticated `/wisp/blob/1`), persistent Ed25519 keys, framed QUIC bi-streams, and live subscriptions.
+- `wisp-net` — Iroh 1.6 `Endpoint` + `Router` (`ALPN: /wisp/rpc/1`, `/wisp/blob/1`, and `/wisp/tunnel/1`), persistent Ed25519 keys, framed QUIC bi-streams, and live subscriptions.
 - `wisp-mcp` — Spec-compliant MCP JSON-RPC 2.0 stdio bridge (`wisp mcp-bridge`) exposing the `wisp_*` toolset.
-- `wisp-drivers` — `AgentDriver` trait + `mock`, `claude` (`stream-json` + `--mcp-config`), `codex` (`app-server` + `-c mcp_servers.wisp.*`), and `pi` (`--mode rpc`) adapters.
-- `wisp-daemon` — Durable actor supervisor, transparent multi-node RPC/blob routing, scoped MCP execution, outbox retries, `axum` HTTP/WS API, and embedded `web/` UI.
+- `wisp-drivers` — `AgentDriver` trait + `mock`, `claude` (`stream-json` + `--mcp-config` + `--permission-prompts host`), `codex` (`app-server` + `-c mcp_servers.wisp.*`), and `pi` (`--mode rpc`) adapters with Tier-1 native state teleport & JSONL path remapping.
+- `wisp-daemon` — Durable actor supervisor, transparent multi-node RPC/blob/tunnel routing, same-origin `/preview/{node}/{port}` proxy, scoped MCP execution, outbox retries, `axum` HTTP/WS API, and embedded `web/` UI.
 - `wisp-tui` — `ratatui` interactive terminal client.
 - `wisp-cli` — Single `wisp` binary entrypoint.

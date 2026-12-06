@@ -1,10 +1,14 @@
+use crate::teleport::{
+    Tier1StateEnvelope, encode_claude_project_dir, find_file_recursive, home_dir,
+    normalize_path_str, remap_workspace_in_jsonl,
+};
 use crate::{
     AgentDriver, DriverCapabilities, DriverEvent, DriverHandle, DriverStartContext, binary_in_path,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -15,13 +19,27 @@ use wisp_proto::{ApprovalDecision, DeltaChannel, PromptMode, TokenUsage, new_tur
 /// Subprocess adapter driving Claude Code via bidirectional NDJSON (`stream-json`).
 pub struct ClaudeCodeDriver {
     pub binary: String,
+    /// Optional override for Claude config dir (defaults to `CLAUDE_CONFIG_DIR` or `~/.claude`).
+    pub config_dir: Option<PathBuf>,
 }
 
 impl Default for ClaudeCodeDriver {
     fn default() -> Self {
         Self {
             binary: std::env::var("WISP_CLAUDE_BIN").unwrap_or_else(|_| "claude".into()),
+            config_dir: None,
         }
+    }
+}
+
+impl ClaudeCodeDriver {
+    fn effective_config_dir(&self) -> PathBuf {
+        if let Some(ref dir) = self.config_dir {
+            return dir.clone();
+        }
+        std::env::var("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home_dir().join(".claude"))
     }
 }
 
@@ -116,7 +134,7 @@ impl AgentDriver for ClaudeCodeDriver {
 
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
-            description: "Claude Code CLI via headless bidirectional stream-json (--resume supported)",
+            description: "Claude Code CLI via headless bidirectional stream-json (--resume + Tier-1 teleport)",
             structured_events: true,
             approvals: true,
             mid_turn_steer: true,
@@ -142,11 +160,16 @@ impl AgentDriver for ClaudeCodeDriver {
                 "stream-json",
                 "--verbose",
                 "--include-partial-messages",
+                "--permission-prompts",
+                "host",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        if let Some(ref cfg_dir) = self.config_dir {
+            cmd.env("CLAUDE_CONFIG_DIR", cfg_dir);
+        }
         if let Some(native_id) = &ctx.native_session_id {
             cmd.args(["--resume", native_id]);
         }
@@ -226,6 +249,63 @@ impl AgentDriver for ClaudeCodeDriver {
             }),
             event_rx,
         ))
+    }
+
+    async fn export_native_state(
+        &self,
+        native_id: &str,
+        workspace_path: &Path,
+    ) -> Result<Option<Vec<u8>>> {
+        let projects_dir = self.effective_config_dir().join("projects");
+        let expected_file = format!("{native_id}.jsonl");
+        let primary = projects_dir
+            .join(encode_claude_project_dir(workspace_path))
+            .join(&expected_file);
+
+        let found = if primary.is_file() {
+            Some(primary)
+        } else {
+            find_file_recursive(&projects_dir, &|p| {
+                p.file_name().and_then(|n| n.to_str()) == Some(expected_file.as_str())
+            })
+        };
+
+        let Some(path) = found else {
+            return Ok(None);
+        };
+        let jsonl = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading Claude native session {}", path.display()))?;
+        let env = Tier1StateEnvelope {
+            version: 1,
+            driver: "claude".into(),
+            native_id: native_id.to_string(),
+            filename: expected_file,
+            old_workspace: normalize_path_str(workspace_path),
+            jsonl,
+        };
+        Ok(Some(env.encode()?))
+    }
+
+    async fn import_native_state(
+        &self,
+        data: &[u8],
+        old_workspace: &Path,
+        new_workspace: &Path,
+    ) -> Result<String> {
+        let env = Tier1StateEnvelope::decode(data)?;
+        if env.driver != "claude" {
+            bail!("expected claude Tier-1 state envelope, got '{}'", env.driver);
+        }
+        let remapped = remap_workspace_in_jsonl(&env.jsonl, old_workspace, new_workspace);
+        let target_dir = self
+            .effective_config_dir()
+            .join("projects")
+            .join(encode_claude_project_dir(new_workspace));
+        std::fs::create_dir_all(&target_dir)?;
+        let target_file = target_dir.join(format!("{}.jsonl", env.native_id));
+        std::fs::write(&target_file, remapped)
+            .with_context(|| format!("writing remapped Claude session {}", target_file.display()))?;
+        Ok(env.native_id)
     }
 }
 

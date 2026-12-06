@@ -1,10 +1,14 @@
+use crate::teleport::{
+    Tier1StateEnvelope, find_file_recursive, home_dir, normalize_path_str,
+    remap_workspace_in_jsonl,
+};
 use crate::{
     AgentDriver, DriverCapabilities, DriverEvent, DriverHandle, DriverStartContext, binary_in_path,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,13 +20,27 @@ use wisp_proto::{ApprovalDecision, DeltaChannel, PromptMode, new_turn_id};
 /// Subprocess adapter driving OpenAI Codex via `codex app-server --listen stdio://` JSON-RPC 2.0.
 pub struct CodexDriver {
     pub binary: String,
+    /// Optional override for `CODEX_HOME` (defaults to env `CODEX_HOME` or `~/.codex`).
+    pub config_dir: Option<PathBuf>,
 }
 
 impl Default for CodexDriver {
     fn default() -> Self {
         Self {
             binary: std::env::var("WISP_CODEX_BIN").unwrap_or_else(|_| "codex".into()),
+            config_dir: None,
         }
+    }
+}
+
+impl CodexDriver {
+    fn effective_codex_home(&self) -> PathBuf {
+        if let Some(ref dir) = self.config_dir {
+            return dir.clone();
+        }
+        std::env::var("CODEX_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home_dir().join(".codex"))
     }
 }
 
@@ -44,6 +62,14 @@ impl CodexHandle {
         });
         self.write_json(&msg).await?;
         Ok(id)
+    }
+
+    async fn send_notification(&self, method: &str) -> Result<()> {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+        });
+        self.write_json(&msg).await
     }
 
     async fn write_json(&self, val: &Value) -> Result<()> {
@@ -126,11 +152,11 @@ impl AgentDriver for CodexDriver {
 
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
-            description: "OpenAI Codex CLI via `codex app-server` JSON-RPC 2.0 (thread/resume + turn/steer)",
+            description: "OpenAI Codex CLI via `codex app-server` JSON-RPC 2.0 (thread/resume + Tier-1 teleport)",
             structured_events: true,
             approvals: true,
             mid_turn_steer: true,
-            native_teleport: false,
+            native_teleport: true,
         }
     }
 
@@ -149,6 +175,10 @@ impl AgentDriver for CodexDriver {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        if let Some(ref cfg_dir) = self.config_dir {
+            let _ = std::fs::create_dir_all(cfg_dir);
+            cmd.env("CODEX_HOME", cfg_dir);
+        }
         if let Some(mcp) = &ctx.mcp {
             let cmd_toml = serde_json::to_string(&mcp.wisp_binary)?;
             let args_toml = serde_json::to_string(&vec![
@@ -189,9 +219,22 @@ impl AgentDriver for CodexDriver {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("failed to open codex stdout"))?;
+        let stderr = child.stderr.take();
 
         let (event_tx, event_rx) = mpsc::channel(256);
         let thread_id = Arc::new(Mutex::new(ctx.native_session_id.clone()));
+
+        if let Some(stderr) = stderr {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        tracing::debug!(driver = "codex", stderr = trimmed, "codex stderr");
+                    }
+                }
+            });
+        }
 
         let handle = CodexHandle {
             stdin: Arc::new(Mutex::new(stdin)),
@@ -200,7 +243,7 @@ impl AgentDriver for CodexDriver {
             next_id: AtomicU64::new(1),
         };
 
-        // Initialize JSON-RPC session and open/resume the workspace thread.
+        // JSON-RPC handshake required by `codex app-server`: initialize -> initialized -> thread/start|resume
         handle
             .send_rpc(
                 "initialize",
@@ -209,17 +252,19 @@ impl AgentDriver for CodexDriver {
                 }),
             )
             .await?;
+        handle.send_notification("initialized").await?;
 
+        let cwd_str = ctx.workspace_path.display().to_string();
         if let Some(native_id) = &ctx.native_session_id {
             handle
-                .send_rpc("thread/resume", json!({ "threadId": native_id }))
+                .send_rpc(
+                    "thread/resume",
+                    json!({ "threadId": native_id, "cwd": cwd_str }),
+                )
                 .await?;
         } else {
             handle
-                .send_rpc(
-                    "thread/start",
-                    json!({ "cwd": ctx.workspace_path.display().to_string() }),
-                )
+                .send_rpc("thread/start", json!({ "cwd": cwd_str }))
                 .await?;
         }
 
@@ -367,5 +412,60 @@ impl AgentDriver for CodexDriver {
         });
 
         Ok((Box::new(handle), event_rx))
+    }
+
+    async fn export_native_state(
+        &self,
+        native_id: &str,
+        workspace_path: &Path,
+    ) -> Result<Option<Vec<u8>>> {
+        let sessions_dir = self.effective_codex_home().join("sessions");
+        let suffix = format!("{native_id}.jsonl");
+        let Some(path) = find_file_recursive(&sessions_dir, &|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.ends_with(&suffix))
+                .unwrap_or(false)
+        }) else {
+            return Ok(None);
+        };
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&suffix)
+            .to_string();
+        let jsonl = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading Codex rollout {}", path.display()))?;
+        let env = Tier1StateEnvelope {
+            version: 1,
+            driver: "codex".into(),
+            native_id: native_id.to_string(),
+            filename,
+            old_workspace: normalize_path_str(workspace_path),
+            jsonl,
+        };
+        Ok(Some(env.encode()?))
+    }
+
+    async fn import_native_state(
+        &self,
+        data: &[u8],
+        old_workspace: &Path,
+        new_workspace: &Path,
+    ) -> Result<String> {
+        let env = Tier1StateEnvelope::decode(data)?;
+        if env.driver != "codex" {
+            bail!("expected codex Tier-1 state envelope, got '{}'", env.driver);
+        }
+        let remapped = remap_workspace_in_jsonl(&env.jsonl, old_workspace, new_workspace);
+        let target_dir = self
+            .effective_codex_home()
+            .join("sessions")
+            .join("teleported");
+        std::fs::create_dir_all(&target_dir)?;
+        let target_file = target_dir.join(&env.filename);
+        std::fs::write(&target_file, remapped)
+            .with_context(|| format!("writing remapped Codex rollout {}", target_file.display()))?;
+        Ok(env.native_id)
     }
 }

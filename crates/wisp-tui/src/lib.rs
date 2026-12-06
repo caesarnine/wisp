@@ -1193,6 +1193,16 @@ fn build_timeline_lines(events: &[EventRecord], out: &mut Vec<Line<'static>>) {
                             Style::default().fg(Color::Magenta),
                         )));
                     }
+                    EventKind::PortExposed { port, label, .. } => {
+                        let lbl = label
+                            .as_deref()
+                            .map(|l| format!(" ({l})"))
+                            .unwrap_or_default();
+                        out.push(Line::from(Span::styled(
+                            format!("  🌐 exposed local port :{port}{lbl} — run `wisp forward <node> {port}`"),
+                            Style::default().fg(Color::Green),
+                        )));
+                    }
                     EventKind::SessionStateChanged { state, reason } => {
                         let r = reason
                             .as_deref()

@@ -10,10 +10,13 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tracing::{debug, info, warn};
-use wisp_proto::{RpcRequest, RpcResponse, WISP_BLOB_ALPN, WISP_RPC_ALPN, WsServerMessage};
+use wisp_proto::{
+    RpcRequest, RpcResponse, WISP_BLOB_ALPN, WISP_RPC_ALPN, WISP_TUNNEL_ALPN, WsServerMessage,
+};
 use wisp_workspace::BlobStore;
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -261,12 +264,123 @@ impl ProtocolHandler for WispBlobProtocol {
     }
 }
 
-/// Live Iroh 1.6 networking node managing QUIC endpoint, RPC + Blob routers, and pooled connections.
+#[derive(Debug, Serialize, Deserialize)]
+struct TunnelRequest {
+    port: u16,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TunnelResponse {
+    Ok,
+    Error { message: String },
+}
+
+/// Authenticated loopback TCP/HTTP port tunneling protocol mounted on `WISP_TUNNEL_ALPN` (`/wisp/tunnel/1`).
+/// Strictly dials `127.0.0.1:<port>` (or `[::1]:<port>` fallback) on the local host and enforces
+/// the same mutual-TLS peer ACL as `/wisp/rpc/1`.
+#[derive(Clone)]
+struct WispTunnelProtocol {
+    handler: Arc<dyn RpcHandler>,
+}
+
+impl std::fmt::Debug for WispTunnelProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WispTunnelProtocol").finish()
+    }
+}
+
+impl ProtocolHandler for WispTunnelProtocol {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let remote_id = conn.remote_id().to_string();
+        if !self.handler.authorize_subscriber(&remote_id).await {
+            debug!(remote_id, "rejecting unauthorized peer on /wisp/tunnel/1");
+            if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                let _ = read_frame::<TunnelRequest>(&mut recv).await;
+                let _ = write_frame(
+                    &mut send,
+                    &TunnelResponse::Error {
+                        message: format!("unauthorized peer {remote_id}"),
+                    },
+                )
+                .await;
+                let _ = send.finish();
+            }
+            return Ok(());
+        }
+
+        loop {
+            let (mut send, mut recv) = match conn.accept_bi().await {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            tokio::spawn(async move {
+                let req: TunnelRequest = match read_frame(&mut recv).await {
+                    Ok(r) => r,
+                    Err(_) => return,
+                };
+                if req.port == 0 {
+                    let _ = write_frame(
+                        &mut send,
+                        &TunnelResponse::Error {
+                            message: "invalid port 0".into(),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    return;
+                }
+
+                // Strictly connect to loopback only so peers cannot proxy to arbitrary hosts.
+                let tcp = match TcpStream::connect(("127.0.0.1", req.port)).await {
+                    Ok(s) => s,
+                    Err(e4) => match TcpStream::connect(("::1", req.port)).await {
+                        Ok(s) => s,
+                        Err(_) => {
+                            let _ = write_frame(
+                                &mut send,
+                                &TunnelResponse::Error {
+                                    message: format!(
+                                        "nothing listening on loopback port {}: {e4}",
+                                        req.port
+                                    ),
+                                },
+                            )
+                            .await;
+                            let _ = send.finish();
+                            return;
+                        }
+                    },
+                };
+
+                if write_frame(&mut send, &TunnelResponse::Ok).await.is_err() {
+                    return;
+                }
+
+                let (mut tcp_r, mut tcp_w) = tcp.into_split();
+                let quic_to_tcp = async {
+                    let _ = tokio::io::copy(&mut recv, &mut tcp_w).await;
+                    let _ = tcp_w.shutdown().await;
+                };
+                let tcp_to_quic = async {
+                    let _ = tokio::io::copy(&mut tcp_r, &mut send).await;
+                    let _ = send.finish();
+                };
+                tokio::join!(quic_to_tcp, tcp_to_quic);
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// Live Iroh 1.6 networking node managing QUIC endpoint, RPC + Blob + Tunnel routers, and pooled connections.
 pub struct NetNode {
     endpoint: Endpoint,
     router: Router,
     rpc_conns: Mutex<HashMap<EndpointId, Connection>>,
     blob_conns: Mutex<HashMap<EndpointId, Connection>>,
+    tunnel_conns: Mutex<HashMap<EndpointId, Connection>>,
 }
 
 impl NetNode {
@@ -292,17 +406,22 @@ impl NetNode {
         let rpc_proto = WispRpcProtocol {
             handler: Arc::clone(&handler),
         };
-        let blob_proto = WispBlobProtocol { handler, blobs };
+        let blob_proto = WispBlobProtocol {
+            handler: Arc::clone(&handler),
+            blobs,
+        };
+        let tunnel_proto = WispTunnelProtocol { handler };
 
         let router = Router::builder(endpoint.clone())
             .accept(WISP_RPC_ALPN, rpc_proto)
             .accept(WISP_BLOB_ALPN, blob_proto)
+            .accept(WISP_TUNNEL_ALPN, tunnel_proto)
             .spawn();
 
         info!(
             endpoint_id = %endpoint.id(),
             ?mode,
-            "iroh endpoint bound with RPC + BLAKE3 Blob protocols"
+            "iroh endpoint bound with RPC + BLAKE3 Blob + Port Tunnel protocols"
         );
 
         Ok(Arc::new(Self {
@@ -310,6 +429,7 @@ impl NetNode {
             router,
             rpc_conns: Mutex::new(HashMap::new()),
             blob_conns: Mutex::new(HashMap::new()),
+            tunnel_conns: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -491,6 +611,54 @@ impl NetNode {
         }
 
         dest_store.commit_verified_temp(&tmp, hash)
+    }
+
+    /// Open an authenticated QUIC bi-stream tunneled to `127.0.0.1:<remote_port>` on a paired peer.
+    pub async fn open_tunnel_stream(
+        &self,
+        endpoint_id: &str,
+        addr_json: Option<&str>,
+        remote_port: u16,
+    ) -> Result<(SendStream, RecvStream)> {
+        let addr = self.resolve_target_addr(endpoint_id, addr_json)?;
+        let id = addr.id;
+        let conn = self
+            .get_or_connect_alpn(&self.tunnel_conns, addr.clone(), WISP_TUNNEL_ALPN)
+            .await?;
+        match self.open_tunnel_on_conn(&conn, remote_port).await {
+            Ok(pair) => Ok(pair),
+            Err(first_err) => {
+                // Only retry if the QUIC stream/connection died (not an explicit remote TunnelResponse::Error)
+                if first_err.to_string().contains("remote tunnel rejected") {
+                    return Err(first_err);
+                }
+                self.tunnel_conns.lock().await.remove(&id);
+                let fresh = self
+                    .get_or_connect_alpn(&self.tunnel_conns, addr, WISP_TUNNEL_ALPN)
+                    .await
+                    .map_err(|_| first_err)?;
+                self.open_tunnel_on_conn(&fresh, remote_port).await
+            }
+        }
+    }
+
+    async fn open_tunnel_on_conn(
+        &self,
+        conn: &Connection,
+        remote_port: u16,
+    ) -> Result<(SendStream, RecvStream)> {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .context("opening QUIC bi-stream for port tunnel")?;
+        write_frame(&mut send, &TunnelRequest { port: remote_port }).await?;
+        let ack: TunnelResponse = read_frame(&mut recv).await?;
+        match ack {
+            TunnelResponse::Ok => Ok((send, recv)),
+            TunnelResponse::Error { message } => {
+                bail!("remote tunnel rejected port {remote_port}: {message}")
+            }
+        }
     }
 
     pub async fn subscribe_peer(

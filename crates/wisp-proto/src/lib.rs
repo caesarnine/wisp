@@ -5,6 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const WISP_RPC_ALPN: &[u8] = b"/wisp/rpc/1";
 /// ALPN protocol identifier for authenticated BLAKE3 content-addressed blob streaming.
 pub const WISP_BLOB_ALPN: &[u8] = b"/wisp/blob/1";
+/// ALPN protocol identifier for authenticated loopback TCP/HTTP port tunneling.
+pub const WISP_TUNNEL_ALPN: &[u8] = b"/wisp/tunnel/1";
 
 pub type SessionId = String;
 pub type ThreadId = String;
@@ -373,6 +375,13 @@ pub enum EventKind {
         mime: String,
         bytes: u64,
     },
+    PortExposed {
+        port: u16,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default = "default_http_protocol")]
+        protocol: String,
+    },
     TerminalData {
         stream: TerminalStream,
         bytes_b64: String,
@@ -388,6 +397,10 @@ pub enum EventKind {
     Error {
         message: String,
     },
+}
+
+fn default_http_protocol() -> String {
+    "http".into()
 }
 
 impl EventKind {
@@ -408,6 +421,7 @@ impl EventKind {
             Self::RequestTimedOut { .. } => "request_timed_out",
             Self::ThreadBudgetReached { .. } => "thread_budget_reached",
             Self::ArtifactPublished { .. } => "artifact_published",
+            Self::PortExposed { .. } => "port_exposed",
             Self::TerminalData { .. } => "terminal_data",
             Self::SessionMigrated { .. } => "session_migrated",
             Self::MigrationNote { .. } => "migration_note",
@@ -550,6 +564,17 @@ impl PairingTicket {
     }
 }
 
+/// Content-addressed reference to a driver's Tier-1 native session state blob (streamed over `/wisp/blob/1`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeStateRef {
+    pub source_node: EndpointId,
+    pub driver: String,
+    pub native_id: String,
+    pub old_workspace: String,
+    pub blob_hash: String,
+    pub bytes: u64,
+}
+
 /// Complete durable payload streamed over Iroh when moving a session between nodes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MigrationBundle {
@@ -565,6 +590,8 @@ pub struct MigrationBundle {
     pub workspace_patch: Option<String>,
     #[serde(default)]
     pub workspace_delta: Option<WorkspaceDeltaRef>,
+    #[serde(default)]
+    pub native_state: Option<NativeStateRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -574,6 +601,23 @@ pub struct MigrationAck {
     pub last_seq: u64,
     pub target_node: EndpointId,
     pub target_node_name: String,
+    #[serde(default)]
+    pub tier1_teleported: bool,
+}
+
+/// Active P2P TCP/HTTP port tunnel managed by the local daemon over Iroh `/wisp/tunnel/1`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortTunnelInfo {
+    pub tunnel_id: String,
+    pub node_id: EndpointId,
+    pub node_name: String,
+    pub remote_port: u16,
+    pub local_port: u16,
+    pub local_url: String,
+    pub preview_path: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub created_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

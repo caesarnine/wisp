@@ -1,10 +1,11 @@
 use crate::Supervisor;
 use crate::supervisor::EnvelopeOptions;
+use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,11 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
         )
         .route("/api/envelopes", post(send_envelope))
         .route("/api/blobs/{hash}", get(get_blob))
+        .route("/api/tunnels", get(list_tunnels).post(open_tunnel))
+        .route("/api/tunnels/{id}", delete(close_tunnel))
+        .route("/preview/{node}/{port}", any(proxy_preview_root))
+        .route("/preview/{node}/{port}/", any(proxy_preview_root))
+        .route("/preview/{node}/{port}/{*rest}", any(proxy_preview_subpath))
         .route("/api/mcp/call", post(call_mcp_tool))
         .route("/ws", get(ws_handler))
         .with_state(supervisor)
@@ -392,6 +398,207 @@ async fn get_blob(
             .into_response(),
         Err(e) => api_err(StatusCode::NOT_FOUND, e),
     }
+}
+
+async fn list_tunnels(State(sup): State<Arc<Supervisor>>) -> impl IntoResponse {
+    Json(sup.list_tunnels().await)
+}
+
+#[derive(Deserialize)]
+struct OpenTunnelRequest {
+    #[serde(default)]
+    node: Option<String>,
+    remote_port: u16,
+    #[serde(default)]
+    local_port: Option<u16>,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+async fn open_tunnel(
+    State(sup): State<Arc<Supervisor>>,
+    Json(req): Json<OpenTunnelRequest>,
+) -> Response {
+    match sup
+        .open_port_tunnel(req.node.as_deref(), req.remote_port, req.local_port, req.label)
+        .await
+    {
+        Ok(info) => (StatusCode::CREATED, Json(info)).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn close_tunnel(
+    State(sup): State<Arc<Supervisor>>,
+    Path(id): Path<String>,
+) -> Response {
+    match sup.close_tunnel(&id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => api_err(StatusCode::NOT_FOUND, format!("tunnel '{id}' not found")),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn proxy_preview_root(
+    State(sup): State<Arc<Supervisor>>,
+    Path((node, port)): Path<(String, u16)>,
+    req: Request,
+) -> Response {
+    proxy_preview_impl(sup, node, port, String::new(), req).await
+}
+
+async fn proxy_preview_subpath(
+    State(sup): State<Arc<Supervisor>>,
+    Path((node, port, rest)): Path<(String, u16, String)>,
+    req: Request,
+) -> Response {
+    proxy_preview_impl(sup, node, port, rest, req).await
+}
+
+async fn proxy_preview_impl(
+    sup: Arc<Supervisor>,
+    node: String,
+    port: u16,
+    rest: String,
+    req: Request,
+) -> Response {
+    let tunnel = match sup
+        .open_port_tunnel(Some(&node), port, None, Some("web-preview".into()))
+        .await
+    {
+        Ok(t) => t,
+        Err(e) => return api_err(StatusCode::BAD_GATEWAY, e),
+    };
+
+    let query = req
+        .uri()
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let trimmed_rest = rest.trim_start_matches('/');
+    let upstream_url = format!(
+        "http://127.0.0.1:{}/{trimmed_rest}{query}",
+        tunnel.local_port
+    );
+
+    let method = req.method().clone();
+    let req_headers = req.headers().clone();
+    let body_bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, e),
+    };
+
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let req_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
+        Ok(m) => m,
+        Err(e) => return api_err(StatusCode::BAD_REQUEST, e),
+    };
+
+    let mut builder = client.request(req_method, &upstream_url);
+    for (k, v) in &req_headers {
+        let lower = k.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host" | "connection" | "content-length" | "transfer-encoding" | "accept-encoding"
+        ) {
+            continue;
+        }
+        if let Ok(val) = v.to_str() {
+            builder = builder.header(k.as_str(), val);
+        }
+    }
+    if !body_bytes.is_empty() {
+        builder = builder.body(body_bytes.to_vec());
+    }
+
+    let upstream_resp = match builder.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Html(format!(
+                    "<!doctype html><html><body style='font-family:monospace;padding:24px;color:#444'><h3>Preview unavailable (@{} : {port})</h3><p>Could not connect over Iroh tunnel: {}</p><p>Ensure a web server is listening on port <code>{port}</code> on node <code>@{}</code>.</p></body></html>",
+                    tunnel.node_name, e, tunnel.node_name
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream_resp.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let resp_headers = upstream_resp.headers().clone();
+    let content_type = resp_headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let mut payload = match upstream_resp.bytes().await {
+        Ok(b) => b.to_vec(),
+        Err(e) => return api_err(StatusCode::BAD_GATEWAY, e),
+    };
+
+    // Inject <base href="/preview/{node}/{port}/"> into HTML so relative assets work in iframe previews.
+    let prefix = format!("/preview/{}/{port}/", tunnel.node_id);
+    if content_type.to_ascii_lowercase().contains("text/html") {
+        if let Ok(html) = String::from_utf8(payload.clone()) {
+            let lower = html.to_ascii_lowercase();
+            if !lower.contains("<base ") {
+                let base_tag = format!("<base href=\"{prefix}\">");
+                let rewritten = if let Some(idx) = lower.find("<head>") {
+                    format!("{}{base_tag}{}", &html[..idx + 6], &html[idx + 6..])
+                } else {
+                    format!("{base_tag}{html}")
+                };
+                payload = rewritten.into_bytes();
+            }
+        }
+    }
+
+    let mut response = Response::builder().status(status);
+    for (k, v) in &resp_headers {
+        let lower = k.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "x-frame-options"
+                | "content-security-policy"
+        ) {
+            continue;
+        }
+        if lower == "location" {
+            if let Ok(loc) = v.to_str() {
+                if loc.starts_with('/') && !loc.starts_with("//") {
+                    let rewritten_loc = format!("{}{}", prefix.trim_end_matches('/'), loc);
+                    if let Ok(hv) = HeaderValue::from_str(&rewritten_loc) {
+                        response = response.header(header::LOCATION, hv);
+                        continue;
+                    }
+                }
+            }
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_str().as_bytes()),
+            HeaderValue::from_bytes(v.as_bytes()),
+        ) {
+            response = response.header(hn, hv);
+        }
+    }
+
+    response
+        .body(Body::from(payload))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 #[derive(Deserialize)]
