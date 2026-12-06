@@ -295,10 +295,14 @@ impl Supervisor {
         let blobs = self.blobs.clone();
         let delta_clone = delta.clone();
         let hint_owned = base_repo_hint.map(PathBuf::from);
-        tokio::task::spawn_blocking(move || {
+        let mut mat = tokio::task::spawn_blocking(move || {
             materialize_workspace_delta(&blobs, &delta_clone, &dest, hint_owned.as_deref())
         })
-        .await?
+        .await??;
+        if let Ok(canon) = std::fs::canonicalize(&mat.path) {
+            mat.path = canon;
+        }
+        Ok(mat)
     }
 
     async fn pack_local_workspace(&self, workspace_path: &Path) -> Result<WorkspaceDeltaRef> {
@@ -998,16 +1002,19 @@ impl Supervisor {
         Ok(tagged)
     }
 
-    async fn ensure_warm(self: &Arc<Self>, session_id: &str) -> Result<Arc<Box<dyn DriverHandle>>> {
+    async fn ensure_warm(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<(Arc<Box<dyn DriverHandle>>, bool)> {
         if let Some(handle) = self.actors.read().await.get(session_id).cloned() {
-            return Ok(handle);
+            return Ok((handle, false));
         }
 
         let lock = self.session_wake_lock(session_id).await;
         let _guard = lock.lock().await;
 
         if let Some(handle) = self.actors.read().await.get(session_id).cloned() {
-            return Ok(handle);
+            return Ok((handle, false));
         }
 
         let row = self
@@ -1065,7 +1072,7 @@ impl Supervisor {
             .insert(session_id.to_string(), handle.clone());
 
         self.spawn_driver_pump(session_id.to_string(), row.summary.driver.clone(), rx);
-        Ok(handle)
+        Ok((handle, true))
     }
 
     fn spawn_driver_pump(
@@ -1281,7 +1288,24 @@ impl Supervisor {
             bail!("session {session_id} has moved to another node");
         }
 
-        let handle = self.ensure_warm(session_id).await?;
+        let (handle, was_cold) = self.ensure_warm(session_id).await?;
+
+        // Build Tier-2 checkpoint ONLY when cold-waking a session that has prior history
+        // and no native session ID to resume — and build it BEFORE appending the new prompt
+        // so the prompt isn't duplicated inside its own checkpoint.
+        let effective_prompt =
+            if was_cold && row.summary.native_session_id.is_none() && row.summary.last_seq > 1 {
+                let cp = self.build_tier2_checkpoint(session_id)?;
+                if cp.is_empty() {
+                    text.clone()
+                } else {
+                    format!(
+                        "[Context checkpoint from prior events]\n{cp}\n\n[User prompt]\n{text}"
+                    )
+                }
+            } else {
+                text.clone()
+            };
 
         let (prompt_ev, sum) = self.store.append_event(
             session_id,
@@ -1291,7 +1315,7 @@ impl Supervisor {
                     session_id: None,
                     label: source_label,
                 },
-                text: text.clone(),
+                text,
                 mode,
                 attachments: vec![],
             },
@@ -1306,18 +1330,6 @@ impl Supervisor {
             self.emit_local(st_ev, st_sum);
         }
 
-        let effective_prompt =
-            if row.summary.native_session_id.is_none() && row.summary.last_seq > 1 {
-                let cp = self.build_tier2_checkpoint(session_id)?;
-                if cp.is_empty() {
-                    text
-                } else {
-                    format!("[Context checkpoint from prior events]\n{cp}\n\n[User prompt]\n{text}")
-                }
-            } else {
-                text
-            };
-
         if let Err(err) = handle.send_turn(&effective_prompt, mode, &[]).await {
             error!(session_id, ?err, "driver send_turn failed");
             let (err_ev, err_sum) = self.store.append_event(
@@ -1328,6 +1340,17 @@ impl Supervisor {
                 None,
             )?;
             self.emit_local(err_ev, err_sum);
+            let next_state = if self.actors.read().await.contains_key(session_id) {
+                SessionState::Idle
+            } else {
+                SessionState::Cold
+            };
+            if let Ok((st_ev, st_sum)) =
+                self.store
+                    .set_state(session_id, next_state, Some("turn_rejected".into()))
+            {
+                self.emit_local(st_ev, st_sum);
+            }
             return Err(err);
         }
 
@@ -3049,11 +3072,20 @@ impl RpcHandler for SupervisorRpc {
 
 fn resolve_workspace_path(raw: &str) -> PathBuf {
     let p = PathBuf::from(raw);
-    if p.is_absolute() {
+    let joined = if p.is_absolute() {
         p
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(p)
-    }
+    };
+    std::fs::canonicalize(&joined).unwrap_or_else(|_| {
+        let mut cleaned = PathBuf::new();
+        for comp in joined.components() {
+            if comp != std::path::Component::CurDir {
+                cleaned.push(comp);
+            }
+        }
+        cleaned
+    })
 }

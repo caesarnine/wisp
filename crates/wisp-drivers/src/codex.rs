@@ -8,14 +8,16 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, mpsc};
-use wisp_proto::{ApprovalDecision, DeltaChannel, PromptMode, new_turn_id};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use wisp_proto::{ApprovalDecision, DeltaChannel, PromptMode, TokenUsage, new_turn_id};
 
 /// Subprocess adapter driving OpenAI Codex via `codex app-server --listen stdio://` JSON-RPC 2.0.
 pub struct CodexDriver {
@@ -27,10 +29,51 @@ pub struct CodexDriver {
 impl Default for CodexDriver {
     fn default() -> Self {
         Self {
-            binary: std::env::var("WISP_CODEX_BIN").unwrap_or_else(|_| "codex".into()),
+            binary: resolve_default_codex_binary(),
             config_dir: None,
         }
     }
+}
+
+fn resolve_default_codex_binary() -> String {
+    if let Ok(explicit) = std::env::var("WISP_CODEX_BIN") {
+        if !explicit.trim().is_empty() {
+            return explicit;
+        }
+    }
+    if binary_in_path("codex") && probe_binary_runs("codex") {
+        return "codex".into();
+    }
+    // Fall back to macOS bundled Codex CLI binaries if `codex` on PATH is missing or broken
+    // (for example, an npm `@openai/codex` wrapper whose native vendor binary is absent).
+    let bundle_candidates = [
+        "/Applications/Codex.app/Contents/Resources/codex",
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+        "/Applications/ChatGPT.app/Contents/Resources/codex",
+    ];
+    for cand in bundle_candidates {
+        if Path::new(cand).is_file() && probe_binary_runs(cand) {
+            if binary_in_path("codex") {
+                tracing::warn!(
+                    fallback = cand,
+                    "`codex` on PATH failed `--version` check; falling back to bundled Codex CLI"
+                );
+            }
+            return cand.into();
+        }
+    }
+    "codex".into()
+}
+
+fn probe_binary_runs(bin: &str) -> bool {
+    std::process::Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 impl CodexDriver {
@@ -44,15 +87,26 @@ impl CodexDriver {
     }
 }
 
+struct PendingCodexApproval {
+    rpc_id: Value,
+    method: String,
+    params: Value,
+}
+
+type RpcWaiter = oneshot::Sender<std::result::Result<Value, String>>;
+
 struct CodexHandle {
     stdin: Arc<Mutex<ChildStdin>>,
     child: Arc<Mutex<Child>>,
     thread_id: Arc<Mutex<Option<String>>>,
+    active_turn_id: Arc<Mutex<Option<String>>>,
+    pending_rpc: Arc<Mutex<HashMap<u64, RpcWaiter>>>,
+    pending_approvals: Arc<Mutex<HashMap<String, PendingCodexApproval>>>,
     next_id: AtomicU64,
 }
 
 impl CodexHandle {
-    async fn send_rpc(&self, method: &str, params: Value) -> Result<u64> {
+    async fn send_rpc_only(&self, method: &str, params: Value) -> Result<u64> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = json!({
             "jsonrpc": "2.0",
@@ -62,6 +116,35 @@ impl CodexHandle {
         });
         self.write_json(&msg).await?;
         Ok(id)
+    }
+
+    async fn call_rpc(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending_rpc.lock().await.insert(id, tx);
+
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(err) = self.write_json(&msg).await {
+            self.pending_rpc.lock().await.remove(&id);
+            return Err(err);
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(val))) => Ok(val),
+            Ok(Ok(Err(rpc_err))) => Err(anyhow!("codex `{method}` failed: {rpc_err}")),
+            Ok(Err(_)) => Err(anyhow!(
+                "codex app-server closed before responding to `{method}`"
+            )),
+            Err(_) => {
+                self.pending_rpc.lock().await.remove(&id);
+                Err(anyhow!("timed out waiting for codex `{method}` response"))
+            }
+        }
     }
 
     async fn send_notification(&self, method: &str) -> Result<()> {
@@ -90,18 +173,47 @@ impl DriverHandle for CodexHandle {
         mode: PromptMode,
         _attachments: &[PathBuf],
     ) -> Result<()> {
-        let thread_id = self.thread_id.lock().await.clone();
-        let method = match mode {
-            PromptMode::Steer => "turn/steer",
-            PromptMode::FollowUp => "turn/start",
-        };
-        let mut params = json!({
-            "input": [{ "type": "text", "text": prompt }],
-        });
-        if let Some(tid) = thread_id {
-            params["threadId"] = Value::String(tid);
+        let thread_id = self
+            .thread_id
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("codex thread is not initialized"))?;
+
+        let input = json!([{ "type": "text", "text": prompt }]);
+
+        if mode == PromptMode::Steer {
+            if let Some(expected_turn_id) = self.active_turn_id.lock().await.clone() {
+                let steer_params = json!({
+                    "threadId": thread_id,
+                    "expectedTurnId": expected_turn_id,
+                    "input": input,
+                });
+                match self
+                    .call_rpc("turn/steer", steer_params, Duration::from_secs(15))
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(err) => {
+                        tracing::debug!(
+                            ?err,
+                            "codex turn/steer failed (turn may have completed); falling back to turn/start"
+                        );
+                    }
+                }
+            }
         }
-        self.send_rpc(method, params).await?;
+
+        let start_params = json!({
+            "threadId": thread_id,
+            "input": input,
+        });
+        let result = self
+            .call_rpc("turn/start", start_params, Duration::from_secs(15))
+            .await?;
+        if let Some(turn_id) = result.pointer("/turn/id").and_then(Value::as_str) {
+            *self.active_turn_id.lock().await = Some(turn_id.to_string());
+        }
         Ok(())
     }
 
@@ -110,30 +222,76 @@ impl DriverHandle for CodexHandle {
         vendor_request_id: &str,
         decision: ApprovalDecision,
     ) -> Result<()> {
-        let decision_str = match decision {
-            ApprovalDecision::AllowOnce => "accept",
-            ApprovalDecision::AllowSession => "acceptForSession",
-            ApprovalDecision::Deny { .. } => "decline",
+        let pending = self
+            .pending_approvals
+            .lock()
+            .await
+            .remove(vendor_request_id);
+
+        let (rpc_id, method, orig_params) = match pending {
+            Some(p) => (p.rpc_id, p.method, p.params),
+            None => (
+                vendor_request_id
+                    .parse::<u64>()
+                    .map(Value::from)
+                    .unwrap_or_else(|_| Value::String(vendor_request_id.to_string())),
+                String::new(),
+                Value::Null,
+            ),
         };
-        let parsed_id: Value = vendor_request_id
-            .parse::<u64>()
-            .map(Value::from)
-            .unwrap_or_else(|_| Value::String(vendor_request_id.to_string()));
+
+        let result = match method.as_str() {
+            "execCommandApproval" | "applyPatchApproval" => {
+                let decision_str = match decision {
+                    ApprovalDecision::AllowOnce => "approved",
+                    ApprovalDecision::AllowSession => "approved_for_session",
+                    ApprovalDecision::Deny { .. } => "denied",
+                };
+                json!({ "decision": decision_str })
+            }
+            "item/permissions/requestApproval" => match decision {
+                ApprovalDecision::AllowOnce => json!({
+                    "permissions": orig_params.get("permissions").cloned().unwrap_or_else(|| json!({})),
+                    "scope": "turn",
+                }),
+                ApprovalDecision::AllowSession => json!({
+                    "permissions": orig_params.get("permissions").cloned().unwrap_or_else(|| json!({})),
+                    "scope": "session",
+                }),
+                ApprovalDecision::Deny { .. } => json!({
+                    "permissions": {},
+                    "scope": "turn",
+                }),
+            },
+            _ => {
+                let decision_str = match decision {
+                    ApprovalDecision::AllowOnce => "accept",
+                    ApprovalDecision::AllowSession => "acceptForSession",
+                    ApprovalDecision::Deny { .. } => "decline",
+                };
+                json!({ "decision": decision_str })
+            }
+        };
+
         let resp = json!({
             "jsonrpc": "2.0",
-            "id": parsed_id,
-            "result": { "decision": decision_str },
+            "id": rpc_id,
+            "result": result,
         });
         self.write_json(&resp).await
     }
 
     async fn interrupt(&self) -> Result<()> {
         let thread_id = self.thread_id.lock().await.clone();
-        let mut params = json!({});
-        if let Some(tid) = thread_id {
-            params["threadId"] = Value::String(tid);
+        let turn_id = self.active_turn_id.lock().await.clone();
+        if let (Some(tid), Some(turn_id)) = (thread_id, turn_id) {
+            let _ = self
+                .send_rpc_only(
+                    "turn/interrupt",
+                    json!({ "threadId": tid, "turnId": turn_id }),
+                )
+                .await;
         }
-        let _ = self.send_rpc("turn/interrupt", params).await;
         Ok(())
     }
 
@@ -173,7 +331,8 @@ impl AgentDriver for CodexDriver {
             .args(["app-server", "--listen", "stdio://"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         if let Some(ref cfg_dir) = self.config_dir {
             let _ = std::fs::create_dir_all(cfg_dir);
@@ -202,14 +361,12 @@ impl AgentDriver for CodexDriver {
                 .env("WISP_MCP_TOKEN", &mcp.token);
         }
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "spawning Codex app-server '{}' (is `codex` installed on PATH?)",
-                    self.binary
-                )
-            })?;
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "spawning Codex app-server '{}' (is `codex` installed on PATH?)",
+                self.binary
+            )
+        })?;
 
         let stdin = child
             .stdin
@@ -222,57 +379,170 @@ impl AgentDriver for CodexDriver {
         let stderr = child.stderr.take();
 
         let (event_tx, event_rx) = mpsc::channel(256);
+        let child = Arc::new(Mutex::new(child));
         let thread_id = Arc::new(Mutex::new(ctx.native_session_id.clone()));
+        let active_turn_id = Arc::new(Mutex::new(None::<String>));
+        let pending_rpc: Arc<Mutex<HashMap<u64, RpcWaiter>>> = Arc::new(Mutex::new(HashMap::new()));
+        let pending_approvals: Arc<Mutex<HashMap<String, PendingCodexApproval>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted_error = Arc::new(AtomicBool::new(false));
 
         if let Some(stderr) = stderr {
+            let tail_ref = Arc::clone(&stderr_tail);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
                     let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        tracing::debug!(driver = "codex", stderr = trimmed, "codex stderr");
+                    if trimmed.is_empty() {
+                        continue;
                     }
+                    {
+                        let mut tail = tail_ref.lock().await;
+                        if tail.len() >= 25 {
+                            tail.remove(0);
+                        }
+                        tail.push(trimmed.to_string());
+                    }
+                    tracing::debug!(driver = "codex", stderr = trimmed, "codex stderr");
                 }
             });
         }
 
+        let stdin = Arc::new(Mutex::new(stdin));
         let handle = CodexHandle {
-            stdin: Arc::new(Mutex::new(stdin)),
-            child: Arc::new(Mutex::new(child)),
-            thread_id: thread_id.clone(),
+            stdin: Arc::clone(&stdin),
+            child: Arc::clone(&child),
+            thread_id: Arc::clone(&thread_id),
+            active_turn_id: Arc::clone(&active_turn_id),
+            pending_rpc: Arc::clone(&pending_rpc),
+            pending_approvals: Arc::clone(&pending_approvals),
             next_id: AtomicU64::new(1),
         };
 
-        // JSON-RPC handshake required by `codex app-server`: initialize -> initialized -> thread/start|resume
-        handle
-            .send_rpc(
+        let mut reader = BufReader::new(stdout).lines();
+
+        // Step 1: Complete `initialize` -> `initialized` handshake synchronously before starting thread.
+        let init_id = handle
+            .send_rpc_only(
                 "initialize",
                 json!({
                     "clientInfo": { "name": "wisp", "version": env!("CARGO_PKG_VERSION") }
                 }),
             )
             .await?;
+        wait_handshake_response(
+            &mut reader,
+            init_id,
+            "initialize",
+            &child,
+            &stderr_tail,
+            Duration::from_secs(15),
+        )
+        .await?;
         handle.send_notification("initialized").await?;
 
-        let cwd_str = ctx.workspace_path.display().to_string();
-        if let Some(native_id) = &ctx.native_session_id {
-            handle
-                .send_rpc(
+        // Step 2: Open or resume the Codex thread synchronously so `threadId` is guaranteed ready
+        // before `send_turn` sends `turn/start`.
+        let clean_cwd = std::fs::canonicalize(&ctx.workspace_path)
+            .unwrap_or_else(|_| ctx.workspace_path.clone());
+        let cwd_str = normalize_path_str(&clean_cwd);
+
+        let bound_tid = if let Some(native_id) = &ctx.native_session_id {
+            let resume_id = handle
+                .send_rpc_only(
                     "thread/resume",
                     json!({ "threadId": native_id, "cwd": cwd_str }),
                 )
                 .await?;
+            match wait_handshake_response(
+                &mut reader,
+                resume_id,
+                "thread/resume",
+                &child,
+                &stderr_tail,
+                Duration::from_secs(15),
+            )
+            .await
+            {
+                Ok(res) => res
+                    .pointer("/thread/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(native_id.as_str())
+                    .to_string(),
+                Err(resume_err) => {
+                    // If the server is still alive (e.g. stale rollout missing), fall back cleanly to thread/start.
+                    let exited = child.lock().await.try_wait().ok().flatten().is_some();
+                    if exited {
+                        return Err(resume_err);
+                    }
+                    tracing::warn!(
+                        ?resume_err,
+                        native_id,
+                        "codex thread/resume failed; falling back to thread/start"
+                    );
+                    let start_id = handle
+                        .send_rpc_only("thread/start", json!({ "cwd": cwd_str }))
+                        .await?;
+                    let res = wait_handshake_response(
+                        &mut reader,
+                        start_id,
+                        "thread/start",
+                        &child,
+                        &stderr_tail,
+                        Duration::from_secs(15),
+                    )
+                    .await?;
+                    res.pointer("/thread/id")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .ok_or_else(|| {
+                            anyhow!("codex thread/start response missing `result.thread.id`: {res}")
+                        })?
+                }
+            }
         } else {
-            handle
-                .send_rpc("thread/start", json!({ "cwd": cwd_str }))
+            let start_id = handle
+                .send_rpc_only("thread/start", json!({ "cwd": cwd_str }))
                 .await?;
-        }
+            let res = wait_handshake_response(
+                &mut reader,
+                start_id,
+                "thread/start",
+                &child,
+                &stderr_tail,
+                Duration::from_secs(15),
+            )
+            .await?;
+            res.pointer("/thread/id")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .ok_or_else(|| {
+                    anyhow!("codex thread/start response missing `result.thread.id`: {res}")
+                })?
+        };
+
+        *thread_id.lock().await = Some(bound_tid.clone());
+        let _ = event_tx
+            .send(DriverEvent::NativeSessionBound {
+                native_id: bound_tid,
+            })
+            .await;
 
         let tx_out = event_tx.clone();
-        let tid_ref = thread_id.clone();
+        let tid_ref = Arc::clone(&thread_id);
+        let turn_ref = Arc::clone(&active_turn_id);
+        let rpc_ref = Arc::clone(&pending_rpc);
+        let apr_ref = Arc::clone(&pending_approvals);
+        let stdin_out = Arc::clone(&stdin);
+        let child_out = Arc::clone(&child);
+        let tail_out = Arc::clone(&stderr_tail);
+        let emitted_out = Arc::clone(&emitted_error);
+
         tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout).lines();
             let mut active_turn = new_turn_id();
+            let mut streamed_agent_items: HashSet<String> = HashSet::new();
+            let mut last_usage: Option<TokenUsage> = None;
 
             while let Ok(Some(line)) = reader.next_line().await {
                 let trimmed = line.trim();
@@ -283,48 +553,116 @@ impl AgentDriver for CodexDriver {
                     continue;
                 };
 
-                // Capture threadId returned from thread/start or thread/resume
-                if let Some(tid) = val
-                    .get("result")
-                    .and_then(|r| r.get("thread"))
-                    .and_then(|t| t.get("id"))
-                    .and_then(Value::as_str)
-                {
-                    *tid_ref.lock().await = Some(tid.to_string());
-                    let _ = tx_out
-                        .send(DriverEvent::NativeSessionBound {
-                            native_id: tid.to_string(),
-                        })
-                        .await;
+                let method = val.get("method").and_then(Value::as_str);
+                let has_id = val.get("id").is_some();
+
+                // 1. JSON-RPC Response (has `id`, no `method`)
+                if has_id && method.is_none() {
+                    if let Some(id_num) = val.get("id").and_then(Value::as_u64) {
+                        if let Some(waiter) = rpc_ref.lock().await.remove(&id_num) {
+                            if let Some(err) = val.get("error") {
+                                let _ = waiter.send(Err(format_rpc_error(err)));
+                            } else {
+                                let res = val.get("result").cloned().unwrap_or(Value::Null);
+                                if let Some(tid) =
+                                    res.pointer("/thread/id").and_then(Value::as_str)
+                                {
+                                    *tid_ref.lock().await = Some(tid.to_string());
+                                }
+                                let _ = waiter.send(Ok(res));
+                            }
+                            continue;
+                        }
+                    }
+
+                    if let Some(err) = val.get("error") {
+                        emitted_out.store(true, Ordering::Relaxed);
+                        let _ = tx_out
+                            .send(DriverEvent::Error {
+                                message: format!("codex rpc error: {}", format_rpc_error(err)),
+                            })
+                            .await;
+                        continue;
+                    }
+
+                    if let Some(tid) = val
+                        .pointer("/result/thread/id")
+                        .and_then(Value::as_str)
+                    {
+                        let mut cur = tid_ref.lock().await;
+                        if cur.as_deref() != Some(tid) {
+                            *cur = Some(tid.to_string());
+                            drop(cur);
+                            let _ = tx_out
+                                .send(DriverEvent::NativeSessionBound {
+                                    native_id: tid.to_string(),
+                                })
+                                .await;
+                        }
+                    }
                     continue;
                 }
 
-                let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+                let method_str = method.unwrap_or("");
                 let params = val.get("params").cloned().unwrap_or(Value::Null);
 
-                // Server-initiated approval request (has both `id` and `method`)
+                // 2. Server-initiated JSON-RPC Request (has both `id` and `method`)
                 if let Some(req_id) = val.get("id") {
-                    if method.contains("Approval") || method.contains("approval") {
-                        let tool = method.to_string();
-                        let summary = params
-                            .get("reason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Codex requests approval")
-                            .to_string();
+                    if method_str.contains("Approval") || method_str.contains("approval") {
+                        let req_key = match req_id {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        let (tool, summary) = describe_codex_approval(method_str, &params);
+                        apr_ref.lock().await.insert(
+                            req_key.clone(),
+                            PendingCodexApproval {
+                                rpc_id: req_id.clone(),
+                                method: method_str.to_string(),
+                                params: params.clone(),
+                            },
+                        );
                         let _ = tx_out
                             .send(DriverEvent::ApprovalRequested {
-                                vendor_request_id: req_id.to_string().trim_matches('"').to_string(),
+                                vendor_request_id: req_key,
                                 tool,
                                 summary,
                                 args: params,
                             })
                             .await;
-                        continue;
+                    } else {
+                        // Reply cleanly with method-not-supported so Codex doesn't hang awaiting a response.
+                        let err_resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32601,
+                                "message": format!("unsupported server request '{method_str}'")
+                            }
+                        });
+                        if let Ok(mut out) = serde_json::to_string(&err_resp) {
+                            out.push('\n');
+                            let mut s = stdin_out.lock().await;
+                            let _ = s.write_all(out.as_bytes()).await;
+                            let _ = s.flush().await;
+                        }
                     }
+                    continue;
                 }
 
-                match method {
+                // 3. Server-initiated Notifications (`method` only)
+                match method_str {
+                    "turn/started" => {
+                        if let Some(tid) = params.pointer("/turn/id").and_then(Value::as_str) {
+                            *turn_ref.lock().await = Some(tid.to_string());
+                        }
+                        streamed_agent_items.clear();
+                        last_usage = None;
+                    }
                     "item/agentMessage/delta" => {
+                        if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
+                            streamed_agent_items.insert(item_id.to_string());
+                        }
                         if let Some(delta) = params.get("delta").and_then(Value::as_str) {
                             let _ = tx_out
                                 .send(DriverEvent::MessageDelta {
@@ -351,64 +689,306 @@ impl AgentDriver for CodexDriver {
                     "item/started" => {
                         if let Some(item) = params.get("item") {
                             let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-                            if kind == "commandExecution" || kind == "mcpToolCall" {
-                                let call_id = item
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("call")
-                                    .to_string();
-                                let _ = tx_out
-                                    .send(DriverEvent::ToolCallStarted {
-                                        call_id,
-                                        name: kind.to_string(),
-                                        input: item.clone(),
-                                        raw: Some(val.clone()),
-                                    })
-                                    .await;
+                            let call_id = item
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("call")
+                                .to_string();
+                            match kind {
+                                "commandExecution" => {
+                                    let input = json!({
+                                        "command": item.get("command").cloned().unwrap_or(Value::Null),
+                                        "cwd": item.get("cwd").cloned().unwrap_or(Value::Null),
+                                    });
+                                    let _ = tx_out
+                                        .send(DriverEvent::ToolCallStarted {
+                                            call_id,
+                                            name: "commandExecution".into(),
+                                            input,
+                                            raw: Some(val.clone()),
+                                        })
+                                        .await;
+                                }
+                                "mcpToolCall" => {
+                                    let name = match (
+                                        item.get("server").and_then(Value::as_str),
+                                        item.get("tool").and_then(Value::as_str),
+                                    ) {
+                                        (Some(s), Some(t)) => format!("{s}/{t}"),
+                                        (_, Some(t)) => t.to_string(),
+                                        _ => "mcpToolCall".into(),
+                                    };
+                                    let input = item
+                                        .get("arguments")
+                                        .cloned()
+                                        .unwrap_or_else(|| item.clone());
+                                    let _ = tx_out
+                                        .send(DriverEvent::ToolCallStarted {
+                                            call_id,
+                                            name,
+                                            input,
+                                            raw: Some(val.clone()),
+                                        })
+                                        .await;
+                                }
+                                "fileChange" => {
+                                    let input = item
+                                        .get("changes")
+                                        .cloned()
+                                        .unwrap_or_else(|| item.clone());
+                                    let _ = tx_out
+                                        .send(DriverEvent::ToolCallStarted {
+                                            call_id,
+                                            name: "fileChange".into(),
+                                            input,
+                                            raw: Some(val.clone()),
+                                        })
+                                        .await;
+                                }
+                                "webSearch" => {
+                                    let input = json!({
+                                        "query": item.get("query").cloned().unwrap_or(Value::Null),
+                                    });
+                                    let _ = tx_out
+                                        .send(DriverEvent::ToolCallStarted {
+                                            call_id,
+                                            name: "webSearch".into(),
+                                            input,
+                                            raw: Some(val.clone()),
+                                        })
+                                        .await;
+                                }
+                                "dynamicToolCall" => {
+                                    let name = item
+                                        .get("tool")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("dynamicToolCall")
+                                        .to_string();
+                                    let input = item
+                                        .get("arguments")
+                                        .cloned()
+                                        .unwrap_or_else(|| item.clone());
+                                    let _ = tx_out
+                                        .send(DriverEvent::ToolCallStarted {
+                                            call_id,
+                                            name,
+                                            input,
+                                            raw: Some(val.clone()),
+                                        })
+                                        .await;
+                                }
+                                _ => {}
                             }
                         }
                     }
                     "item/completed" => {
                         if let Some(item) = params.get("item") {
                             let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-                            if kind == "commandExecution" || kind == "mcpToolCall" {
-                                let call_id = item
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("call")
-                                    .to_string();
-                                let _ = tx_out
-                                    .send(DriverEvent::ToolCallOutput {
-                                        call_id,
-                                        output: item.clone(),
-                                        is_error: item.get("status").and_then(Value::as_str)
-                                            == Some("failed"),
-                                        raw: Some(val.clone()),
-                                    })
-                                    .await;
+                            let call_id = item
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("call")
+                                .to_string();
+                            match kind {
+                                "agentMessage" => {
+                                    if !streamed_agent_items.contains(&call_id) {
+                                        if let Some(text) =
+                                            item.get("text").and_then(Value::as_str)
+                                        {
+                                            if !text.is_empty() {
+                                                let _ = tx_out
+                                                    .send(DriverEvent::MessageDelta {
+                                                        turn_id: active_turn.clone(),
+                                                        channel: DeltaChannel::Assistant,
+                                                        text: text.to_string(),
+                                                        raw: Some(val.clone()),
+                                                    })
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                }
+                                "commandExecution" => {
+                                    let status =
+                                        item.get("status").and_then(Value::as_str).unwrap_or("");
+                                    let exit_code = item.get("exitCode").and_then(Value::as_i64);
+                                    let is_error =
+                                        status == "failed" || exit_code.map(|c| c != 0).unwrap_or(false);
+                                    let output = json!({
+                                        "stdout": item.get("aggregatedOutput").and_then(Value::as_str).unwrap_or(""),
+                                        "exit_code": exit_code,
+                                        "status": status,
+                                        "duration_ms": item.get("durationMs").cloned().unwrap_or(Value::Null),
+                                    });
+                                    let _ = tx_out
+                                        .send(DriverEvent::ToolCallOutput {
+                                            call_id,
+                                            output,
+                                            is_error,
+                                            raw: Some(val.clone()),
+                                        })
+                                        .await;
+                                }
+                                "mcpToolCall" => {
+                                    let status =
+                                        item.get("status").and_then(Value::as_str).unwrap_or("");
+                                    let has_err =
+                                        item.get("error").map(|v| !v.is_null()).unwrap_or(false);
+                                    let output = if has_err {
+                                        item.get("error").cloned().unwrap_or(Value::Null)
+                                    } else {
+                                        item.get("result")
+                                            .cloned()
+                                            .unwrap_or_else(|| item.clone())
+                                    };
+                                    let _ = tx_out
+                                        .send(DriverEvent::ToolCallOutput {
+                                            call_id,
+                                            output,
+                                            is_error: status == "failed" || has_err,
+                                            raw: Some(val.clone()),
+                                        })
+                                        .await;
+                                }
+                                "fileChange" => {
+                                    let status =
+                                        item.get("status").and_then(Value::as_str).unwrap_or("");
+                                    let _ = tx_out
+                                        .send(DriverEvent::ToolCallOutput {
+                                            call_id,
+                                            output: item
+                                                .get("changes")
+                                                .cloned()
+                                                .unwrap_or_else(|| item.clone()),
+                                            is_error: status == "failed",
+                                            raw: Some(val.clone()),
+                                        })
+                                        .await;
+                                }
+                                "webSearch" | "dynamicToolCall" => {
+                                    let status =
+                                        item.get("status").and_then(Value::as_str).unwrap_or("");
+                                    let output = item
+                                        .get("results")
+                                        .or_else(|| item.get("contentItems"))
+                                        .cloned()
+                                        .unwrap_or_else(|| item.clone());
+                                    let _ = tx_out
+                                        .send(DriverEvent::ToolCallOutput {
+                                            call_id,
+                                            output,
+                                            is_error: status == "failed"
+                                                || item.get("success").and_then(Value::as_bool)
+                                                    == Some(false),
+                                            raw: Some(val.clone()),
+                                        })
+                                        .await;
+                                }
+                                _ => {}
                             }
                         }
                     }
+                    "thread/tokenUsage/updated" => {
+                        let breakdown = params
+                            .pointer("/tokenUsage/last")
+                            .or_else(|| params.pointer("/tokenUsage/total"));
+                        if let Some(u) = breakdown {
+                            last_usage = Some(TokenUsage {
+                                input_tokens: u
+                                    .get("inputTokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                                output_tokens: u
+                                    .get("outputTokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                                cost_usd: None,
+                            });
+                        }
+                    }
+                    "error" => {
+                        let will_retry = params
+                            .get("willRetry")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if !will_retry {
+                            let msg = format_codex_turn_error(params.get("error"));
+                            emitted_out.store(true, Ordering::Relaxed);
+                            let _ = tx_out.send(DriverEvent::Error { message: msg }).await;
+                        }
+                    }
                     "turn/completed" => {
+                        *turn_ref.lock().await = None;
+                        if let Some(err_val) = params
+                            .pointer("/turn/error")
+                            .filter(|v| !v.is_null())
+                        {
+                            let msg = format_codex_turn_error(Some(err_val));
+                            emitted_out.store(true, Ordering::Relaxed);
+                            let _ = tx_out.send(DriverEvent::Error { message: msg }).await;
+                        }
+                        let stop_reason = params
+                            .pointer("/turn/status")
+                            .and_then(Value::as_str)
+                            .map(|s| if s == "completed" { "end_turn" } else { s })
+                            .unwrap_or("end_turn")
+                            .to_string();
                         let _ = tx_out
                             .send(DriverEvent::TurnCompleted {
                                 turn_id: active_turn.clone(),
-                                usage: None,
-                                stop_reason: "end_turn".into(),
+                                usage: last_usage.take(),
+                                stop_reason,
                                 raw: Some(val.clone()),
                             })
                             .await;
                         active_turn = new_turn_id();
+                        streamed_agent_items.clear();
                     }
                     _ => {}
                 }
             }
 
-            let _ = tx_out
-                .send(DriverEvent::Exited {
-                    reason: "stdout_closed".into(),
-                })
-                .await;
+            // Fail any in-flight RPC callers immediately on EOF.
+            {
+                let mut waiters = rpc_ref.lock().await;
+                for (_, tx) in waiters.drain() {
+                    let _ = tx.send(Err("codex app-server closed stdout".into()));
+                }
+            }
+
+            let exit_status = tokio::time::timeout(Duration::from_millis(300), async {
+                let mut c = child_out.lock().await;
+                c.wait().await.ok()
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let reason = match exit_status {
+                Some(status) if !status.success() => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let code_desc = status
+                        .code()
+                        .map(|c| format!("exit code {c}"))
+                        .unwrap_or_else(|| format!("status {status}"));
+                    if !emitted_out.load(Ordering::Relaxed) {
+                        let tail = tail_out.lock().await;
+                        let msg = if tail.is_empty() {
+                            format!("codex app-server exited unexpectedly ({code_desc})")
+                        } else {
+                            format!(
+                                "codex app-server exited ({code_desc}): {}",
+                                tail.join(" | ")
+                            )
+                        };
+                        let _ = tx_out.send(DriverEvent::Error { message: msg }).await;
+                    }
+                    format!("stdout_closed ({code_desc})")
+                }
+                _ => "stdout_closed".into(),
+            };
+
+            let _ = tx_out.send(DriverEvent::Exited { reason }).await;
         });
 
         Ok((Box::new(handle), event_rx))
@@ -467,5 +1047,141 @@ impl AgentDriver for CodexDriver {
         std::fs::write(&target_file, remapped)
             .with_context(|| format!("writing remapped Codex rollout {}", target_file.display()))?;
         Ok(env.native_id)
+    }
+}
+
+async fn wait_handshake_response(
+    reader: &mut Lines<BufReader<ChildStdout>>,
+    expected_id: u64,
+    method: &str,
+    child: &Arc<Mutex<Child>>,
+    stderr_tail: &Arc<Mutex<Vec<String>>>,
+    timeout: Duration,
+) -> Result<Value> {
+    let wait_fut = async {
+        while let Ok(Some(line)) = reader.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if val.get("id").and_then(Value::as_u64) == Some(expected_id)
+                && val.get("method").is_none()
+            {
+                if let Some(err) = val.get("error") {
+                    bail!("codex `{method}` error: {}", format_rpc_error(err));
+                }
+                return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+        // EOF before handshake response
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let status_desc = match child.lock().await.try_wait() {
+            Ok(Some(s)) => format!(" ({s})"),
+            _ => String::new(),
+        };
+        let tail = stderr_tail.lock().await;
+        if tail.is_empty() {
+            bail!("codex app-server exited before responding to `{method}`{status_desc}");
+        } else {
+            bail!(
+                "codex app-server exited during `{method}`{status_desc}: {}",
+                tail.join(" | ")
+            );
+        }
+    };
+
+    match tokio::time::timeout(timeout, wait_fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = child.lock().await.kill().await;
+            let tail = stderr_tail.lock().await;
+            if tail.is_empty() {
+                bail!("timed out waiting for codex app-server `{method}` response");
+            } else {
+                bail!(
+                    "timed out waiting for codex app-server `{method}` response (stderr: {})",
+                    tail.join(" | ")
+                );
+            }
+        }
+    }
+}
+
+fn format_rpc_error(err: &Value) -> String {
+    let msg = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown error");
+    if let Some(code) = err.get("code").and_then(Value::as_i64) {
+        format!("{msg} (code {code})")
+    } else {
+        msg.to_string()
+    }
+}
+
+fn format_codex_turn_error(err: Option<&Value>) -> String {
+    let Some(err) = err else {
+        return "Codex turn failed".into();
+    };
+    let msg = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Codex turn failed");
+    if let Some(details) = err
+        .get("additionalDetails")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        format!("{msg}: {details}")
+    } else {
+        msg.to_string()
+    }
+}
+
+fn describe_codex_approval(method: &str, params: &Value) -> (String, String) {
+    let reason = params
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    match method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            let summary = reason
+                .map(String::from)
+                .or_else(|| {
+                    params
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .map(|c| format!("Codex requests permission to run `{c}`"))
+                })
+                .unwrap_or_else(|| "Codex requests command execution approval".into());
+            ("commandExecution".into(), summary)
+        }
+        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+            let summary = reason
+                .map(String::from)
+                .or_else(|| {
+                    params
+                        .get("grantRoot")
+                        .and_then(Value::as_str)
+                        .map(|r| format!("Codex requests file write approval under `{r}`"))
+                })
+                .unwrap_or_else(|| "Codex requests file change approval".into());
+            ("fileChange".into(), summary)
+        }
+        "item/permissions/requestApproval" => {
+            let summary = reason
+                .map(String::from)
+                .unwrap_or_else(|| "Codex requests additional workspace/network permissions".into());
+            ("permissions".into(), summary)
+        }
+        other => (
+            other.to_string(),
+            reason
+                .map(String::from)
+                .unwrap_or_else(|| "Codex requests approval".into()),
+        ),
     }
 }

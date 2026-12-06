@@ -286,7 +286,13 @@ impl AgentDriver for AcpDriver {
             json!([{
                 "name": "wisp",
                 "command": mcp.wisp_binary,
-                "args": ["mcp-bridge"],
+                "args": [
+                    "mcp-bridge",
+                    "--daemon",
+                    mcp.daemon_url,
+                    "--session",
+                    mcp.session_id
+                ],
                 "env": [
                     { "name": "WISP_DAEMON_URL", "value": mcp.daemon_url },
                     { "name": "WISP_SESSION_ID", "value": mcp.session_id },

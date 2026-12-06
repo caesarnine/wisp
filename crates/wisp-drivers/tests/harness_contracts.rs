@@ -171,8 +171,13 @@ const path = require("path");
 const readline = require("readline");
 
 const args = process.argv.slice(2);
-const hasPermHost = args.includes("--permission-prompts") && args.includes("host");
+const permIdx = args.indexOf("--permission-prompt-tool");
+const hasPermStdio = permIdx >= 0 && args[permIdx + 1] === "stdio";
 const hasMcp = args.includes("--mcp-config");
+if (!hasPermStdio) {
+  console.error("error: missing --permission-prompt-tool stdio");
+  process.exit(1);
+}
 const resumeIdx = args.indexOf("--resume");
 const sessionId = resumeIdx >= 0 ? args[resumeIdx + 1] : "11111111-2222-3333-4444-555555555555";
 
@@ -183,7 +188,7 @@ const projDir = path.join(cfgDir, "projects", encoded);
 fs.mkdirSync(projDir, { recursive: true });
 const sessionFile = path.join(projDir, `${sessionId}.jsonl`);
 
-console.log(JSON.stringify({ type: "system", subtype: "init", session_id: sessionId, hasPermHost, hasMcp }));
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: sessionId, hasPermStdio, hasMcp }));
 
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
@@ -196,7 +201,20 @@ rl.on("line", (line) => {
       console.log(JSON.stringify({
         type: "control_request",
         request_id: "req_bash_1",
-        request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "echo deploy" } }
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Bash",
+          input: { command: "echo deploy" },
+          permission_suggestions: [{ type: "addRules", rules: [{ toolName: "Bash", ruleContent: "echo deploy" }], behavior: "allow", destination: "localSettings" }]
+        }
+      }));
+      return;
+    }
+    if (text.includes("need_deny")) {
+      console.log(JSON.stringify({
+        type: "control_request",
+        request_id: "req_bash_2",
+        request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "rm -rf /tmp/x" } }
       }));
       return;
     }
@@ -211,11 +229,30 @@ rl.on("line", (line) => {
     }));
     console.log(JSON.stringify({ type: "result", subtype: "success", usage: { input_tokens: 10, output_tokens: 20 } }));
   } else if (msg.type === "control_response") {
-    const behavior = msg.response.response.behavior;
-    console.log(JSON.stringify({
-      type: "stream_event",
-      event: { type: "content_block_delta", delta: { type: "text_delta", text: `APPROVED:${behavior}` } }
-    }));
+    const r = msg.response.response;
+    const behavior = r.behavior;
+    if (behavior === "allow") {
+      // Match real Claude Code Zod validation: updatedInput must be a record matching tool input
+      if (!r.updatedInput || typeof r.updatedInput !== "object" || r.updatedInput.command !== "echo deploy") {
+        console.error("ZodError: missing or invalid updatedInput");
+        process.exit(2);
+      }
+      const hasSessionScope = Array.isArray(r.updatedPermissions) && r.updatedPermissions[0]?.destination === "session";
+      console.log(JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "text_delta", text: `APPROVED:${behavior}:cmd=${r.updatedInput.command}:sessionScope=${hasSessionScope}` } }
+      }));
+    } else if (behavior === "deny") {
+      // Match real Claude Code Zod validation: deny message must be a non-empty string
+      if (typeof r.message !== "string" || !r.message.length) {
+        console.error("ZodError: deny message must be string");
+        process.exit(2);
+      }
+      console.log(JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", delta: { type: "text_delta", text: `DENIED:${r.message}` } }
+      }));
+    }
     console.log(JSON.stringify({ type: "result", subtype: "success" }));
   }
 });
@@ -252,7 +289,7 @@ rl.on("line", (line) => {
             DriverEvent::ApprovalRequested { vendor_request_id, tool, .. } => {
                 assert_eq!(tool, "Bash");
                 approval_req = Some(vendor_request_id.clone());
-                h_a.resolve_approval(&vendor_request_id, ApprovalDecision::AllowOnce).await?;
+                h_a.resolve_approval(&vendor_request_id, ApprovalDecision::AllowSession).await?;
             }
             DriverEvent::MessageDelta { channel: DeltaChannel::Assistant, text, .. } => {
                 got_approved_text.push_str(&text);
@@ -263,7 +300,30 @@ rl.on("line", (line) => {
     }
     assert_eq!(native_id, "11111111-2222-3333-4444-555555555555");
     assert!(approval_req.is_some());
-    assert!(got_approved_text.contains("APPROVED:allow"));
+    assert!(
+        got_approved_text.contains("APPROVED:allow:cmd=echo deploy:sessionScope=true"),
+        "expected Zod-compliant AllowSession response, got: {got_approved_text}"
+    );
+
+    // Also verify Deny with reason=None sends a valid non-null string message
+    h_a.send_turn("need_deny", PromptMode::FollowUp, &[]).await?;
+    let mut got_denied_text = String::new();
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx_a.recv()).await? {
+        match ev {
+            DriverEvent::ApprovalRequested { vendor_request_id, .. } => {
+                h_a.resolve_approval(&vendor_request_id, ApprovalDecision::Deny { reason: None }).await?;
+            }
+            DriverEvent::MessageDelta { channel: DeltaChannel::Assistant, text, .. } => {
+                got_denied_text.push_str(&text);
+            }
+            DriverEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(
+        got_denied_text.contains("DENIED:Denied by operator"),
+        "expected non-empty default deny message, got: {got_denied_text}"
+    );
     h_a.shutdown().await?;
 
     // Tier-1 export from node A -> import on node B with workspace path remapping!
@@ -301,8 +361,8 @@ rl.on("line", (line) => {
     }
     assert!(saw_reasoning);
     assert!(
-        resumed_out.contains("lines=2"),
-        "expected resumed Claude session to have both prior + new JSONL entries, got: {resumed_out}"
+        resumed_out.contains("lines=3"),
+        "expected resumed Claude session to have all prior + new JSONL entries, got: {resumed_out}"
     );
     h_b.shutdown().await?;
 
@@ -523,5 +583,238 @@ rl.on('line', (line) => {
     );
 
     handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_app_server_strict_handshake_turn_approval_steer_interrupt_and_crash_error() -> Result<()> {
+    let tmp = TempGuard::new("codex_strict")?;
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws)?;
+
+    // 1. Strict fake `codex app-server` enforcing handshake ordering, threadId, expectedTurnId, and turnId
+    let codex_shim = write_executable_script(
+        tmp.path(),
+        "fake-codex",
+        r#"#!/usr/bin/env node
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin });
+
+let initialized = false;
+let initDone = false;
+let activeThreadId = null;
+let activeTurnId = null;
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    initialized = true;
+    // Delay slightly to prove CodexDriver::start() truly awaits initialize -> thread/start!
+    setTimeout(() => {
+      send({ id: msg.id, result: { userAgent: "fake-codex/1.0" } });
+    }, 30);
+    return;
+  }
+  if (msg.method === "initialized") {
+    if (!initialized) {
+      console.error("initialized sent before initialize");
+      process.exit(1);
+    }
+    initDone = true;
+    return;
+  }
+  if (msg.method === "thread/start") {
+    if (!initDone) {
+      send({ id: msg.id, error: { code: -32600, message: "Not initialized" } });
+      return;
+    }
+    activeThreadId = "01a24c00-0000-7000-8000-000000000001";
+    setTimeout(() => {
+      send({ id: msg.id, result: { thread: { id: activeThreadId } } });
+      send({ method: "thread/started", params: { thread: { id: activeThreadId } } });
+    }, 30);
+    return;
+  }
+  if (msg.method === "turn/start") {
+    if (!msg.params || !msg.params.threadId) {
+      send({ id: msg.id, error: { code: -32600, message: "Invalid request: missing field `threadId`" } });
+      return;
+    }
+    activeTurnId = "turn_v7_001";
+    send({ id: msg.id, result: { turn: { id: activeTurnId, status: "inProgress", items: [] } } });
+    send({ method: "turn/started", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "inProgress", items: [] } } });
+
+    const text = msg.params.input[0].text;
+    if (text.includes("run_cmd")) {
+      send({
+        method: "item/started",
+        params: { threadId: activeThreadId, turnId: activeTurnId, item: { type: "commandExecution", id: "exec_1", command: "echo ok", cwd: process.cwd(), status: "inProgress" } }
+      });
+      send({
+        id: 77,
+        method: "item/commandExecution/requestApproval",
+        params: { threadId: activeThreadId, turnId: activeTurnId, itemId: "exec_1", command: "echo ok", cwd: process.cwd() }
+      });
+    } else if (text.includes("hang_for_steer")) {
+      send({ method: "item/agentMessage/delta", params: { threadId: activeThreadId, turnId: activeTurnId, itemId: "msg_s", delta: "Working..." } });
+    }
+    return;
+  }
+  if (msg.method === "turn/steer") {
+    if (!msg.params.threadId || msg.params.expectedTurnId !== activeTurnId) {
+      send({ id: msg.id, error: { code: -32600, message: "missing or mismatched expectedTurnId" } });
+      return;
+    }
+    send({ id: msg.id, result: { turnId: activeTurnId } });
+    send({ method: "item/agentMessage/delta", params: { threadId: activeThreadId, turnId: activeTurnId, itemId: "msg_s", delta: " STEERED:" + msg.params.input[0].text } });
+    return;
+  }
+  if (msg.method === "turn/interrupt") {
+    if (!msg.params.threadId || msg.params.turnId !== activeTurnId) {
+      send({ id: msg.id, error: { code: -32600, message: "missing turnId" } });
+      return;
+    }
+    send({ id: msg.id, result: {} });
+    send({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "interrupted", items: [] } } });
+    activeTurnId = null;
+    return;
+  }
+  if (msg.id === 77 && msg.result) {
+    const decision = msg.result.decision;
+    send({
+      method: "item/completed",
+      params: { threadId: activeThreadId, turnId: activeTurnId, item: { type: "commandExecution", id: "exec_1", command: "echo ok", status: "completed", exitCode: 0, aggregatedOutput: "ok\n" } }
+    });
+    send({ method: "item/agentMessage/delta", params: { threadId: activeThreadId, turnId: activeTurnId, itemId: "msg_1", delta: `CODEX_DECISION:${decision}` } });
+    send({ method: "thread/tokenUsage/updated", params: { threadId: activeThreadId, turnId: activeTurnId, tokenUsage: { last: { inputTokens: 120, outputTokens: 15, cachedInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 135 }, total: { inputTokens: 120, outputTokens: 15, cachedInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 135 } } } });
+    send({ method: "turn/completed", params: { threadId: activeThreadId, turn: { id: activeTurnId, status: "completed", items: [] } } });
+    activeTurnId = null;
+  }
+});
+"#,
+    )?;
+
+    let driver = CodexDriver {
+        binary: codex_shim.display().to_string(),
+        config_dir: Some(tmp.path().join("codex_home")),
+    };
+    let (handle, mut rx) = driver
+        .start(DriverStartContext {
+            session_id: "ses_codex_strict".into(),
+            workspace_path: ws.clone(),
+            native_session_id: None,
+            handoff_context: None,
+            mcp: None,
+        })
+        .await?;
+
+    // Immediately call send_turn WITHOUT sleeping — must already have threadId from synchronous handshake!
+    handle.send_turn("run_cmd", PromptMode::FollowUp, &[]).await?;
+
+    let mut bound_id = None;
+    let mut saw_tool_start = false;
+    let mut saw_tool_out = false;
+    let mut assistant = String::new();
+    let mut usage_tokens = None;
+
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await? {
+        match ev {
+            DriverEvent::NativeSessionBound { native_id } => bound_id = Some(native_id),
+            DriverEvent::ToolCallStarted { name, .. } if name == "commandExecution" => {
+                saw_tool_start = true;
+            }
+            DriverEvent::ApprovalRequested {
+                vendor_request_id,
+                tool,
+                ..
+            } => {
+                assert_eq!(tool, "commandExecution");
+                handle
+                    .resolve_approval(&vendor_request_id, ApprovalDecision::AllowOnce)
+                    .await?;
+            }
+            DriverEvent::ToolCallOutput { output, is_error, .. } => {
+                assert!(!is_error);
+                assert_eq!(output["stdout"], "ok\n");
+                saw_tool_out = true;
+            }
+            DriverEvent::MessageDelta {
+                channel: DeltaChannel::Assistant,
+                text,
+                ..
+            } => assistant.push_str(&text),
+            DriverEvent::TurnCompleted { usage, stop_reason, .. } => {
+                assert_eq!(stop_reason, "end_turn");
+                usage_tokens = usage.map(|u| (u.input_tokens, u.output_tokens));
+                break;
+            }
+            DriverEvent::Error { message } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(bound_id.as_deref(), Some("01a24c00-0000-7000-8000-000000000001"));
+    assert!(saw_tool_start && saw_tool_out);
+    assert_eq!(assistant, "CODEX_DECISION:accept");
+    assert_eq!(usage_tokens, Some((120, 15)));
+
+    // 2. Test mid-turn steer (with expectedTurnId) + interrupt (with turnId)
+    handle.send_turn("hang_for_steer", PromptMode::FollowUp, &[]).await?;
+    handle.send_turn("pivot now", PromptMode::Steer, &[]).await?;
+    handle.interrupt().await?;
+
+    let mut steered_text = String::new();
+    let mut stop_reason = String::new();
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await? {
+        match ev {
+            DriverEvent::MessageDelta {
+                channel: DeltaChannel::Assistant,
+                text,
+                ..
+            } => steered_text.push_str(&text),
+            DriverEvent::TurnCompleted { stop_reason: sr, .. } => {
+                stop_reason = sr;
+                break;
+            }
+            DriverEvent::Error { message } => panic!("unexpected steer/interrupt error: {message}"),
+            _ => {}
+        }
+    }
+    assert!(steered_text.contains("STEERED:pivot now"), "got: {steered_text}");
+    assert_eq!(stop_reason, "interrupted");
+    handle.shutdown().await?;
+
+    // 3. Test crashing codex binary surfaces clear stderr error instead of hanging silently
+    let broken_shim = write_executable_script(
+        tmp.path(),
+        "broken-codex",
+        "#!/bin/sh\necho 'Error: spawn vendor/codex ENOENT' >&2\nexit 1\n",
+    )?;
+    let broken_driver = CodexDriver {
+        binary: broken_shim.display().to_string(),
+        config_dir: None,
+    };
+    let err = match broken_driver
+        .start(DriverStartContext {
+            session_id: "ses_broken".into(),
+            workspace_path: ws.clone(),
+            native_session_id: None,
+            handoff_context: None,
+            mcp: None,
+        })
+        .await
+    {
+        Ok(_) => panic!("broken codex binary must fail start()"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("ENOENT"),
+        "expected startup error to include captured stderr, got: {err}"
+    );
+
     Ok(())
 }

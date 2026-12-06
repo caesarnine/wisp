@@ -143,7 +143,7 @@ enum Commands {
     },
     /// Run the per-session stdio MCP JSON-RPC 2.0 bridge (auto-invoked by native agent CLIs).
     McpBridge {
-        #[arg(long)]
+        #[arg(long, env = "WISP_SESSION_ID")]
         session: String,
         #[arg(long, env = "WISP_MCP_TOKEN")]
         token: String,

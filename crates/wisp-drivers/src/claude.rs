@@ -8,9 +8,12 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc};
@@ -25,8 +28,20 @@ pub struct ClaudeCodeDriver {
 
 impl Default for ClaudeCodeDriver {
     fn default() -> Self {
+        let binary = if let Ok(explicit) = std::env::var("WISP_CLAUDE_BIN") {
+            explicit
+        } else if binary_in_path("claude") {
+            "claude".into()
+        } else {
+            let local_bin = home_dir().join(".local/bin/claude");
+            if local_bin.is_file() {
+                local_bin.display().to_string()
+            } else {
+                "claude".into()
+            }
+        };
         Self {
-            binary: std::env::var("WISP_CLAUDE_BIN").unwrap_or_else(|_| "claude".into()),
+            binary,
             config_dir: None,
         }
     }
@@ -43,9 +58,15 @@ impl ClaudeCodeDriver {
     }
 }
 
+struct PendingClaudePermission {
+    input: Value,
+    permission_suggestions: Option<Vec<Value>>,
+}
+
 struct ClaudeHandle {
     stdin: Arc<Mutex<ChildStdin>>,
     child: Arc<Mutex<Child>>,
+    pending_permissions: Arc<Mutex<HashMap<String, PendingClaudePermission>>>,
 }
 
 #[async_trait]
@@ -79,22 +100,75 @@ impl DriverHandle for ClaudeHandle {
         vendor_request_id: &str,
         decision: ApprovalDecision,
     ) -> Result<()> {
-        let behavior = match &decision {
-            ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => "allow",
-            ApprovalDecision::Deny { .. } => "deny",
+        let pending = self
+            .pending_permissions
+            .lock()
+            .await
+            .remove(vendor_request_id);
+
+        let response_body = match decision {
+            ApprovalDecision::AllowOnce => {
+                let updated_input = pending
+                    .map(|p| p.input)
+                    .filter(|v| v.is_object())
+                    .unwrap_or_else(|| json!({}));
+                json!({
+                    "behavior": "allow",
+                    "updatedInput": updated_input,
+                })
+            }
+            ApprovalDecision::AllowSession => {
+                let (updated_input, suggestions) = match pending {
+                    Some(p) => (
+                        if p.input.is_object() {
+                            p.input
+                        } else {
+                            json!({})
+                        },
+                        p.permission_suggestions,
+                    ),
+                    None => (json!({}), None),
+                };
+                let mut body = json!({
+                    "behavior": "allow",
+                    "updatedInput": updated_input,
+                });
+                if let Some(suggestions) = suggestions {
+                    if !suggestions.is_empty() {
+                        let session_scoped: Vec<Value> = suggestions
+                            .into_iter()
+                            .map(|mut s| {
+                                if let Some(obj) = s.as_object_mut() {
+                                    obj.insert(
+                                        "destination".into(),
+                                        Value::String("session".into()),
+                                    );
+                                }
+                                s
+                            })
+                            .collect();
+                        body["updatedPermissions"] = Value::Array(session_scoped);
+                    }
+                }
+                body
+            }
+            ApprovalDecision::Deny { reason } => {
+                let message = reason
+                    .filter(|r| !r.trim().is_empty())
+                    .unwrap_or_else(|| "Denied by operator".into());
+                json!({
+                    "behavior": "deny",
+                    "message": message,
+                })
+            }
         };
+
         let frame = json!({
             "type": "control_response",
             "response": {
                 "subtype": "success",
                 "request_id": vendor_request_id,
-                "response": {
-                    "behavior": behavior,
-                    "message": match decision {
-                        ApprovalDecision::Deny { reason } => reason,
-                        _ => None,
-                    }
-                }
+                "response": response_body,
             }
         });
         let mut line = serde_json::to_string(&frame)?;
@@ -160,12 +234,15 @@ impl AgentDriver for ClaudeCodeDriver {
                 "stream-json",
                 "--verbose",
                 "--include-partial-messages",
-                "--permission-prompts",
-                "host",
+                "--permission-prompt-tool",
+                "stdio",
             ])
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         if let Some(ref cfg_dir) = self.config_dir {
             cmd.env("CLAUDE_CONFIG_DIR", cfg_dir);
@@ -198,32 +275,55 @@ impl AgentDriver for ClaudeCodeDriver {
         let stderr = child.stderr.take();
 
         let (event_tx, event_rx) = mpsc::channel(256);
+        let child = Arc::new(Mutex::new(child));
+        let pending_permissions = Arc::new(Mutex::new(HashMap::new()));
+        let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted_error = Arc::new(AtomicBool::new(false));
 
         if let Some(stderr) = stderr {
             let err_tx = event_tx.clone();
+            let tail_ref = Arc::clone(&stderr_tail);
+            let emitted_ref = Arc::clone(&emitted_error);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
                     let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        tracing::debug!(driver = "claude", stderr = trimmed, "claude stderr");
-                        if trimmed.to_lowercase().contains("error") {
-                            let _ = err_tx
-                                .send(DriverEvent::Error {
-                                    message: format!("claude stderr: {trimmed}"),
-                                })
-                                .await;
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    {
+                        let mut tail = tail_ref.lock().await;
+                        if tail.len() >= 20 {
+                            tail.remove(0);
                         }
+                        tail.push(trimmed.to_string());
+                    }
+                    if looks_like_error_line(trimmed) {
+                        tracing::warn!(driver = "claude", stderr = trimmed, "claude stderr");
+                        emitted_ref.store(true, Ordering::Relaxed);
+                        let _ = err_tx
+                            .send(DriverEvent::Error {
+                                message: format!("claude stderr: {trimmed}"),
+                            })
+                            .await;
+                    } else {
+                        tracing::debug!(driver = "claude", stderr = trimmed, "claude stderr");
                     }
                 }
             });
         }
 
         let tx_out = event_tx.clone();
+        let child_out = Arc::clone(&child);
+        let perms_out = Arc::clone(&pending_permissions);
+        let tail_out = Arc::clone(&stderr_tail);
+        let emitted_out = Arc::clone(&emitted_error);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             let mut active_turn = new_turn_id();
             let mut saw_stream_deltas = false;
+            let mut saw_thinking_deltas = false;
+            let mut bound_session_id: Option<String> = None;
 
             while let Ok(Some(line)) = reader.next_line().await {
                 let trimmed = line.trim();
@@ -233,19 +333,56 @@ impl AgentDriver for ClaudeCodeDriver {
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
-                parse_claude_frame(&val, &mut active_turn, &mut saw_stream_deltas, &tx_out).await;
-            }
-            let _ = tx_out
-                .send(DriverEvent::Exited {
-                    reason: "stdout_closed".into(),
-                })
+                parse_claude_frame(
+                    &val,
+                    &mut active_turn,
+                    &mut saw_stream_deltas,
+                    &mut saw_thinking_deltas,
+                    &mut bound_session_id,
+                    &perms_out,
+                    &emitted_out,
+                    &tx_out,
+                )
                 .await;
+            }
+
+            let exit_status = tokio::time::timeout(Duration::from_millis(300), async {
+                let mut c = child_out.lock().await;
+                c.wait().await.ok()
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let reason = match exit_status {
+                Some(status) if !status.success() => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let code_desc = status
+                        .code()
+                        .map(|c| format!("exit code {c}"))
+                        .unwrap_or_else(|| format!("status {status}"));
+                    if !emitted_out.load(Ordering::Relaxed) {
+                        let tail = tail_out.lock().await;
+                        let msg = if tail.is_empty() {
+                            format!("claude exited unexpectedly ({code_desc})")
+                        } else {
+                            format!("claude exited ({code_desc}): {}", tail.join(" | "))
+                        };
+                        let _ = tx_out.send(DriverEvent::Error { message: msg }).await;
+                    }
+                    format!("stdout_closed ({code_desc})")
+                }
+                _ => "stdout_closed".into(),
+            };
+
+            let _ = tx_out.send(DriverEvent::Exited { reason }).await;
         });
 
         Ok((
             Box::new(ClaudeHandle {
                 stdin: Arc::new(Mutex::new(stdin)),
-                child: Arc::new(Mutex::new(child)),
+                child,
+                pending_permissions,
             }),
             event_rx,
         ))
@@ -309,53 +446,69 @@ impl AgentDriver for ClaudeCodeDriver {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn parse_claude_frame(
     val: &Value,
     active_turn: &mut String,
     saw_stream_deltas: &mut bool,
+    saw_thinking_deltas: &mut bool,
+    bound_session_id: &mut Option<String>,
+    pending_permissions: &Arc<Mutex<HashMap<String, PendingClaudePermission>>>,
+    emitted_error: &Arc<AtomicBool>,
     tx: &mpsc::Sender<DriverEvent>,
 ) {
     let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "system" => {
             if let Some(sid) = val.get("session_id").and_then(Value::as_str) {
-                let _ = tx
-                    .send(DriverEvent::NativeSessionBound {
-                        native_id: sid.to_string(),
-                    })
-                    .await;
+                if bound_session_id.as_deref() != Some(sid) {
+                    *bound_session_id = Some(sid.to_string());
+                    let _ = tx
+                        .send(DriverEvent::NativeSessionBound {
+                            native_id: sid.to_string(),
+                        })
+                        .await;
+                }
             }
         }
         "stream_event" => {
             if let Some(ev) = val.get("event") {
-                if ev.get("type").and_then(Value::as_str) == Some("content_block_delta") {
-                    if let Some(delta) = ev.get("delta") {
-                        let dt = delta.get("type").and_then(Value::as_str).unwrap_or("");
-                        if dt == "text_delta" {
-                            if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                                *saw_stream_deltas = true;
-                                let _ = tx
-                                    .send(DriverEvent::MessageDelta {
-                                        turn_id: active_turn.clone(),
-                                        channel: DeltaChannel::Assistant,
-                                        text: text.to_string(),
-                                        raw: None,
-                                    })
-                                    .await;
-                            }
-                        } else if dt == "thinking_delta" {
-                            if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
-                                let _ = tx
-                                    .send(DriverEvent::MessageDelta {
-                                        turn_id: active_turn.clone(),
-                                        channel: DeltaChannel::Reasoning,
-                                        text: text.to_string(),
-                                        raw: None,
-                                    })
-                                    .await;
+                match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "message_start" => {
+                        *saw_stream_deltas = false;
+                        *saw_thinking_deltas = false;
+                    }
+                    "content_block_delta" => {
+                        if let Some(delta) = ev.get("delta") {
+                            let dt = delta.get("type").and_then(Value::as_str).unwrap_or("");
+                            if dt == "text_delta" {
+                                if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                                    *saw_stream_deltas = true;
+                                    let _ = tx
+                                        .send(DriverEvent::MessageDelta {
+                                            turn_id: active_turn.clone(),
+                                            channel: DeltaChannel::Assistant,
+                                            text: text.to_string(),
+                                            raw: None,
+                                        })
+                                        .await;
+                                }
+                            } else if dt == "thinking_delta" {
+                                if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
+                                    *saw_thinking_deltas = true;
+                                    let _ = tx
+                                        .send(DriverEvent::MessageDelta {
+                                            turn_id: active_turn.clone(),
+                                            channel: DeltaChannel::Reasoning,
+                                            text: text.to_string(),
+                                            raw: None,
+                                        })
+                                        .await;
+                                }
                             }
                         }
                     }
+                    _ => {}
                 }
             }
         }
@@ -375,6 +528,18 @@ async fn parse_claude_frame(
                                         channel: DeltaChannel::Assistant,
                                         text: text.to_string(),
                                         raw: Some(val.clone()),
+                                    })
+                                    .await;
+                            }
+                        }
+                        "thinking" if !*saw_thinking_deltas => {
+                            if let Some(text) = block.get("thinking").and_then(Value::as_str) {
+                                let _ = tx
+                                    .send(DriverEvent::MessageDelta {
+                                        turn_id: active_turn.clone(),
+                                        channel: DeltaChannel::Reasoning,
+                                        text: text.to_string(),
+                                        raw: None,
                                     })
                                     .await;
                             }
@@ -448,7 +613,24 @@ async fn parse_claude_frame(
                         .and_then(Value::as_str)
                         .unwrap_or("tool")
                         .to_string();
-                    let args = req.get("input").cloned().unwrap_or(Value::Null);
+                    let args = req
+                        .get("input")
+                        .cloned()
+                        .filter(|v| v.is_object())
+                        .unwrap_or_else(|| json!({}));
+                    let permission_suggestions = req
+                        .get("permission_suggestions")
+                        .and_then(Value::as_array)
+                        .cloned();
+
+                    pending_permissions.lock().await.insert(
+                        req_id.clone(),
+                        PendingClaudePermission {
+                            input: args.clone(),
+                            permission_suggestions,
+                        },
+                    );
+
                     let _ = tx
                         .send(DriverEvent::ApprovalRequested {
                             vendor_request_id: req_id,
@@ -461,14 +643,50 @@ async fn parse_claude_frame(
             }
         }
         "result" => {
-            let usage = val.get("usage").map(|u| TokenUsage {
-                input_tokens: u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
-                output_tokens: u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
-                cost_usd: val.get("total_cost_usd").and_then(Value::as_f64),
+            let is_error = val.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            if is_error {
+                let err_msg = val
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from)
+                    .or_else(|| {
+                        val.get("errors").and_then(Value::as_array).map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        })
+                    })
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Claude Code returned an error result".into());
+                emitted_error.store(true, Ordering::Relaxed);
+                let _ = tx
+                    .send(DriverEvent::Error {
+                        message: err_msg,
+                    })
+                    .await;
+            }
+            let usage = val.get("usage").map(|u| {
+                let base_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                let cache_create = u
+                    .get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cache_read = u
+                    .get("cache_read_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                TokenUsage {
+                    input_tokens: base_in + cache_create + cache_read,
+                    output_tokens: u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    cost_usd: val.get("total_cost_usd").and_then(Value::as_f64),
+                }
             });
             let stop_reason = val
-                .get("subtype")
+                .get("stop_reason")
                 .and_then(Value::as_str)
+                .or_else(|| val.get("subtype").and_then(Value::as_str))
                 .unwrap_or("end_turn")
                 .to_string();
             let _ = tx
@@ -481,7 +699,20 @@ async fn parse_claude_frame(
                 .await;
             *active_turn = new_turn_id();
             *saw_stream_deltas = false;
+            *saw_thinking_deltas = false;
         }
         _ => {}
     }
+}
+
+fn looks_like_error_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid")
+        || lower.contains("enoent")
+        || lower.contains("fatal")
+        || lower.contains("panic")
+        || lower.contains("exception")
 }

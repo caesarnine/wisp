@@ -1988,12 +1988,18 @@ function formatToolPayload(val) {
   if (val === null || val === undefined) return "";
   if (typeof val === "string") return val;
   if (typeof val === "object") {
-    if (typeof val.stdout === "string" || typeof val.stderr === "string") {
+    if (
+      typeof val.stdout === "string" ||
+      typeof val.stderr === "string" ||
+      typeof val.aggregatedOutput === "string"
+    ) {
       const parts = [];
-      if (val.stdout) parts.push(val.stdout);
+      const out = typeof val.stdout === "string" ? val.stdout : val.aggregatedOutput;
+      if (out) parts.push(out);
       if (val.stderr) parts.push(`[stderr]\n${val.stderr}`);
-      if (val.exit_code !== undefined) parts.push(`exit ${val.exit_code}`);
-      return parts.join("\n").trim();
+      const code = val.exit_code !== undefined ? val.exit_code : val.exitCode;
+      if (code !== undefined && code !== null) parts.push(`exit ${code}`);
+      return parts.join("\n").trim() || "(no output)";
     }
     if (typeof val.output === "string") return val.output;
     if (typeof val.command === "string") {
@@ -2034,17 +2040,21 @@ function formatLifecycleLine(ev) {
 
 function buildTimelineBlocks(events) {
   const blocks = [];
-  const turnBlocks = new Map();
+  const blocksByTurn = new Map();
   const toolBlocks = new Map();
+  let currentAssistant = null;
 
   for (const ev of events) {
     const k = ev.kind;
     switch (k.type) {
       case "message_delta": {
-        let block = turnBlocks.get(k.turn_id);
+        let block =
+          currentAssistant && currentAssistant.turn_id === k.turn_id
+            ? currentAssistant
+            : null;
         if (!block) {
           block = {
-            key: `turn:${k.turn_id}`,
+            key: `turn:${k.turn_id}:${ev.seq}`,
             kind: "assistant",
             turn_id: k.turn_id,
             seq: ev.seq,
@@ -2054,22 +2064,35 @@ function buildTimelineBlocks(events) {
             usage: null,
             stop_reason: null,
           };
-          turnBlocks.set(k.turn_id, block);
+          if (!blocksByTurn.has(k.turn_id)) blocksByTurn.set(k.turn_id, []);
+          blocksByTurn.get(k.turn_id).push(block);
           blocks.push(block);
+          currentAssistant = block;
         }
         if (k.channel === "reasoning") block.reasoning += k.text;
         else block.assistant += k.text;
         break;
       }
       case "turn_completed": {
-        const block = turnBlocks.get(k.turn_id);
-        if (block) {
-          block.usage = k.usage;
-          block.stop_reason = k.stop_reason;
+        const turnList = blocksByTurn.get(k.turn_id);
+        if (turnList && turnList.length > 0) {
+          for (let i = 0; i < turnList.length - 1; i++) {
+            if (!turnList[i].stop_reason) turnList[i].stop_reason = "tool_use";
+          }
+          const last = turnList[turnList.length - 1];
+          last.usage = k.usage;
+          last.stop_reason = k.stop_reason;
+        }
+        if (currentAssistant && currentAssistant.turn_id === k.turn_id) {
+          currentAssistant = null;
         }
         break;
       }
       case "tool_call_started": {
+        if (currentAssistant && !currentAssistant.stop_reason) {
+          currentAssistant.stop_reason = "tool_use";
+        }
+        currentAssistant = null;
         const tb = {
           key: `tool:${k.call_id}`,
           kind: "tool",
@@ -2105,6 +2128,7 @@ function buildTimelineBlocks(events) {
             });
           }
         } else {
+          currentAssistant = null;
           blocks.push({ key: `ev:${ev.seq}`, kind: "event", ev });
         }
       }
