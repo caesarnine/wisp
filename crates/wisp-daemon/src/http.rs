@@ -1,18 +1,20 @@
 use crate::Supervisor;
+use crate::supervisor::EnvelopeOptions;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 use wisp_proto::{
-    ApprovalDecision, PeerRole, PromptMode, SessionId, SessionPolicy, WorkspaceSpec,
-    WsClientMessage, WsServerMessage,
+    ApprovalDecision, DeliveryPriority, PeerRole, PromptMode, SessionId, SessionPolicy,
+    WorkspaceSpec, WsClientMessage, WsServerMessage,
 };
 
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
@@ -35,12 +37,15 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
         .route("/api/sessions/{id}/hibernate", post(hibernate_session))
         .route("/api/sessions/{id}/fork", post(fork_session))
         .route("/api/sessions/{id}/move", post(move_session))
+        .route("/api/sessions/{id}/artifacts", post(publish_artifact))
         .route("/api/sessions/{id}/approvals", get(list_approvals))
         .route(
             "/api/sessions/{id}/approvals/{approval_id}",
             post(resolve_approval),
         )
         .route("/api/envelopes", post(send_envelope))
+        .route("/api/blobs/{hash}", get(get_blob))
+        .route("/api/mcp/call", post(call_mcp_tool))
         .route("/ws", get(ws_handler))
         .with_state(supervisor)
 }
@@ -285,6 +290,22 @@ async fn move_session(
     }
 }
 
+#[derive(Deserialize)]
+struct PublishArtifactRequest {
+    path: String,
+}
+
+async fn publish_artifact(
+    State(sup): State<Arc<Supervisor>>,
+    Path(id): Path<SessionId>,
+    Json(req): Json<PublishArtifactRequest>,
+) -> Response {
+    match sup.publish_artifact(&id, &req.path).await {
+        Ok(att) => (StatusCode::CREATED, Json(att)).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 async fn list_approvals(
     State(sup): State<Arc<Supervisor>>,
     Path(id): Path<SessionId>,
@@ -322,6 +343,12 @@ struct SendEnvelopeRequest {
     from_session_id: SessionId,
     to_session_id: SessionId,
     body: String,
+    #[serde(default)]
+    correlation_id: Option<String>,
+    #[serde(default)]
+    attach_workspace: bool,
+    #[serde(default)]
+    priority: DeliveryPriority,
 }
 
 async fn send_envelope(
@@ -329,11 +356,84 @@ async fn send_envelope(
     Json(req): Json<SendEnvelopeRequest>,
 ) -> Response {
     match sup
-        .send_inter_agent_message(&req.from_session_id, &req.to_session_id, req.body)
+        .send_inter_agent_message_opts(
+            &req.from_session_id,
+            &req.to_session_id,
+            req.body,
+            EnvelopeOptions {
+                correlation_id: req.correlation_id,
+                attach_workspace: req.attach_workspace,
+                priority: req.priority,
+            },
+        )
         .await
     {
         Ok(env) => (StatusCode::ACCEPTED, Json(env)).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct BlobQuery {
+    #[serde(default)]
+    node: Option<String>,
+}
+
+async fn get_blob(
+    State(sup): State<Arc<Supervisor>>,
+    Path(hash): Path<String>,
+    Query(q): Query<BlobQuery>,
+) -> Response {
+    match sup.read_blob_bytes(&hash, q.node.as_deref()).await {
+        Ok(bytes) => (
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => api_err(StatusCode::NOT_FOUND, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct McpCallRequest {
+    tool: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+async fn call_mcp_tool(
+    State(sup): State<Arc<Supervisor>>,
+    headers: HeaderMap,
+    Json(req): Json<McpCallRequest>,
+) -> Response {
+    let Some(session_id) = headers
+        .get(wisp_mcp::HEADER_SESSION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return api_err(StatusCode::UNAUTHORIZED, "missing X-Wisp-Session header");
+    };
+    let Some(token) = headers
+        .get(wisp_mcp::HEADER_TOKEN)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return api_err(StatusCode::UNAUTHORIZED, "missing X-Wisp-Mcp-Token header");
+    };
+
+    match sup
+        .execute_mcp_tool(session_id, token, &req.tool, req.arguments)
+        .await
+    {
+        Ok(payload) => Json(payload).into_response(),
+        Err(e) => {
+            let status = if e.to_string().contains("unauthorized") {
+                StatusCode::UNAUTHORIZED
+            } else if e.to_string().contains("policy forbids") {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            api_err(status, e)
+        }
     }
 }
 

@@ -18,7 +18,13 @@ async fn spawn_test_node(name: &str) -> Result<(Arc<Supervisor>, Arc<Store>, Arc
     let store = Arc::new(Store::open_in_memory()?);
     let drivers = Arc::new(DriverRegistry::default());
     let sup = Supervisor::new(endpoint_id, name.into(), store.clone(), drivers)?;
-    let net = NetNode::start(key, NetMode::LocalOnly, Arc::new(SupervisorRpc(sup.clone()))).await?;
+    let net = NetNode::start(
+        key,
+        NetMode::LocalOnly,
+        Arc::new(SupervisorRpc(sup.clone())),
+        sup.blob_store(),
+    )
+    .await?;
     sup.attach_net(net.clone()).await;
     Ok((sup, store, net))
 }

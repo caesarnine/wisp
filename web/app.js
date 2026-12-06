@@ -316,6 +316,9 @@ function renderTimeline() {
       } else if (k.type === "envelope_sent" || k.type === "envelope_received") {
         const dir = k.type === "envelope_sent" ? "Sent envelope" : "Received envelope";
         const env = k.envelope;
+        const deltaHtml = env.workspace_ref
+          ? `<div class="mono-subtle" style="margin-top:6px;">Workspace delta attached · <code>${escapeHtml(env.workspace_ref.kind || "git_diff")}</code> · ${env.workspace_ref.bytes || 0} B · <a href="/api/blobs/${encodeURIComponent(env.workspace_ref.blob_hash)}?node=${encodeURIComponent(env.workspace_ref.source_node || "")}" target="_blank" rel="noopener">blake3:${escapeHtml(env.workspace_ref.blob_hash.slice(0, 12))}</a></div>`
+          : "";
         wrap.innerHTML = `
           <article class="entry-envelope">
             <div class="entry-meta">
@@ -323,8 +326,14 @@ function renderTimeline() {
               <span>seq #${ev.seq} · ${formatTime(ev.timestamp_ms)}</span>
             </div>
             <div class="entry-text">${escapeHtml(env.body)}</div>
+            ${deltaHtml}
           </article>
         `;
+      } else if (k.type === "artifact_published") {
+        const active = state.sessions.get(state.activeSessionId);
+        const ownerNode = active ? active.owner_node : "";
+        const href = `/api/blobs/${encodeURIComponent(k.blob_hash)}?node=${encodeURIComponent(ownerNode)}`;
+        wrap.innerHTML = `<div class="entry-system">#${ev.seq} Shared artifact <strong>${escapeHtml(k.name)}</strong> (${k.bytes} B · ${escapeHtml(k.mime || "application/octet-stream")}) · <a href="${href}" target="_blank" rel="noopener"><code>blake3:${escapeHtml(k.blob_hash.slice(0, 12))}</code></a></div>`;
       } else if (k.type === "error") {
         wrap.innerHTML = `<div class="entry-error">#${ev.seq} Error: ${escapeHtml(k.message)}</div>`;
       } else if (k.type === "approval_requested") {
@@ -764,19 +773,24 @@ function wireEvents() {
     if (!state.activeSessionId) return;
     const targetSession = el("env-target").value;
     const body = el("env-body").value.trim();
+    const attachCheckbox = el("env-attach-workspace");
+    const attachWorkspace = attachCheckbox ? attachCheckbox.checked : false;
     if (!targetSession || !body) return;
     try {
-      await api("/api/envelopes", {
+      const env = await api("/api/envelopes", {
         method: "POST",
         body: JSON.stringify({
           from_session_id: state.activeSessionId,
           to_session_id: targetSession,
           body,
+          attach_workspace: attachWorkspace,
         }),
       });
       el("env-body").value = "";
+      if (attachCheckbox) attachCheckbox.checked = false;
       el("modal-envelope").close();
-      showToast(`Dispatched envelope to ${targetSession}`);
+      const suffix = env && env.workspace_ref ? " (+ workspace delta)" : "";
+      showToast(`Dispatched envelope to ${targetSession}${suffix}`);
     } catch (err) {
       showToast(err.message);
     }

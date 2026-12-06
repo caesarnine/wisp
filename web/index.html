@@ -288,6 +288,10 @@
             required
           ></textarea>
         </label>
+        <label class="field" style="flex-direction:row;align-items:center;gap:8px;cursor:pointer;">
+          <input id="env-attach-workspace" type="checkbox" style="width:auto;" />
+          <span>Attach uncommitted git diff &amp; untracked files (streams via Iroh BLAKE3)</span>
+        </label>
         <footer class="modal-footer">
           <button type="button" class="btn btn-secondary" data-close-modal="modal-envelope">Cancel</button>
           <button type="submit" class="btn btn-primary">Dispatch Envelope</button>

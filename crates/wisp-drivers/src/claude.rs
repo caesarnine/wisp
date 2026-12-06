@@ -150,6 +150,12 @@ impl AgentDriver for ClaudeCodeDriver {
         if let Some(native_id) = &ctx.native_session_id {
             cmd.args(["--resume", native_id]);
         }
+        if let Some(mcp) = &ctx.mcp {
+            cmd.args(["--mcp-config", &mcp.config_file_path.to_string_lossy()]);
+            cmd.env("WISP_SESSION_ID", &mcp.session_id)
+                .env("WISP_DAEMON_URL", &mcp.daemon_url)
+                .env("WISP_MCP_TOKEN", &mcp.token);
+        }
 
         let mut child = cmd.spawn().with_context(|| {
             format!(

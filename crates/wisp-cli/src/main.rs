@@ -95,6 +95,21 @@ enum Commands {
         from_session: String,
         to_session: String,
         body: String,
+        /// Pack and transfer the sender's uncommitted git diff & untracked files over Iroh.
+        #[arg(long)]
+        attach_workspace: bool,
+    },
+    /// Publish a workspace file into the BLAKE3 blob store as a shareable session artifact.
+    Share {
+        session_id: String,
+        path: String,
+    },
+    /// Run the per-session stdio MCP JSON-RPC 2.0 bridge (auto-invoked by native agent CLIs).
+    McpBridge {
+        #[arg(long)]
+        session: String,
+        #[arg(long, env = "WISP_MCP_TOKEN")]
+        token: String,
     },
     /// Resolve a pending approval atomically on any local or remote session.
     Approve {
@@ -162,6 +177,7 @@ async fn main() -> Result<()> {
             let mut cfg = DaemonConfig::default_with_bind(bind);
             if let Some(p) = db {
                 cfg.key_path = DaemonConfig::derive_key_path_from_db(&p);
+                cfg.data_dir = DaemonConfig::derive_data_dir_from_db(&p);
                 cfg.db_path = p;
             }
             if let Some(k) = key {
@@ -183,6 +199,7 @@ async fn main() -> Result<()> {
             let mut cfg = DaemonConfig::default_with_bind(bind);
             if let Some(p) = db {
                 cfg.key_path = DaemonConfig::derive_key_path_from_db(&p);
+                cfg.data_dir = DaemonConfig::derive_data_dir_from_db(&p);
                 cfg.db_path = p;
             }
             if local_only {
@@ -355,6 +372,7 @@ async fn main() -> Result<()> {
             from_session,
             to_session,
             body,
+            attach_workspace,
         } => {
             let resp = http
                 .post(format!("{base}/api/envelopes"))
@@ -362,17 +380,54 @@ async fn main() -> Result<()> {
                     "from_session_id": from_session,
                     "to_session_id": to_session,
                     "body": body,
+                    "attach_workspace": attach_workspace,
                 }))
                 .send()
                 .await?
                 .error_for_status()?
                 .json::<serde_json::Value>()
                 .await?;
+            let msg_id = resp.get("msg_id").and_then(|v| v.as_str()).unwrap_or("?");
+            if let Some(delta) = resp.get("workspace_ref").filter(|v| !v.is_null()) {
+                let blob = delta
+                    .get("blob_hash")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let bytes = delta.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                println!(
+                    "Dispatched envelope {} -> {} (workspace delta blake3:{} · {} bytes)",
+                    msg_id,
+                    to_session,
+                    &blob[..blob.len().min(12)],
+                    bytes
+                );
+            } else {
+                println!("Dispatched envelope {} -> {}", msg_id, to_session);
+            }
+        }
+        Commands::Share { session_id, path } => {
+            let att: serde_json::Value = http
+                .post(format!("{base}/api/sessions/{session_id}/artifacts"))
+                .json(&serde_json::json!({ "path": path }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
             println!(
-                "Dispatched envelope {} -> {}",
-                resp.get("msg_id").and_then(|v| v.as_str()).unwrap_or("?"),
-                to_session
+                "Published artifact '{}' ({} bytes) · blake3:{}",
+                att.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                att.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+                att.get("blob_hash").and_then(|v| v.as_str()).unwrap_or("?")
             );
+        }
+        Commands::McpBridge { session, token } => {
+            wisp_mcp::run_stdio_bridge(wisp_mcp::McpBridgeConfig {
+                daemon_url: base,
+                session_id: session,
+                token,
+            })
+            .await?;
         }
         Commands::Approve {
             session_id,

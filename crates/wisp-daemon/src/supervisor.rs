@@ -1,26 +1,39 @@
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tracing::{debug, error, info, warn};
-use wisp_drivers::{DriverEvent, DriverHandle, DriverRegistry, DriverStartContext};
+use wisp_drivers::{
+    DriverEvent, DriverHandle, DriverRegistry, DriverStartContext, McpInjectionContext,
+};
 use wisp_net::{NetNode, RpcHandler};
 use wisp_proto::{
-    ActorRef, AgentEnvelope, ApprovalDecision, DeliveryPriority, EndpointId, EventKind,
-    EventRecord, MigrationAck, MigrationBundle, NodeInfo, PairingTicket, PeerInfo, PeerRole,
-    PendingApproval, PromptMode, RpcRequest, RpcResponse, SessionId, SessionPolicy, SessionState,
-    SessionSummary, TargetRef, ThreadId, WorkspaceSpec, WsServerMessage, new_approval_id,
-    new_message_id, now_ms,
+    ActorRef, AgentEnvelope, ApprovalDecision, BlobAttachment, DeliveryPriority, EndpointId,
+    EventKind, EventRecord, MigrationAck, MigrationBundle, NodeInfo, PairingTicket, PeerInfo,
+    PeerRole, PendingApproval, PromptMode, RpcRequest, RpcResponse, SessionId, SessionPolicy,
+    SessionState, SessionSummary, TargetRef, ThreadId, ThreadStatus, WorkspaceDeltaRef,
+    WorkspaceSpec, WsServerMessage, new_approval_id, new_message_id, now_ms,
 };
 use wisp_store::{ApprovalResolveOutcome, Store};
+use wisp_workspace::{
+    BlobStore, MaterializedWorkspace, materialize_workspace_delta, pack_workspace_delta,
+};
 
 #[derive(Debug, Clone)]
 enum SessionOwner {
     Local,
     Remote(EndpointId),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EnvelopeOptions {
+    pub correlation_id: Option<String>,
+    pub attach_workspace: bool,
+    pub priority: DeliveryPriority,
 }
 
 /// Durable Actor Supervisor + Iroh P2P Mesh Coordinator for a wisp node.
@@ -29,11 +42,16 @@ pub struct Supervisor {
     pub node_name: String,
     store: Arc<Store>,
     drivers: Arc<DriverRegistry>,
+    blobs: Arc<BlobStore>,
+    data_dir: PathBuf,
     actors: RwLock<HashMap<SessionId, Arc<Box<dyn DriverHandle>>>>,
     wake_locks: Mutex<HashMap<SessionId, Arc<Mutex<()>>>>,
-    /// Broadcast bus consumed by local Web UI/TUI WebSockets and remote Iroh subscribers.
+    /// Ephemeral per-session tokens authenticating local MCP bridges to this daemon.
+    mcp_tokens: Mutex<HashMap<SessionId, String>>,
+    local_http_url: RwLock<Option<String>>,
+    /// Broadcast bus consumed by local Web UI/TUI WebSockets.
     bus: broadcast::Sender<WsServerMessage>,
-    /// Separate local-only origin bus for remote Iroh subscribers (avoids re-forwarding loops).
+    /// Local-origin bus forwarded to remote Iroh subscribers (avoids relay loops).
     local_origin_bus: broadcast::Sender<WsServerMessage>,
     net: RwLock<Option<Arc<NetNode>>>,
     pairing_tokens: Mutex<HashMap<String, (PeerRole, i64)>>,
@@ -47,6 +65,22 @@ impl Supervisor {
         node_name: String,
         store: Arc<Store>,
         drivers: Arc<DriverRegistry>,
+    ) -> Result<Arc<Self>> {
+        let data_dir = std::env::temp_dir().join(format!(
+            "wisp_data_{}",
+            ulid::Ulid::new().to_string().to_lowercase()
+        ));
+        let blobs = Arc::new(BlobStore::open(data_dir.join("blobs"))?);
+        Self::new_with_data_dir(node_id, node_name, store, drivers, blobs, data_dir)
+    }
+
+    pub fn new_with_data_dir(
+        node_id: EndpointId,
+        node_name: String,
+        store: Arc<Store>,
+        drivers: Arc<DriverRegistry>,
+        blobs: Arc<BlobStore>,
+        data_dir: PathBuf,
     ) -> Result<Arc<Self>> {
         let (bus, _) = broadcast::channel(4096);
         let (local_origin_bus, _) = broadcast::channel(4096);
@@ -62,8 +96,12 @@ impl Supervisor {
             node_name,
             store,
             drivers,
+            blobs,
+            data_dir,
             actors: RwLock::new(HashMap::new()),
             wake_locks: Mutex::new(HashMap::new()),
+            mcp_tokens: Mutex::new(HashMap::new()),
+            local_http_url: RwLock::new(None),
             bus,
             local_origin_bus,
             net: RwLock::new(None),
@@ -72,13 +110,52 @@ impl Supervisor {
             watched_peers: Mutex::new(HashSet::new()),
         });
 
-        // Ensure local non-moved sessions are registered in our directory.
         if let Ok(local_sessions) = sup.list_local_sessions() {
             for s in local_sessions {
                 let _ = sup.store.upsert_directory_summary(&s);
             }
         }
         Ok(sup)
+    }
+
+    pub fn blob_store(&self) -> Arc<BlobStore> {
+        Arc::clone(&self.blobs)
+    }
+
+    pub async fn set_local_http_url(&self, url: String) {
+        *self.local_http_url.write().await = Some(url);
+    }
+
+    pub async fn issue_mcp_token(&self, session_id: &str) -> String {
+        let mut map = self.mcp_tokens.lock().await;
+        map.entry(session_id.to_string())
+            .or_insert_with(|| format!("mcp_{}", ulid::Ulid::new().to_string().to_lowercase()))
+            .clone()
+    }
+
+    async fn prepare_mcp_injection(&self, session_id: &str) -> Option<McpInjectionContext> {
+        let daemon_url = self.local_http_url.read().await.clone()?;
+        let token = self.issue_mcp_token(session_id).await;
+        let wisp_binary = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "wisp".into());
+
+        let mcp_dir = self.data_dir.join("mcp");
+        let _ = std::fs::create_dir_all(&mcp_dir);
+        let config_file_path = mcp_dir.join(format!("{session_id}.json"));
+        let cfg_json =
+            wisp_mcp::build_mcp_config_json(&wisp_binary, &daemon_url, session_id, &token);
+        if let Ok(bytes) = serde_json::to_vec_pretty(&cfg_json) {
+            let _ = std::fs::write(&config_file_path, bytes);
+        }
+
+        Some(McpInjectionContext {
+            wisp_binary,
+            daemon_url,
+            session_id: session_id.to_string(),
+            token,
+            config_file_path,
+        })
     }
 
     /// Attach a live Iroh `NetNode`, start peer sync/subscription loops, and start outbox retries.
@@ -145,6 +222,124 @@ impl Supervisor {
             .clone()
     }
 
+    // ── Blobs & Workspace Transfer ───────────────────────────────────────────
+
+    /// Ensure a BLAKE3 blob exists locally, fetching it over `/wisp/blob/1` from `source_node` if needed.
+    pub async fn ensure_blob_local(&self, source_node: &str, hash: &str) -> Result<PathBuf> {
+        if self.blobs.has(hash) {
+            return self.blobs.blob_path(hash);
+        }
+        if source_node.is_empty() || source_node == self.node_id {
+            bail!("blob '{hash}' not found in local blob store");
+        }
+        let net = self
+            .net
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("iroh networking not enabled to fetch blob {hash}"))?;
+        let peer = self
+            .store
+            .get_peer(source_node)?
+            .ok_or_else(|| anyhow!("source peer '{source_node}' not paired"))?;
+        net.fetch_blob(&peer.endpoint_id, peer.addr_json.as_deref(), hash, &self.blobs)
+            .await?;
+        self.blobs.blob_path(hash)
+    }
+
+    pub async fn read_blob_bytes(&self, hash: &str, source_node: Option<&str>) -> Result<Vec<u8>> {
+        if !self.blobs.has(hash) {
+            if let Some(src) = source_node {
+                self.ensure_blob_local(src, hash).await?;
+            }
+        }
+        self.blobs.read_bytes(hash)
+    }
+
+    async fn materialize_incoming_delta(
+        &self,
+        delta: &WorkspaceDeltaRef,
+        subdir_name: &str,
+        base_repo_hint: Option<&Path>,
+    ) -> Result<MaterializedWorkspace> {
+        self.ensure_blob_local(&delta.source_node, &delta.blob_hash)
+            .await?;
+        let dest = self.data_dir.join("workspaces").join(subdir_name);
+        let blobs = self.blobs.clone();
+        let delta_clone = delta.clone();
+        let hint_owned = base_repo_hint.map(PathBuf::from);
+        tokio::task::spawn_blocking(move || {
+            materialize_workspace_delta(&blobs, &delta_clone, &dest, hint_owned.as_deref())
+        })
+        .await?
+    }
+
+    async fn pack_local_workspace(&self, workspace_path: &Path) -> Result<WorkspaceDeltaRef> {
+        let ws = workspace_path.to_path_buf();
+        let blobs = self.blobs.clone();
+        let node_id = self.node_id.clone();
+        tokio::task::spawn_blocking(move || pack_workspace_delta(&ws, &blobs, &node_id)).await?
+    }
+
+    pub async fn publish_artifact(
+        &self,
+        session_id: &str,
+        rel_or_abs_path: &str,
+    ) -> Result<BlobAttachment> {
+        self.publish_artifact_scoped(session_id, rel_or_abs_path, false)
+            .await
+    }
+
+    pub async fn publish_artifact_scoped(
+        &self,
+        session_id: &str,
+        rel_or_abs_path: &str,
+        confine_to_workspace: bool,
+    ) -> Result<BlobAttachment> {
+        let row = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow!("session {session_id} not found locally"))?;
+        let ws_root = PathBuf::from(&row.summary.workspace_path);
+        let raw_path = PathBuf::from(rel_or_abs_path);
+        let full_path = if raw_path.is_absolute() {
+            raw_path
+        } else {
+            ws_root.join(raw_path)
+        };
+        let blobs = self.blobs.clone();
+        let attachment = tokio::task::spawn_blocking(move || -> Result<BlobAttachment> {
+            let resolved = std::fs::canonicalize(&full_path)
+                .map_err(|e| anyhow!("artifact path '{}' not found: {e}", full_path.display()))?;
+            if confine_to_workspace {
+                let canon_ws = std::fs::canonicalize(&ws_root).map_err(|e| {
+                    anyhow!("session workspace '{}' not found: {e}", ws_root.display())
+                })?;
+                if !resolved.starts_with(&canon_ws) {
+                    bail!(
+                        "policy forbids sharing artifact outside session workspace: {}",
+                        resolved.display()
+                    );
+                }
+            }
+            blobs.ingest_artifact(&resolved)
+        })
+        .await??;
+
+        let (ev, sum) = self.store.append_event(
+            session_id,
+            EventKind::ArtifactPublished {
+                name: attachment.name.clone(),
+                blob_hash: attachment.blob_hash.clone(),
+                mime: attachment.mime.clone(),
+                bytes: attachment.bytes,
+            },
+            None,
+        )?;
+        self.emit_local(ev, sum);
+        Ok(attachment)
+    }
+
     // ── Peers & Pairing ──────────────────────────────────────────────────────
 
     pub async fn list_peers(&self) -> Result<Vec<PeerInfo>> {
@@ -171,7 +366,11 @@ impl Supervisor {
         Ok(out)
     }
 
-    pub async fn create_pairing_ticket(&self, role: PeerRole, ttl_secs: u64) -> Result<(String, PairingTicket)> {
+    pub async fn create_pairing_ticket(
+        &self,
+        role: PeerRole,
+        ttl_secs: u64,
+    ) -> Result<(String, PairingTicket)> {
         let net = self
             .net
             .read()
@@ -261,7 +460,7 @@ impl Supervisor {
             || query == self.node_id
             || self.node_id.starts_with(query)
         {
-            return Ok(None); // None means local node
+            return Ok(None);
         }
         let peer = self
             .store
@@ -335,7 +534,6 @@ impl Supervisor {
                     break;
                 };
 
-                // 1. Sync NodeStatus + remote session directory
                 match net
                     .call_peer(&peer.endpoint_id, peer.addr_json.as_deref(), RpcRequest::NodeStatus)
                     .await
@@ -355,7 +553,6 @@ impl Supervisor {
                             }
                         }
 
-                        // 2. Open live subscription stream over Iroh
                         let (tx, mut rx) = mpsc::channel::<WsServerMessage>(256);
                         let sup_fwd = Arc::clone(&sup);
                         let fwd_task = tokio::spawn(async move {
@@ -534,6 +731,31 @@ impl Supervisor {
         initial_prompt: Option<String>,
         policy: SessionPolicy,
     ) -> Result<SessionSummary> {
+        self.spawn_session_on_with_delta(
+            target_node,
+            title,
+            thread_id,
+            driver_name,
+            workspace,
+            initial_prompt,
+            policy,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_session_on_with_delta(
+        self: &Arc<Self>,
+        target_node: Option<String>,
+        title: Option<String>,
+        thread_id: Option<ThreadId>,
+        driver_name: String,
+        workspace: WorkspaceSpec,
+        initial_prompt: Option<String>,
+        policy: SessionPolicy,
+        workspace_delta: Option<WorkspaceDeltaRef>,
+    ) -> Result<SessionSummary> {
         if let Some(q) = target_node.filter(|s| !s.trim().is_empty()) {
             if let Some(peer) = self.resolve_peer_query(&q).await? {
                 match self
@@ -546,6 +768,7 @@ impl Supervisor {
                             workspace,
                             initial_prompt,
                             policy,
+                            workspace_delta,
                         },
                     )
                     .await?
@@ -558,8 +781,16 @@ impl Supervisor {
                 }
             }
         }
-        self.spawn_session(title, thread_id, driver_name, workspace, initial_prompt, policy)
-            .await
+        self.spawn_session_with_delta(
+            title,
+            thread_id,
+            driver_name,
+            workspace,
+            initial_prompt,
+            policy,
+            workspace_delta,
+        )
+        .await
     }
 
     pub async fn spawn_session(
@@ -571,10 +802,54 @@ impl Supervisor {
         initial_prompt: Option<String>,
         policy: SessionPolicy,
     ) -> Result<SessionSummary> {
+        self.spawn_session_with_delta(
+            title,
+            thread_id,
+            driver_name,
+            workspace,
+            initial_prompt,
+            policy,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_session_with_delta(
+        self: &Arc<Self>,
+        title: Option<String>,
+        thread_id: Option<ThreadId>,
+        driver_name: String,
+        workspace: WorkspaceSpec,
+        initial_prompt: Option<String>,
+        policy: SessionPolicy,
+        workspace_delta: Option<WorkspaceDeltaRef>,
+    ) -> Result<SessionSummary> {
         if self.drivers.get(&driver_name).is_none() {
             bail!("unknown driver '{driver_name}'");
         }
-        let resolved_ws = resolve_workspace_path(&workspace.path);
+
+        let mut materialized_note: Option<String> = None;
+        let resolved_ws = if let Some(ref delta) = workspace_delta {
+            let hint_path = resolve_workspace_path(&workspace.path);
+            let hint_opt = if hint_path.exists() {
+                Some(hint_path.as_path())
+            } else {
+                None
+            };
+            let subdir = format!(
+                "spawn_{}",
+                ulid::Ulid::new().to_string().to_lowercase()
+            );
+            let mat = self
+                .materialize_incoming_delta(delta, &subdir, hint_opt)
+                .await?;
+            materialized_note = Some(mat.summary);
+            mat.path
+        } else {
+            resolve_workspace_path(&workspace.path)
+        };
+
         let ws = WorkspaceSpec {
             path: resolved_ws.display().to_string(),
             repo_url: workspace.repo_url,
@@ -588,6 +863,16 @@ impl Supervisor {
                 .create_session(title, thread_id, driver_name, ws, policy, None)?;
         let tagged = self.tag_local(summary);
         self.emit_local(created_ev, tagged.clone());
+
+        if let Some(note) = materialized_note {
+            if let Ok((ev, sum)) = self.store.append_event(
+                &tagged.session_id,
+                EventKind::MigrationNote { text: note },
+                None,
+            ) {
+                self.emit_local(ev, sum);
+            }
+        }
 
         if let Some(prompt) = initial_prompt.filter(|p| !p.trim().is_empty()) {
             let sid = tagged.session_id.clone();
@@ -640,11 +925,14 @@ impl Supervisor {
             None
         };
 
+        let mcp = self.prepare_mcp_injection(session_id).await;
+
         let ctx = DriverStartContext {
             session_id: session_id.to_string(),
             workspace_path: PathBuf::from(&row.summary.workspace_path),
             native_session_id: row.summary.native_session_id.clone(),
             handoff_context,
+            mcp,
         };
 
         let (handle, rx) = match driver.start(ctx).await {
@@ -944,7 +1232,23 @@ impl Supervisor {
         to_session_id: &str,
         body: String,
     ) -> Result<AgentEnvelope> {
-        let (thread_id, from_label, from_is_local) =
+        self.send_inter_agent_message_opts(
+            from_session_id,
+            to_session_id,
+            body,
+            EnvelopeOptions::default(),
+        )
+        .await
+    }
+
+    pub async fn send_inter_agent_message_opts(
+        self: &Arc<Self>,
+        from_session_id: &str,
+        to_session_id: &str,
+        body: String,
+        opts: EnvelopeOptions,
+    ) -> Result<AgentEnvelope> {
+        let (thread_id, from_label, from_is_local, from_workspace) =
             if let Some(row) = self.store.get_session(from_session_id)? {
                 (
                     row.summary.thread_id.clone(),
@@ -953,9 +1257,9 @@ impl Supervisor {
                         row.summary.title, self.node_name, row.summary.driver
                     ),
                     row.summary.state != SessionState::Moved,
+                    Some(PathBuf::from(&row.summary.workspace_path)),
                 )
             } else {
-                // Sender may live on a remote node when triggered from UI
                 let remote = self
                     .list_sessions()?
                     .into_iter()
@@ -965,8 +1269,18 @@ impl Supervisor {
                     remote.thread_id,
                     format!("{}@{} ({})", remote.title, remote.owner_name, remote.driver),
                     false,
+                    None,
                 )
             };
+
+        let workspace_ref = if opts.attach_workspace {
+            let ws = from_workspace.ok_or_else(|| {
+                anyhow!("attach_workspace requires sender session to be hosted on this node")
+            })?;
+            Some(self.pack_local_workspace(&ws).await?)
+        } else {
+            None
+        };
 
         let target_owner = self.route_owner(to_session_id)?;
         let target_endpoint = match &target_owner {
@@ -977,7 +1291,7 @@ impl Supervisor {
         let envelope = AgentEnvelope {
             msg_id: new_message_id(),
             thread_id,
-            correlation_id: None,
+            correlation_id: opts.correlation_id,
             from: ActorRef {
                 node: self.node_id.clone(),
                 session_id: Some(from_session_id.to_string()),
@@ -986,15 +1300,14 @@ impl Supervisor {
             to: TargetRef::Session {
                 session_id: to_session_id.to_string(),
             },
-            priority: DeliveryPriority::Normal,
+            priority: opts.priority,
             body,
-            workspace_ref: None,
+            workspace_ref,
             attachments: vec![],
             hop_count: 1,
             expires_at_ms: now_ms() + 15 * 60 * 1000,
         };
 
-        // "Save the key, then act": persist durable outbox before delivering.
         self.store
             .record_outbox(&target_endpoint, Some(to_session_id), &envelope)?;
         if from_is_local {
@@ -1119,9 +1432,63 @@ impl Supervisor {
         }
 
         self.store.mark_inbox_status(&envelope.msg_id, "delivered")?;
+
+        // If the sender attached a workspace delta, fetch the BLAKE3 blob over Iroh & materialize it!
+        let mut ws_block = String::new();
+        if let Some(ref delta) = envelope.workspace_ref {
+            let hint = PathBuf::from(&row.summary.workspace_path);
+            let hint_opt = if hint.exists() {
+                Some(hint.as_path())
+            } else {
+                None
+            };
+            let subdir = format!("env_{}", envelope.msg_id);
+            match self
+                .materialize_incoming_delta(delta, &subdir, hint_opt)
+                .await
+            {
+                Ok(mat) => {
+                    let note = format!(
+                        "Workspace delta {} materialized at {} ({})",
+                        &delta.blob_hash[..12],
+                        mat.path.display(),
+                        mat.mode
+                    );
+                    if let Ok((ev, sum)) = self.store.append_event(
+                        session_id,
+                        EventKind::MigrationNote { text: note },
+                        None,
+                    ) {
+                        self.emit_local(ev, sum);
+                    }
+                    ws_block = format!(
+                        "\n[Attached workspace materialized at {} ({}) — {}]",
+                        mat.path.display(),
+                        mat.mode,
+                        mat.summary
+                    );
+                }
+                Err(err) => {
+                    warn!(session_id, ?err, "failed materializing attached workspace delta");
+                    ws_block = format!("\n[Warning: failed to fetch attached workspace blob: {err}]");
+                }
+            }
+        }
+
+        let corr = envelope
+            .correlation_id
+            .as_deref()
+            .map(|c| format!(", correlation_id: {c}"))
+            .unwrap_or_default();
+        let sender_sid = envelope
+            .from
+            .session_id
+            .as_deref()
+            .map(|s| format!(", from_session: {s}"))
+            .unwrap_or_default();
         let prompt = format!(
-            "[Message from {} (msg_id: {})]\n{}",
-            envelope.from.label, envelope.msg_id, envelope.body
+            "[Message from {} (msg_id: {}{}{})]\n{}{}",
+            envelope.from.label, envelope.msg_id, sender_sid, corr, envelope.body, ws_block
         );
         let mode = match envelope.priority {
             DeliveryPriority::Interrupt => PromptMode::Steer,
@@ -1131,6 +1498,181 @@ impl Supervisor {
             .await?;
         Ok(())
     }
+
+    // ── Scoped MCP Tool Execution (Called by `wisp mcp-bridge`) ──────────────
+
+    pub async fn execute_mcp_tool(
+        self: &Arc<Self>,
+        session_id: &str,
+        token: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> Result<Value> {
+        // Authenticate ephemeral per-session MCP token
+        {
+            let tokens = self.mcp_tokens.lock().await;
+            let expected = tokens.get(session_id);
+            if expected.map(String::as_str) != Some(token) {
+                bail!("unauthorized MCP token for session '{session_id}'");
+            }
+        }
+
+        let caller = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow!("caller session '{session_id}' not found"))?;
+
+        match tool_name {
+            "wisp_list_peers" => {
+                let peers = self.list_peers().await?;
+                let sessions = self.list_sessions()?;
+                Ok(json!({
+                    "local_node": self.node_name,
+                    "peers": peers,
+                    "sessions": sessions,
+                }))
+            }
+            "wisp_spawn" => {
+                if !caller.policy.can_spawn {
+                    bail!("session policy forbids spawning peer sessions (`can_spawn = false`)");
+                }
+                let node = args.get("node").and_then(Value::as_str).map(String::from);
+                let driver = args
+                    .get("driver")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("missing required argument 'driver'"))?
+                    .to_string();
+                let title = args.get("title").and_then(Value::as_str).map(String::from);
+                let workspace_path = args
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .unwrap_or(".")
+                    .to_string();
+                let prompt = args.get("prompt").and_then(Value::as_str).map(String::from);
+                let attach_ws = args
+                    .get("attach_workspace")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
+                let delta = if attach_ws {
+                    Some(
+                        self.pack_local_workspace(Path::new(&caller.summary.workspace_path))
+                            .await?,
+                    )
+                } else {
+                    None
+                };
+
+                // Spawned children inherit safe policy (reduced spawn permission by default).
+                let mut child_policy = caller.policy.clone();
+                child_policy.can_spawn = false;
+
+                let spawned = self
+                    .spawn_session_on_with_delta(
+                        node,
+                        title,
+                        Some(caller.summary.thread_id.clone()),
+                        driver,
+                        WorkspaceSpec {
+                            path: workspace_path,
+                            repo_url: caller.summary.repo_url.clone(),
+                        },
+                        prompt,
+                        child_policy,
+                        delta.clone(),
+                    )
+                    .await?;
+
+                Ok(json!({
+                    "status": "dispatched",
+                    "session_id": spawned.session_id,
+                    "thread_id": spawned.thread_id,
+                    "owner_node": spawned.owner_node,
+                    "owner_name": spawned.owner_name,
+                    "driver": spawned.driver,
+                    "workspace_path": spawned.workspace_path,
+                    "workspace_blob": delta.map(|d| d.blob_hash),
+                }))
+            }
+            "wisp_send" | "wisp_reply" => {
+                let target_session = args
+                    .get("target_session")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("missing required argument 'target_session'"))?;
+                let message = args
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("missing required argument 'message'"))?
+                    .to_string();
+                let correlation_id = args
+                    .get("correlation_id")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                if tool_name == "wisp_reply" && correlation_id.is_none() {
+                    bail!("wisp_reply requires 'correlation_id'");
+                }
+                let attach_workspace = args
+                    .get("attach_workspace")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let priority = if args.get("interrupt").and_then(Value::as_bool).unwrap_or(false) {
+                    DeliveryPriority::Interrupt
+                } else {
+                    DeliveryPriority::Normal
+                };
+
+                let env = self
+                    .send_inter_agent_message_opts(
+                        session_id,
+                        target_session,
+                        message,
+                        EnvelopeOptions {
+                            correlation_id,
+                            attach_workspace,
+                            priority,
+                        },
+                    )
+                    .await?;
+
+                Ok(json!({
+                    "status": "dispatched",
+                    "msg_id": env.msg_id,
+                    "thread_id": env.thread_id,
+                    "target_session": target_session,
+                    "workspace_blob": env.workspace_ref.map(|w| w.blob_hash),
+                }))
+            }
+            "wisp_share_artifact" => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("missing required argument 'path'"))?;
+                let attachment = self.publish_artifact_scoped(session_id, path, true).await?;
+                Ok(serde_json::to_value(attachment)?)
+            }
+            "wisp_thread_status" => {
+                let all = self.list_sessions()?;
+                let thread_sessions: Vec<SessionSummary> = all
+                    .into_iter()
+                    .filter(|s| s.thread_id == caller.summary.thread_id)
+                    .collect();
+                let used_turns = self.store.count_thread_envelopes(&caller.summary.thread_id)?;
+                let status = ThreadStatus {
+                    thread_id: caller.summary.thread_id,
+                    session_id: caller.summary.session_id,
+                    sessions: thread_sessions,
+                    used_turns,
+                    max_thread_turns: caller.policy.max_thread_turns,
+                    max_hops: caller.policy.max_hops,
+                    can_spawn: caller.policy.can_spawn,
+                };
+                Ok(serde_json::to_value(status)?)
+            }
+            other => bail!("unknown MCP tool '{other}'"),
+        }
+    }
+
+    // ── Approvals, Interrupt, Hibernate, Fork ────────────────────────────────
 
     pub async fn resolve_approval_routed(
         self: &Arc<Self>,
@@ -1342,7 +1884,6 @@ impl Supervisor {
 
     // ── Live Session Migration (`wisp move`) ─────────────────────────────────
 
-    /// Move a local session to a paired target node over Iroh with atomic generation fencing.
     pub async fn move_session(
         self: &Arc<Self>,
         session_id: &str,
@@ -1353,7 +1894,6 @@ impl Supervisor {
             bail!("target node resolves to this same local node");
         };
 
-        // 1. Freeze local actor (stop warm driver process so no more events append)
         if let Some(handle) = self.actors.write().await.remove(session_id) {
             let _ = handle.shutdown().await;
         }
@@ -1364,7 +1904,12 @@ impl Supervisor {
         );
 
         let (row, events, pending_inbox) = self.store.export_session_for_migration(session_id)?;
-        let workspace_patch = capture_git_diff_patch(Path::new(&row.summary.workspace_path));
+        let ws_path = PathBuf::from(&row.summary.workspace_path);
+        let workspace_delta = if ws_path.exists() {
+            self.pack_local_workspace(&ws_path).await.ok()
+        } else {
+            None
+        };
 
         let bundle = MigrationBundle {
             from_node: self.node_id.clone(),
@@ -1374,17 +1919,16 @@ impl Supervisor {
             events,
             pending_inbox,
             target_workspace_hint,
-            workspace_patch,
+            workspace_patch: None,
+            workspace_delta,
         };
 
-        // 2. Transfer & commit on target node over Iroh
         let resp = match self
             .call_remote(&target_peer.endpoint_id, RpcRequest::MigrateSession { bundle })
             .await
         {
             Ok(r) => r,
             Err(err) => {
-                // Roll back local freeze if target was unreachable
                 let _ = self.store.set_state(
                     session_id,
                     SessionState::Cold,
@@ -1406,7 +1950,6 @@ impl Supervisor {
             }
         };
 
-        // 3. Tombstone local copy so this node never writes to this session again
         let mut moved_summary = self.store.tombstone_moved_session(
             session_id,
             &ack.target_node,
@@ -1426,17 +1969,36 @@ impl Supervisor {
         self: &Arc<Self>,
         bundle: MigrationBundle,
     ) -> Result<MigrationAck> {
-        let resolved_ws = match &bundle.target_workspace_hint {
-            Some(hint) if !hint.trim().is_empty() => resolve_workspace_path(hint),
+        let base_hint = match &bundle.target_workspace_hint {
+            Some(hint) if !hint.trim().is_empty() => Some(resolve_workspace_path(hint)),
             _ => {
                 let orig = PathBuf::from(&bundle.session.workspace_path);
-                if orig.exists() {
-                    orig
-                } else {
-                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                }
+                if orig.exists() { Some(orig) } else { None }
             }
         };
+
+        let resolved_ws = if let Some(ref delta) = bundle.workspace_delta {
+            let subdir = format!(
+                "mig_{}_g{}",
+                bundle.session.session_id,
+                bundle.session.generation + 1
+            );
+            match self
+                .materialize_incoming_delta(delta, &subdir, base_hint.as_deref())
+                .await
+            {
+                Ok(mat) => mat.path,
+                Err(err) => {
+                    warn!(?err, "workspace delta transfer failed during migration; falling back to path");
+                    base_hint
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+                }
+            }
+        } else {
+            base_hint
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        };
+
         let resolved_ws_str = resolved_ws.display().to_string();
 
         let (ack, summary, emitted) = self.store.import_migrated_session(
@@ -1457,7 +2019,6 @@ impl Supervisor {
         let _ = self.bus.send(sum_msg.clone());
         let _ = self.local_origin_bus.send(sum_msg);
 
-        // If any pending inbox messages rode along, drain them on the new owner!
         let sup_drain = Arc::clone(self);
         let sid = summary.session_id.clone();
         tokio::spawn(async move {
@@ -1519,7 +2080,6 @@ impl RpcHandler for Supervisor {
     }
 
     async fn handle_rpc(&self, remote_id: String, req: RpcRequest) -> RpcResponse {
-        // Pairing is the only RPC allowed from an unauthenticated EndpointId (gated by one-time token).
         if let RpcRequest::Pair {
             token,
             node_name,
@@ -1570,15 +2130,12 @@ impl RpcHandler for Supervisor {
             };
         }
 
-        // Strict zero-account ACL: every other RPC requires remote_id to be in `peers`.
         if !self.store.is_peer_authorized(&remote_id).unwrap_or(false) {
             return RpcResponse::Error {
                 message: format!("unauthorized peer {remote_id}"),
             };
         }
 
-        // Note: We only have `&self` here, so for methods that spawn tasks needing `Arc<Self>`
-        // we handle them cleanly via an Arc wrapper below.
         match req {
             RpcRequest::NodeStatus => match self.list_local_sessions() {
                 Ok(sessions) => RpcResponse::NodeStatus {
@@ -1613,14 +2170,12 @@ impl RpcHandler for Supervisor {
                 }
             }
             _ => RpcResponse::Error {
-                message: "internal: use SupervisorRpcWrapper for mutating RPCs".into(),
+                message: "internal: use SupervisorRpc for mutating RPCs".into(),
             },
         }
     }
 }
 
-/// Thin wrapper holding `Arc<Supervisor>` so `RpcHandler` can invoke `Arc<Supervisor>` methods
-/// (spawning drivers, draining inboxes, starting peer watchers) cleanly.
 pub struct SupervisorRpc(pub Arc<Supervisor>);
 
 #[async_trait]
@@ -1660,9 +2215,18 @@ impl RpcHandler for SupervisorRpc {
                         workspace,
                         initial_prompt,
                         policy,
+                        workspace_delta,
                     } => match self
                         .0
-                        .spawn_session(title, thread_id, driver, workspace, initial_prompt, policy)
+                        .spawn_session_with_delta(
+                            title,
+                            thread_id,
+                            driver,
+                            workspace,
+                            initial_prompt,
+                            policy,
+                            workspace_delta,
+                        )
                         .await
                     {
                         Ok(session) => RpcResponse::Session { session },
@@ -1761,23 +2325,5 @@ fn resolve_workspace_path(raw: &str) -> PathBuf {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(p)
-    }
-}
-
-fn capture_git_diff_patch(workspace: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(["diff", "HEAD"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    if text.trim().is_empty() {
-        None
-    } else {
-        Some(text)
     }
 }

@@ -18,6 +18,7 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing-subscriber.workspace = true
 wisp-daemon.workspace = true
+wisp-mcp.workspace = true
 wisp-net.workspace = true
 wisp-proto.workspace = true
 wisp-tui.workspace = true

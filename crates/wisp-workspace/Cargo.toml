@@ -1,0 +1,15 @@
+[package]
+name = "wisp-workspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+ulid.workspace = true
+wisp-proto.workspace = true

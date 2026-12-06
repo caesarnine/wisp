@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// ALPN protocol identifier reserved for Phase 2 Iroh RPC transport.
+/// ALPN protocol identifier for Iroh RPC control & event streaming.
 pub const WISP_RPC_ALPN: &[u8] = b"/wisp/rpc/1";
+/// ALPN protocol identifier for authenticated BLAKE3 content-addressed blob streaming.
+pub const WISP_BLOB_ALPN: &[u8] = b"/wisp/blob/1";
 
 pub type SessionId = String;
 pub type ThreadId = String;
@@ -125,9 +127,15 @@ pub struct WorkspaceSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceDeltaRef {
+    #[serde(default)]
+    pub source_node: EndpointId,
+    #[serde(default)]
+    pub kind: String, // "git_delta" | "snapshot"
     pub repo_url: Option<String>,
     pub base_commit: Option<String>,
     pub blob_hash: String,
+    #[serde(default)]
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -555,6 +563,8 @@ pub struct MigrationBundle {
     pub target_workspace_hint: Option<String>,
     #[serde(default)]
     pub workspace_patch: Option<String>,
+    #[serde(default)]
+    pub workspace_delta: Option<WorkspaceDeltaRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -564,6 +574,17 @@ pub struct MigrationAck {
     pub last_seq: u64,
     pub target_node: EndpointId,
     pub target_node_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadStatus {
+    pub thread_id: ThreadId,
+    pub session_id: SessionId,
+    pub sessions: Vec<SessionSummary>,
+    pub used_turns: u32,
+    pub max_thread_turns: u32,
+    pub max_hops: u32,
+    pub can_spawn: bool,
 }
 
 /// RPC requests exchanged over Iroh QUIC bi-streams on `WISP_RPC_ALPN`.
@@ -589,6 +610,8 @@ pub enum RpcRequest {
         initial_prompt: Option<String>,
         #[serde(default)]
         policy: SessionPolicy,
+        #[serde(default)]
+        workspace_delta: Option<WorkspaceDeltaRef>,
     },
     ListEvents {
         session_id: SessionId,

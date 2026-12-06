@@ -23,12 +23,23 @@ pub struct DriverCapabilities {
 }
 
 #[derive(Debug, Clone)]
+pub struct McpInjectionContext {
+    pub wisp_binary: String,
+    pub daemon_url: String,
+    pub session_id: SessionId,
+    pub token: String,
+    pub config_file_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
 pub struct DriverStartContext {
     pub session_id: SessionId,
     pub workspace_path: PathBuf,
     pub native_session_id: Option<String>,
     /// Optional condensed checkpoint text used when cold-resuming after a cross-driver fork.
     pub handoff_context: Option<String>,
+    /// Optional scoped local MCP server config auto-injected into native agent CLIs.
+    pub mcp: Option<McpInjectionContext>,
 }
 
 /// Normalized events emitted by any driver subprocess/simulator up to the actor supervisor.

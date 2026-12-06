@@ -142,12 +142,37 @@ impl AgentDriver for CodexDriver {
         &self,
         ctx: DriverStartContext,
     ) -> Result<(Box<dyn DriverHandle>, mpsc::Receiver<DriverEvent>)> {
-        let mut child = Command::new(&self.binary)
-            .current_dir(&ctx.workspace_path)
+        let mut cmd = Command::new(&self.binary);
+        cmd.current_dir(&ctx.workspace_path)
             .args(["app-server", "--listen", "stdio://"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if let Some(mcp) = &ctx.mcp {
+            let cmd_toml = serde_json::to_string(&mcp.wisp_binary)?;
+            let args_toml = serde_json::to_string(&vec![
+                "mcp-bridge",
+                "--daemon",
+                &mcp.daemon_url,
+                "--session",
+                &mcp.session_id,
+            ])?;
+            let token_toml = serde_json::to_string(&mcp.token)?;
+            cmd.args([
+                "-c",
+                &format!("mcp_servers.wisp.command={cmd_toml}"),
+                "-c",
+                &format!("mcp_servers.wisp.args={args_toml}"),
+                "-c",
+                &format!("mcp_servers.wisp.env.WISP_MCP_TOKEN={token_toml}"),
+            ]);
+            cmd.env("WISP_SESSION_ID", &mcp.session_id)
+                .env("WISP_DAEMON_URL", &mcp.daemon_url)
+                .env("WISP_MCP_TOKEN", &mcp.token);
+        }
+
+        let mut child = cmd
             .spawn()
             .with_context(|| {
                 format!(

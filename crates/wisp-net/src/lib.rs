@@ -3,18 +3,22 @@ use async_trait::async_trait;
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tracing::{debug, info, warn};
-use wisp_proto::{RpcRequest, RpcResponse, WISP_RPC_ALPN, WsServerMessage};
+use wisp_proto::{RpcRequest, RpcResponse, WISP_BLOB_ALPN, WISP_RPC_ALPN, WsServerMessage};
+use wisp_workspace::BlobStore;
 
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const BLOB_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_BLOB_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetMode {
@@ -70,6 +74,18 @@ pub fn load_or_generate_secret_key(path: &Path) -> Result<SecretKey> {
     Ok(key)
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct BlobRequest {
+    hash: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum BlobResponse {
+    Ok { size: u64 },
+    Error { message: String },
+}
+
 #[derive(Clone)]
 struct WispRpcProtocol {
     handler: Arc<dyn RpcHandler>,
@@ -84,7 +100,7 @@ impl std::fmt::Debug for WispRpcProtocol {
 impl ProtocolHandler for WispRpcProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let remote_id = connection.remote_id().to_string();
-        debug!(remote = %remote_id, "accepted iroh connection");
+        debug!(remote = %remote_id, "accepted iroh rpc connection");
 
         loop {
             let (mut send, mut recv) = match connection.accept_bi().await {
@@ -146,11 +162,111 @@ impl ProtocolHandler for WispRpcProtocol {
     }
 }
 
-/// Live Iroh 1.6 networking node managing QUIC endpoint, router, and pooled peer connections.
+/// Authenticated BLAKE3 blob streaming protocol (`ALPN: /wisp/blob/1`).
+#[derive(Clone)]
+struct WispBlobProtocol {
+    handler: Arc<dyn RpcHandler>,
+    blobs: Arc<BlobStore>,
+}
+
+impl std::fmt::Debug for WispBlobProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WispBlobProtocol").finish()
+    }
+}
+
+impl ProtocolHandler for WispBlobProtocol {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let remote_id = connection.remote_id().to_string();
+        debug!(remote = %remote_id, "accepted iroh blob connection");
+
+        loop {
+            let (mut send, mut recv) = match connection.accept_bi().await {
+                Ok(streams) => streams,
+                Err(_) => break,
+            };
+            let handler = Arc::clone(&self.handler);
+            let blobs = Arc::clone(&self.blobs);
+            let remote = remote_id.clone();
+
+            tokio::spawn(async move {
+                if !handler.authorize_subscriber(&remote).await {
+                    let _ = write_frame(
+                        &mut send,
+                        &BlobResponse::Error {
+                            message: "unauthorized peer".into(),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    return;
+                }
+
+                let req: BlobRequest = match read_frame(&mut recv).await {
+                    Ok(r) => r,
+                    Err(_) => return,
+                };
+
+                let path = match blobs.blob_path(&req.hash) {
+                    Ok(p) if p.is_file() => p,
+                    _ => {
+                        let _ = write_frame(
+                            &mut send,
+                            &BlobResponse::Error {
+                                message: format!("blob '{}' not found", req.hash),
+                            },
+                        )
+                        .await;
+                        let _ = send.finish();
+                        return;
+                    }
+                };
+
+                let Ok(mut file) = tokio::fs::File::open(&path).await else {
+                    let _ = write_frame(
+                        &mut send,
+                        &BlobResponse::Error {
+                            message: "failed opening blob file".into(),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    return;
+                };
+                let size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+                if write_frame(&mut send, &BlobResponse::Ok { size })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+
+                let mut buf = vec![0u8; BLOB_CHUNK_BYTES];
+                loop {
+                    match file.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if send.write_all(&buf[..n]).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let _ = send.finish();
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// Live Iroh 1.6 networking node managing QUIC endpoint, RPC + Blob routers, and pooled connections.
 pub struct NetNode {
     endpoint: Endpoint,
     router: Router,
-    conns: Mutex<HashMap<EndpointId, Connection>>,
+    rpc_conns: Mutex<HashMap<EndpointId, Connection>>,
+    blob_conns: Mutex<HashMap<EndpointId, Connection>>,
 }
 
 impl NetNode {
@@ -158,6 +274,7 @@ impl NetNode {
         secret_key: SecretKey,
         mode: NetMode,
         handler: Arc<dyn RpcHandler>,
+        blobs: Arc<BlobStore>,
     ) -> Result<Arc<Self>> {
         let endpoint = match mode {
             NetMode::N0 => Endpoint::builder(presets::N0)
@@ -172,25 +289,30 @@ impl NetNode {
                 .context("binding iroh Minimal endpoint")?,
         };
 
-        let protocol = WispRpcProtocol { handler };
+        let rpc_proto = WispRpcProtocol {
+            handler: Arc::clone(&handler),
+        };
+        let blob_proto = WispBlobProtocol { handler, blobs };
+
         let router = Router::builder(endpoint.clone())
-            .accept(WISP_RPC_ALPN, protocol)
+            .accept(WISP_RPC_ALPN, rpc_proto)
+            .accept(WISP_BLOB_ALPN, blob_proto)
             .spawn();
 
         info!(
             endpoint_id = %endpoint.id(),
             ?mode,
-            "iroh endpoint bound and router spawned"
+            "iroh endpoint bound with RPC + BLAKE3 Blob protocols"
         );
 
         Ok(Arc::new(Self {
             endpoint,
             router,
-            conns: Mutex::new(HashMap::new()),
+            rpc_conns: Mutex::new(HashMap::new()),
+            blob_conns: Mutex::new(HashMap::new()),
         }))
     }
 
-    /// Wait briefly for relay / network online readiness in N0 mode (best-effort; never fatal).
     pub async fn wait_online(&self, timeout: std::time::Duration) {
         let _ = tokio::time::timeout(timeout, self.endpoint.online()).await;
     }
@@ -222,10 +344,15 @@ impl NetNode {
         Ok(EndpointAddr::from(id))
     }
 
-    async fn get_or_connect(&self, addr: EndpointAddr) -> Result<Connection> {
+    async fn get_or_connect_alpn(
+        &self,
+        pool: &Mutex<HashMap<EndpointId, Connection>>,
+        addr: EndpointAddr,
+        alpn: &[u8],
+    ) -> Result<Connection> {
         let id = addr.id;
         {
-            let mut guard = self.conns.lock().await;
+            let mut guard = pool.lock().await;
             if let Some(existing) = guard.get(&id) {
                 if existing.close_reason().is_none() {
                     return Ok(existing.clone());
@@ -236,11 +363,11 @@ impl NetNode {
 
         let conn = self
             .endpoint
-            .connect(addr, WISP_RPC_ALPN)
+            .connect(addr, alpn)
             .await
             .with_context(|| format!("dialing peer {id} over iroh"))?;
 
-        self.conns.lock().await.insert(id, conn.clone());
+        pool.lock().await.insert(id, conn.clone());
         Ok(conn)
     }
 
@@ -262,13 +389,17 @@ impl NetNode {
 
     async fn call_endpoint_addr(&self, addr: EndpointAddr, req: RpcRequest) -> Result<RpcResponse> {
         let id = addr.id;
-        let conn = self.get_or_connect(addr.clone()).await?;
+        let conn = self
+            .get_or_connect_alpn(&self.rpc_conns, addr.clone(), WISP_RPC_ALPN)
+            .await?;
         match self.send_rpc_on(&conn, &req).await {
             Ok(resp) => Ok(resp),
             Err(first_err) => {
-                // Retry once with a fresh connection in case the cached QUIC conn went stale.
-                self.conns.lock().await.remove(&id);
-                let fresh = self.get_or_connect(addr).await.map_err(|_| first_err)?;
+                self.rpc_conns.lock().await.remove(&id);
+                let fresh = self
+                    .get_or_connect_alpn(&self.rpc_conns, addr, WISP_RPC_ALPN)
+                    .await
+                    .map_err(|_| first_err)?;
                 self.send_rpc_on(&fresh, &req).await
             }
         }
@@ -284,7 +415,84 @@ impl NetNode {
         read_frame(&mut recv).await
     }
 
-    /// Open a persistent Iroh subscription stream and forward every pushed `WsServerMessage` into `tx`.
+    /// Stream a BLAKE3-verified blob from a peer over `/wisp/blob/1` directly into `dest_store`.
+    pub async fn fetch_blob(
+        &self,
+        endpoint_id: &str,
+        addr_json: Option<&str>,
+        hash: &str,
+        dest_store: &BlobStore,
+    ) -> Result<u64> {
+        if !BlobStore::is_valid_hash(hash) {
+            bail!("invalid BLAKE3 hash '{hash}'");
+        }
+        if dest_store.has(hash) {
+            return dest_store.size(hash);
+        }
+
+        let addr = self.resolve_target_addr(endpoint_id, addr_json)?;
+        let conn = self
+            .get_or_connect_alpn(&self.blob_conns, addr, WISP_BLOB_ALPN)
+            .await?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .context("opening QUIC bi-stream for blob fetch")?;
+
+        write_frame(
+            &mut send,
+            &BlobRequest {
+                hash: hash.to_string(),
+            },
+        )
+        .await?;
+        send.finish()?;
+
+        let header: BlobResponse = read_frame(&mut recv).await?;
+        let expected_size = match header {
+            BlobResponse::Ok { size } => size,
+            BlobResponse::Error { message } => bail!("remote blob fetch failed: {message}"),
+        };
+        if expected_size > MAX_BLOB_TRANSFER_BYTES {
+            bail!("blob exceeds maximum transfer limit ({expected_size} bytes)");
+        }
+
+        let tmp = dest_store.temp_path();
+        let mut out = tokio::fs::File::create(&tmp).await?;
+        let mut hasher = blake3::Hasher::new();
+        let mut received: u64 = 0;
+        let mut buf = vec![0u8; BLOB_CHUNK_BYTES];
+
+        loop {
+            match recv.read(&mut buf).await? {
+                None => break,
+                Some(n) => {
+                    received += n as u64;
+                    if received > expected_size {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        bail!("remote sent more bytes than declared blob size");
+                    }
+                    hasher.update(&buf[..n]);
+                    out.write_all(&buf[..n]).await?;
+                }
+            }
+        }
+        out.flush().await?;
+        drop(out);
+
+        if received != expected_size {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            bail!("truncated blob stream: got {received} bytes, expected {expected_size}");
+        }
+        let actual_hash = hasher.finalize().to_hex().to_string();
+        if actual_hash != hash {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            bail!("BLAKE3 digest mismatch: expected {hash}, got {actual_hash}");
+        }
+
+        dest_store.commit_verified_temp(&tmp, hash)
+    }
+
     pub async fn subscribe_peer(
         &self,
         endpoint_id: &str,
@@ -292,7 +500,9 @@ impl NetNode {
         tx: mpsc::Sender<WsServerMessage>,
     ) -> Result<()> {
         let addr = self.resolve_target_addr(endpoint_id, addr_json)?;
-        let conn = self.get_or_connect(addr).await?;
+        let conn = self
+            .get_or_connect_alpn(&self.rpc_conns, addr, WISP_RPC_ALPN)
+            .await?;
         let (mut send, mut recv) = conn
             .open_bi()
             .await
