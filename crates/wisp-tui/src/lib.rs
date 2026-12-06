@@ -595,6 +595,11 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
             } else {
                 String::new()
             };
+            let owner = if s.owner_name.is_empty() {
+                "local"
+            } else {
+                s.owner_name.as_str()
+            };
             ListItem::new(vec![
                 Line::from(vec![
                     Span::styled("● ", Style::default().fg(color)),
@@ -602,7 +607,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
                     Span::styled(apr, Style::default().fg(Color::Yellow)),
                 ]),
                 Line::from(Span::styled(
-                    format!("  {} · {} · #{}", s.driver, s.state.as_str(), s.last_seq),
+                    format!("  {} · {} · {} · #{}", owner, s.driver, s.state.as_str(), s.last_seq),
                     Style::default().fg(Color::DarkGray),
                 )),
             ])
@@ -652,9 +657,15 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         build_timeline_lines(events, &mut lines);
+        let owner = if s.owner_name.is_empty() {
+            "local"
+        } else {
+            s.owner_name.as_str()
+        };
         format!(
-            " {} [{} · {} · gen {} · seq {}] ",
+            " {} [@{} · {} · {} · gen {} · seq {}] ",
             s.title,
+            owner,
             s.driver,
             s.state.as_str(),
             s.generation,

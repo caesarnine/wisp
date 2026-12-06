@@ -29,15 +29,25 @@
           </div>
           <div class="node-meta">
             <span id="node-name" class="mono-subtle">local node</span>
-            <button
-              id="theme-toggle"
-              class="icon-btn"
-              type="button"
-              title="Toggle light/dark theme"
-              aria-label="Toggle theme"
-            >
-              ◐
-            </button>
+            <div style="display:flex;gap:4px;align-items:center;">
+              <button
+                id="btn-peers"
+                class="btn btn-ghost"
+                type="button"
+                title="View paired Iroh nodes & pair new machines"
+              >
+                Nodes
+              </button>
+              <button
+                id="theme-toggle"
+                class="icon-btn"
+                type="button"
+                title="Toggle light/dark theme"
+                aria-label="Toggle theme"
+              >
+                ◐
+              </button>
+            </div>
           </div>
         </header>
 
@@ -69,7 +79,7 @@
             <h2>Direct agents across nodes, streams, and harnesses.</h2>
             <p class="empty-copy">
               Every session is backed by a local SQLite event log with monotonic sequence replay,
-              atomic tool approvals, mid-turn steering, and cross-agent inbox wake-ups.
+              atomic tool approvals, mid-turn steering, and cross-node Iroh P2P messaging.
             </p>
             <div class="empty-actions">
               <button id="btn-empty-demo" class="btn btn-primary" type="button">
@@ -88,6 +98,7 @@
               <div class="title-line">
                 <h2 id="active-title" class="session-title">Session</h2>
                 <span id="active-state-pill" class="state-pill">cold</span>
+                <span id="active-node-tag" class="meta-tag">@local</span>
                 <span id="active-driver-tag" class="meta-tag">mock</span>
               </div>
               <div class="meta-line">
@@ -104,6 +115,9 @@
             <div class="header-controls">
               <button id="btn-msg-peer" class="btn btn-ghost" type="button" title="Send inter-agent envelope">
                 Message Peer
+              </button>
+              <button id="btn-move" class="btn btn-ghost" type="button" title="Live-migrate session to another Iroh node">
+                Move
               </button>
               <button id="btn-fork" class="btn btn-ghost" type="button" title="Fork session at current seq">
                 Fork
@@ -175,6 +189,10 @@
           <button type="button" class="icon-btn" data-close-modal="modal-new" aria-label="Close">✕</button>
         </header>
         <label class="field">
+          <span>Target Node</span>
+          <select id="new-node"></select>
+        </label>
+        <label class="field">
           <span>Title</span>
           <input id="new-title" type="text" placeholder="e.g., Auth refactor, Staging migration" />
         </label>
@@ -222,6 +240,31 @@
       </form>
     </dialog>
 
+    <!-- Move Session Modal -->
+    <dialog id="modal-move" class="modal">
+      <form id="form-move" method="dialog" class="modal-body">
+        <header class="modal-header">
+          <h3>Move Session to Another Node</h3>
+          <button type="button" class="icon-btn" data-close-modal="modal-move" aria-label="Close">✕</button>
+        </header>
+        <p class="modal-desc">
+          Freezes this session, streams its event log and uncommitted git diff over Iroh, bumps generation, and tombstones the local copy.
+        </p>
+        <label class="field">
+          <span>Destination Node</span>
+          <select id="move-target" required></select>
+        </label>
+        <label class="field">
+          <span>Destination Workspace Hint (optional)</span>
+          <input id="move-workspace" type="text" placeholder="Leave blank to reuse path or remote cwd" />
+        </label>
+        <footer class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-move">Cancel</button>
+          <button type="submit" class="btn btn-primary">Move Session</button>
+        </footer>
+      </form>
+    </dialog>
+
     <!-- Inter-Agent Envelope Modal -->
     <dialog id="modal-envelope" class="modal">
       <form id="form-envelope" method="dialog" class="modal-body">
@@ -230,7 +273,7 @@
           <button type="button" class="icon-btn" data-close-modal="modal-envelope" aria-label="Close">✕</button>
         </header>
         <p class="modal-desc">
-          Dispatches a durable <code>AgentEnvelope</code> into the recipient's inbox and wakes it automatically if hibernated.
+          Dispatches a durable <code>AgentEnvelope</code> into the recipient's inbox (local or remote over Iroh) and wakes it automatically.
         </p>
         <label class="field">
           <span>Recipient Session</span>
@@ -250,6 +293,29 @@
           <button type="submit" class="btn btn-primary">Dispatch Envelope</button>
         </footer>
       </form>
+    </dialog>
+
+    <!-- Mesh Peers & Pairing Modal -->
+    <dialog id="modal-peers" class="modal">
+      <div class="modal-body">
+        <header class="modal-header">
+          <h3>Iroh Mesh Nodes</h3>
+          <button type="button" class="icon-btn" data-close-modal="modal-peers" aria-label="Close">✕</button>
+        </header>
+        <div id="peers-list" class="field"></div>
+        <div class="field">
+          <span>Generate Pairing Ticket (valid 5m)</span>
+          <button id="btn-gen-ticket" type="button" class="btn btn-secondary">Generate Ticket</button>
+          <textarea id="pair-ticket-out" rows="2" readonly class="hidden" placeholder="Ticket appears here..."></textarea>
+        </div>
+        <form id="form-join" class="field">
+          <span>Join Another Node (paste <code>wisp1_...</code> ticket)</span>
+          <input id="join-ticket-in" type="text" placeholder="wisp1_..." required />
+          <footer class="modal-footer">
+            <button type="submit" class="btn btn-primary">Pair Node</button>
+          </footer>
+        </form>
+      </div>
     </dialog>
 
     <div id="toast" class="toast hidden" role="status"></div>

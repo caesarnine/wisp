@@ -1,0 +1,286 @@
+use anyhow::Result;
+use iroh::SecretKey;
+use std::sync::Arc;
+use std::time::Duration;
+use wisp_daemon::supervisor::SupervisorRpc;
+use wisp_daemon::Supervisor;
+use wisp_drivers::DriverRegistry;
+use wisp_net::{NetMode, NetNode};
+use wisp_proto::{
+    ApprovalDecision, EventKind, PeerRole, PromptMode, RpcRequest, RpcResponse, SessionPolicy,
+    SessionState, WorkspaceSpec, WsServerMessage,
+};
+use wisp_store::Store;
+
+async fn spawn_test_node(name: &str) -> Result<(Arc<Supervisor>, Arc<Store>, Arc<NetNode>)> {
+    let key = SecretKey::generate();
+    let endpoint_id = key.public().to_string();
+    let store = Arc::new(Store::open_in_memory()?);
+    let drivers = Arc::new(DriverRegistry::default());
+    let sup = Supervisor::new(endpoint_id, name.into(), store.clone(), drivers)?;
+    let net = NetNode::start(key, NetMode::LocalOnly, Arc::new(SupervisorRpc(sup.clone()))).await?;
+    sup.attach_net(net.clone()).await;
+    Ok((sup, store, net))
+}
+
+async fn wait_until<F>(mut check: F, timeout_ms: u64) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    while tokio::time::Instant::now() < deadline {
+        if check() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    check()
+}
+
+#[tokio::test]
+async fn iroh_mesh_pair_remote_spawn_envelope_and_live_migration() -> Result<()> {
+    let (laptop, laptop_store, laptop_net) = spawn_test_node("laptop").await?;
+    let (server, server_store, server_net) = spawn_test_node("server-1").await?;
+    let (_intruder, _intruder_store, intruder_net) = spawn_test_node("intruder").await?;
+
+    // 1. Unauthorized peer must be rejected over Iroh RPC
+    let unauth_resp = intruder_net
+        .call_addr(&laptop_net.addr_json()?, RpcRequest::NodeStatus)
+        .await?;
+    assert!(
+        matches!(unauth_resp, RpcResponse::Error { ref message } if message.contains("unauthorized")),
+        "expected unauthorized error, got {unauth_resp:?}"
+    );
+
+    // 2. Pair server-1 with laptop via one-time PairingTicket over real Iroh QUIC
+    let (ticket, _meta) = laptop.create_pairing_ticket(PeerRole::Server, 300).await?;
+    let paired = server.join_pairing_ticket(&ticket).await?;
+    assert_eq!(paired.label, "laptop");
+
+    // Wait for mutual watchers to mark both peers online
+    let peers_ready = wait_until(
+        || {
+            laptop_store
+                .is_peer_authorized(&server.node_id)
+                .unwrap_or(false)
+                && server_store
+                    .is_peer_authorized(&laptop.node_id)
+                    .unwrap_or(false)
+        },
+        3000,
+    )
+    .await;
+    assert!(peers_ready, "both nodes should authorize each other");
+
+    // Subscribe to laptop's live bus to verify remote streaming events arrive from server-1
+    let mut laptop_bus = laptop.subscribe_bus();
+
+    // 3. From laptop, remotely spawn a session on server-1 that triggers an approval
+    let remote_ses = laptop
+        .spawn_session_on(
+            Some("server-1".into()),
+            Some("Remote Deploy".into()),
+            None,
+            "mock".into(),
+            WorkspaceSpec {
+                path: ".".into(),
+                repo_url: None,
+            },
+            Some("Run bash deploy check on server-1".into()),
+            SessionPolicy::default(),
+        )
+        .await?;
+    assert_eq!(remote_ses.owner_node, server.node_id);
+    assert_eq!(remote_ses.owner_name, "server-1");
+
+    // Wait for server-1 to hit WaitingApproval
+    let got_approval = wait_until(
+        || {
+            !server
+                .list_pending_approvals(Some(&remote_ses.session_id))
+                .unwrap_or_default()
+                .is_empty()
+        },
+        4000,
+    )
+    .await;
+    assert!(got_approval, "remote session should request approval on server-1");
+
+    // Query & resolve the remote approval from laptop transparently over Iroh
+    let approvals = laptop.list_approvals_routed(&remote_ses.session_id).await?;
+    assert_eq!(approvals.len(), 1);
+    laptop
+        .resolve_approval_routed(
+            &remote_ses.session_id,
+            &approvals[0].approval_id,
+            ApprovalDecision::AllowOnce,
+            laptop.node_id.clone(),
+        )
+        .await?;
+
+    let remote_finished = wait_until(
+        || {
+            server_store
+                .get_session(&remote_ses.session_id)
+                .ok()
+                .flatten()
+                .map(|r| r.summary.state == SessionState::Idle)
+                .unwrap_or(false)
+        },
+        4000,
+    )
+    .await;
+    assert!(remote_finished, "remote session should complete after remote approval");
+
+    // Confirm laptop received at least one pushed remote Event over the Iroh subscribe stream
+    let mut saw_remote_push = false;
+    while let Ok(msg) = laptop_bus.try_recv() {
+        if let WsServerMessage::Event { event } = msg {
+            if event.session_id == remote_ses.session_id {
+                saw_remote_push = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_remote_push,
+        "laptop bus should receive live pushed events from server-1 over Iroh"
+    );
+
+    // 4. Cross-node inter-agent envelope: laptop session wakes a cold reviewer session on server-1
+    let laptop_ses = laptop
+        .spawn_session(
+            Some("Laptop Coder".into()),
+            None,
+            "mock".into(),
+            WorkspaceSpec {
+                path: ".".into(),
+                repo_url: None,
+            },
+            None,
+            SessionPolicy::default(),
+        )
+        .await?;
+    let server_reviewer = laptop
+        .spawn_session_on(
+            Some("server-1".into()),
+            Some("Server Reviewer".into()),
+            Some(laptop_ses.thread_id.clone()),
+            "mock".into(),
+            WorkspaceSpec {
+                path: ".".into(),
+                repo_url: None,
+            },
+            None,
+            SessionPolicy::default(),
+        )
+        .await?;
+    assert_eq!(server_reviewer.state, SessionState::Cold);
+
+    laptop
+        .send_inter_agent_message(
+            &laptop_ses.session_id,
+            &server_reviewer.session_id,
+            "Please review my API changes".into(),
+        )
+        .await?;
+
+    let reviewer_woke = wait_until(
+        || {
+            let evs = server
+                .list_events_after(&server_reviewer.session_id, 0)
+                .unwrap_or_default();
+            evs.iter()
+                .any(|e| matches!(e.kind, EventKind::EnvelopeReceived { .. }))
+                && evs
+                    .iter()
+                    .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. }))
+        },
+        4000,
+    )
+    .await;
+    assert!(
+        reviewer_woke,
+        "cold session on server-1 must auto-wake when messaged by laptop over Iroh"
+    );
+
+    // 5. Live Session Migration: move `laptop_ses` from laptop -> server-1
+    laptop
+        .send_prompt(
+            &laptop_ses.session_id,
+            "Draft initial design before closing laptop lid".into(),
+            PromptMode::FollowUp,
+            "laptop-cli".into(),
+        )
+        .await?;
+    let laptop_turn_done = wait_until(
+        || {
+            laptop_store
+                .get_session(&laptop_ses.session_id)
+                .ok()
+                .flatten()
+                .map(|r| r.summary.state == SessionState::Idle)
+                .unwrap_or(false)
+        },
+        4000,
+    )
+    .await;
+    assert!(laptop_turn_done);
+
+    let ack = laptop
+        .move_session(&laptop_ses.session_id, "server-1", None)
+        .await?;
+    assert_eq!(ack.new_generation, 2);
+    assert_eq!(ack.target_node, server.node_id);
+
+    // Laptop copy must be tombstoned as Moved
+    let tombstone = laptop_store
+        .get_session(&laptop_ses.session_id)?
+        .expect("tombstone exists");
+    assert_eq!(tombstone.summary.state, SessionState::Moved);
+    assert_eq!(
+        tombstone.summary.moved_to_endpoint.as_deref(),
+        Some(server.node_id.as_str())
+    );
+
+    // Server copy must exist at generation 2 with SessionMigrated event
+    let server_events = server.list_events_after(&laptop_ses.session_id, 0)?;
+    assert!(
+        server_events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::SessionMigrated { new_generation: 2, .. }))
+    );
+
+    // Continuing the same session ID from laptop transparently routes over Iroh to server-1!
+    let next_ev = laptop
+        .send_prompt_routed(
+            &laptop_ses.session_id,
+            "Continue working now that you live on server-1".into(),
+            PromptMode::FollowUp,
+            "laptop-after-move".into(),
+        )
+        .await?;
+    assert_eq!(next_ev.generation, 2);
+
+    let migrated_turn_done = wait_until(
+        || {
+            server_store
+                .get_session(&laptop_ses.session_id)
+                .ok()
+                .flatten()
+                .map(|r| r.summary.state == SessionState::Idle && r.summary.last_seq > next_ev.seq)
+                .unwrap_or(false)
+        },
+        4000,
+    )
+    .await;
+    assert!(
+        migrated_turn_done,
+        "migrated session should run seamlessly on server-1"
+    );
+
+    let _ = laptop_net.shutdown().await;
+    let _ = server_net.shutdown().await;
+    let _ = intruder_net.shutdown().await;
+    Ok(())
+}

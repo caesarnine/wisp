@@ -11,8 +11,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 use wisp_proto::{
-    ApprovalDecision, PromptMode, SessionId, SessionPolicy, WorkspaceSpec, WsClientMessage,
-    WsServerMessage,
+    ApprovalDecision, PeerRole, PromptMode, SessionId, SessionPolicy, WorkspaceSpec,
+    WsClientMessage, WsServerMessage,
 };
 
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
@@ -25,12 +25,16 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
         .route("/styles.css", get(serve_css))
         .route("/app.js", get(serve_js))
         .route("/api/info", get(get_info))
+        .route("/api/peers", get(list_peers))
+        .route("/api/pair", post(create_pair_ticket))
+        .route("/api/join", post(join_pair_ticket))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{id}/events", get(list_events))
         .route("/api/sessions/{id}/prompt", post(send_prompt))
         .route("/api/sessions/{id}/interrupt", post(interrupt_session))
         .route("/api/sessions/{id}/hibernate", post(hibernate_session))
         .route("/api/sessions/{id}/fork", post(fork_session))
+        .route("/api/sessions/{id}/move", post(move_session))
         .route("/api/sessions/{id}/approvals", get(list_approvals))
         .route(
             "/api/sessions/{id}/approvals/{approval_id}",
@@ -75,6 +79,65 @@ async fn get_info(State(sup): State<Arc<Supervisor>>) -> impl IntoResponse {
     Json(sup.node_info())
 }
 
+async fn list_peers(State(sup): State<Arc<Supervisor>>) -> Response {
+    match sup.list_peers().await {
+        Ok(peers) => Json(peers).into_response(),
+        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct PairRequest {
+    #[serde(default)]
+    role: PeerRole,
+    #[serde(default = "default_pair_ttl")]
+    ttl_secs: u64,
+}
+
+fn default_pair_ttl() -> u64 {
+    300
+}
+
+#[derive(Serialize)]
+struct PairResponse {
+    ticket: String,
+    endpoint_id: String,
+    node_name: String,
+    expires_at_ms: i64,
+}
+
+async fn create_pair_ticket(
+    State(sup): State<Arc<Supervisor>>,
+    req: Option<Json<PairRequest>>,
+) -> Response {
+    let req = req.map(|j| j.0).unwrap_or_default();
+    match sup.create_pairing_ticket(req.role, req.ttl_secs).await {
+        Ok((encoded, ticket)) => Json(PairResponse {
+            ticket: encoded,
+            endpoint_id: ticket.endpoint_id,
+            node_name: ticket.node_name,
+            expires_at_ms: ticket.expires_at_ms,
+        })
+        .into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct JoinRequest {
+    ticket: String,
+}
+
+async fn join_pair_ticket(
+    State(sup): State<Arc<Supervisor>>,
+    Json(req): Json<JoinRequest>,
+) -> Response {
+    match sup.join_pairing_ticket(&req.ticket).await {
+        Ok(peer) => Json(peer).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 async fn list_sessions(State(sup): State<Arc<Supervisor>>) -> Response {
     match sup.list_sessions() {
         Ok(list) => Json(list).into_response(),
@@ -84,6 +147,8 @@ async fn list_sessions(State(sup): State<Arc<Supervisor>>) -> Response {
 
 #[derive(Deserialize)]
 struct SpawnSessionRequest {
+    #[serde(default)]
+    node_id: Option<String>,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
@@ -101,7 +166,8 @@ async fn create_session(
     Json(req): Json<SpawnSessionRequest>,
 ) -> Response {
     match sup
-        .spawn_session(
+        .spawn_session_on(
+            req.node_id,
             req.title,
             req.thread_id,
             req.driver,
@@ -127,9 +193,9 @@ async fn list_events(
     Path(id): Path<SessionId>,
     Query(q): Query<EventsQuery>,
 ) -> Response {
-    match sup.list_events_after(&id, q.after_seq) {
+    match sup.list_events_routed(&id, q.after_seq).await {
         Ok(events) => Json(events).into_response(),
-        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -148,7 +214,7 @@ async fn send_prompt(
     Json(req): Json<PromptRequest>,
 ) -> Response {
     let source = req.source.unwrap_or_else(|| "operator".into());
-    match sup.send_prompt(&id, req.text, req.mode, source).await {
+    match sup.send_prompt_routed(&id, req.text, req.mode, source).await {
         Ok(ev) => Json(ev).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
@@ -158,7 +224,7 @@ async fn interrupt_session(
     State(sup): State<Arc<Supervisor>>,
     Path(id): Path<SessionId>,
 ) -> Response {
-    match sup.interrupt(&id).await {
+    match sup.interrupt_routed(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
@@ -168,7 +234,7 @@ async fn hibernate_session(
     State(sup): State<Arc<Supervisor>>,
     Path(id): Path<SessionId>,
 ) -> Response {
-    match sup.hibernate(&id).await {
+    match sup.hibernate_routed(&id).await {
         Ok(summary) => Json(summary).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
@@ -190,10 +256,31 @@ async fn fork_session(
     Json(req): Json<ForkRequest>,
 ) -> Response {
     match sup
-        .fork_session(&id, req.at_seq, req.override_driver, req.title)
+        .fork_session_routed(&id, req.at_seq, req.override_driver, req.title)
         .await
     {
         Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MoveRequest {
+    target_node: String,
+    #[serde(default)]
+    workspace_hint: Option<String>,
+}
+
+async fn move_session(
+    State(sup): State<Arc<Supervisor>>,
+    Path(id): Path<SessionId>,
+    Json(req): Json<MoveRequest>,
+) -> Response {
+    match sup
+        .move_session(&id, &req.target_node, req.workspace_hint)
+        .await
+    {
+        Ok(ack) => Json(ack).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -202,9 +289,9 @@ async fn list_approvals(
     State(sup): State<Arc<Supervisor>>,
     Path(id): Path<SessionId>,
 ) -> Response {
-    match sup.list_pending_approvals(Some(&id)) {
+    match sup.list_approvals_routed(&id).await {
         Ok(list) => Json(list).into_response(),
-        Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -221,7 +308,10 @@ async fn resolve_approval(
     Json(req): Json<ResolveApprovalRequest>,
 ) -> Response {
     let by = req.resolved_by.unwrap_or_else(|| "operator".into());
-    match sup.resolve_approval(&id, &approval_id, req.decision, by).await {
+    match sup
+        .resolve_approval_routed(&id, &approval_id, req.decision, by)
+        .await
+    {
         Ok(ev) => Json(ev).into_response(),
         Err(e) => api_err(StatusCode::CONFLICT, e),
     }
@@ -278,7 +368,7 @@ async fn handle_ws(socket: WebSocket, sup: Arc<Supervisor>) {
                         }
                         WsClientMessage::SubscribeSession { session_id, after_seq } => {
                             subscribed_sessions.insert(session_id.clone());
-                            if let Ok(events) = sup.list_events_after(&session_id, after_seq) {
+                            if let Ok(events) = sup.list_events_routed(&session_id, after_seq).await {
                                 let mut last_seq = after_seq;
                                 for ev in events {
                                     last_seq = ev.seq;
@@ -301,7 +391,8 @@ async fn handle_ws(socket: WebSocket, sup: Arc<Supervisor>) {
                 match bus_msg {
                     Ok(frame) => {
                         let should_send = match &frame {
-                            WsServerMessage::SessionUpdated { .. } => true,
+                            WsServerMessage::SessionUpdated { .. }
+                            | WsServerMessage::PeerUpdated { .. } => true,
                             WsServerMessage::Event { event } => {
                                 subscribe_all || subscribed_sessions.contains(&event.session_id)
                             }

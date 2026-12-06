@@ -3,9 +3,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
 use std::sync::Mutex;
 use wisp_proto::{
-    AgentEnvelope, ApprovalDecision, ApprovalId, EndpointId, EventKind, EventRecord, MessageId,
-    PendingApproval, SessionId, SessionPolicy, SessionState, SessionSummary, ThreadId,
-    WorkspaceSpec, new_session_id, new_thread_id, now_ms,
+    AgentEnvelope, ApprovalDecision, ApprovalId, DriverDescriptor, EndpointId, EventKind,
+    EventRecord, MessageId, MigrationAck, MigrationBundle, PeerInfo, PeerRole, PendingApproval,
+    SessionId, SessionPolicy, SessionState, SessionSummary, ThreadId, WorkspaceSpec,
+    new_session_id, new_thread_id, now_ms,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -79,6 +80,7 @@ CREATE TABLE IF NOT EXISTS peers (
     endpoint_id       TEXT PRIMARY KEY,
     label             TEXT NOT NULL,
     role              TEXT NOT NULL,
+    addr_json         TEXT,
     capabilities_json TEXT,
     last_seen_ms      INTEGER
 );
@@ -90,9 +92,20 @@ CREATE TABLE IF NOT EXISTS session_directory (
     thread_id       TEXT NOT NULL,
     driver          TEXT NOT NULL,
     state           TEXT NOT NULL,
+    summary_json    TEXT,
     updated_at_ms   INTEGER NOT NULL
 );
 "#;
+
+#[derive(Debug, Clone)]
+pub struct OutboxEntry {
+    pub msg_id: MessageId,
+    pub target_endpoint: EndpointId,
+    pub target_session: Option<SessionId>,
+    pub envelope: AgentEnvelope,
+    pub attempts: u32,
+    pub expires_at_ms: i64,
+}
 
 #[derive(Debug, Clone)]
 pub struct SessionRow {
@@ -149,6 +162,12 @@ impl Store {
         .context("configuring sqlite pragmas")?;
         conn.execute_batch(SCHEMA_SQL)
             .context("applying wisp sqlite schema")?;
+        // Idempotent upgrades for Phase 1 SQLite files created before addr_json / summary_json.
+        let _ = conn.execute("ALTER TABLE peers ADD COLUMN addr_json TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE session_directory ADD COLUMN summary_json TEXT",
+            [],
+        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -712,6 +731,425 @@ impl Store {
         )?;
         Ok(())
     }
+
+    pub fn list_due_outbox(&self, now: i64) -> Result<Vec<OutboxEntry>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT msg_id, target_endpoint, target_session, envelope_json, attempts, expires_at_ms
+             FROM outbox
+             WHERE status = 'queued' AND next_retry_ms <= ?1
+             ORDER BY next_retry_ms ASC
+             LIMIT 32",
+        )?;
+        let mut out = Vec::new();
+        let mut rows = stmt.query(params![now])?;
+        while let Some(r) = rows.next()? {
+            let env_str: String = r.get(3)?;
+            out.push(OutboxEntry {
+                msg_id: r.get(0)?,
+                target_endpoint: r.get(1)?,
+                target_session: r.get(2)?,
+                envelope: serde_json::from_str(&env_str)?,
+                attempts: r.get::<_, i64>(4)? as u32,
+                expires_at_ms: r.get(5)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn schedule_outbox_retry(&self, msg_id: &str, attempts: u32, next_retry_ms: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE outbox SET attempts = ?1, next_retry_ms = ?2 WHERE msg_id = ?3",
+            params![attempts as i64, next_retry_ms, msg_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_outbox_expired(&self, msg_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE outbox SET status = 'expired' WHERE msg_id = ?1",
+            params![msg_id],
+        )?;
+        Ok(())
+    }
+
+    // ── Peers (Zero-Account Authorized Mesh) ─────────────────────────────────
+
+    pub fn upsert_peer(&self, peer: &PeerInfo) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let caps_json = serde_json::to_string(&peer.drivers)?;
+        let ts = peer.last_seen_ms.unwrap_or_else(now_ms);
+        conn.execute(
+            "INSERT INTO peers (endpoint_id, label, role, addr_json, capabilities_json, last_seen_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(endpoint_id) DO UPDATE SET
+                label = excluded.label,
+                role = excluded.role,
+                addr_json = COALESCE(excluded.addr_json, peers.addr_json),
+                capabilities_json = excluded.capabilities_json,
+                last_seen_ms = excluded.last_seen_ms",
+            params![
+                peer.endpoint_id,
+                peer.label,
+                peer.role.as_str(),
+                peer.addr_json,
+                caps_json,
+                ts,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_peer_authorized(&self, endpoint_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM peers WHERE endpoint_id = ?1",
+                params![endpoint_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn get_peer(&self, endpoint_id: &str) -> Result<Option<PeerInfo>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.query_row(
+            "SELECT endpoint_id, label, role, addr_json, capabilities_json, last_seen_ms
+             FROM peers WHERE endpoint_id = ?1",
+            params![endpoint_id],
+            row_to_peer,
+        )
+        .optional()
+        .map_err(anyhow::Error::from)
+    }
+
+    pub fn find_peer_by_name_or_id(&self, query: &str) -> Result<Option<PeerInfo>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.query_row(
+            "SELECT endpoint_id, label, role, addr_json, capabilities_json, last_seen_ms
+             FROM peers
+             WHERE endpoint_id = ?1 OR LOWER(label) = LOWER(?1) OR endpoint_id LIKE (?1 || '%')
+             LIMIT 1",
+            params![query],
+            row_to_peer,
+        )
+        .optional()
+        .map_err(anyhow::Error::from)
+    }
+
+    pub fn list_peers(&self) -> Result<Vec<PeerInfo>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT endpoint_id, label, role, addr_json, capabilities_json, last_seen_ms
+             FROM peers ORDER BY label ASC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_peer)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // ── Session Directory (Multi-Node Location & Generation Routing) ─────────
+
+    /// Upsert a session's owner entry only if `generation` is >= the recorded generation.
+    pub fn upsert_directory_summary(&self, summary: &SessionSummary) -> Result<()> {
+        if summary.owner_node.is_empty() || summary.state == SessionState::Moved {
+            return Ok(());
+        }
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let existing_gen: Option<i64> = conn
+            .query_row(
+                "SELECT generation FROM session_directory WHERE session_id = ?1",
+                params![summary.session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(g) = existing_gen {
+            if (summary.generation as i64) < g {
+                return Ok(());
+            }
+        }
+        let summary_json = serde_json::to_string(summary)?;
+        conn.execute(
+            "INSERT INTO session_directory (
+                session_id, owner_endpoint, generation, thread_id, driver, state, summary_json, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(session_id) DO UPDATE SET
+                owner_endpoint = excluded.owner_endpoint,
+                generation = excluded.generation,
+                thread_id = excluded.thread_id,
+                driver = excluded.driver,
+                state = excluded.state,
+                summary_json = excluded.summary_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                summary.session_id,
+                summary.owner_node,
+                summary.generation as i64,
+                summary.thread_id,
+                summary.driver,
+                summary.state.as_str(),
+                summary_json,
+                summary.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_directory_owner(&self, session_id: &str) -> Result<Option<(EndpointId, u64)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.query_row(
+            "SELECT owner_endpoint, generation FROM session_directory WHERE session_id = ?1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)
+    }
+
+    pub fn list_remote_directory_summaries(&self, local_node_id: &str) -> Result<Vec<SessionSummary>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT summary_json FROM session_directory
+             WHERE owner_endpoint != ?1 AND summary_json IS NOT NULL
+             ORDER BY updated_at_ms DESC",
+        )?;
+        let mut out = Vec::new();
+        let mut rows = stmt.query(params![local_node_id])?;
+        while let Some(r) = rows.next()? {
+            let s: String = r.get(0)?;
+            if let Ok(sum) = serde_json::from_str::<SessionSummary>(&s) {
+                out.push(sum);
+            }
+        }
+        Ok(out)
+    }
+
+    // ── Live Session Migration (Freeze -> Export -> Commit -> Tombstone) ─────
+
+    pub fn export_session_for_migration(
+        &self,
+        session_id: &str,
+    ) -> Result<(SessionRow, Vec<EventRecord>, Vec<AgentEnvelope>)> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let row = fetch_session_row(&conn, session_id)?
+            .ok_or_else(|| anyhow!("session {session_id} not found"))?;
+        if row.summary.state == SessionState::Moved {
+            bail!(
+                "session {session_id} was already moved to {:?}",
+                row.summary.moved_to_endpoint
+            );
+        }
+
+        let mut ev_stmt = conn.prepare(
+            "SELECT session_id, seq, generation, thread_id, timestamp_ms, payload_json, raw_json
+             FROM events WHERE session_id = ?1 ORDER BY seq ASC",
+        )?;
+        let mut events = Vec::new();
+        let mut ev_rows = ev_stmt.query(params![session_id])?;
+        while let Some(r) = ev_rows.next()? {
+            let payload_str: String = r.get(5)?;
+            let raw_str: Option<String> = r.get(6)?;
+            events.push(EventRecord {
+                session_id: r.get(0)?,
+                seq: r.get::<_, i64>(1)? as u64,
+                generation: r.get::<_, i64>(2)? as u64,
+                thread_id: r.get(3)?,
+                timestamp_ms: r.get(4)?,
+                kind: serde_json::from_str(&payload_str)?,
+                raw_payload: raw_str.map(|s| serde_json::from_str(&s)).transpose()?,
+            });
+        }
+
+        let mut in_stmt = conn.prepare(
+            "SELECT envelope_json FROM inbox WHERE session_id = ?1 AND status = 'pending' ORDER BY received_at_ms ASC",
+        )?;
+        let mut pending_inbox = Vec::new();
+        let mut in_rows = in_stmt.query(params![session_id])?;
+        while let Some(r) = in_rows.next()? {
+            let s: String = r.get(0)?;
+            pending_inbox.push(serde_json::from_str(&s)?);
+        }
+
+        Ok((row, events, pending_inbox))
+    }
+
+    pub fn tombstone_moved_session(
+        &self,
+        session_id: &str,
+        target_node: &str,
+        new_generation: u64,
+    ) -> Result<SessionSummary> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ts = now_ms();
+        tx.execute(
+            "UPDATE sessions
+             SET state = 'moved', moved_to_endpoint = ?1, generation = ?2, updated_at_ms = ?3
+             WHERE session_id = ?4",
+            params![target_node, new_generation as i64, ts, session_id],
+        )?;
+        let sum = fetch_summary_tx(&tx, session_id)?
+            .ok_or_else(|| anyhow!("session {session_id} missing when tombstoning"))?;
+        tx.commit()?;
+        Ok(sum)
+    }
+
+    pub fn import_migrated_session(
+        &self,
+        bundle: &MigrationBundle,
+        target_node_id: &str,
+        target_node_name: &str,
+        resolved_workspace: &str,
+    ) -> Result<(MigrationAck, SessionSummary, Vec<EventRecord>)> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let new_generation = bundle.session.generation + 1;
+        let max_seq = bundle.events.iter().map(|e| e.seq).max().unwrap_or(0);
+        let ts = now_ms();
+        let policy_json = serde_json::to_string(&bundle.policy)?;
+
+        // Check if this node previously held an older generation of the same session (e.g. bounce back)
+        let existing_gen: Option<i64> = tx
+            .query_row(
+                "SELECT generation FROM sessions WHERE session_id = ?1",
+                params![bundle.session.session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(g) = existing_gen {
+            if (new_generation as i64) <= g {
+                bail!(
+                    "stale migration rejected: incoming gen {} <= existing gen {}",
+                    new_generation,
+                    g
+                );
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO sessions (
+                session_id, thread_id, title, generation, driver, native_session_id,
+                workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, 'cold', NULL, ?8, ?9, ?10)
+             ON CONFLICT(session_id) DO UPDATE SET
+                generation = excluded.generation,
+                native_session_id = NULL,
+                workspace_path = excluded.workspace_path,
+                state = 'cold',
+                moved_to_endpoint = NULL,
+                policy_json = excluded.policy_json,
+                last_seq = excluded.last_seq,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                bundle.session.session_id,
+                bundle.session.thread_id,
+                bundle.session.title,
+                new_generation as i64,
+                bundle.session.driver,
+                resolved_workspace,
+                bundle.session.repo_url,
+                policy_json,
+                max_seq as i64,
+                ts,
+            ],
+        )?;
+
+        for ev in &bundle.events {
+            let payload_json = serde_json::to_string(&ev.kind)?;
+            let raw_json = ev.raw_payload.as_ref().map(serde_json::to_string).transpose()?;
+            tx.execute(
+                "INSERT OR IGNORE INTO events (
+                    session_id, seq, generation, thread_id, timestamp_ms, event_type, payload_json, raw_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    ev.session_id,
+                    ev.seq as i64,
+                    ev.generation as i64,
+                    ev.thread_id,
+                    ev.timestamp_ms,
+                    ev.kind.event_type(),
+                    payload_json,
+                    raw_json,
+                ],
+            )?;
+        }
+
+        for env in &bundle.pending_inbox {
+            let env_json = serde_json::to_string(env)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO inbox (msg_id, session_id, thread_id, envelope_json, status, received_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
+                params![env.msg_id, bundle.session.session_id, env.thread_id, env_json, ts],
+            )?;
+        }
+
+        let mut emitted = Vec::new();
+        let (mig_ev, _) = append_event_tx(
+            &tx,
+            &bundle.session.session_id,
+            EventKind::SessionMigrated {
+                from_node: bundle.from_node.clone(),
+                to_node: target_node_id.to_string(),
+                new_generation,
+            },
+            None,
+        )?;
+        emitted.push(mig_ev);
+
+        let patch_note = if bundle.workspace_patch.is_some() {
+            " Uncommitted workspace patch was carried over."
+        } else {
+            ""
+        };
+        let (note_ev, mut summary) = append_event_tx(
+            &tx,
+            &bundle.session.session_id,
+            EventKind::MigrationNote {
+                text: format!(
+                    "Session migrated from '{}' to '{}' (gen {}) at {}. Any ephemeral local processes from the prior machine are no longer running.{patch_note}",
+                    bundle.from_node_name, target_node_name, new_generation, resolved_workspace
+                ),
+            },
+            None,
+        )?;
+        emitted.push(note_ev);
+        summary.owner_node = target_node_id.to_string();
+        summary.owner_name = target_node_name.to_string();
+
+        tx.commit()?;
+
+        let ack = MigrationAck {
+            session_id: summary.session_id.clone(),
+            new_generation,
+            last_seq: summary.last_seq,
+            target_node: target_node_id.to_string(),
+            target_node_name: target_node_name.to_string(),
+        };
+        Ok((ack, summary, emitted))
+    }
+}
+
+fn row_to_peer(r: &rusqlite::Row<'_>) -> rusqlite::Result<PeerInfo> {
+    let role_str: String = r.get(2)?;
+    let caps_str: Option<String> = r.get(4)?;
+    let drivers: Vec<DriverDescriptor> = caps_str
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    Ok(PeerInfo {
+        endpoint_id: r.get(0)?,
+        label: r.get(1)?,
+        role: PeerRole::from_db(&role_str),
+        is_local: false,
+        online: false,
+        addr_json: r.get(3)?,
+        drivers,
+        last_seen_ms: r.get(5)?,
+    })
 }
 
 fn append_event_tx(
@@ -833,6 +1271,8 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
         last_seq: r.get::<_, i64>(10)? as u64,
         updated_at_ms: r.get(11)?,
         pending_approvals: r.get::<_, i64>(12)? as usize,
+        owner_node: String::new(),
+        owner_name: String::new(),
     })
 }
 

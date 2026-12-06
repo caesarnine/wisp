@@ -135,7 +135,11 @@ impl AgentDriver for MockDriver {
                         turn_counter += 1;
                         let turn_id = new_turn_id();
 
-                        let lower = prompt.to_lowercase();
+                        let user_prompt = prompt
+                            .rsplit_once("[User prompt]\n")
+                            .map(|(_, tail)| tail)
+                            .unwrap_or(&prompt);
+                        let lower = user_prompt.to_lowercase();
 
                         // 1. Stream reasoning delta
                         let reasoning = if resumed && turn_counter == 1 {
@@ -143,13 +147,13 @@ impl AgentDriver for MockDriver {
                                 "Cold-resumed native session {} in {}. Reviewing request: \"{}\"",
                                 native_id,
                                 ctx.workspace_path.display(),
-                                truncate(&prompt, 80)
+                                truncate(user_prompt, 80)
                             )
                         } else {
                             format!(
                                 "Analyzing workspace {} for request: \"{}\"",
                                 ctx.workspace_path.display(),
-                                truncate(&prompt, 80)
+                                truncate(user_prompt, 80)
                             )
                         };
                         for chunk in chunk_words(&reasoning, 4) {
@@ -180,7 +184,7 @@ impl AgentDriver for MockDriver {
                         }
 
                         // 2. Support `wisp:send <session_id> <message>` for quick inter-agent testing
-                        if let Some(rest) = prompt.trim().strip_prefix("wisp:send ") {
+                        if let Some(rest) = user_prompt.trim().strip_prefix("wisp:send ") {
                             let mut parts = rest.splitn(2, ' ');
                             if let (Some(target), Some(body)) = (parts.next(), parts.next()) {
                                 let call_id = format!("call_{}", ulid::Ulid::new());

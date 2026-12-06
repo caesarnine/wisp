@@ -5,16 +5,17 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wisp_daemon::DaemonConfig;
+use wisp_net::NetMode;
 use wisp_proto::{
-    ApprovalDecision, EventKind, EventRecord, PromptMode, SessionSummary, WsClientMessage,
-    WsServerMessage,
+    ApprovalDecision, EventKind, EventRecord, MigrationAck, PeerInfo, PromptMode, SessionSummary,
+    WsClientMessage, WsServerMessage,
 };
 
 #[derive(Parser)]
 #[command(
     name = "wisp",
     version,
-    about = "Event-sourced, peer-to-peer durable agent harness"
+    about = "Event-sourced, peer-to-peer durable agent harness over Iroh"
 )]
 struct Cli {
     /// Base URL of a running wisp daemon.
@@ -32,26 +33,45 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run the wisp actor supervisor daemon (HTTP + WebSocket + embedded Web UI).
+    /// Run the wisp actor supervisor daemon (Iroh P2P + HTTP/WS + embedded Web UI).
     Daemon {
         #[arg(long, default_value = "127.0.0.1:7420")]
         bind: SocketAddr,
         #[arg(long)]
         db: Option<PathBuf>,
         #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long)]
         node_name: Option<String>,
+        /// Disable global n0 relays/DNS lookup (LAN / direct UDP only).
+        #[arg(long)]
+        local_only: bool,
     },
     /// Launch the interactive ratatui terminal UI.
     Tui,
-    /// Start an embedded daemon if needed and print the Web UI URL.
+    /// Start the daemon and serve the embedded Web UI.
     Ui {
         #[arg(long, default_value = "127.0.0.1:7420")]
         bind: SocketAddr,
         #[arg(long)]
         db: Option<PathBuf>,
+        #[arg(long)]
+        local_only: bool,
     },
-    /// Spawn a new durable agent session.
+    /// List this node and all paired Iroh peers.
+    Peers,
+    /// Generate a one-time Iroh pairing ticket (`wisp1_...`) to onboard another machine.
+    Pair {
+        #[arg(long, default_value_t = 300)]
+        ttl: u64,
+    },
+    /// Join another wisp node over Iroh using its pairing ticket.
+    Join { ticket: String },
+    /// Spawn a new durable agent session on the local node or any paired remote node.
     Spawn {
+        /// Target node name or Iroh EndpointId prefix (defaults to local node).
+        #[arg(long)]
+        node: Option<String>,
         #[arg(long, default_value = "mock")]
         driver: String,
         #[arg(long, default_value = ".")]
@@ -61,22 +81,22 @@ enum Commands {
         #[arg(long, short)]
         prompt: Option<String>,
     },
-    /// List sessions on the daemon.
+    /// List sessions across this node and all paired peers.
     Ls,
-    /// Send a prompt (follow-up or mid-turn steer) to a session.
+    /// Send a prompt (follow-up or mid-turn steer) to any local or remote session.
     Send {
         session_id: String,
         prompt: String,
         #[arg(long)]
         steer: bool,
     },
-    /// Send a durable inter-agent envelope from one session to another (auto-wakes target).
+    /// Send a durable inter-agent envelope from one session to another (works across Iroh nodes).
     Msg {
         from_session: String,
         to_session: String,
         body: String,
     },
-    /// Resolve a pending approval atomically.
+    /// Resolve a pending approval atomically on any local or remote session.
     Approve {
         session_id: String,
         approval_id: String,
@@ -94,6 +114,16 @@ enum Commands {
         driver: Option<String>,
         #[arg(long)]
         title: Option<String>,
+    },
+    /// Move (live-migrate) a session from this node to a paired peer over Iroh.
+    Move {
+        session_id: String,
+        /// Target node name or Iroh EndpointId prefix.
+        #[arg(long)]
+        to: String,
+        /// Optional workspace path on the destination machine.
+        #[arg(long)]
+        workspace: Option<String>,
     },
     /// Hibernate a warm session process to cold state.
     Hibernate { session_id: String },
@@ -125,34 +155,120 @@ async fn main() -> Result<()> {
         Commands::Daemon {
             bind,
             db,
+            key,
             node_name,
+            local_only,
         } => {
             let mut cfg = DaemonConfig::default_with_bind(bind);
             if let Some(p) = db {
+                cfg.key_path = DaemonConfig::derive_key_path_from_db(&p);
                 cfg.db_path = p;
+            }
+            if let Some(k) = key {
+                cfg.key_path = k;
             }
             if let Some(n) = node_name {
                 cfg.node_name = n;
             }
+            if local_only {
+                cfg.net_mode = NetMode::LocalOnly;
+            }
             wisp_daemon::run_daemon_blocking(cfg).await?;
         }
-        Commands::Ui { bind, db } => {
+        Commands::Ui {
+            bind,
+            db,
+            local_only,
+        } => {
             let mut cfg = DaemonConfig::default_with_bind(bind);
             if let Some(p) = db {
+                cfg.key_path = DaemonConfig::derive_key_path_from_db(&p);
                 cfg.db_path = p;
+            }
+            if local_only {
+                cfg.net_mode = NetMode::LocalOnly;
             }
             wisp_daemon::run_daemon_blocking(cfg).await?;
         }
         Commands::Tui => {
             wisp_tui::run_tui(base).await?;
         }
+        Commands::Peers => {
+            let peers: Vec<PeerInfo> = http
+                .get(format!("{base}/api/peers"))
+                .send()
+                .await
+                .context("failed to reach wisp daemon")?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!(
+                "{:<16} {:<8} {:<8} {:<16} {}",
+                "NODE", "STATUS", "ROLE", "ENDPOINT ID", "DRIVERS"
+            );
+            for p in peers {
+                let status = if p.is_local {
+                    "local"
+                } else if p.online {
+                    "online"
+                } else {
+                    "offline"
+                };
+                let short_id = &p.endpoint_id[..p.endpoint_id.len().min(14)];
+                let drv: Vec<&str> = p
+                    .drivers
+                    .iter()
+                    .filter(|d| d.available)
+                    .map(|d| d.name.as_str())
+                    .collect();
+                println!(
+                    "{:<16} {:<8} {:<8} {:<16} {}",
+                    p.label,
+                    status,
+                    p.role.as_str(),
+                    short_id,
+                    drv.join(", ")
+                );
+            }
+        }
+        Commands::Pair { ttl } => {
+            let resp: serde_json::Value = http
+                .post(format!("{base}/api/pair"))
+                .json(&serde_json::json!({ "ttl_secs": ttl }))
+                .send()
+                .await
+                .context("failed to reach wisp daemon")?
+                .error_for_status()?
+                .json()
+                .await?;
+            let ticket = resp["ticket"].as_str().unwrap_or("");
+            println!("Run this on the node you want to pair (valid {ttl}s):\n");
+            println!("  wisp join {ticket}\n");
+        }
+        Commands::Join { ticket } => {
+            let peer: PeerInfo = http
+                .post(format!("{base}/api/join"))
+                .json(&serde_json::json!({ "ticket": ticket }))
+                .send()
+                .await
+                .context("failed to reach wisp daemon")?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!(
+                "Paired with '{}' ({}) over Iroh!",
+                peer.label, peer.endpoint_id
+            );
+        }
         Commands::Spawn {
+            node,
             driver,
             workspace,
             title,
             prompt,
         } => {
             let body = serde_json::json!({
+                "node_id": node,
                 "title": title,
                 "driver": driver,
                 "workspace": { "path": workspace },
@@ -168,8 +284,9 @@ async fn main() -> Result<()> {
                 .json()
                 .await?;
             println!(
-                "Spawned {} ({}) · state={} · workspace={}",
+                "Spawned {} on '{}' ({}) · state={} · workspace={}",
                 resp.session_id,
+                resp.owner_name,
                 resp.driver,
                 resp.state.as_str(),
                 resp.workspace_path
@@ -188,15 +305,21 @@ async fn main() -> Result<()> {
                 println!("No sessions yet. Run `wisp spawn --driver mock`.");
             } else {
                 println!(
-                    "{:<32} {:<8} {:<16} {:<5} {:<4} {}",
-                    "SESSION ID", "DRIVER", "STATE", "SEQ", "APR", "TITLE"
+                    "{:<32} {:<14} {:<8} {:<16} {:<4} {:<5} {:<4} {}",
+                    "SESSION ID", "NODE", "DRIVER", "STATE", "GEN", "SEQ", "APR", "TITLE"
                 );
                 for s in sessions {
                     println!(
-                        "{:<32} {:<8} {:<16} {:<5} {:<4} {}",
+                        "{:<32} {:<14} {:<8} {:<16} {:<4} {:<5} {:<4} {}",
                         s.session_id,
+                        if s.owner_name.is_empty() {
+                            "local"
+                        } else {
+                            &s.owner_name
+                        },
                         s.driver,
                         s.state.as_str(),
+                        s.generation,
                         s.last_seq,
                         s.pending_approvals,
                         s.title
@@ -297,8 +420,29 @@ async fn main() -> Result<()> {
                 .json()
                 .await?;
             println!(
-                "Forked {} -> {} (driver={}, seq={})",
-                session_id, forked.session_id, forked.driver, forked.last_seq
+                "Forked {} -> {} (node={}, driver={}, seq={})",
+                session_id, forked.session_id, forked.owner_name, forked.driver, forked.last_seq
+            );
+        }
+        Commands::Move {
+            session_id,
+            to,
+            workspace,
+        } => {
+            let ack: MigrationAck = http
+                .post(format!("{base}/api/sessions/{session_id}/move"))
+                .json(&serde_json::json!({
+                    "target_node": to,
+                    "workspace_hint": workspace,
+                }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!(
+                "Moved {} -> '{}' (gen {}, seq {})",
+                ack.session_id, ack.target_node_name, ack.new_generation, ack.last_seq
             );
         }
         Commands::Hibernate { session_id } => {

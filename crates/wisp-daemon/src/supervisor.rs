@@ -1,29 +1,44 @@
 use anyhow::{Result, anyhow, bail};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use async_trait::async_trait;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use wisp_drivers::{DriverEvent, DriverHandle, DriverRegistry, DriverStartContext};
+use wisp_net::{NetNode, RpcHandler};
 use wisp_proto::{
     ActorRef, AgentEnvelope, ApprovalDecision, DeliveryPriority, EndpointId, EventKind,
-    EventRecord, NodeInfo, PendingApproval, PromptMode, SessionId, SessionPolicy, SessionState,
+    EventRecord, MigrationAck, MigrationBundle, NodeInfo, PairingTicket, PeerInfo, PeerRole,
+    PendingApproval, PromptMode, RpcRequest, RpcResponse, SessionId, SessionPolicy, SessionState,
     SessionSummary, TargetRef, ThreadId, WorkspaceSpec, WsServerMessage, new_approval_id,
     new_message_id, now_ms,
 };
 use wisp_store::{ApprovalResolveOutcome, Store};
 
-/// Durable Actor Supervisor for a single wisp node.
-/// Owns SQLite persistence, live driver processes, inbox draining, and live subscriber fan-out.
+#[derive(Debug, Clone)]
+enum SessionOwner {
+    Local,
+    Remote(EndpointId),
+}
+
+/// Durable Actor Supervisor + Iroh P2P Mesh Coordinator for a wisp node.
 pub struct Supervisor {
     pub node_id: EndpointId,
     pub node_name: String,
     store: Arc<Store>,
     drivers: Arc<DriverRegistry>,
     actors: RwLock<HashMap<SessionId, Arc<Box<dyn DriverHandle>>>>,
-    /// Per-session wake lock preventing duplicate concurrent spawns during cold-wake.
     wake_locks: Mutex<HashMap<SessionId, Arc<Mutex<()>>>>,
+    /// Broadcast bus consumed by local Web UI/TUI WebSockets and remote Iroh subscribers.
     bus: broadcast::Sender<WsServerMessage>,
+    /// Separate local-only origin bus for remote Iroh subscribers (avoids re-forwarding loops).
+    local_origin_bus: broadcast::Sender<WsServerMessage>,
+    net: RwLock<Option<Arc<NetNode>>>,
+    pairing_tokens: Mutex<HashMap<String, (PeerRole, i64)>>,
+    online_peers: RwLock<HashSet<EndpointId>>,
+    watched_peers: Mutex<HashSet<EndpointId>>,
 }
 
 impl Supervisor {
@@ -33,7 +48,8 @@ impl Supervisor {
         store: Arc<Store>,
         drivers: Arc<DriverRegistry>,
     ) -> Result<Arc<Self>> {
-        let (bus, _) = broadcast::channel(2048);
+        let (bus, _) = broadcast::channel(4096);
+        let (local_origin_bus, _) = broadcast::channel(4096);
         let reconciled = store.reconcile_after_restart()?;
         if !reconciled.is_empty() {
             info!(
@@ -41,7 +57,7 @@ impl Supervisor {
                 "reconciled stale sessions from prior daemon run to cold"
             );
         }
-        Ok(Arc::new(Self {
+        let sup = Arc::new(Self {
             node_id,
             node_name,
             store,
@@ -49,7 +65,36 @@ impl Supervisor {
             actors: RwLock::new(HashMap::new()),
             wake_locks: Mutex::new(HashMap::new()),
             bus,
-        }))
+            local_origin_bus,
+            net: RwLock::new(None),
+            pairing_tokens: Mutex::new(HashMap::new()),
+            online_peers: RwLock::new(HashSet::new()),
+            watched_peers: Mutex::new(HashSet::new()),
+        });
+
+        // Ensure local non-moved sessions are registered in our directory.
+        if let Ok(local_sessions) = sup.list_local_sessions() {
+            for s in local_sessions {
+                let _ = sup.store.upsert_directory_summary(&s);
+            }
+        }
+        Ok(sup)
+    }
+
+    /// Attach a live Iroh `NetNode`, start peer sync/subscription loops, and start outbox retries.
+    pub async fn attach_net(self: &Arc<Self>, net: Arc<NetNode>) {
+        *self.net.write().await = Some(net);
+
+        if let Ok(peers) = self.store.list_peers() {
+            for peer in peers {
+                self.ensure_peer_watcher(peer.endpoint_id).await;
+            }
+        }
+        self.spawn_outbox_retry_loop();
+    }
+
+    pub async fn net_node(&self) -> Option<Arc<NetNode>> {
+        self.net.read().await.clone()
     }
 
     pub fn subscribe_bus(&self) -> broadcast::Receiver<WsServerMessage> {
@@ -65,21 +110,32 @@ impl Supervisor {
         }
     }
 
-    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
-        self.store.list_sessions()
+    fn tag_local(&self, mut summary: SessionSummary) -> SessionSummary {
+        if summary.state != SessionState::Moved {
+            summary.owner_node = self.node_id.clone();
+            summary.owner_name = self.node_name.clone();
+        }
+        summary
     }
 
-    pub fn list_events_after(&self, session_id: &str, after_seq: u64) -> Result<Vec<EventRecord>> {
-        self.store.list_events_after(session_id, after_seq)
+    fn emit_local(&self, event: EventRecord, summary: SessionSummary) {
+        let tagged = self.tag_local(summary);
+        let _ = self.store.upsert_directory_summary(&tagged);
+        let ev_msg = WsServerMessage::Event { event };
+        let sum_msg = WsServerMessage::SessionUpdated { session: tagged };
+        let _ = self.bus.send(ev_msg.clone());
+        let _ = self.bus.send(sum_msg.clone());
+        let _ = self.local_origin_bus.send(ev_msg);
+        let _ = self.local_origin_bus.send(sum_msg);
     }
 
-    pub fn list_pending_approvals(&self, session_id: Option<&str>) -> Result<Vec<PendingApproval>> {
-        self.store.list_pending_approvals(session_id)
-    }
-
-    fn emit(&self, event: EventRecord, summary: SessionSummary) {
-        let _ = self.bus.send(WsServerMessage::Event { event });
-        let _ = self.bus.send(WsServerMessage::SessionUpdated { session: summary });
+    fn emit_summary_only(&self, summary: SessionSummary, from_local: bool) {
+        let _ = self.store.upsert_directory_summary(&summary);
+        let msg = WsServerMessage::SessionUpdated { session: summary };
+        let _ = self.bus.send(msg.clone());
+        if from_local {
+            let _ = self.local_origin_bus.send(msg);
+        }
     }
 
     async fn session_wake_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
@@ -87,6 +143,423 @@ impl Supervisor {
         map.entry(session_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    // ── Peers & Pairing ──────────────────────────────────────────────────────
+
+    pub async fn list_peers(&self) -> Result<Vec<PeerInfo>> {
+        let addr_json = match self.net.read().await.as_ref() {
+            Some(n) => n.addr_json().ok(),
+            None => None,
+        };
+        let mut out = vec![PeerInfo {
+            endpoint_id: self.node_id.clone(),
+            label: self.node_name.clone(),
+            role: PeerRole::Owner,
+            is_local: true,
+            online: true,
+            addr_json,
+            drivers: self.drivers.descriptors(),
+            last_seen_ms: Some(now_ms()),
+        }];
+
+        let online = self.online_peers.read().await;
+        for mut p in self.store.list_peers()? {
+            p.online = online.contains(&p.endpoint_id);
+            out.push(p);
+        }
+        Ok(out)
+    }
+
+    pub async fn create_pairing_ticket(&self, role: PeerRole, ttl_secs: u64) -> Result<(String, PairingTicket)> {
+        let net = self
+            .net
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("iroh networking is not enabled on this supervisor"))?;
+        let token = format!("tok_{}", ulid::Ulid::new().to_string().to_lowercase());
+        let expires_at_ms = now_ms() + (ttl_secs as i64) * 1000;
+        self.pairing_tokens
+            .lock()
+            .await
+            .insert(token.clone(), (role, expires_at_ms));
+
+        let ticket = PairingTicket {
+            endpoint_id: self.node_id.clone(),
+            node_name: self.node_name.clone(),
+            addr_json: net.addr_json()?,
+            token,
+            role,
+            expires_at_ms,
+        };
+        let encoded = ticket.encode()?;
+        Ok((encoded, ticket))
+    }
+
+    pub async fn join_pairing_ticket(self: &Arc<Self>, raw_ticket: &str) -> Result<PeerInfo> {
+        let ticket = PairingTicket::decode(raw_ticket).map_err(|e| anyhow!(e))?;
+        if ticket.endpoint_id == self.node_id {
+            bail!("cannot pair a node with itself");
+        }
+        if now_ms() > ticket.expires_at_ms {
+            bail!("pairing ticket has expired");
+        }
+        let net = self
+            .net
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("iroh networking is not enabled on this supervisor"))?;
+
+        let resp = net
+            .call_addr(
+                &ticket.addr_json,
+                RpcRequest::Pair {
+                    token: ticket.token,
+                    node_name: self.node_name.clone(),
+                    addr_json: net.addr_json()?,
+                    drivers: self.drivers.descriptors(),
+                },
+            )
+            .await?;
+
+        match resp {
+            RpcResponse::Paired {
+                node_id,
+                node_name,
+                role,
+                addr_json,
+                drivers,
+            } => {
+                let peer = PeerInfo {
+                    endpoint_id: node_id.clone(),
+                    label: node_name,
+                    role,
+                    is_local: false,
+                    online: true,
+                    addr_json: Some(addr_json),
+                    drivers,
+                    last_seen_ms: Some(now_ms()),
+                };
+                self.store.upsert_peer(&peer)?;
+                self.online_peers.write().await.insert(node_id.clone());
+                let _ = self.bus.send(WsServerMessage::PeerUpdated {
+                    peer: peer.clone(),
+                });
+                self.ensure_peer_watcher(node_id).await;
+                Ok(peer)
+            }
+            RpcResponse::Error { message } => bail!("pairing rejected: {message}"),
+            other => bail!("unexpected pair response: {other:?}"),
+        }
+    }
+
+    async fn resolve_peer_query(&self, query: &str) -> Result<Option<PeerInfo>> {
+        if query.eq_ignore_ascii_case("local")
+            || query.eq_ignore_ascii_case(&self.node_name)
+            || query == self.node_id
+            || self.node_id.starts_with(query)
+        {
+            return Ok(None); // None means local node
+        }
+        let peer = self
+            .store
+            .find_peer_by_name_or_id(query)?
+            .ok_or_else(|| anyhow!("unknown node/peer '{query}'"))?;
+        Ok(Some(peer))
+    }
+
+    async fn call_remote(&self, peer_id: &str, req: RpcRequest) -> Result<RpcResponse> {
+        let net = self
+            .net
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("iroh networking not enabled"))?;
+        let peer = self
+            .store
+            .get_peer(peer_id)?
+            .ok_or_else(|| anyhow!("peer {peer_id} not paired"))?;
+        let resp = net
+            .call_peer(&peer.endpoint_id, peer.addr_json.as_deref(), req)
+            .await?;
+        if let RpcResponse::Error { message } = resp {
+            bail!("remote peer {} error: {message}", peer.label);
+        }
+        Ok(resp)
+    }
+
+    fn route_owner(&self, session_id: &str) -> Result<SessionOwner> {
+        if let Some(local) = self.store.get_session(session_id)? {
+            if local.summary.state != SessionState::Moved {
+                return Ok(SessionOwner::Local);
+            }
+            if let Some((dir_owner, dir_gen)) = self.store.get_directory_owner(session_id)? {
+                if dir_gen >= local.summary.generation && dir_owner != self.node_id {
+                    return Ok(SessionOwner::Remote(dir_owner));
+                }
+            }
+            if let Some(moved_to) = local.summary.moved_to_endpoint {
+                if moved_to != self.node_id {
+                    return Ok(SessionOwner::Remote(moved_to));
+                }
+            }
+        }
+        if let Some((owner, _gen)) = self.store.get_directory_owner(session_id)? {
+            if owner == self.node_id {
+                return Ok(SessionOwner::Local);
+            }
+            return Ok(SessionOwner::Remote(owner));
+        }
+        bail!("session {session_id} not found locally or in fleet directory")
+    }
+
+    // ── Background Peer Watcher & Outbox Retries ─────────────────────────────
+
+    async fn ensure_peer_watcher(self: &Arc<Self>, peer_id: EndpointId) {
+        {
+            let mut watched = self.watched_peers.lock().await;
+            if !watched.insert(peer_id.clone()) {
+                return;
+            }
+        }
+        let sup = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(net) = sup.net.read().await.clone() else {
+                    break;
+                };
+                let Ok(Some(mut peer)) = sup.store.get_peer(&peer_id) else {
+                    sup.watched_peers.lock().await.remove(&peer_id);
+                    break;
+                };
+
+                // 1. Sync NodeStatus + remote session directory
+                match net
+                    .call_peer(&peer.endpoint_id, peer.addr_json.as_deref(), RpcRequest::NodeStatus)
+                    .await
+                {
+                    Ok(RpcResponse::NodeStatus { info, sessions }) => {
+                        peer.label = info.node_name;
+                        peer.drivers = info.drivers;
+                        peer.last_seen_ms = Some(now_ms());
+                        peer.online = true;
+                        let _ = sup.store.upsert_peer(&peer);
+                        sup.online_peers.write().await.insert(peer_id.clone());
+                        let _ = sup.bus.send(WsServerMessage::PeerUpdated { peer: peer.clone() });
+                        for s in sessions {
+                            if s.state != SessionState::Moved {
+                                let _ = sup.store.upsert_directory_summary(&s);
+                                let _ = sup.bus.send(WsServerMessage::SessionUpdated { session: s });
+                            }
+                        }
+
+                        // 2. Open live subscription stream over Iroh
+                        let (tx, mut rx) = mpsc::channel::<WsServerMessage>(256);
+                        let sup_fwd = Arc::clone(&sup);
+                        let fwd_task = tokio::spawn(async move {
+                            while let Some(msg) = rx.recv().await {
+                                match &msg {
+                                    WsServerMessage::SessionUpdated { session } => {
+                                        if session.state != SessionState::Moved {
+                                            let _ = sup_fwd.store.upsert_directory_summary(session);
+                                        }
+                                        let _ = sup_fwd.bus.send(msg);
+                                    }
+                                    WsServerMessage::Event { .. } => {
+                                        let _ = sup_fwd.bus.send(msg);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+
+                        let _ = net
+                            .subscribe_peer(&peer.endpoint_id, peer.addr_json.as_deref(), tx)
+                            .await;
+                        fwd_task.abort();
+                    }
+                    Ok(_) | Err(_) => {
+                        debug!(peer = %peer_id, "peer currently unreachable; will retry");
+                    }
+                }
+
+                sup.online_peers.write().await.remove(&peer_id);
+                peer.online = false;
+                let _ = sup.bus.send(WsServerMessage::PeerUpdated { peer });
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+    }
+
+    fn spawn_outbox_retry_loop(self: &Arc<Self>) {
+        let sup = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                interval.tick().await;
+                let now = now_ms();
+                let Ok(due) = sup.store.list_due_outbox(now) else {
+                    continue;
+                };
+                for item in due {
+                    if now > item.expires_at_ms {
+                        let _ = sup.store.mark_outbox_expired(&item.msg_id);
+                        continue;
+                    }
+                    if item.target_endpoint == sup.node_id {
+                        if sup.deliver_envelope(item.envelope).await.is_ok() {
+                            let _ = sup.store.mark_outbox_acked(&item.msg_id);
+                        }
+                        continue;
+                    }
+                    match sup
+                        .call_remote(
+                            &item.target_endpoint,
+                            RpcRequest::DeliverEnvelope {
+                                envelope: item.envelope,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(RpcResponse::Ok) => {
+                            let _ = sup.store.mark_outbox_acked(&item.msg_id);
+                        }
+                        _ => {
+                            let next_attempts = item.attempts + 1;
+                            let backoff_ms = (2000i64 * (1i64 << next_attempts.min(5))).min(60_000);
+                            let _ = sup.store.schedule_outbox_retry(
+                                &item.msg_id,
+                                next_attempts,
+                                now + backoff_ms,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // ── Local & Routed Session Operations ────────────────────────────────────
+
+    pub fn list_local_sessions(&self) -> Result<Vec<SessionSummary>> {
+        Ok(self
+            .store
+            .list_sessions()?
+            .into_iter()
+            .filter(|s| s.state != SessionState::Moved)
+            .map(|s| self.tag_local(s))
+            .collect())
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
+        let mut by_id: HashMap<SessionId, SessionSummary> = HashMap::new();
+        for s in self.list_local_sessions()? {
+            by_id.insert(s.session_id.clone(), s);
+        }
+        for remote in self.store.list_remote_directory_summaries(&self.node_id)? {
+            match by_id.get(&remote.session_id) {
+                Some(existing) if existing.generation > remote.generation => {}
+                _ => {
+                    by_id.insert(remote.session_id.clone(), remote);
+                }
+            }
+        }
+        let mut all: Vec<SessionSummary> = by_id.into_values().collect();
+        all.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        Ok(all)
+    }
+
+    pub fn list_events_after(&self, session_id: &str, after_seq: u64) -> Result<Vec<EventRecord>> {
+        self.store.list_events_after(session_id, after_seq)
+    }
+
+    pub async fn list_events_routed(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+    ) -> Result<Vec<EventRecord>> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => self.store.list_events_after(session_id, after_seq),
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::ListEvents {
+                            session_id: session_id.to_string(),
+                            after_seq,
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::Events { events } => Ok(events),
+                    other => bail!("unexpected ListEvents response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    pub fn list_pending_approvals(&self, session_id: Option<&str>) -> Result<Vec<PendingApproval>> {
+        self.store.list_pending_approvals(session_id)
+    }
+
+    pub async fn list_approvals_routed(&self, session_id: &str) -> Result<Vec<PendingApproval>> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => self.store.list_pending_approvals(Some(session_id)),
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::ListApprovals {
+                            session_id: session_id.to_string(),
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::Approvals { approvals } => Ok(approvals),
+                    other => bail!("unexpected ListApprovals response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    pub async fn spawn_session_on(
+        self: &Arc<Self>,
+        target_node: Option<String>,
+        title: Option<String>,
+        thread_id: Option<ThreadId>,
+        driver_name: String,
+        workspace: WorkspaceSpec,
+        initial_prompt: Option<String>,
+        policy: SessionPolicy,
+    ) -> Result<SessionSummary> {
+        if let Some(q) = target_node.filter(|s| !s.trim().is_empty()) {
+            if let Some(peer) = self.resolve_peer_query(&q).await? {
+                match self
+                    .call_remote(
+                        &peer.endpoint_id,
+                        RpcRequest::SpawnSession {
+                            title,
+                            thread_id,
+                            driver: driver_name,
+                            workspace,
+                            initial_prompt,
+                            policy,
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::Session { session } => {
+                        self.emit_summary_only(session.clone(), false);
+                        return Ok(session);
+                    }
+                    other => bail!("unexpected remote SpawnSession response: {other:?}"),
+                }
+            }
+        }
+        self.spawn_session(title, thread_id, driver_name, workspace, initial_prompt, policy)
+            .await
     }
 
     pub async fn spawn_session(
@@ -113,10 +586,11 @@ impl Supervisor {
         let (summary, created_ev) =
             self.store
                 .create_session(title, thread_id, driver_name, ws, policy, None)?;
-        self.emit(created_ev, summary.clone());
+        let tagged = self.tag_local(summary);
+        self.emit_local(created_ev, tagged.clone());
 
         if let Some(prompt) = initial_prompt.filter(|p| !p.trim().is_empty()) {
-            let sid = summary.session_id.clone();
+            let sid = tagged.session_id.clone();
             let sup = Arc::clone(self);
             tokio::spawn(async move {
                 if let Err(err) = sup
@@ -128,10 +602,9 @@ impl Supervisor {
             });
         }
 
-        Ok(summary)
+        Ok(tagged)
     }
 
-    /// Ensure an actor has a warm driver handle, cold-waking it from SQLite if needed.
     async fn ensure_warm(self: &Arc<Self>, session_id: &str) -> Result<Arc<Box<dyn DriverHandle>>> {
         if let Some(handle) = self.actors.read().await.get(session_id).cloned() {
             return Ok(handle);
@@ -184,7 +657,7 @@ impl Supervisor {
                     },
                     None,
                 )?;
-                self.emit(ev, sum);
+                self.emit_local(ev, sum);
                 return Err(err);
             }
         };
@@ -214,7 +687,7 @@ impl Supervisor {
                             sup.store
                                 .bind_native_session(&session_id, driver_name.clone(), native_id)
                         {
-                            sup.emit(rec, sum);
+                            sup.emit_local(rec, sum);
                         }
                     }
                     DriverEvent::MessageDelta {
@@ -232,7 +705,7 @@ impl Supervisor {
                             },
                             raw,
                         ) {
-                            sup.emit(rec, sum);
+                            sup.emit_local(rec, sum);
                         }
                     }
                     DriverEvent::ToolCallStarted {
@@ -250,7 +723,7 @@ impl Supervisor {
                             },
                             raw,
                         ) {
-                            sup.emit(rec, sum);
+                            sup.emit_local(rec, sum);
                         }
                     }
                     DriverEvent::ToolCallOutput {
@@ -268,7 +741,7 @@ impl Supervisor {
                             },
                             raw,
                         ) {
-                            sup.emit(rec, sum);
+                            sup.emit_local(rec, sum);
                         }
                     }
                     DriverEvent::ApprovalRequested {
@@ -286,7 +759,7 @@ impl Supervisor {
                             summary,
                             args,
                         ) {
-                            sup.emit(rec, sum);
+                            sup.emit_local(rec, sum);
                         }
                     }
                     DriverEvent::TurnCompleted {
@@ -304,14 +777,13 @@ impl Supervisor {
                             },
                             raw,
                         ) {
-                            sup.emit(rec, sum);
+                            sup.emit_local(rec, sum);
                         }
                         if let Ok((rec, sum)) =
                             sup.store.set_state(&session_id, SessionState::Idle, None)
                         {
-                            sup.emit(rec, sum);
+                            sup.emit_local(rec, sum);
                         }
-                        // Drain any queued inbox messages now that the turn boundary finished.
                         let sup_drain = Arc::clone(&sup);
                         let sid_drain = session_id.clone();
                         tokio::spawn(async move {
@@ -335,7 +807,7 @@ impl Supervisor {
                                 },
                                 None,
                             ) {
-                                sup.emit(rec, sum);
+                                sup.emit_local(rec, sum);
                             }
                         }
                     }
@@ -344,7 +816,7 @@ impl Supervisor {
                             sup.store
                                 .append_event(&session_id, EventKind::Error { message }, None)
                         {
-                            sup.emit(rec, sum);
+                            sup.emit_local(rec, sum);
                         }
                     }
                     DriverEvent::Exited { reason } => {
@@ -358,7 +830,7 @@ impl Supervisor {
                                     SessionState::Cold,
                                     Some(format!("driver_exited: {reason}")),
                                 ) {
-                                    sup.emit(rec, sum);
+                                    sup.emit_local(rec, sum);
                                 }
                             }
                         }
@@ -367,6 +839,35 @@ impl Supervisor {
                 }
             }
         });
+    }
+
+    pub async fn send_prompt_routed(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+        mode: PromptMode,
+        source_label: String,
+    ) -> Result<EventRecord> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => self.send_prompt(session_id, text, mode, source_label).await,
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::SendPrompt {
+                            session_id: session_id.to_string(),
+                            text,
+                            mode,
+                            source: source_label,
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::Event { event } => Ok(event),
+                    other => bail!("unexpected remote SendPrompt response: {other:?}"),
+                }
+            }
+        }
     }
 
     pub async fn send_prompt(
@@ -400,16 +901,15 @@ impl Supervisor {
             },
             None,
         )?;
-        self.emit(prompt_ev.clone(), sum);
+        self.emit_local(prompt_ev.clone(), sum);
 
         if row.summary.state != SessionState::Running {
             let (st_ev, st_sum) = self
                 .store
                 .set_state(session_id, SessionState::Running, None)?;
-            self.emit(st_ev, st_sum);
+            self.emit_local(st_ev, st_sum);
         }
 
-        // If this session was forked without a native session yet, prepend the condensed checkpoint.
         let effective_prompt =
             if row.summary.native_session_id.is_none() && row.summary.last_seq > 1 {
                 let cp = self.build_tier2_checkpoint(session_id)?;
@@ -431,7 +931,7 @@ impl Supervisor {
                 },
                 None,
             )?;
-            self.emit(err_ev, err_sum);
+            self.emit_local(err_ev, err_sum);
             return Err(err);
         }
 
@@ -444,26 +944,47 @@ impl Supervisor {
         to_session_id: &str,
         body: String,
     ) -> Result<AgentEnvelope> {
-        let from_row = self
-            .store
-            .get_session(from_session_id)?
-            .ok_or_else(|| anyhow!("sender session {from_session_id} not found"))?;
-        let to_row = self
-            .store
-            .get_session(to_session_id)?
-            .ok_or_else(|| anyhow!("recipient session {to_session_id} not found"))?;
+        let (thread_id, from_label, from_is_local) =
+            if let Some(row) = self.store.get_session(from_session_id)? {
+                (
+                    row.summary.thread_id.clone(),
+                    format!(
+                        "{}@{} ({})",
+                        row.summary.title, self.node_name, row.summary.driver
+                    ),
+                    row.summary.state != SessionState::Moved,
+                )
+            } else {
+                // Sender may live on a remote node when triggered from UI
+                let remote = self
+                    .list_sessions()?
+                    .into_iter()
+                    .find(|s| s.session_id == from_session_id)
+                    .ok_or_else(|| anyhow!("sender session {from_session_id} not found"))?;
+                (
+                    remote.thread_id,
+                    format!("{}@{} ({})", remote.title, remote.owner_name, remote.driver),
+                    false,
+                )
+            };
+
+        let target_owner = self.route_owner(to_session_id)?;
+        let target_endpoint = match &target_owner {
+            SessionOwner::Local => self.node_id.clone(),
+            SessionOwner::Remote(peer_id) => peer_id.clone(),
+        };
 
         let envelope = AgentEnvelope {
             msg_id: new_message_id(),
-            thread_id: from_row.summary.thread_id.clone(),
+            thread_id,
             correlation_id: None,
             from: ActorRef {
                 node: self.node_id.clone(),
                 session_id: Some(from_session_id.to_string()),
-                label: format!("{} ({})", from_row.summary.title, from_row.summary.driver),
+                label: from_label,
             },
             to: TargetRef::Session {
-                session_id: to_row.summary.session_id.clone(),
+                session_id: to_session_id.to_string(),
             },
             priority: DeliveryPriority::Normal,
             body,
@@ -473,38 +994,73 @@ impl Supervisor {
             expires_at_ms: now_ms() + 15 * 60 * 1000,
         };
 
-        // "Save the key, then act": persist outbox + EnvelopeSent before delivering.
+        // "Save the key, then act": persist durable outbox before delivering.
         self.store
-            .record_outbox(&self.node_id, Some(to_session_id), &envelope)?;
-        let (sent_ev, sent_sum) = self.store.append_event(
-            from_session_id,
-            EventKind::EnvelopeSent {
-                envelope: envelope.clone(),
-            },
-            None,
-        )?;
-        self.emit(sent_ev, sent_sum);
+            .record_outbox(&target_endpoint, Some(to_session_id), &envelope)?;
+        if from_is_local {
+            let (sent_ev, sent_sum) = self.store.append_event(
+                from_session_id,
+                EventKind::EnvelopeSent {
+                    envelope: envelope.clone(),
+                },
+                None,
+            )?;
+            self.emit_local(sent_ev, sent_sum);
+        }
 
-        self.deliver_envelope(envelope.clone()).await?;
-        self.store.mark_outbox_acked(&envelope.msg_id)?;
+        match target_owner {
+            SessionOwner::Local => {
+                self.deliver_envelope(envelope.clone()).await?;
+                self.store.mark_outbox_acked(&envelope.msg_id)?;
+            }
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::DeliverEnvelope {
+                            envelope: envelope.clone(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(RpcResponse::Ok) => {
+                        self.store.mark_outbox_acked(&envelope.msg_id)?;
+                    }
+                    Err(err) => {
+                        warn!(
+                            peer = %peer_id,
+                            msg_id = %envelope.msg_id,
+                            ?err,
+                            "remote peer offline; envelope queued in durable outbox for retry"
+                        );
+                    }
+                    Ok(other) => {
+                        warn!(peer = %peer_id, ?other, "unexpected DeliverEnvelope response");
+                    }
+                }
+            }
+        }
         Ok(envelope)
     }
 
-    /// Persist an incoming `AgentEnvelope` into the target session's inbox and wake it if idle/cold.
     pub async fn deliver_envelope(self: &Arc<Self>, envelope: AgentEnvelope) -> Result<()> {
         let target_session = match &envelope.to {
             TargetRef::Session { session_id } => session_id.clone(),
-            TargetRef::Role { .. } => {
-                bail!("role-based target routing requires Phase 2 gossip directory")
-            }
+            TargetRef::Role { .. } => bail!("role-based routing not yet implemented"),
         };
 
         let target = self
             .store
             .get_session(&target_session)?
             .ok_or_else(|| anyhow!("target session {target_session} not found"))?;
+        if target.summary.state == SessionState::Moved {
+            if let Some(new_owner) = target.summary.moved_to_endpoint {
+                self.call_remote(&new_owner, RpcRequest::DeliverEnvelope { envelope })
+                    .await?;
+                return Ok(());
+            }
+        }
 
-        // Enforce thread hop & turn budget
         let existing_count = self.store.count_thread_envelopes(&envelope.thread_id)?;
         if envelope.hop_count > target.policy.max_hops
             || existing_count >= target.policy.max_thread_turns
@@ -523,11 +1079,10 @@ impl Supervisor {
                 },
                 None,
             )?;
-            self.emit(ev, sum);
+            self.emit_local(ev, sum);
             bail!("thread budget reached for {}", envelope.thread_id);
         }
 
-        // Persist & dedupe by msg_id before waking
         let is_new = self.store.enqueue_inbox(&target_session, &envelope)?;
         if !is_new {
             return Ok(());
@@ -540,7 +1095,7 @@ impl Supervisor {
             },
             None,
         )?;
-        self.emit(recv_ev, recv_sum);
+        self.emit_local(recv_ev, recv_sum);
 
         if matches!(target.summary.state, SessionState::Cold | SessionState::Idle) {
             self.drain_inbox(&target_session).await?;
@@ -577,6 +1132,38 @@ impl Supervisor {
         Ok(())
     }
 
+    pub async fn resolve_approval_routed(
+        self: &Arc<Self>,
+        session_id: &str,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        resolved_by: EndpointId,
+    ) -> Result<EventRecord> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => {
+                self.resolve_approval(session_id, approval_id, decision, resolved_by)
+                    .await
+            }
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::ResolveApproval {
+                            session_id: session_id.to_string(),
+                            approval_id: approval_id.to_string(),
+                            decision,
+                            resolved_by,
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::Event { event } => Ok(event),
+                    other => bail!("unexpected remote ResolveApproval response: {other:?}"),
+                }
+            }
+        }
+    }
+
     pub async fn resolve_approval(
         self: &Arc<Self>,
         session_id: &str,
@@ -600,18 +1187,19 @@ impl Supervisor {
             }
         };
 
-        self.emit(resolved.event.clone(), resolved.summary);
+        self.emit_local(resolved.event.clone(), resolved.summary);
 
         if let Some(handle) = self.actors.read().await.get(session_id).cloned() {
-            let (st_ev, st_sum) = self
-                .store
-                .set_state(session_id, SessionState::Running, Some("approval_resolved".into()))?;
-            self.emit(st_ev, st_sum);
+            let (st_ev, st_sum) = self.store.set_state(
+                session_id,
+                SessionState::Running,
+                Some("approval_resolved".into()),
+            )?;
+            self.emit_local(st_ev, st_sum);
             handle
                 .resolve_approval(&resolved.vendor_request_id, decision)
                 .await?;
         } else {
-            // Driver timed out / daemon restarted while waiting: durable state preserved!
             let (note_ev, note_sum) = self.store.append_event(
                 session_id,
                 EventKind::MigrationNote {
@@ -619,12 +1207,28 @@ impl Supervisor {
                 },
                 None,
             )?;
-            self.emit(note_ev, note_sum);
+            self.emit_local(note_ev, note_sum);
             let (st_ev, st_sum) = self.store.set_state(session_id, SessionState::Cold, None)?;
-            self.emit(st_ev, st_sum);
+            self.emit_local(st_ev, st_sum);
         }
 
         Ok(resolved.event)
+    }
+
+    pub async fn interrupt_routed(self: &Arc<Self>, session_id: &str) -> Result<()> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => self.interrupt(session_id).await,
+            SessionOwner::Remote(peer_id) => {
+                self.call_remote(
+                    &peer_id,
+                    RpcRequest::Interrupt {
+                        session_id: session_id.to_string(),
+                    },
+                )
+                .await?;
+                Ok(())
+            }
+        }
     }
 
     pub async fn interrupt(self: &Arc<Self>, session_id: &str) -> Result<()> {
@@ -632,6 +1236,29 @@ impl Supervisor {
             handle.interrupt().await?;
         }
         Ok(())
+    }
+
+    pub async fn hibernate_routed(self: &Arc<Self>, session_id: &str) -> Result<SessionSummary> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => self.hibernate(session_id).await,
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::Hibernate {
+                            session_id: session_id.to_string(),
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::Session { session } => {
+                        self.emit_summary_only(session.clone(), false);
+                        Ok(session)
+                    }
+                    other => bail!("unexpected remote Hibernate response: {other:?}"),
+                }
+            }
+        }
     }
 
     pub async fn hibernate(self: &Arc<Self>, session_id: &str) -> Result<SessionSummary> {
@@ -643,8 +1270,44 @@ impl Supervisor {
             SessionState::Cold,
             Some("hibernated_by_operator".into()),
         )?;
-        self.emit(ev, sum.clone());
-        Ok(sum)
+        let tagged = self.tag_local(sum);
+        self.emit_local(ev, tagged.clone());
+        Ok(tagged)
+    }
+
+    pub async fn fork_session_routed(
+        self: &Arc<Self>,
+        source_session_id: &str,
+        at_seq: Option<u64>,
+        override_driver: Option<String>,
+        title: Option<String>,
+    ) -> Result<SessionSummary> {
+        match self.route_owner(source_session_id)? {
+            SessionOwner::Local => {
+                self.fork_session(source_session_id, at_seq, override_driver, title)
+                    .await
+            }
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::ForkSession {
+                            source_session_id: source_session_id.to_string(),
+                            at_seq,
+                            override_driver,
+                            title,
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::Session { session } => {
+                        self.emit_summary_only(session.clone(), false);
+                        Ok(session)
+                    }
+                    other => bail!("unexpected remote ForkSession response: {other:?}"),
+                }
+            }
+        }
     }
 
     pub async fn fork_session(
@@ -662,13 +1325,146 @@ impl Supervisor {
         let (summary, events) =
             self.store
                 .fork_session(source_session_id, at_seq, override_driver, title)?;
+        let tagged = self.tag_local(summary);
+        let _ = self.store.upsert_directory_summary(&tagged);
         for ev in events {
-            let _ = self.bus.send(WsServerMessage::Event { event: ev });
+            let msg = WsServerMessage::Event { event: ev };
+            let _ = self.bus.send(msg.clone());
+            let _ = self.local_origin_bus.send(msg);
         }
-        let _ = self.bus.send(WsServerMessage::SessionUpdated {
+        let sum_msg = WsServerMessage::SessionUpdated {
+            session: tagged.clone(),
+        };
+        let _ = self.bus.send(sum_msg.clone());
+        let _ = self.local_origin_bus.send(sum_msg);
+        Ok(tagged)
+    }
+
+    // ── Live Session Migration (`wisp move`) ─────────────────────────────────
+
+    /// Move a local session to a paired target node over Iroh with atomic generation fencing.
+    pub async fn move_session(
+        self: &Arc<Self>,
+        session_id: &str,
+        target_node_query: &str,
+        target_workspace_hint: Option<String>,
+    ) -> Result<MigrationAck> {
+        let Some(target_peer) = self.resolve_peer_query(target_node_query).await? else {
+            bail!("target node resolves to this same local node");
+        };
+
+        // 1. Freeze local actor (stop warm driver process so no more events append)
+        if let Some(handle) = self.actors.write().await.remove(session_id) {
+            let _ = handle.shutdown().await;
+        }
+        let _ = self.store.set_state(
+            session_id,
+            SessionState::Migrating,
+            Some(format!("migrating_to_{}", target_peer.label)),
+        );
+
+        let (row, events, pending_inbox) = self.store.export_session_for_migration(session_id)?;
+        let workspace_patch = capture_git_diff_patch(Path::new(&row.summary.workspace_path));
+
+        let bundle = MigrationBundle {
+            from_node: self.node_id.clone(),
+            from_node_name: self.node_name.clone(),
+            session: self.tag_local(row.summary.clone()),
+            policy: row.policy,
+            events,
+            pending_inbox,
+            target_workspace_hint,
+            workspace_patch,
+        };
+
+        // 2. Transfer & commit on target node over Iroh
+        let resp = match self
+            .call_remote(&target_peer.endpoint_id, RpcRequest::MigrateSession { bundle })
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                // Roll back local freeze if target was unreachable
+                let _ = self.store.set_state(
+                    session_id,
+                    SessionState::Cold,
+                    Some("migration_aborted".into()),
+                );
+                return Err(err);
+            }
+        };
+
+        let ack = match resp {
+            RpcResponse::Migrated { ack } => ack,
+            other => {
+                let _ = self.store.set_state(
+                    session_id,
+                    SessionState::Cold,
+                    Some("migration_aborted".into()),
+                );
+                bail!("unexpected MigrateSession response: {other:?}");
+            }
+        };
+
+        // 3. Tombstone local copy so this node never writes to this session again
+        let mut moved_summary = self.store.tombstone_moved_session(
+            session_id,
+            &ack.target_node,
+            ack.new_generation,
+        )?;
+        moved_summary.state = SessionState::Cold;
+        moved_summary.owner_node = ack.target_node.clone();
+        moved_summary.owner_name = ack.target_node_name.clone();
+        moved_summary.last_seq = ack.last_seq;
+        moved_summary.moved_to_endpoint = None;
+        self.emit_summary_only(moved_summary, false);
+
+        Ok(ack)
+    }
+
+    async fn accept_migrated_session(
+        self: &Arc<Self>,
+        bundle: MigrationBundle,
+    ) -> Result<MigrationAck> {
+        let resolved_ws = match &bundle.target_workspace_hint {
+            Some(hint) if !hint.trim().is_empty() => resolve_workspace_path(hint),
+            _ => {
+                let orig = PathBuf::from(&bundle.session.workspace_path);
+                if orig.exists() {
+                    orig
+                } else {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                }
+            }
+        };
+        let resolved_ws_str = resolved_ws.display().to_string();
+
+        let (ack, summary, emitted) = self.store.import_migrated_session(
+            &bundle,
+            &self.node_id,
+            &self.node_name,
+            &resolved_ws_str,
+        )?;
+        let _ = self.store.upsert_directory_summary(&summary);
+        for ev in emitted {
+            let msg = WsServerMessage::Event { event: ev };
+            let _ = self.bus.send(msg.clone());
+            let _ = self.local_origin_bus.send(msg);
+        }
+        let sum_msg = WsServerMessage::SessionUpdated {
             session: summary.clone(),
+        };
+        let _ = self.bus.send(sum_msg.clone());
+        let _ = self.local_origin_bus.send(sum_msg);
+
+        // If any pending inbox messages rode along, drain them on the new owner!
+        let sup_drain = Arc::clone(self);
+        let sid = summary.session_id.clone();
+        tokio::spawn(async move {
+            let _ = sup_drain.drain_inbox(&sid).await;
         });
-        Ok(summary)
+
+        Ok(ack)
     }
 
     fn build_tier2_checkpoint(&self, session_id: &str) -> Result<String> {
@@ -679,7 +1475,10 @@ impl Supervisor {
             match ev.kind {
                 EventKind::PromptAccepted { source, text, .. } => {
                     if !current_assistant.is_empty() {
-                        lines.push(format!("Assistant: {}", std::mem::take(&mut current_assistant)));
+                        lines.push(format!(
+                            "Assistant: {}",
+                            std::mem::take(&mut current_assistant)
+                        ));
                     }
                     lines.push(format!("{}: {}", source.label, text));
                 }
@@ -692,7 +1491,10 @@ impl Supervisor {
                 }
                 EventKind::TurnCompleted { .. } => {
                     if !current_assistant.is_empty() {
-                        lines.push(format!("Assistant: {}", std::mem::take(&mut current_assistant)));
+                        lines.push(format!(
+                            "Assistant: {}",
+                            std::mem::take(&mut current_assistant)
+                        ));
                     }
                 }
                 _ => {}
@@ -706,6 +1508,251 @@ impl Supervisor {
     }
 }
 
+#[async_trait]
+impl RpcHandler for Supervisor {
+    async fn authorize_subscriber(&self, remote_id: &str) -> bool {
+        self.store.is_peer_authorized(remote_id).unwrap_or(false)
+    }
+
+    fn subscribe_local_bus(&self) -> broadcast::Receiver<WsServerMessage> {
+        self.local_origin_bus.subscribe()
+    }
+
+    async fn handle_rpc(&self, remote_id: String, req: RpcRequest) -> RpcResponse {
+        // Pairing is the only RPC allowed from an unauthenticated EndpointId (gated by one-time token).
+        if let RpcRequest::Pair {
+            token,
+            node_name,
+            addr_json,
+            drivers,
+        } = req
+        {
+            let maybe_grant = self.pairing_tokens.lock().await.remove(&token);
+            let Some((role, expires_at)) = maybe_grant else {
+                return RpcResponse::Error {
+                    message: "invalid or already used pairing token".into(),
+                };
+            };
+            if now_ms() > expires_at {
+                return RpcResponse::Error {
+                    message: "pairing token expired".into(),
+                };
+            }
+
+            let peer = PeerInfo {
+                endpoint_id: remote_id.clone(),
+                label: node_name,
+                role,
+                is_local: false,
+                online: true,
+                addr_json: Some(addr_json),
+                drivers,
+                last_seen_ms: Some(now_ms()),
+            };
+            if let Err(e) = self.store.upsert_peer(&peer) {
+                return RpcResponse::Error {
+                    message: format!("failed saving peer: {e}"),
+                };
+            }
+            self.online_peers.write().await.insert(remote_id.clone());
+            let _ = self.bus.send(WsServerMessage::PeerUpdated { peer });
+
+            let our_addr = match self.net.read().await.as_ref() {
+                Some(n) => n.addr_json().unwrap_or_default(),
+                None => String::new(),
+            };
+            return RpcResponse::Paired {
+                node_id: self.node_id.clone(),
+                node_name: self.node_name.clone(),
+                role: PeerRole::Owner,
+                addr_json: our_addr,
+                drivers: self.drivers.descriptors(),
+            };
+        }
+
+        // Strict zero-account ACL: every other RPC requires remote_id to be in `peers`.
+        if !self.store.is_peer_authorized(&remote_id).unwrap_or(false) {
+            return RpcResponse::Error {
+                message: format!("unauthorized peer {remote_id}"),
+            };
+        }
+
+        // Note: We only have `&self` here, so for methods that spawn tasks needing `Arc<Self>`
+        // we handle them cleanly via an Arc wrapper below.
+        match req {
+            RpcRequest::NodeStatus => match self.list_local_sessions() {
+                Ok(sessions) => RpcResponse::NodeStatus {
+                    info: self.node_info(),
+                    sessions,
+                },
+                Err(e) => RpcResponse::Error {
+                    message: e.to_string(),
+                },
+            },
+            RpcRequest::ListSessions => match self.list_local_sessions() {
+                Ok(sessions) => RpcResponse::Sessions { sessions },
+                Err(e) => RpcResponse::Error {
+                    message: e.to_string(),
+                },
+            },
+            RpcRequest::ListEvents {
+                session_id,
+                after_seq,
+            } => match self.store.list_events_after(&session_id, after_seq) {
+                Ok(events) => RpcResponse::Events { events },
+                Err(e) => RpcResponse::Error {
+                    message: e.to_string(),
+                },
+            },
+            RpcRequest::ListApprovals { session_id } => {
+                match self.store.list_pending_approvals(Some(&session_id)) {
+                    Ok(approvals) => RpcResponse::Approvals { approvals },
+                    Err(e) => RpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            _ => RpcResponse::Error {
+                message: "internal: use SupervisorRpcWrapper for mutating RPCs".into(),
+            },
+        }
+    }
+}
+
+/// Thin wrapper holding `Arc<Supervisor>` so `RpcHandler` can invoke `Arc<Supervisor>` methods
+/// (spawning drivers, draining inboxes, starting peer watchers) cleanly.
+pub struct SupervisorRpc(pub Arc<Supervisor>);
+
+#[async_trait]
+impl RpcHandler for SupervisorRpc {
+    async fn authorize_subscriber(&self, remote_id: &str) -> bool {
+        self.0.authorize_subscriber(remote_id).await
+    }
+
+    fn subscribe_local_bus(&self) -> broadcast::Receiver<WsServerMessage> {
+        self.0.subscribe_local_bus()
+    }
+
+    async fn handle_rpc(&self, remote_id: String, req: RpcRequest) -> RpcResponse {
+        match req {
+            RpcRequest::Pair { .. } => {
+                let resp = self.0.handle_rpc(remote_id.clone(), req).await;
+                if matches!(resp, RpcResponse::Paired { .. }) {
+                    self.0.ensure_peer_watcher(remote_id).await;
+                }
+                resp
+            }
+            RpcRequest::NodeStatus
+            | RpcRequest::ListSessions
+            | RpcRequest::ListEvents { .. }
+            | RpcRequest::ListApprovals { .. } => self.0.handle_rpc(remote_id, req).await,
+            other => {
+                if !self.0.store.is_peer_authorized(&remote_id).unwrap_or(false) {
+                    return RpcResponse::Error {
+                        message: format!("unauthorized peer {remote_id}"),
+                    };
+                }
+                match other {
+                    RpcRequest::SpawnSession {
+                        title,
+                        thread_id,
+                        driver,
+                        workspace,
+                        initial_prompt,
+                        policy,
+                    } => match self
+                        .0
+                        .spawn_session(title, thread_id, driver, workspace, initial_prompt, policy)
+                        .await
+                    {
+                        Ok(session) => RpcResponse::Session { session },
+                        Err(e) => RpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    RpcRequest::SendPrompt {
+                        session_id,
+                        text,
+                        mode,
+                        source,
+                    } => match self.0.send_prompt(&session_id, text, mode, source).await {
+                        Ok(event) => RpcResponse::Event { event },
+                        Err(e) => RpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    RpcRequest::ResolveApproval {
+                        session_id,
+                        approval_id,
+                        decision,
+                        resolved_by,
+                    } => match self
+                        .0
+                        .resolve_approval(&session_id, &approval_id, decision, resolved_by)
+                        .await
+                    {
+                        Ok(event) => RpcResponse::Event { event },
+                        Err(e) => RpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    RpcRequest::Interrupt { session_id } => match self.0.interrupt(&session_id).await
+                    {
+                        Ok(()) => RpcResponse::Ok,
+                        Err(e) => RpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    RpcRequest::Hibernate { session_id } => match self.0.hibernate(&session_id).await
+                    {
+                        Ok(session) => RpcResponse::Session { session },
+                        Err(e) => RpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    RpcRequest::ForkSession {
+                        source_session_id,
+                        at_seq,
+                        override_driver,
+                        title,
+                    } => match self
+                        .0
+                        .fork_session(&source_session_id, at_seq, override_driver, title)
+                        .await
+                    {
+                        Ok(session) => RpcResponse::Session { session },
+                        Err(e) => RpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    RpcRequest::DeliverEnvelope { envelope } => {
+                        match self.0.deliver_envelope(envelope).await {
+                            Ok(()) => RpcResponse::Ok,
+                            Err(e) => RpcResponse::Error {
+                                message: e.to_string(),
+                            },
+                        }
+                    }
+                    RpcRequest::MigrateSession { bundle } => {
+                        match self.0.accept_migrated_session(bundle).await {
+                            Ok(ack) => RpcResponse::Migrated { ack },
+                            Err(e) => RpcResponse::Error {
+                                message: e.to_string(),
+                            },
+                        }
+                    }
+                    RpcRequest::Subscribe
+                    | RpcRequest::Pair { .. }
+                    | RpcRequest::NodeStatus
+                    | RpcRequest::ListSessions
+                    | RpcRequest::ListEvents { .. }
+                    | RpcRequest::ListApprovals { .. } => RpcResponse::Ok,
+                }
+            }
+        }
+    }
+}
+
 fn resolve_workspace_path(raw: &str) -> PathBuf {
     let p = PathBuf::from(raw);
     if p.is_absolute() {
@@ -714,5 +1761,23 @@ fn resolve_workspace_path(raw: &str) -> PathBuf {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(p)
+    }
+}
+
+fn capture_git_diff_patch(workspace: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["diff", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
     }
 }

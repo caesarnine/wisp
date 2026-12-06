@@ -1,5 +1,6 @@
 const state = {
   info: null,
+  peers: new Map(),
   sessions: new Map(),
   activeSessionId: null,
   eventsBySession: new Map(),
@@ -76,6 +77,37 @@ function renderDrivers() {
   }
 }
 
+function renderPeers() {
+  const peers = Array.from(state.peers.values());
+  const newSel = el("new-node");
+  if (newSel) {
+    const prev = newSel.value;
+    newSel.innerHTML = "";
+    for (const p of peers) {
+      const opt = document.createElement("option");
+      opt.value = p.endpoint_id;
+      const status = p.is_local ? "local" : p.online ? "online" : "offline";
+      opt.textContent = `${p.label} (${status})`;
+      newSel.appendChild(opt);
+    }
+    if (prev && peers.some((p) => p.endpoint_id === prev)) newSel.value = prev;
+  }
+
+  const list = el("peers-list");
+  if (list) {
+    list.innerHTML = "";
+    for (const p of peers) {
+      const row = document.createElement("div");
+      row.className = "mono-subtle";
+      row.style.cssText =
+        "display:flex;justify-content:space-between;align-items:center;padding:6px 8px;border:1px solid var(--border-hairline);border-radius:6px;";
+      const st = p.is_local ? "local" : p.online ? "online" : "offline";
+      row.innerHTML = `<span><strong>${escapeHtml(p.label)}</strong> · ${p.endpoint_id.slice(0, 12)}</span><span>${st}</span>`;
+      list.appendChild(row);
+    }
+  }
+}
+
 function renderSessionList() {
   const list = el("session-list");
   const filter = state.filter.trim().toLowerCase();
@@ -86,7 +118,8 @@ function renderSessionList() {
       return (
         s.title.toLowerCase().includes(filter) ||
         s.session_id.toLowerCase().includes(filter) ||
-        s.driver.toLowerCase().includes(filter)
+        s.driver.toLowerCase().includes(filter) ||
+        (s.owner_name || "").toLowerCase().includes(filter)
       );
     });
 
@@ -110,6 +143,7 @@ function renderSessionList() {
       s.pending_approvals > 0
         ? `<span class="approval-count">${s.pending_approvals} approval</span>`
         : "";
+    const owner = s.owner_name || "local";
 
     btn.innerHTML = `
       <div class="session-item-top">
@@ -118,9 +152,9 @@ function renderSessionList() {
       </div>
       <div class="session-item-meta">
         <span class="dot-state dot-${s.state}"></span>
-        <span>${escapeHtml(s.driver)}</span>
+        <span>@${escapeHtml(owner)}</span>
         <span>·</span>
-        <span>${s.state.replace("_", " ")}</span>
+        <span>${escapeHtml(s.driver)}</span>
         <span>·</span>
         <span>#${s.last_seq}</span>
       </div>
@@ -143,6 +177,7 @@ function renderActiveHeader() {
   const pill = el("active-state-pill");
   pill.textContent = s.state.replace("_", " ");
   pill.className = `state-pill state-${s.state}`;
+  el("active-node-tag").textContent = `@${s.owner_name || "local"}`;
   el("active-driver-tag").textContent = s.driver;
   el("active-id").textContent = s.session_id;
   el("active-gen").textContent = `gen ${s.generation}`;
@@ -437,6 +472,9 @@ function connectWs() {
       if (frame.session.session_id === state.activeSessionId) {
         renderActiveHeader();
       }
+    } else if (frame.type === "peer_updated") {
+      state.peers.set(frame.peer.endpoint_id, frame.peer);
+      renderPeers();
     } else if (frame.type === "event") {
       const ev = frame.event;
       mergeEvents(ev.session_id, [ev]);
@@ -469,6 +507,15 @@ async function spawnSession(payload) {
   await selectSession(summary.session_id);
 }
 
+async function refreshPeers() {
+  const peers = await api("/api/peers");
+  state.peers.clear();
+  for (const p of peers) {
+    state.peers.set(p.endpoint_id, p);
+  }
+  renderPeers();
+}
+
 function wireEvents() {
   // Theme toggle
   const savedTheme = localStorage.getItem("wisp-theme") || "light";
@@ -488,8 +535,52 @@ function wireEvents() {
     btn.onclick = () => el(btn.dataset.closeModal).close();
   });
 
-  el("btn-new-session").onclick = () => el("modal-new").showModal();
-  el("btn-empty-new").onclick = () => el("modal-new").showModal();
+  el("btn-peers").onclick = async () => {
+    await refreshPeers().catch(() => {});
+    el("modal-peers").showModal();
+  };
+
+  el("btn-gen-ticket").onclick = async () => {
+    try {
+      const resp = await api("/api/pair", { method: "POST", body: JSON.stringify({}) });
+      const out = el("pair-ticket-out");
+      out.value = resp.ticket;
+      out.classList.remove("hidden");
+      out.select();
+      showToast("Pairing ticket generated (valid 5m)");
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+
+  el("form-join").onsubmit = async (e) => {
+    e.preventDefault();
+    const ticket = el("join-ticket-in").value.trim();
+    if (!ticket) return;
+    try {
+      const peer = await api("/api/join", {
+        method: "POST",
+        body: JSON.stringify({ ticket }),
+      });
+      el("join-ticket-in").value = "";
+      await refreshPeers();
+      const sessions = await api("/api/sessions");
+      for (const s of sessions) state.sessions.set(s.session_id, s);
+      renderSessionList();
+      showToast(`Paired with ${peer.label} over Iroh`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+
+  el("btn-new-session").onclick = () => {
+    renderPeers();
+    el("modal-new").showModal();
+  };
+  el("btn-empty-new").onclick = () => {
+    renderPeers();
+    el("modal-new").showModal();
+  };
   el("btn-empty-demo").onclick = () =>
     spawnSession({
       title: "Demo Actor",
@@ -502,6 +593,7 @@ function wireEvents() {
     e.preventDefault();
     try {
       await spawnSession({
+        node_id: el("new-node").value || null,
         title: el("new-title").value.trim() || null,
         driver: el("new-driver").value,
         workspace: { path: el("new-workspace").value.trim() || "." },
@@ -577,6 +669,48 @@ function wireEvents() {
     }
   };
 
+  el("btn-move").onclick = async () => {
+    if (!state.activeSessionId) return;
+    await refreshPeers().catch(() => {});
+    const s = state.sessions.get(state.activeSessionId);
+    const remotes = Array.from(state.peers.values()).filter(
+      (p) => !p.is_local && p.endpoint_id !== s.owner_node
+    );
+    if (remotes.length === 0) {
+      showToast("Pair another node first (click Nodes) to move this session.");
+      return;
+    }
+    const sel = el("move-target");
+    sel.innerHTML = "";
+    for (const p of remotes) {
+      const opt = document.createElement("option");
+      opt.value = p.endpoint_id;
+      opt.textContent = `${p.label} (${p.online ? "online" : "offline"})`;
+      sel.appendChild(opt);
+    }
+    el("modal-move").showModal();
+  };
+
+  el("form-move").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!state.activeSessionId) return;
+    try {
+      const ack = await api(`/api/sessions/${state.activeSessionId}/move`, {
+        method: "POST",
+        body: JSON.stringify({
+          target_node: el("move-target").value,
+          workspace_hint: el("move-workspace").value.trim() || null,
+        }),
+      });
+      el("move-workspace").value = "";
+      el("modal-move").close();
+      await selectSession(ack.session_id);
+      showToast(`Moved to ${ack.target_node_name} (gen ${ack.new_generation})`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+
   el("btn-fork").onclick = () => {
     if (!state.activeSessionId) return;
     const s = state.sessions.get(state.activeSessionId);
@@ -619,7 +753,7 @@ function wireEvents() {
     for (const p of peers) {
       const opt = document.createElement("option");
       opt.value = p.session_id;
-      opt.textContent = `${p.title} (${p.driver} · ${p.state})`;
+      opt.textContent = `${p.title} (@${p.owner_name || "local"} · ${p.driver} · ${p.state})`;
       sel.appendChild(opt);
     }
     el("modal-envelope").showModal();
@@ -654,6 +788,7 @@ async function boot() {
   try {
     state.info = await api("/api/info");
     renderDrivers();
+    await refreshPeers();
     const sessions = await api("/api/sessions");
     for (const s of sessions) {
       state.sessions.set(s.session_id, s);

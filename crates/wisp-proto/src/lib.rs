@@ -435,6 +435,10 @@ pub struct SessionSummary {
     pub last_seq: u64,
     pub pending_approvals: usize,
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub owner_node: EndpointId,
+    #[serde(default)]
+    pub owner_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -456,6 +460,220 @@ pub struct NodeInfo {
     pub drivers: Vec<DriverDescriptor>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerRole {
+    #[default]
+    Owner,
+    Server,
+    Delegate,
+    Viewer,
+}
+
+impl PeerRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Server => "server",
+            Self::Delegate => "delegate",
+            Self::Viewer => "viewer",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "owner" => Self::Owner,
+            "server" => Self::Server,
+            "delegate" => Self::Delegate,
+            "viewer" => Self::Viewer,
+            _ => Self::Server,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub endpoint_id: EndpointId,
+    pub label: String,
+    pub role: PeerRole,
+    #[serde(default)]
+    pub is_local: bool,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub addr_json: Option<String>,
+    #[serde(default)]
+    pub drivers: Vec<DriverDescriptor>,
+    #[serde(default)]
+    pub last_seen_ms: Option<i64>,
+}
+
+/// Shareable out-of-band pairing ticket (`wisp1_...`) exchanged to authorize two nodes over Iroh.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingTicket {
+    pub endpoint_id: EndpointId,
+    pub node_name: String,
+    pub addr_json: String,
+    pub token: String,
+    pub role: PeerRole,
+    pub expires_at_ms: i64,
+}
+
+impl PairingTicket {
+    pub fn encode(&self) -> Result<String, serde_json::Error> {
+        use base64::Engine;
+        let bytes = serde_json::to_vec(self)?;
+        Ok(format!(
+            "wisp1_{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+        ))
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, String> {
+        use base64::Engine;
+        let trimmed = raw.trim();
+        let body = trimmed
+            .strip_prefix("wisp1_")
+            .ok_or_else(|| "ticket must start with 'wisp1_'".to_string())?;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(body)
+            .map_err(|e| format!("invalid base64 ticket: {e}"))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid ticket JSON: {e}"))
+    }
+}
+
+/// Complete durable payload streamed over Iroh when moving a session between nodes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrationBundle {
+    pub from_node: EndpointId,
+    pub from_node_name: String,
+    pub session: SessionSummary,
+    pub policy: SessionPolicy,
+    pub events: Vec<EventRecord>,
+    pub pending_inbox: Vec<AgentEnvelope>,
+    #[serde(default)]
+    pub target_workspace_hint: Option<String>,
+    #[serde(default)]
+    pub workspace_patch: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrationAck {
+    pub session_id: SessionId,
+    pub new_generation: u64,
+    pub last_seq: u64,
+    pub target_node: EndpointId,
+    pub target_node_name: String,
+}
+
+/// RPC requests exchanged over Iroh QUIC bi-streams on `WISP_RPC_ALPN`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RpcRequest {
+    Pair {
+        token: String,
+        node_name: String,
+        addr_json: String,
+        drivers: Vec<DriverDescriptor>,
+    },
+    NodeStatus,
+    ListSessions,
+    SpawnSession {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        thread_id: Option<ThreadId>,
+        driver: String,
+        workspace: WorkspaceSpec,
+        #[serde(default)]
+        initial_prompt: Option<String>,
+        #[serde(default)]
+        policy: SessionPolicy,
+    },
+    ListEvents {
+        session_id: SessionId,
+        #[serde(default)]
+        after_seq: u64,
+    },
+    SendPrompt {
+        session_id: SessionId,
+        text: String,
+        #[serde(default)]
+        mode: PromptMode,
+        source: String,
+    },
+    ListApprovals {
+        session_id: SessionId,
+    },
+    ResolveApproval {
+        session_id: SessionId,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        resolved_by: EndpointId,
+    },
+    Interrupt {
+        session_id: SessionId,
+    },
+    Hibernate {
+        session_id: SessionId,
+    },
+    ForkSession {
+        source_session_id: SessionId,
+        #[serde(default)]
+        at_seq: Option<u64>,
+        #[serde(default)]
+        override_driver: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    DeliverEnvelope {
+        envelope: AgentEnvelope,
+    },
+    MigrateSession {
+        bundle: MigrationBundle,
+    },
+    /// Upgrades the bi-stream into a live push feed of `WsServerMessage` frames.
+    Subscribe,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RpcResponse {
+    Ok,
+    Error {
+        message: String,
+    },
+    Paired {
+        node_id: EndpointId,
+        node_name: String,
+        role: PeerRole,
+        addr_json: String,
+        drivers: Vec<DriverDescriptor>,
+    },
+    NodeStatus {
+        info: NodeInfo,
+        sessions: Vec<SessionSummary>,
+    },
+    Sessions {
+        sessions: Vec<SessionSummary>,
+    },
+    Session {
+        session: SessionSummary,
+    },
+    Events {
+        events: Vec<EventRecord>,
+    },
+    Event {
+        event: EventRecord,
+    },
+    Approvals {
+        approvals: Vec<PendingApproval>,
+    },
+    Migrated {
+        ack: MigrationAck,
+    },
+}
+
 /// Client -> Daemon WebSocket frames.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -475,6 +693,7 @@ pub enum WsClientMessage {
 pub enum WsServerMessage {
     Event { event: EventRecord },
     SessionUpdated { session: SessionSummary },
+    PeerUpdated { peer: PeerInfo },
     ReplayComplete { session_id: SessionId, last_seq: u64 },
     Pong,
 }
