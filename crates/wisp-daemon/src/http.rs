@@ -38,6 +38,7 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
         .route("/api/sessions/{id}/hibernate", post(hibernate_session))
         .route("/api/sessions/{id}/fork", post(fork_session))
         .route("/api/sessions/{id}/move", post(move_session))
+        .route("/api/drain", post(drain_local_sessions))
         .route("/api/sessions/{id}/artifacts", post(publish_artifact))
         .route("/api/sessions/{id}/approvals", get(list_approvals))
         .route(
@@ -288,10 +289,30 @@ async fn move_session(
     Json(req): Json<MoveRequest>,
 ) -> Response {
     match sup
-        .move_session(&id, &req.target_node, req.workspace_hint)
+        .move_session_routed(&id, &req.target_node, req.workspace_hint)
         .await
     {
         Ok(ack) => Json(ack).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DrainRequest {
+    target_node: String,
+    #[serde(default)]
+    workspace_hint: Option<String>,
+}
+
+async fn drain_local_sessions(
+    State(sup): State<Arc<Supervisor>>,
+    Json(req): Json<DrainRequest>,
+) -> Response {
+    match sup
+        .drain_local_sessions(&req.target_node, req.workspace_hint)
+        .await
+    {
+        Ok(report) => Json(report).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
 }

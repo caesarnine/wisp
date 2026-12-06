@@ -15,11 +15,11 @@ use wisp_drivers::{
 };
 use wisp_net::{NetNode, RpcHandler};
 use wisp_proto::{
-    ActorRef, AgentEnvelope, ApprovalDecision, BlobAttachment, DeliveryPriority, EndpointId,
-    EventKind, EventRecord, MigrationAck, MigrationBundle, NativeStateRef, NodeInfo,
-    PairingTicket, PeerInfo, PeerRole, PendingApproval, PortTunnelInfo, PromptMode, RpcRequest,
-    RpcResponse, SessionId, SessionPolicy, SessionState, SessionSummary, TargetRef, ThreadId,
-    ThreadStatus, WorkspaceDeltaRef, WorkspaceSpec, WsServerMessage, new_approval_id,
+    ActorRef, AgentEnvelope, ApprovalDecision, BlobAttachment, DeliveryPriority, DrainFailure,
+    DrainReport, EndpointId, EventKind, EventRecord, MigrationAck, MigrationBundle, NativeStateRef,
+    NodeInfo, PairingTicket, PeerInfo, PeerRole, PendingApproval, PortTunnelInfo, PromptMode,
+    RpcRequest, RpcResponse, SessionId, SessionPolicy, SessionState, SessionSummary, TargetRef,
+    ThreadId, ThreadStatus, WorkspaceDeltaRef, WorkspaceSpec, WsServerMessage, new_approval_id,
     new_message_id, now_ms,
 };
 use wisp_store::{ApprovalResolveOutcome, Store};
@@ -2077,7 +2077,92 @@ impl Supervisor {
         Ok(info)
     }
 
-    // ── Live Session Migration (`wisp move`) ─────────────────────────────────
+    // ── Live Session Migration (`wisp move` & `wisp drain`) ──────────────────
+
+    /// Migrate either a locally-owned session or ask a remote owner peer to migrate it to `target_node_query`.
+    pub async fn move_session_routed(
+        self: &Arc<Self>,
+        session_id: &str,
+        target_node_query: &str,
+        target_workspace_hint: Option<String>,
+    ) -> Result<MigrationAck> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => {
+                self.move_session(session_id, target_node_query, target_workspace_hint)
+                    .await
+            }
+            SessionOwner::Remote(owner_peer) => {
+                let target_id = match self.resolve_peer_query(target_node_query).await? {
+                    Some(peer) => peer.endpoint_id,
+                    None => self.node_id.clone(),
+                };
+                if target_id == owner_peer {
+                    bail!("session is already hosted on that node");
+                }
+                match self
+                    .call_remote(
+                        &owner_peer,
+                        RpcRequest::RequestMove {
+                            session_id: session_id.to_string(),
+                            target_node: target_id,
+                            target_workspace_hint,
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::Migrated { ack } => Ok(ack),
+                    other => bail!("unexpected remote RequestMove response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// Hand off all active/cold local sessions on this node to a paired remote node (e.g., before closing a laptop).
+    pub async fn drain_local_sessions(
+        self: &Arc<Self>,
+        target_node_query: &str,
+        target_workspace_hint: Option<String>,
+    ) -> Result<DrainReport> {
+        let Some(target_peer) = self.resolve_peer_query(target_node_query).await? else {
+            bail!("target node resolves to this same local node");
+        };
+
+        let candidates: Vec<SessionSummary> = self
+            .store
+            .list_sessions()?
+            .into_iter()
+            .filter(|s| s.state != SessionState::Moved)
+            .collect();
+
+        let mut moved = Vec::new();
+        let mut failed = Vec::new();
+        for s in candidates {
+            match self
+                .move_session(
+                    &s.session_id,
+                    &target_peer.endpoint_id,
+                    target_workspace_hint.clone(),
+                )
+                .await
+            {
+                Ok(ack) => moved.push(ack),
+                Err(err) => failed.push(DrainFailure {
+                    session_id: s.session_id,
+                    title: s.title,
+                    error: err.to_string(),
+                }),
+            }
+        }
+
+        Ok(DrainReport {
+            from_node: self.node_id.clone(),
+            from_node_name: self.node_name.clone(),
+            target_node: target_peer.endpoint_id,
+            target_node_name: target_peer.label,
+            moved,
+            failed,
+        })
+    }
 
     pub async fn move_session(
         self: &Arc<Self>,
@@ -2574,6 +2659,20 @@ impl RpcHandler for SupervisorRpc {
                             },
                         }
                     }
+                    RpcRequest::RequestMove {
+                        session_id,
+                        target_node,
+                        target_workspace_hint,
+                    } => match self
+                        .0
+                        .move_session(&session_id, &target_node, target_workspace_hint)
+                        .await
+                    {
+                        Ok(ack) => RpcResponse::Migrated { ack },
+                        Err(e) => RpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    },
                     RpcRequest::Subscribe
                     | RpcRequest::Pair { .. }
                     | RpcRequest::NodeStatus

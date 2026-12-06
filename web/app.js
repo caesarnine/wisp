@@ -1,3 +1,9 @@
+/* ═══════════════════════════════════════════════════════════════════════════
+   wisp Web UI — Neutral Studio Client (Zero Dependencies)
+   Keyed incremental rendering · Markdown/Diff engine · Structured Approvals
+   Resizable Iroh Preview Drawer · Hand Off & Laptop Drain · Mobile Slide-Over
+   ═══════════════════════════════════════════════════════════════════════════ */
+
 const state = {
   info: null,
   peers: new Map(),
@@ -10,6 +16,20 @@ const state = {
   groupMode: localStorage.getItem("wisp-group-mode") || "node",
   filter: "",
   ws: null,
+
+  // Layout & Responsive State
+  sidebarCollapsed: localStorage.getItem("wisp-sidebar-collapsed") === "1",
+  sidebarAutoCollapsedByPreview: false,
+  mobileDrawerOpen: false,
+  mobileShowPreview: false,
+  attentionCollapsed: false,
+  previewWidth: Number(localStorage.getItem("wisp-preview-width")) || 460,
+
+  // Incremental Timeline Reconciliation
+  timelineSessionId: null,
+  timelineRaf: null,
+  diffCache: new Map(), // blob_hash -> { manifest, patch, untracked } | { text }
+
   // Inline @node/agent composer routing
   routeTarget: null, // { type: "session", sessionId, title, ownerName } | { type: "spawn", endpointId, nodeLabel }
   routeKind: "direct", // "direct" | "envelope"
@@ -18,11 +38,13 @@ const state = {
     items: [],
     selectedIdx: 0,
   },
+
   // ⌘K Fleet Command Palette
   palette: {
     items: [],
     selectedIdx: 0,
   },
+
   // Remote Port Preview split-pane (tunneled over Iroh /wisp/tunnel/1)
   tunnels: [],
   preview: {
@@ -56,38 +78,445 @@ function showToast(msg, action = null) {
   }
   toast.classList.remove("hidden");
   clearTimeout(showToast._t);
-  showToast._t = setTimeout(() => toast.classList.add("hidden"), action ? 4800 : 3000);
+  showToast._t = setTimeout(() => toast.classList.add("hidden"), action ? 5200 : 3200);
 }
 
 async function api(path, options = {}) {
   const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
   });
-  const text = await res.text();
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = text;
-  }
   if (!res.ok) {
-    throw new Error((data && data.error) || `HTTP ${res.status}`);
+    let msg = `HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      if (body.error) msg = body.error;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(msg);
   }
-  return data;
+  if (res.status === 204) return null;
+  return res.json();
 }
 
-function escapeHtml(str) {
-  return String(str)
+function escapeHtml(s) {
+  return String(s ?? "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 function formatTime(ms) {
+  if (!ms) return "";
   const d = new Date(ms);
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
+
+function formatBytes(n) {
+  const bytes = Number(n || 0);
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Display smart tail of a workspace path (`/home/antigravity/wisp/.` -> `…/wisp`). */
+function formatWorkspaceTail(rawPath) {
+  if (!rawPath) return "";
+  const cleaned = String(rawPath)
+    .replace(/\/+\.$/, "")
+    .replace(/\/+$/, "");
+  if (!cleaned || cleaned === ".") return ".";
+  const parts = cleaned.split("/").filter(Boolean);
+  if (parts.length <= 2) return cleaned;
+  return `…/${parts.slice(-1)[0]}`;
+}
+
+async function copyText(text, label = "Copied to clipboard") {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(label);
+  } catch {
+    // Fallback for restricted contexts
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      showToast(label);
+    } catch {
+      showToast(`Copy failed: ${text}`);
+    }
+    ta.remove();
+  }
+}
+
+function isNarrowDesktop() {
+  return window.innerWidth <= 1320 && window.innerWidth > 820;
+}
+
+function isMobileViewport() {
+  return window.innerWidth <= 820;
+}
+
+function isEditableFocused() {
+  const a = document.activeElement;
+  if (!a) return false;
+  const tag = a.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || a.isContentEditable;
+}
+
+function anyModalOpen() {
+  return Boolean(document.querySelector("dialog[open]"));
+}
+
+// ── Layout Controls (Sidebar Collapse, Split Resizer, Mobile Drawer/Tabs) ────
+
+function applyLayoutClasses() {
+  const shell = el("app");
+  if (!shell) return;
+  shell.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+  shell.classList.toggle("mobile-drawer-open", state.mobileDrawerOpen);
+  shell.classList.toggle("mobile-show-preview", state.mobileShowPreview && state.preview.open);
+
+  const backdrop = el("sidebar-backdrop");
+  if (backdrop) backdrop.classList.toggle("hidden", !state.mobileDrawerOpen);
+
+  const reopenBtn = el("btn-expand-sidebar");
+  if (reopenBtn) {
+    reopenBtn.classList.toggle("hidden", !state.sidebarCollapsed);
+  }
+
+  const pane = el("preview-pane");
+  if (pane) {
+    pane.style.setProperty("--preview-width", `${state.previewWidth}px`);
+  }
+
+  // Mobile Chat | Preview switcher
+  const sw = el("mobile-view-switch");
+  if (sw) {
+    sw.classList.toggle("hidden", !state.preview.open);
+    sw.querySelectorAll("[data-mobile-view]").forEach((btn) => {
+      const target = btn.dataset.mobileView;
+      const isAct = (target === "preview") === state.mobileShowPreview;
+      btn.classList.toggle("active", isAct);
+    });
+  }
+}
+
+function setSidebarCollapsed(collapsed, { manual = true } = {}) {
+  state.sidebarCollapsed = Boolean(collapsed);
+  if (manual) {
+    state.sidebarAutoCollapsedByPreview = false;
+    localStorage.setItem("wisp-sidebar-collapsed", state.sidebarCollapsed ? "1" : "0");
+  }
+  applyLayoutClasses();
+}
+
+function setMobileDrawer(open) {
+  state.mobileDrawerOpen = Boolean(open);
+  applyLayoutClasses();
+}
+
+function wireSplitResizer() {
+  const resizer = el("split-resizer");
+  const shell = el("app");
+  if (!resizer || !shell) return;
+
+  let dragging = false;
+
+  const updateWidth = (clientX) => {
+    const view = el("session-view");
+    if (!view) return;
+    const rect = view.getBoundingClientRect();
+    const maxW = Math.max(320, Math.floor(rect.width * 0.65));
+    const desired = Math.round(rect.right - clientX);
+    const clamped = Math.max(300, Math.min(maxW, desired));
+    state.previewWidth = clamped;
+    const pane = el("preview-pane");
+    if (pane) pane.style.setProperty("--preview-width", `${clamped}px`);
+  };
+
+  resizer.addEventListener("pointerdown", (e) => {
+    if (isMobileViewport()) return;
+    dragging = true;
+    resizer.classList.add("dragging");
+    shell.classList.add("resizing-split");
+    resizer.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+
+  resizer.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    updateWidth(e.clientX);
+  });
+
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    resizer.classList.remove("dragging");
+    shell.classList.remove("resizing-split");
+    try {
+      resizer.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    localStorage.setItem("wisp-preview-width", String(state.previewWidth));
+  };
+
+  resizer.addEventListener("pointerup", endDrag);
+  resizer.addEventListener("pointercancel", endDrag);
+  resizer.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      const delta = e.key === "ArrowLeft" ? 32 : -32;
+      state.previewWidth = Math.max(300, Math.min(820, state.previewWidth + delta));
+      localStorage.setItem("wisp-preview-width", String(state.previewWidth));
+      applyLayoutClasses();
+    }
+  });
+}
+
+// ── Zero-Dependency Safe Markdown, Code & Diff Renderer ──────────────────────
+
+function renderDiffLinesHtml(rawDiff) {
+  return String(rawDiff || "")
+    .split("\n")
+    .map((line) => {
+      const esc = escapeHtml(line);
+      if (line.startsWith("+") && !line.startsWith("+++")) {
+        return `<span class="diff-line diff-line-add">${esc}</span>`;
+      }
+      if (line.startsWith("-") && !line.startsWith("---")) {
+        return `<span class="diff-line diff-line-del">${esc}</span>`;
+      }
+      if (line.startsWith("@@") || line.startsWith("diff --git")) {
+        return `<span class="diff-line diff-line-hunk">${esc}</span>`;
+      }
+      return `<span class="diff-line">${esc}</span>`;
+    })
+    .join("\n");
+}
+
+function renderInlineMarkdown(text) {
+  // Stash inline code spans first so bold/italic/links don't mangle code
+  const codeSlots = [];
+  let s = escapeHtml(text).replace(/`([^`\n]+)`/g, (_, inner) => {
+    const idx = codeSlots.length;
+    codeSlots.push(`<code>${inner}</code>`);
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  // Safe links [label](https://...)
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
+    return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  });
+  // Bold **text**
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  // Italic *text*
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+
+  // Restore inline code spans
+  s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)] || "");
+  return s;
+}
+
+function renderMarkdown(rawSrc) {
+  const src = String(rawSrc || "").replace(/\r\n/g, "\n");
+  if (!src.trim()) return "";
+
+  // Extract fenced code blocks first
+  const blocks = [];
+  const tokenSrc = src.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = blocks.length;
+    const cleanLang = (lang || "").trim().toLowerCase();
+    const trimmed = code.replace(/\n$/, "");
+    const bodyHtml =
+      cleanLang === "diff" || cleanLang === "patch"
+        ? renderDiffLinesHtml(trimmed)
+        : escapeHtml(trimmed);
+    blocks.push(
+      `<div class="code-block">` +
+        `<div class="code-block-header">` +
+        `<span>${escapeHtml(cleanLang || "code")}</span>` +
+        `<button type="button" class="text-btn btn-copy-code" data-code="${escapeHtml(trimmed)}">Copy</button>` +
+        `</div>` +
+        `<pre><code>${bodyHtml}</code></pre>` +
+        `</div>`
+    );
+    return `\n\u0000BLOCK${idx}\u0000\n`;
+  });
+
+  const lines = tokenSrc.split("\n");
+  const out = [];
+  let inUl = false;
+  let inOl = false;
+  let para = [];
+
+  const flushPara = () => {
+    if (para.length > 0) {
+      out.push(`<p>${renderInlineMarkdown(para.join("\n")).replace(/\n/g, "<br/>")}</p>`);
+      para = [];
+    }
+  };
+  const closeLists = () => {
+    if (inUl) {
+      out.push("</ul>");
+      inUl = false;
+    }
+    if (inOl) {
+      out.push("</ol>");
+      inOl = false;
+    }
+  };
+
+  for (const line of lines) {
+    const blockMatch = line.match(/^\u0000BLOCK(\d+)\u0000$/);
+    if (blockMatch) {
+      flushPara();
+      closeLists();
+      out.push(blocks[Number(blockMatch[1])] || "");
+      continue;
+    }
+    if (!line.trim()) {
+      flushPara();
+      closeLists();
+      continue;
+    }
+    if (/^---+$/.test(line.trim())) {
+      flushPara();
+      closeLists();
+      out.push("<hr/>");
+      continue;
+    }
+    const hMatch = line.match(/^(#{1,3})\s+(.+)$/);
+    if (hMatch) {
+      flushPara();
+      closeLists();
+      const lvl = hMatch[1].length;
+      out.push(`<h${lvl}>${renderInlineMarkdown(hMatch[2])}</h${lvl}>`);
+      continue;
+    }
+    const bqMatch = line.match(/^>\s?(.*)$/);
+    if (bqMatch) {
+      flushPara();
+      closeLists();
+      out.push(`<blockquote>${renderInlineMarkdown(bqMatch[1])}</blockquote>`);
+      continue;
+    }
+    const ulMatch = line.match(/^\s*[-*]\s+(.+)$/);
+    if (ulMatch) {
+      flushPara();
+      if (inOl) {
+        out.push("</ol>");
+        inOl = false;
+      }
+      if (!inUl) {
+        out.push("<ul>");
+        inUl = true;
+      }
+      out.push(`<li>${renderInlineMarkdown(ulMatch[1])}</li>`);
+      continue;
+    }
+    const olMatch = line.match(/^\s*\d+\.\s+(.+)$/);
+    if (olMatch) {
+      flushPara();
+      if (inUl) {
+        out.push("</ul>");
+        inUl = false;
+      }
+      if (!inOl) {
+        out.push("<ol>");
+        inOl = true;
+      }
+      out.push(`<li>${renderInlineMarkdown(olMatch[1])}</li>`);
+      continue;
+    }
+    closeLists();
+    para.push(line);
+  }
+  flushPara();
+  closeLists();
+  return out.join("");
+}
+
+/** Decompress a gzipped tar archive (workspace_delta blob) in-browser and extract manifest + diff.patch. */
+async function inspectWorkspaceBlob(blobHash, sourceNode) {
+  if (state.diffCache.has(blobHash)) {
+    return state.diffCache.get(blobHash);
+  }
+  const url = `/api/blobs/${encodeURIComponent(blobHash)}?node=${encodeURIComponent(sourceNode || "")}`;
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Failed loading blob (HTTP ${res.status})`);
+  }
+  const buf = await res.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+
+  // Detect gzip magic bytes (0x1f 0x8b) and decompress via native DecompressionStream
+  let tarBytes = bytes;
+  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b && typeof DecompressionStream !== "undefined") {
+    const ds = new DecompressionStream("gzip");
+    const decompressed = await new Response(new Blob([bytes]).stream().pipeThrough(ds)).arrayBuffer();
+    tarBytes = new Uint8Array(decompressed);
+  }
+
+  // Parse POSIX tar 512-byte blocks
+  const files = new Map();
+  const dec = new TextDecoder("utf-8", { fatal: false });
+  let offset = 0;
+  while (offset + 512 <= tarBytes.length) {
+    const header = tarBytes.subarray(offset, offset + 512);
+    // All-zero block signals end of tar archive
+    let nonZero = false;
+    for (let i = 0; i < 512; i++) {
+      if (header[i] !== 0) {
+        nonZero = true;
+        break;
+      }
+    }
+    if (!nonZero) break;
+
+    const name = dec.decode(header.subarray(0, 100)).replace(/\0.*$/, "").trim();
+    const sizeOctal = dec.decode(header.subarray(124, 136)).replace(/\0.*$/, "").trim();
+    const size = parseInt(sizeOctal, 8);
+    offset += 512;
+    if (!Number.isFinite(size) || size < 0 || offset + size > tarBytes.length) break;
+
+    const content = tarBytes.subarray(offset, offset + size);
+    if (name === "manifest.json" || name === "diff.patch") {
+      files.set(name, dec.decode(content));
+    }
+    offset += Math.ceil(size / 512) * 512;
+  }
+
+  let parsed;
+  if (files.has("manifest.json") || files.has("diff.patch")) {
+    let manifest = null;
+    try {
+      manifest = files.has("manifest.json") ? JSON.parse(files.get("manifest.json")) : null;
+    } catch {
+      manifest = null;
+    }
+    parsed = {
+      manifest,
+      patch: files.get("diff.patch") || "",
+      untracked: (manifest && manifest.untracked_files) || [],
+    };
+  } else {
+    parsed = { text: dec.decode(tarBytes).slice(0, 16000) };
+  }
+
+  state.diffCache.set(blobHash, parsed);
+  return parsed;
+}
+
+// ── Peers, Drivers & Fleet Helpers ──────────────────────────────────────────
 
 function getSortedPeers() {
   return Array.from(state.peers.values()).sort((a, b) => {
@@ -97,354 +526,383 @@ function getSortedPeers() {
   });
 }
 
-function getAttentionSessions() {
-  return Array.from(state.sessions.values())
-    .filter(
-      (s) =>
-        s.pending_approvals > 0 ||
-        s.state === "waiting_approval" ||
-        s.state === "failed"
-    )
-    .sort((a, b) => {
-      if (a.pending_approvals !== b.pending_approvals) {
-        return b.pending_approvals - a.pending_approvals;
-      }
-      return b.updated_at_ms - a.updated_at_ms;
-    });
+function getPeerDrivers(endpointId) {
+  const peer = endpointId ? state.peers.get(endpointId) : null;
+  if (peer && Array.isArray(peer.drivers) && peer.drivers.length > 0) {
+    return peer.drivers;
+  }
+  return (state.info && state.info.drivers) || [];
+}
+
+function pickDefaultDriverForNode(endpointId) {
+  const drivers = getPeerDrivers(endpointId);
+  const preferred = ["claude", "codex", "pi", "mock"];
+  for (const name of preferred) {
+    const hit = drivers.find((d) => d.name === name && d.available);
+    if (hit) return hit.name;
+  }
+  const anyAvail = drivers.find((d) => d.available);
+  return anyAvail ? anyAvail.name : "mock";
+}
+
+function getLocalSessions() {
+  if (!state.info) return [];
+  return Array.from(state.sessions.values()).filter(
+    (s) => s.owner_node === state.info.node_id && s.state !== "moved"
+  );
+}
+
+function getOnlineRemotePeers() {
+  return getSortedPeers().filter((p) => !p.is_local && p.online);
+}
+
+function populateDriverSelect(selectEl, drivers, selectedValue = null) {
+  if (!selectEl) return;
+  const current = selectedValue || selectEl.value;
+  selectEl.innerHTML = "";
+  for (const d of drivers) {
+    const opt = document.createElement("option");
+    opt.value = d.name;
+    const avail = d.available ? "" : " (not installed)";
+    const t1 = d.native_teleport ? " · Tier-1" : "";
+    opt.textContent = `${d.name}${t1}${avail}`;
+    opt.disabled = !d.available;
+    selectEl.appendChild(opt);
+  }
+  if (current && Array.from(selectEl.options).some((o) => o.value === current && !o.disabled)) {
+    selectEl.value = current;
+  } else {
+    const firstEnabled = Array.from(selectEl.options).find((o) => !o.disabled);
+    if (firstEnabled) selectEl.value = firstEnabled.value;
+  }
 }
 
 function renderDrivers() {
   if (!state.info) return;
-  el("node-name").textContent = `${state.info.node_name} · ${state.info.node_id.slice(0, 12)}`;
-  const pills = el("driver-pills");
-  pills.innerHTML = "";
-  for (const d of state.info.drivers) {
-    const span = document.createElement("span");
-    span.className = `driver-pill ${d.available ? "" : "unavailable"}`;
-    span.title = d.description + (d.available ? " (ready)" : " (binary not on PATH)");
-    span.textContent = d.name;
-    pills.appendChild(span);
+  const nodeNameEl = el("node-name");
+  if (nodeNameEl) {
+    nodeNameEl.textContent = state.info.node_name;
+    nodeNameEl.title = `${state.info.node_name} · ${state.info.node_id}`;
   }
 
-  for (const selectId of ["new-driver", "fork-driver"]) {
-    const sel = el(selectId);
-    const current = sel.value;
-    sel.innerHTML = "";
-    for (const d of state.info.drivers) {
-      const opt = document.createElement("option");
-      opt.value = d.name;
-      opt.textContent = `${d.name}${d.available ? "" : " (CLI not found)"}`;
-      sel.appendChild(opt);
-    }
-    if (current) sel.value = current;
-  }
+  populateDriverSelect(el("fork-driver"), state.info.drivers || []);
+  const selectedNewNode = el("new-node") && el("new-node").value;
+  populateDriverSelect(el("new-driver"), getPeerDrivers(selectedNewNode));
 }
 
 function renderPeers() {
   const peers = getSortedPeers();
   const onlineCount = peers.filter((p) => p.is_local || p.online).length;
-  const countLabel = el("peer-count-label");
-  if (countLabel) {
-    countLabel.textContent =
-      peers.length === 1 ? "1 node" : `${onlineCount}/${peers.length} nodes`;
+  el("peer-count-label").textContent =
+    peers.length === 1 ? "1 node" : `${onlineCount}/${peers.length} nodes`;
+
+  const dot = el("fleet-health-dot");
+  if (dot) {
+    dot.classList.toggle("online", onlineCount > 0);
   }
 
-  const newSel = el("new-node");
-  if (newSel) {
-    const prev = newSel.value;
-    newSel.innerHTML = "";
+  // Populate New Session target node selector
+  const newNodeSel = el("new-node");
+  if (newNodeSel) {
+    const prev = newNodeSel.value;
+    newNodeSel.innerHTML = "";
     for (const p of peers) {
       const opt = document.createElement("option");
       opt.value = p.endpoint_id;
-      const status = p.is_local ? "local" : p.online ? "online" : "offline";
-      opt.textContent = `${p.label} (${status})`;
-      newSel.appendChild(opt);
+      const tag = p.is_local ? "local" : p.online ? "online" : "offline";
+      opt.textContent = `@${p.label} (${tag})`;
+      newNodeSel.appendChild(opt);
     }
-    if (prev && peers.some((p) => p.endpoint_id === prev)) newSel.value = prev;
+    if (prev && peers.some((p) => p.endpoint_id === prev)) {
+      newNodeSel.value = prev;
+    }
+    populateDriverSelect(el("new-driver"), getPeerDrivers(newNodeSel.value));
   }
 
-  const list = el("peers-list");
-  if (list) {
-    list.innerHTML = "";
+  // Populate Peers & Drivers modal with rich per-node driver capabilities
+  const peersList = el("peers-list");
+  if (peersList) {
+    peersList.innerHTML = "";
     for (const p of peers) {
-      const row = document.createElement("div");
-      row.className = "mono-subtle";
-      row.style.cssText =
-        "display:flex;justify-content:space-between;align-items:center;padding:6px 8px;border:1px solid var(--border-hairline);border-radius:6px;";
-      const st = p.is_local ? "local" : p.online ? "online" : "offline";
-      row.innerHTML = `<span><strong>${escapeHtml(p.label)}</strong> · ${p.endpoint_id.slice(0, 12)}</span><span>${st}</span>`;
-      list.appendChild(row);
+      const card = document.createElement("div");
+      card.className = "peer-card";
+      const statusText = p.is_local ? "local" : p.online ? "online" : "offline";
+      const dotClass = p.is_local || p.online ? "dot-running" : "dot-cold";
+      const drivers = Array.isArray(p.drivers) ? p.drivers : [];
+      const driversHtml = drivers.length
+        ? drivers
+            .map(
+              (d) =>
+                `<span class="driver-tag ${d.available ? "" : "unavailable"}" title="${escapeHtml(d.description || d.name)}">${escapeHtml(d.name)}${d.native_teleport && d.available ? " · T1" : ""}</span>`
+            )
+            .join("")
+        : `<span class="mono-subtle">No driver info yet</span>`;
+
+      card.innerHTML = `
+        <div class="peer-card-top">
+          <span style="display:inline-flex;align-items:center;gap:6px;font-weight:500;font-size:12.5px;">
+            <span class="dot-state ${dotClass}"></span>
+            <span>@${escapeHtml(p.label)}</span>
+          </span>
+          <span class="mono-subtle">${statusText} · ${escapeHtml(p.endpoint_id.slice(0, 12))}</span>
+        </div>
+        <div class="peer-drivers-row">${driversHtml}</div>
+      `;
+      peersList.appendChild(card);
     }
   }
 
-  // Footer Fleet Pills (click to filter sidebar to that node)
-  const fleet = el("fleet-nodes");
-  if (fleet) {
-    fleet.innerHTML = "";
-    for (const p of peers) {
-      const pill = document.createElement("button");
-      pill.type = "button";
-      const isOnline = p.is_local || p.online;
-      pill.className = `fleet-node-pill ${isOnline ? "" : "offline"}`;
-      pill.title = `${p.label} (${p.endpoint_id.slice(0, 12)}) — click to filter sessions`;
-      pill.innerHTML = `<span class="dot-state ${isOnline ? "dot-running" : "dot-cold"}"></span><span>${escapeHtml(p.label)}</span>`;
-      pill.onclick = () => {
-        const tag = `@${p.label}`;
-        const next = state.filter.trim().toLowerCase() === tag.toLowerCase() ? "" : tag;
-        state.filter = next;
-        el("session-filter").value = next;
-        renderSessionList();
-      };
-      fleet.appendChild(pill);
-    }
-  }
+  renderSessionList();
+}
 
-  // Keep By-Node sidebar view synchronized with peer online status
-  if (state.groupMode === "node") {
-    renderSessionList();
-  }
+// ── Deduplicated Needs Attention Fleet Strip ────────────────────────────────
+
+function getAttentionSessions() {
+  return Array.from(state.sessions.values())
+    .filter((s) => s.pending_approvals > 0 || s.state === "waiting_approval")
+    .sort((a, b) => b.updated_at_ms - a.updated_at_ms);
 }
 
 function renderAttentionInbox() {
   const box = el("attention-inbox");
-  const list = el("attention-list");
-  const badge = el("attention-count");
-  if (!box || !list || !badge) return;
+  const listEl = el("attention-list");
+  const countEl = el("attention-count");
+  const allUrgent = getAttentionSessions();
 
-  const urgent = getAttentionSessions();
-  if (urgent.length === 0) {
+  // Mobile attention shortcut reflects total fleet pending approvals
+  const mobBtn = el("btn-mobile-attention");
+  if (mobBtn) {
+    mobBtn.classList.toggle("hidden", allUrgent.length === 0);
+    el("mobile-attention-count").textContent = String(allUrgent.length);
+  }
+
+  // Deduplicate: do NOT duplicate the active session's approval card inside the sidebar
+  // since its Approval Dock is already open front-and-center.
+  const otherUrgent = allUrgent.filter((s) => s.session_id !== state.activeSessionId);
+
+  if (otherUrgent.length === 0) {
     box.classList.add("hidden");
-    list.innerHTML = "";
+    listEl.innerHTML = "";
     return;
   }
 
   box.classList.remove("hidden");
-  badge.textContent = String(urgent.length);
-  list.innerHTML = "";
+  box.classList.toggle("collapsed", state.attentionCollapsed);
+  const toggleBtn = el("btn-toggle-attention");
+  if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(!state.attentionCollapsed));
+  el("attention-summary-text").textContent =
+    otherUrgent.length === 1 ? "1 other approval" : `${otherUrgent.length} other approvals`;
+  countEl.textContent = String(otherUrgent.length);
+  listEl.innerHTML = "";
 
-  for (const s of urgent) {
-    const cachedApprovals = state.approvalsBySession.get(s.session_id);
-    if (
-      (s.pending_approvals > 0 || s.state === "waiting_approval") &&
-      cachedApprovals === undefined &&
-      !state.loadingApprovals.has(s.session_id)
-    ) {
+  for (const s of otherUrgent) {
+    const cached = state.approvalsBySession.get(s.session_id);
+    if (!cached && !state.loadingApprovals.has(s.session_id)) {
       state.loadingApprovals.add(s.session_id);
-      refreshApprovals(s.session_id)
-        .catch(() => {})
-        .finally(() => {
-          state.loadingApprovals.delete(s.session_id);
+      api(`/api/sessions/${s.session_id}/approvals`)
+        .then((aprs) => {
+          state.approvalsBySession.set(s.session_id, aprs);
           renderAttentionInbox();
-        });
+        })
+        .catch(() => {})
+        .finally(() => state.loadingApprovals.delete(s.session_id));
     }
 
-    const firstApr = cachedApprovals && cachedApprovals[0];
-    const owner = s.owner_name || "local";
+    const firstApr = cached && cached.length > 0 ? cached[0] : null;
     const card = document.createElement("div");
     card.className = "attention-item";
-    card.onclick = () => selectSession(s.session_id);
-
-    const subText = firstApr
-      ? `${firstApr.tool}: ${firstApr.summary}`
-      : s.state === "failed"
-        ? "Session failed — inspect timeline"
-        : `${s.pending_approvals || 1} approval pending`;
+    const summaryText = firstApr
+      ? formatApprovalCompactLine(firstApr)
+      : `${s.pending_approvals || 1} approval waiting`;
 
     card.innerHTML = `
       <div class="attention-item-top">
-        <span class="attention-item-title">${escapeHtml(s.title)}</span>
-        <span class="mono-subtle">@${escapeHtml(owner)}</span>
+        <span class="truncate">${escapeHtml(s.title)}</span>
+        <span class="mono-subtle nowrap">@${escapeHtml(s.owner_name || "local")}</span>
       </div>
-      <div class="attention-item-sub">${escapeHtml(subText)}</div>
+      <div class="attention-item-summary" title="${escapeHtml(summaryText)}">${escapeHtml(summaryText)}</div>
+      <div class="attention-item-actions"></div>
     `;
 
+    const actions = card.querySelector(".attention-item-actions");
     if (firstApr) {
-      const actions = document.createElement("div");
-      actions.className = "attention-item-actions";
-
       const allowBtn = document.createElement("button");
       allowBtn.type = "button";
-      allowBtn.className = "btn btn-primary btn-xs";
-      allowBtn.textContent = "Allow Once";
-      allowBtn.onclick = (e) => {
-        e.stopPropagation();
-        resolveApproval(s.session_id, firstApr.approval_id, "allow_once");
-      };
+      allowBtn.className = "btn btn-allow btn-xs";
+      allowBtn.textContent = "Allow";
+      allowBtn.onclick = () => resolveApproval(s.session_id, firstApr.approval_id, "allow_once");
 
       const denyBtn = document.createElement("button");
       denyBtn.type = "button";
       denyBtn.className = "btn btn-danger-ghost btn-xs";
       denyBtn.textContent = "Deny";
-      denyBtn.onclick = (e) => {
-        e.stopPropagation();
-        resolveApproval(s.session_id, firstApr.approval_id, "deny");
-      };
+      denyBtn.onclick = () => resolveApproval(s.session_id, firstApr.approval_id, "deny");
 
-      const inspectSpan = document.createElement("span");
-      inspectSpan.className = "mono-subtle";
-      inspectSpan.textContent = "Inspect →";
-
-      const leftBtns = document.createElement("div");
-      leftBtns.style.cssText = "display:flex;gap:5px;";
-      leftBtns.appendChild(allowBtn);
-      leftBtns.appendChild(denyBtn);
-
-      actions.appendChild(leftBtns);
-      actions.appendChild(inspectSpan);
-      card.appendChild(actions);
+      actions.appendChild(allowBtn);
+      actions.appendChild(denyBtn);
     }
 
-    list.appendChild(card);
+    const inspectBtn = document.createElement("button");
+    inspectBtn.type = "button";
+    inspectBtn.className = "text-btn";
+    inspectBtn.textContent = "Inspect →";
+    inspectBtn.onclick = () => selectSession(s.session_id);
+    actions.appendChild(inspectBtn);
+
+    listEl.appendChild(card);
   }
 }
 
-function createSessionButton(s, { showOwner = true } = {}) {
+// ── Session List (By Node | By Thread | All) ────────────────────────────────
+
+function createSessionButton(s, { showOwner = false } = {}) {
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = `session-item ${s.session_id === state.activeSessionId ? "active" : ""}`;
-  btn.onclick = () => selectSession(s.session_id);
+  btn.onclick = () => {
+    selectSession(s.session_id);
+    if (isMobileViewport()) setMobileDrawer(false);
+  };
 
-  const approvalHtml =
-    s.pending_approvals > 0
-      ? `<span class="approval-count">${s.pending_approvals} apr</span>`
-      : "";
-  const owner = s.owner_name || "local";
-  const ownerPart = showOwner ? `<span>@${escapeHtml(owner)}</span><span>·</span>` : "";
-
+  const apr = s.pending_approvals > 0 ? `<span class="apr-count">${s.pending_approvals} apr</span>` : "";
+  const ownerPrefix = showOwner ? `@${s.owner_name || "local"} · ` : "";
   btn.innerHTML = `
     <div class="session-item-top">
       <span class="session-item-title">${escapeHtml(s.title)}</span>
-      ${approvalHtml}
+      ${apr}
     </div>
     <div class="session-item-meta">
       <span class="dot-state dot-${s.state}"></span>
-      ${ownerPart}
-      <span>${escapeHtml(s.driver)}</span>
-      <span>·</span>
-      <span>${escapeHtml(s.state.replace("_", " "))}</span>
-      <span>·</span>
-      <span>#${s.last_seq}</span>
+      <span>${escapeHtml(ownerPrefix)}${escapeHtml(s.driver)} · ${s.state.replace("_", " ")} · #${s.last_seq}</span>
     </div>
   `;
   return btn;
 }
 
 function openNewSessionForNode(endpointId) {
-  renderPeers();
-  if (endpointId) {
-    const sel = el("new-node");
-    if (sel) sel.value = endpointId;
-  }
+  const sel = el("new-node");
+  if (sel && endpointId) sel.value = endpointId;
+  populateDriverSelect(el("new-driver"), getPeerDrivers(sel ? sel.value : null));
   el("modal-new").showModal();
   setTimeout(() => el("new-title").focus(), 20);
 }
 
 function renderSessionList() {
   const list = el("session-list");
-  const rawFilter = state.filter.trim().toLowerCase();
-  const filter = rawFilter.startsWith("@") ? rawFilter.slice(1) : rawFilter;
-
+  if (!list) return;
+  const filter = state.filter.trim().toLowerCase();
   const items = Array.from(state.sessions.values())
-    .sort((a, b) => b.updated_at_ms - a.updated_at_ms)
     .filter((s) => {
       if (!filter) return true;
       const owner = (s.owner_name || "local").toLowerCase();
       return (
         s.title.toLowerCase().includes(filter) ||
-        s.session_id.toLowerCase().includes(filter) ||
         s.driver.toLowerCase().includes(filter) ||
+        s.session_id.toLowerCase().includes(filter) ||
         owner.includes(filter) ||
-        (s.thread_id || "").toLowerCase().includes(filter)
+        `@${owner}`.includes(filter)
       );
-    });
+    })
+    .sort((a, b) => b.updated_at_ms - a.updated_at_ms);
 
   list.innerHTML = "";
 
   if (state.groupMode === "node") {
     const peers = getSortedPeers();
-    const byOwner = new Map();
+    const groups = new Map();
     for (const p of peers) {
-      byOwner.set(p.endpoint_id, {
-        endpointId: p.endpoint_id,
+      groups.set(p.endpoint_id, {
+        endpoint_id: p.endpoint_id,
         label: p.label,
+        is_local: p.is_local,
         online: p.is_local || p.online,
-        isLocal: p.is_local,
         sessions: [],
       });
     }
     for (const s of items) {
-      const key = s.owner_node || "local";
-      if (!byOwner.has(key)) {
-        byOwner.set(key, {
-          endpointId: key,
+      const key = s.owner_node || (state.info && state.info.node_id) || "local";
+      if (!groups.has(key)) {
+        groups.set(key, {
+          endpoint_id: key,
           label: s.owner_name || "local",
+          is_local: state.info && key === state.info.node_id,
           online: true,
-          isLocal: false,
           sessions: [],
         });
       }
-      byOwner.get(key).sessions.push(s);
+      groups.get(key).sessions.push(s);
     }
 
-    let renderedAny = false;
-    for (const group of byOwner.values()) {
-      if (filter && group.sessions.length === 0 && !group.label.toLowerCase().includes(filter)) {
-        continue;
-      }
-      renderedAny = true;
+    const hasRemoteOnline = getOnlineRemotePeers().length > 0;
+
+    for (const g of groups.values()) {
+      if (filter && g.sessions.length === 0) continue;
       const sec = document.createElement("div");
       sec.className = "group-section";
 
       const hdr = document.createElement("div");
       hdr.className = "group-header";
-      const statusTxt = group.isLocal ? "local" : group.online ? "online" : "offline";
+      const dotClass = g.online ? "dot-running" : "dot-cold";
+      const statusTag = g.is_local ? "local" : g.online ? "online" : "offline";
       hdr.innerHTML = `
         <div class="group-header-left">
-          <span class="dot-state ${group.online ? "dot-running" : "dot-cold"}"></span>
-          <span class="group-header-title">@${escapeHtml(group.label)}</span>
-          <span class="group-header-meta">${statusTxt} · ${group.sessions.length}</span>
+          <span class="dot-state ${dotClass}"></span>
+          <span class="group-header-title">@${escapeHtml(g.label)}</span>
+          <span class="group-header-meta">${statusTag} · ${g.sessions.length}</span>
         </div>
+        <div class="group-header-actions"></div>
       `;
-      const spawnBtn = document.createElement("button");
-      spawnBtn.type = "button";
-      spawnBtn.className = "text-btn";
-      spawnBtn.title = `Spawn new agent on @${group.label}`;
-      spawnBtn.textContent = "+";
-      spawnBtn.onclick = () => openNewSessionForNode(group.endpointId);
-      hdr.appendChild(spawnBtn);
+
+      const actions = hdr.querySelector(".group-header-actions");
+      // Local node gets signature "Hand Off All (Shut Laptop)" shortcut when sessions + remote server exist
+      if (g.is_local && g.sessions.length > 0 && hasRemoteOnline) {
+        const drainBtn = document.createElement("button");
+        drainBtn.type = "button";
+        drainBtn.className = "group-action-btn";
+        drainBtn.title = `Hand off all @${g.label} sessions to a remote server (Shut laptop)`;
+        drainBtn.textContent = "↗";
+        drainBtn.onclick = (e) => {
+          e.stopPropagation();
+          openDrainModal();
+        };
+        actions.appendChild(drainBtn);
+      }
+
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "group-action-btn";
+      addBtn.title = `Spawn new session on @${g.label}`;
+      addBtn.textContent = "+";
+      addBtn.onclick = (e) => {
+        e.stopPropagation();
+        openNewSessionForNode(g.endpoint_id);
+      };
+      actions.appendChild(addBtn);
+
       sec.appendChild(hdr);
 
-      if (group.sessions.length === 0) {
+      const box = document.createElement("div");
+      box.className = "group-items";
+      if (g.sessions.length === 0) {
         const empty = document.createElement("div");
         empty.className = "group-empty";
-        empty.textContent = "No sessions on this node";
-        sec.appendChild(empty);
+        empty.textContent = g.online ? "No active sessions" : "Node offline";
+        box.appendChild(empty);
       } else {
-        const box = document.createElement("div");
-        box.className = "group-items";
-        for (const s of group.sessions) {
+        for (const s of g.sessions) {
           box.appendChild(createSessionButton(s, { showOwner: false }));
         }
-        sec.appendChild(box);
       }
+      sec.appendChild(box);
       list.appendChild(sec);
-    }
-
-    if (!renderedAny) {
-      const p = document.createElement("p");
-      p.className = "mono-subtle";
-      p.style.padding = "12px 8px";
-      p.textContent = "No matching nodes or sessions.";
-      list.appendChild(p);
     }
     return;
   }
 
   if (state.groupMode === "thread") {
     if (items.length === 0) {
-      const p = document.createElement("p");
-      p.className = "mono-subtle";
-      p.style.padding = "12px 8px";
+      const p = document.createElement("div");
+      p.className = "group-empty";
       p.textContent = filter ? "No matching threads." : "No sessions yet.";
       list.appendChild(p);
       return;
@@ -491,11 +949,9 @@ function renderSessionList() {
     return;
   }
 
-  // Flat "All" view
   if (items.length === 0) {
-    const p = document.createElement("p");
-    p.className = "mono-subtle";
-    p.style.padding = "12px 8px";
+    const p = document.createElement("div");
+    p.className = "group-empty";
     p.textContent = filter ? "No matching sessions." : "No sessions yet.";
     list.appendChild(p);
     return;
@@ -504,6 +960,8 @@ function renderSessionList() {
     list.appendChild(createSessionButton(s, { showOwner: true }));
   }
 }
+
+// ── Remote Port Preview & Tunnel Lifecycle ──────────────────────────────────
 
 function extractLoopbackPorts(text) {
   if (!text) return [];
@@ -524,7 +982,6 @@ function collectSessionPorts(sessionId) {
   const session = state.sessions.get(sessionId);
   const byPort = new Map();
 
-  // Include any active Iroh port tunnels already open to this session's owner node
   if (session && Array.isArray(state.tunnels)) {
     for (const t of state.tunnels) {
       if (
@@ -574,7 +1031,7 @@ async function refreshTunnels() {
     state.tunnels = Array.isArray(list) ? list : [];
     updatePreviewButtonBadge();
   } catch {
-    // Non-fatal if daemon is briefly unreachable
+    // non-fatal
   }
 }
 
@@ -583,6 +1040,7 @@ function updatePreviewButtonBadge() {
   if (!btn || !state.activeSessionId) return;
   const ports = collectSessionPorts(state.activeSessionId);
   btn.textContent = ports.length > 0 ? `Preview (${ports.length})` : "Preview";
+  btn.classList.toggle("is-active", state.preview.open);
   renderPreviewDetectedChips(ports);
 }
 
@@ -605,22 +1063,63 @@ function renderPreviewDetectedChips(ports) {
   }
 }
 
+function showPreviewPlaceholder(title, copy) {
+  const ph = el("preview-placeholder");
+  const frame = el("preview-iframe");
+  if (el("preview-placeholder-title")) el("preview-placeholder-title").textContent = title;
+  if (el("preview-placeholder-copy")) el("preview-placeholder-copy").innerHTML = copy;
+  if (ph) ph.classList.remove("hidden");
+  if (frame) {
+    frame.classList.add("hidden");
+    frame.src = "about:blank";
+  }
+}
+
+function showPreviewIframe(url) {
+  const ph = el("preview-placeholder");
+  const frame = el("preview-iframe");
+  if (ph) ph.classList.add("hidden");
+  if (frame) {
+    frame.classList.remove("hidden");
+    frame.src = url;
+  }
+}
+
 async function openRemotePreview(nodeId, nodeName, port, subpath = "/") {
   const pane = el("preview-pane");
+  const resizer = el("split-resizer");
   if (!pane) return;
   const active = state.sessions.get(state.activeSessionId);
-  const resolvedNodeId = nodeId || (active && active.owner_node) || (state.info && state.info.node_id) || "";
-  const resolvedNodeName = nodeName || (active && active.owner_name) || (state.info && state.info.node_name) || "local";
+  const resolvedNodeId =
+    nodeId || (active && active.owner_node) || (state.info && state.info.node_id) || "";
+  const resolvedNodeName =
+    nodeName || (active && active.owner_name) || (state.info && state.info.node_name) || "local";
+
+  // Auto-collapse sidebar on laptop widths (<= 1320px) for breathing room
+  if (isNarrowDesktop() && !state.sidebarCollapsed) {
+    state.sidebarAutoCollapsedByPreview = true;
+    setSidebarCollapsed(true, { manual: false });
+  }
+  if (isMobileViewport()) {
+    state.mobileShowPreview = true;
+  }
 
   state.preview.open = true;
   state.preview.nodeId = resolvedNodeId;
   state.preview.nodeName = resolvedNodeName;
   pane.classList.remove("hidden");
+  if (resizer) resizer.classList.remove("hidden");
   el("preview-node-badge").textContent = `@${resolvedNodeName}`;
-  renderPreviewDetectedChips(collectSessionPorts(state.activeSessionId));
+  updatePreviewButtonBadge();
+  applyLayoutClasses();
 
   const targetPort = Number(port);
   if (!targetPort || targetPort < 1 || targetPort > 65535) {
+    el("preview-tunnel-controls").classList.add("hidden");
+    showPreviewPlaceholder(
+      `Preview @${resolvedNodeName}`,
+      `Enter a loopback port running on <code>@${escapeHtml(resolvedNodeName)}</code> (e.g. 3000, 5173, 8090) to open an encrypted Iroh <code>/wisp/tunnel/1</code> preview.`
+    );
     el("preview-port-input").focus();
     return;
   }
@@ -629,7 +1128,7 @@ async function openRemotePreview(nodeId, nodeName, port, subpath = "/") {
   state.preview.subpath = subpath || "/";
   el("preview-port-input").value = String(targetPort);
   const statusEl = el("preview-tunnel-status");
-  statusEl.textContent = `Opening authenticated Iroh /wisp/tunnel/1 to @${resolvedNodeName}:${targetPort}…`;
+  statusEl.textContent = `Opening Iroh /wisp/tunnel/1 → @${resolvedNodeName}:${targetPort}…`;
 
   try {
     const tunnel = await api("/api/tunnels", {
@@ -644,61 +1143,195 @@ async function openRemotePreview(nodeId, nodeName, port, subpath = "/") {
     const cleanSub = (subpath || "/").replace(/^\/+/, "");
     const previewUrl = `${tunnel.preview_path}${cleanSub}`;
     el("link-preview-tab").href = previewUrl;
-    el("preview-iframe").src = previewUrl;
-    statusEl.innerHTML = `Iroh tunnel active · local TCP <a href="${escapeHtml(tunnel.local_url)}" target="_blank" rel="noopener"><code>${escapeHtml(tunnel.local_url)}</code></a> → @${escapeHtml(tunnel.node_name)}:${tunnel.remote_port}`;
+    el("preview-tunnel-controls").classList.remove("hidden");
+    statusEl.innerHTML = `● TCP <a href="${escapeHtml(tunnel.local_url)}" target="_blank" rel="noopener" title="Use Local TCP directly for Vite/Next.js HMR, WebSockets, or curl"><code>${escapeHtml(tunnel.local_url)}</code></a> → @${escapeHtml(tunnel.node_name)}:${tunnel.remote_port}`;
+    showPreviewIframe(previewUrl);
     refreshTunnels();
   } catch (err) {
+    state.preview.tunnel = null;
+    el("preview-tunnel-controls").classList.add("hidden");
     statusEl.textContent = `Tunnel error: ${err.message}`;
+    showPreviewPlaceholder(
+      "Could not open remote tunnel",
+      `${escapeHtml(err.message)}. Verify a web server is listening on <code>127.0.0.1:${targetPort}</code> on <code>@${escapeHtml(resolvedNodeName)}</code>.`
+    );
     showToast(`Failed opening preview tunnel: ${err.message}`);
   }
 }
 
 function closeRemotePreview() {
   state.preview.open = false;
+  state.mobileShowPreview = false;
   const pane = el("preview-pane");
+  const resizer = el("split-resizer");
   if (pane) pane.classList.add("hidden");
-  const frame = el("preview-iframe");
-  if (frame) frame.src = "about:blank";
+  if (resizer) resizer.classList.add("hidden");
+  showPreviewPlaceholder(
+    "Remote loopback preview",
+    `Enter a port running on this node or click a tunnel chip above.`
+  );
+  if (state.sidebarAutoCollapsedByPreview) {
+    state.sidebarAutoCollapsedByPreview = false;
+    setSidebarCollapsed(false, { manual: false });
+  }
+  updatePreviewButtonBadge();
+  applyLayoutClasses();
 }
+
+async function stopActiveTunnel() {
+  const tun = state.preview.tunnel;
+  if (!tun) return;
+  try {
+    await api(`/api/tunnels/${encodeURIComponent(tun.tunnel_id)}`, { method: "DELETE" });
+    state.preview.tunnel = null;
+    el("preview-tunnel-controls").classList.add("hidden");
+    el("preview-tunnel-status").textContent = `Tunnel closed (@${tun.node_name}:${tun.remote_port})`;
+    showPreviewPlaceholder(
+      "Tunnel stopped",
+      `Closed local forwarder on port <code>${tun.local_port}</code>. Re-open anytime above.`
+    );
+    await refreshTunnels();
+    showToast(`Closed tunnel to @${tun.node_name}:${tun.remote_port}`);
+  } catch (err) {
+    showToast(`Failed stopping tunnel: ${err.message}`);
+  }
+}
+
+// ── Active Session Header & Contextual Controls ─────────────────────────────
 
 function renderActiveHeader() {
   const s = state.sessions.get(state.activeSessionId);
   if (!s) {
     el("empty-state").classList.remove("hidden");
     el("session-view").classList.add("hidden");
+    if (el("mobile-active-title")) el("mobile-active-title").textContent = "Sessions";
     return;
   }
   el("empty-state").classList.add("hidden");
   el("session-view").classList.remove("hidden");
 
   el("active-title").textContent = s.title;
+  if (el("mobile-active-title")) el("mobile-active-title").textContent = s.title;
+
   const pill = el("active-state-pill");
   pill.textContent = s.state.replace("_", " ");
   pill.className = `state-pill state-${s.state}`;
   el("active-node-tag").textContent = `@${s.owner_name || "local"}`;
   el("active-driver-tag").textContent = s.driver;
-  el("active-id").textContent = s.session_id;
-  el("active-gen").textContent = `gen ${s.generation}`;
-  el("active-seq").textContent = `seq ${s.last_seq}`;
-  el("active-workspace").textContent = s.workspace_path;
-  el("active-workspace").title = s.workspace_path;
+  el("active-gen").textContent = `g${s.generation}`;
+  el("active-seq").textContent = `#${s.last_seq}`;
 
-  const chips = el("quick-chips");
-  if (s.driver === "mock") {
-    chips.classList.remove("hidden");
-  } else {
-    chips.classList.add("hidden");
+  const wsEl = el("active-workspace");
+  wsEl.textContent = formatWorkspaceTail(s.workspace_path);
+  wsEl.title = `${s.workspace_path}\nSession ID: ${s.session_id}`;
+
+  const menuId = el("menu-session-id");
+  if (menuId) menuId.textContent = `${s.session_id.slice(0, 12)}…`;
+
+  // Contextual Stop button — only shown when session is actively running or waiting on approval
+  const stopBtn = el("btn-interrupt");
+  const isInterruptible = s.state === "running" || s.state === "waiting_approval";
+  stopBtn.classList.toggle("hidden", !isInterruptible);
+
+  // Driver capability hint on Steer toggle
+  const ownerDrivers = getPeerDrivers(s.owner_node);
+  const drv = ownerDrivers.find((d) => d.name === s.driver);
+  const steerBtn = el("mode-steer");
+  if (steerBtn && drv) {
+    const canSteer = drv.mid_turn_steer !== false;
+    steerBtn.classList.toggle("is-dimmed", !canSteer);
+    steerBtn.title = canSteer
+      ? "Inject mid-turn steering note"
+      : `${s.driver} does not support mid-turn steering (will queue as follow-up)`;
   }
+
+  updateQuickChipsVisibility(s);
   updatePreviewButtonBadge();
 }
 
-function renderTimeline() {
-  const container = el("timeline");
-  const events = state.eventsBySession.get(state.activeSessionId) || [];
-  const wasNearBottom =
-    container.scrollHeight - container.scrollTop - container.clientHeight < 90;
+function updateQuickChipsVisibility(session) {
+  const chips = el("quick-chips");
+  if (!chips || !session) return;
+  const events = state.eventsBySession.get(session.session_id) || [];
+  const hasUserTurn = events.some((ev) => ev.kind && ev.kind.type === "prompt_accepted");
+  chips.classList.toggle("hidden", session.driver !== "mock" || hasUserTurn);
+}
 
-  // Coalesce streaming MessageDelta events per turn_id and pair tool starts/outputs
+// ── Smart Tool Summary & Output Formatting ──────────────────────────────────
+
+function summarizeToolCall(name, input) {
+  if (!input || typeof input !== "object") return "";
+  const lower = String(name || "").toLowerCase();
+  if (input.command || input.cmd) {
+    const cmd = String(input.command || input.cmd).split("\n")[0].trim();
+    return `$ ${cmd}`;
+  }
+  if (input.path || input.file_path || input.file) {
+    return String(input.path || input.file_path || input.file);
+  }
+  if (input.pattern || input.query) {
+    const q = String(input.pattern || input.query);
+    return input.directory ? `"${q}" in ${input.directory}` : `"${q}"`;
+  }
+  if (lower.includes("port") && input.port) {
+    return `:${input.port}${input.label ? ` (${input.label})` : ""}`;
+  }
+  const keys = Object.keys(input);
+  if (keys.length === 0) return "";
+  const firstVal = input[keys[0]];
+  if (typeof firstVal === "string") return `${keys[0]}=${firstVal.slice(0, 64)}`;
+  return "";
+}
+
+function formatToolPayload(val) {
+  if (val === null || val === undefined) return "";
+  if (typeof val === "string") return val;
+  if (typeof val === "object") {
+    if (typeof val.stdout === "string" || typeof val.stderr === "string") {
+      const parts = [];
+      if (val.stdout) parts.push(val.stdout);
+      if (val.stderr) parts.push(`[stderr]\n${val.stderr}`);
+      if (val.exit_code !== undefined) parts.push(`exit ${val.exit_code}`);
+      return parts.join("\n").trim();
+    }
+    if (typeof val.output === "string") return val.output;
+    if (typeof val.command === "string") {
+      return val.cwd ? `$ ${val.command}\n# cwd: ${val.cwd}` : `$ ${val.command}`;
+    }
+  }
+  return JSON.stringify(val, null, 2);
+}
+
+// ── Keyed Incremental Timeline Engine ───────────────────────────────────────
+
+function isLifecycleNoiseEvent(kind) {
+  return (
+    kind.type === "session_state_changed" ||
+    kind.type === "approval_requested" ||
+    kind.type === "approval_resolved" ||
+    kind.type === "native_session_bound"
+  );
+}
+
+function formatLifecycleLine(ev) {
+  const k = ev.kind;
+  switch (k.type) {
+    case "session_state_changed": {
+      const reason = k.reason ? ` (${k.reason})` : "";
+      return `#${ev.seq} · State → ${k.state.replace("_", " ")}${reason}`;
+    }
+    case "approval_requested":
+      return `#${ev.seq} · Approval requested · ${k.tool}: ${k.summary}`;
+    case "approval_resolved":
+      return `#${ev.seq} · Approval ${k.decision.type.replace("_", " ")} by ${k.resolved_by}`;
+    case "native_session_bound":
+      return `#${ev.seq} · Bound ${k.driver} native session ${k.native_id}`;
+    default:
+      return `#${ev.seq} · ${k.type}`;
+  }
+}
+
+function buildTimelineBlocks(events) {
   const blocks = [];
   const turnBlocks = new Map();
   const toolBlocks = new Map();
@@ -710,6 +1343,7 @@ function renderTimeline() {
         let block = turnBlocks.get(k.turn_id);
         if (!block) {
           block = {
+            key: `turn:${k.turn_id}`,
             kind: "assistant",
             turn_id: k.turn_id,
             seq: ev.seq,
@@ -736,6 +1370,7 @@ function renderTimeline() {
       }
       case "tool_call_started": {
         const tb = {
+          key: `tool:${k.call_id}`,
           kind: "tool",
           call_id: k.call_id,
           name: k.name,
@@ -756,159 +1391,416 @@ function renderTimeline() {
         }
         break;
       }
-      default:
-        blocks.push({ kind: "event", ev });
+      default: {
+        if (isLifecycleNoiseEvent(k)) {
+          const prev = blocks[blocks.length - 1];
+          if (prev && prev.kind === "lifecycle") {
+            prev.events.push(ev);
+          } else {
+            blocks.push({
+              key: `life:${ev.seq}`,
+              kind: "lifecycle",
+              events: [ev],
+            });
+          }
+        } else {
+          blocks.push({ key: `ev:${ev.seq}`, kind: "event", ev });
+        }
+      }
     }
   }
+  return blocks;
+}
 
-  container.innerHTML = "";
-  for (const b of blocks) {
-    const wrap = document.createElement("div");
-    wrap.className = "entry";
+function blockFingerprint(b) {
+  if (b.kind === "assistant") {
+    return `${b.assistant.length}:${b.reasoning.length}:${b.stop_reason || ""}:${b.usage ? b.usage.output_tokens : ""}`;
+  }
+  if (b.kind === "tool") {
+    return `${b.output === null ? "run" : b.is_error ? "err" : "ok"}:${b.output ? JSON.stringify(b.output).length : 0}`;
+  }
+  if (b.kind === "lifecycle") {
+    return String(b.events.length);
+  }
+  return String(b.ev.seq);
+}
 
-    if (b.kind === "assistant") {
-      const reasoningHtml = b.reasoning
-        ? `<details class="reasoning-details"><summary>Reasoning trace</summary><div class="reasoning-body">${escapeHtml(b.reasoning)}</div></details>`
-        : "";
-      const footer = b.usage
-        ? `${b.usage.input_tokens} in / ${b.usage.output_tokens} out · ${b.stop_reason || "done"}`
-        : b.stop_reason || "streaming…";
-      wrap.innerHTML = `
-        <article class="entry-assistant">
-          <div class="entry-meta">
-            <span class="entry-role">agent</span>
-            <span>seq #${b.seq} · ${formatTime(b.ts)} · ${escapeHtml(footer)}</span>
-          </div>
-          ${reasoningHtml}
-          <div class="entry-text">${escapeHtml(b.assistant || (b.reasoning ? "" : "…"))}</div>
-        </article>
-      `;
-      const detected = extractLoopbackPorts(b.assistant);
-      if (detected.length > 0) {
-        const active = state.sessions.get(state.activeSessionId);
-        const ownerNode = active ? active.owner_node : "";
-        const ownerName = (active && active.owner_name) || "local";
-        const pillBar = document.createElement("div");
-        pillBar.className = "port-pills";
-        for (const p of detected) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "port-pill";
-          btn.textContent = `↗ Preview @${ownerName}:${p.port}${p.subpath !== "/" ? p.subpath : ""}`;
-          btn.onclick = () => openRemotePreview(ownerNode, ownerName, p.port, p.subpath);
-          pillBar.appendChild(btn);
-        }
-        wrap.querySelector(".entry-assistant").appendChild(pillBar);
-      }
-    } else if (b.kind === "tool") {
-      const status = b.output === null ? "running…" : b.is_error ? "error" : "ok";
-      const outSection =
-        b.output !== null
-          ? `<pre>${escapeHtml(JSON.stringify(b.output, null, 2))}</pre>`
-          : "";
-      wrap.innerHTML = `
-        <details class="entry-tool">
-          <summary>
-            <span>tool · ${escapeHtml(b.name)}</span>
-            <span>${status} · #${b.seq}</span>
-          </summary>
-          <pre>${escapeHtml(JSON.stringify(b.input, null, 2))}</pre>
-          ${outSection}
+function patchAssistantEntry(wrap, b) {
+  const footer = b.usage
+    ? `${b.usage.input_tokens}↑ ${b.usage.output_tokens}↓ · ${b.stop_reason || "done"}`
+    : b.stop_reason || "streaming…";
+
+  if (!wrap.firstElementChild) {
+    wrap.innerHTML = `
+      <article class="entry-assistant">
+        <div class="entry-meta">
+          <span class="entry-role">agent</span>
+          <span class="assistant-footer"></span>
+        </div>
+        <details class="reasoning-details hidden">
+          <summary>Reasoning trace</summary>
+          <div class="reasoning-body"></div>
         </details>
-      `;
-    } else {
-      const ev = b.ev;
-      const k = ev.kind;
-      if (k.type === "prompt_accepted") {
-        wrap.innerHTML = `
-          <article class="entry-prompt">
-            <div class="entry-meta">
-              <span class="entry-role">${escapeHtml(k.source.label)} · ${k.mode.replace("_", " ")}</span>
-              <span>seq #${ev.seq} · ${formatTime(ev.timestamp_ms)}</span>
-            </div>
-            <div class="entry-text">${escapeHtml(k.text)}</div>
-          </article>
-        `;
-      } else if (k.type === "envelope_sent" || k.type === "envelope_received") {
-        const dir = k.type === "envelope_sent" ? "Sent envelope" : "Received envelope";
-        const env = k.envelope;
-        const peerSessionId =
-          k.type === "envelope_sent"
-            ? env.to && env.to.session_id
-            : env.from && env.from.session_id;
-        const peerSession = peerSessionId ? state.sessions.get(peerSessionId) : null;
-        const deltaHtml = env.workspace_ref
-          ? `<div class="mono-subtle" style="margin-top:6px;">Workspace delta attached · <code>${escapeHtml(env.workspace_ref.kind || "git_diff")}</code> · ${env.workspace_ref.bytes || 0} B · <a href="/api/blobs/${encodeURIComponent(env.workspace_ref.blob_hash)}?node=${encodeURIComponent(env.workspace_ref.source_node || "")}" target="_blank" rel="noopener">blake3:${escapeHtml(env.workspace_ref.blob_hash.slice(0, 12))}</a></div>`
-          : "";
-        wrap.innerHTML = `
-          <article class="entry-envelope">
-            <div class="entry-meta">
-              <span class="entry-role">${dir} · from ${escapeHtml(env.from.label)} (hop ${env.hop_count})</span>
-              <span class="envelope-meta-right">seq #${ev.seq} · ${formatTime(ev.timestamp_ms)}</span>
-            </div>
-            <div class="entry-text">${escapeHtml(env.body)}</div>
-            ${deltaHtml}
-          </article>
-        `;
-        if (peerSession && peerSession.session_id !== state.activeSessionId) {
-          const jump = document.createElement("button");
-          jump.type = "button";
-          jump.className = "peer-jump-btn";
-          jump.style.marginLeft = "8px";
-          jump.textContent = `Open @${peerSession.owner_name || "local"}/${peerSession.title} →`;
-          jump.onclick = () => selectSession(peerSession.session_id);
-          wrap.querySelector(".envelope-meta-right").appendChild(jump);
-        }
-      } else if (k.type === "artifact_published") {
-        const active = state.sessions.get(state.activeSessionId);
-        const ownerNode = active ? active.owner_node : "";
-        const href = `/api/blobs/${encodeURIComponent(k.blob_hash)}?node=${encodeURIComponent(ownerNode)}`;
-        wrap.innerHTML = `<div class="entry-system">#${ev.seq} Shared artifact <strong>${escapeHtml(k.name)}</strong> (${k.bytes} B · ${escapeHtml(k.mime || "application/octet-stream")}) · <a href="${href}" target="_blank" rel="noopener"><code>blake3:${escapeHtml(k.blob_hash.slice(0, 12))}</code></a></div>`;
-      } else if (k.type === "port_exposed") {
-        const active = state.sessions.get(state.activeSessionId);
-        const ownerNode = active ? active.owner_node : "";
-        const ownerName = (active && active.owner_name) || "local";
-        const lbl = k.label ? ` · ${escapeHtml(k.label)}` : "";
-        wrap.innerHTML = `
-          <div class="entry-port-card">
-            <div>
-              <strong>Remote preview available</strong>
-              <span class="mono-subtle"> · @${escapeHtml(ownerName)}:${k.port}${lbl} · #${ev.seq}</span>
-            </div>
-          </div>
-        `;
-        const openBtn = document.createElement("button");
-        openBtn.type = "button";
-        openBtn.className = "btn btn-primary btn-xs";
-        openBtn.textContent = `Open Preview :${k.port}`;
-        openBtn.onclick = () => openRemotePreview(ownerNode, ownerName, k.port, "/");
-        wrap.querySelector(".entry-port-card").appendChild(openBtn);
-      } else if (k.type === "error") {
-        wrap.innerHTML = `<div class="entry-error">#${ev.seq} Error: ${escapeHtml(k.message)}</div>`;
-      } else if (k.type === "approval_requested") {
-        wrap.innerHTML = `<div class="entry-system">#${ev.seq} Approval requested for <code>${escapeHtml(k.tool)}</code>: ${escapeHtml(k.summary)}</div>`;
-      } else if (k.type === "approval_resolved") {
-        wrap.innerHTML = `<div class="entry-system">#${ev.seq} Approval ${escapeHtml(k.decision.type.replace("_", " "))} by ${escapeHtml(k.resolved_by)}</div>`;
-      } else if (k.type === "session_state_changed") {
-        const reason = k.reason ? ` (${k.reason})` : "";
-        wrap.innerHTML = `<div class="entry-system">#${ev.seq} State → ${escapeHtml(k.state.replace("_", " "))}${escapeHtml(reason)}</div>`;
-      } else if (k.type === "native_session_bound") {
-        wrap.innerHTML = `<div class="entry-system">#${ev.seq} Bound ${escapeHtml(k.driver)} native session <code>${escapeHtml(k.native_id)}</code></div>`;
-      } else if (k.type === "migration_note") {
-        wrap.innerHTML = `<div class="entry-system">#${ev.seq} ${escapeHtml(k.text)}</div>`;
-      } else if (k.type === "session_created") {
-        wrap.innerHTML = `<div class="entry-system">#${ev.seq} Session created · driver <code>${escapeHtml(k.driver)}</code> · ${escapeHtml(k.workspace.path)}</div>`;
-      } else {
-        wrap.innerHTML = `<div class="entry-system">#${ev.seq} ${escapeHtml(k.type)}</div>`;
-      }
-    }
-    container.appendChild(wrap);
+        <div class="md-content"></div>
+        <div class="port-pills hidden"></div>
+      </article>
+    `;
   }
 
+  wrap.querySelector(".assistant-footer").textContent = `#${b.seq} · ${formatTime(b.ts)} · ${footer}`;
+
+  const rBox = wrap.querySelector(".reasoning-details");
+  if (b.reasoning) {
+    rBox.classList.remove("hidden");
+    rBox.querySelector(".reasoning-body").textContent = b.reasoning;
+  } else {
+    rBox.classList.add("hidden");
+  }
+
+  const mdEl = wrap.querySelector(".md-content");
+  mdEl.innerHTML = b.assistant
+    ? renderMarkdown(b.assistant)
+    : b.reasoning
+      ? ""
+      : `<span class="mono-subtle">…</span>`;
+
+  // Wire code copy buttons inside freshly rendered markdown
+  mdEl.querySelectorAll(".btn-copy-code").forEach((btn) => {
+    btn.onclick = () => copyText(btn.dataset.code || "", "Code copied");
+  });
+
+  // Auto-detected loopback port preview pills
+  const pillBar = wrap.querySelector(".port-pills");
+  const detected = extractLoopbackPorts(b.assistant);
+  if (detected.length > 0) {
+    const active = state.sessions.get(state.activeSessionId);
+    const ownerNode = active ? active.owner_node : "";
+    const ownerName = (active && active.owner_name) || "local";
+    pillBar.classList.remove("hidden");
+    pillBar.innerHTML = "";
+    for (const p of detected) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "port-pill";
+      btn.textContent = `↗ Preview @${ownerName}:${p.port}${p.subpath !== "/" ? p.subpath : ""}`;
+      btn.onclick = () => openRemotePreview(ownerNode, ownerName, p.port, p.subpath);
+      pillBar.appendChild(btn);
+    }
+  } else {
+    pillBar.classList.add("hidden");
+  }
+}
+
+function patchToolEntry(wrap, b) {
+  const wasOpen = wrap.querySelector("details") ? wrap.querySelector("details").open : false;
+  const statusText = b.output === null ? "running…" : b.is_error ? "error" : "ok";
+  const statusCls = b.output === null ? "" : b.is_error ? "error" : "ok";
+  const argPreview = summarizeToolCall(b.name, b.input);
+  const inputFmt = formatToolPayload(b.input);
+  const outputFmt = b.output !== null ? formatToolPayload(b.output) : null;
+
+  wrap.innerHTML = `
+    <details class="entry-tool" ${wasOpen ? "open" : ""}>
+      <summary>
+        <span class="tool-summary-left">
+          <span class="tool-name-tag">${escapeHtml(b.name)}</span>
+          <span class="tool-arg-preview">${escapeHtml(argPreview)}</span>
+        </span>
+        <span class="tool-status ${statusCls}">${statusText} · #${b.seq}</span>
+      </summary>
+      <div class="tool-body">
+        <div>
+          <div class="tool-section-label">Input</div>
+          <pre class="tool-pre">${escapeHtml(inputFmt)}</pre>
+        </div>
+        ${
+          outputFmt !== null
+            ? `<div><div class="tool-section-label">Output</div><pre class="tool-pre">${escapeHtml(outputFmt)}</pre></div>`
+            : ""
+        }
+      </div>
+    </details>
+  `;
+}
+
+function patchLifecycleEntry(wrap, b) {
+  const wasOpen = wrap.querySelector("details") ? wrap.querySelector("details").open : false;
+  const count = b.events.length;
+  const last = b.events[count - 1];
+  const label =
+    count === 1
+      ? formatLifecycleLine(last)
+      : `${count} lifecycle events (#${b.events[0].seq}–#${last.seq})`;
+  const rows = b.events.map((ev) => `<div>${escapeHtml(formatLifecycleLine(ev))}</div>`).join("");
+  wrap.innerHTML = `
+    <details class="entry-lifecycle" ${wasOpen ? "open" : ""}>
+      <summary>${escapeHtml(label)}</summary>
+      <div class="lifecycle-list">${rows}</div>
+    </details>
+  `;
+}
+
+function renderEventEntry(wrap, ev) {
+  const k = ev.kind;
+  if (k.type === "prompt_accepted") {
+    wrap.innerHTML = `
+      <article class="entry-prompt">
+        <div class="entry-meta">
+          <span class="entry-role">${escapeHtml(k.source.label)} · ${k.mode.replace("_", " ")}</span>
+          <span>#${ev.seq} · ${formatTime(ev.timestamp_ms)}</span>
+        </div>
+        <div class="entry-text">${escapeHtml(k.text)}</div>
+      </article>
+    `;
+    return;
+  }
+
+  if (k.type === "envelope_sent" || k.type === "envelope_received") {
+    const isSent = k.type === "envelope_sent";
+    const env = k.envelope;
+    const peerSessionId = isSent ? env.to && env.to.session_id : env.from && env.from.session_id;
+    const peerSession = peerSessionId ? state.sessions.get(peerSessionId) : null;
+    const peerDisplay = peerSession
+      ? `@${peerSession.owner_name || "local"} / ${peerSession.title}`
+      : isSent
+        ? (env.to && (env.to.session_id || env.to.node)) || "peer"
+        : env.from.label;
+
+    const dirLabel = isSent
+      ? `→ Sent to ${peerDisplay} (hop ${env.hop_count})`
+      : `← Received from ${peerDisplay} (hop ${env.hop_count})`;
+
+    wrap.innerHTML = `
+      <article class="entry-envelope">
+        <div class="entry-meta">
+          <span class="entry-role">${escapeHtml(dirLabel)}</span>
+          <span class="envelope-meta-right">#${ev.seq} · ${formatTime(ev.timestamp_ms)}</span>
+        </div>
+        <div class="entry-text">${escapeHtml(env.body)}</div>
+      </article>
+    `;
+
+    const art = wrap.querySelector(".entry-envelope");
+    if (peerSession && peerSession.session_id !== state.activeSessionId) {
+      const jump = document.createElement("button");
+      jump.type = "button";
+      jump.className = "peer-jump-btn";
+      jump.textContent = `Open @${peerSession.owner_name || "local"} / ${peerSession.title} →`;
+      jump.onclick = () => selectSession(peerSession.session_id);
+      wrap.querySelector(".envelope-meta-right").appendChild(jump);
+    }
+
+    // Inline lazy diff inspector for attached workspace_ref BLAKE3 delta
+    if (env.workspace_ref) {
+      const wsRef = env.workspace_ref;
+      const bar = document.createElement("div");
+      bar.className = "delta-bar";
+      const rawHref = `/api/blobs/${encodeURIComponent(wsRef.blob_hash)}?node=${encodeURIComponent(wsRef.source_node || "")}`;
+      bar.innerHTML = `
+        <span class="mono-subtle">
+          Workspace delta · <code>${escapeHtml(wsRef.kind || "git_delta")}</code> · ${formatBytes(wsRef.bytes)} ·
+          <a href="${rawHref}" target="_blank" rel="noopener">blake3:${escapeHtml(wsRef.blob_hash.slice(0, 12))}</a>
+        </span>
+      `;
+      const inspectBtn = document.createElement("button");
+      inspectBtn.type = "button";
+      inspectBtn.className = "btn btn-ghost btn-xs";
+      inspectBtn.textContent = "▸ Inspect diff";
+
+      const diffPanel = document.createElement("div");
+      diffPanel.className = "inline-diff-panel hidden";
+
+      inspectBtn.onclick = async () => {
+        if (!diffPanel.classList.contains("hidden")) {
+          diffPanel.classList.add("hidden");
+          inspectBtn.textContent = "▸ Inspect diff";
+          return;
+        }
+        inspectBtn.textContent = "Loading…";
+        try {
+          const info = await inspectWorkspaceBlob(wsRef.blob_hash, wsRef.source_node);
+          diffPanel.innerHTML = "";
+          if (info.manifest) {
+            const head = document.createElement("div");
+            head.className = "code-block-header";
+            const branch = info.manifest.branch || "HEAD";
+            const commit = (info.manifest.base_commit || "").slice(0, 8);
+            const untrackedCount = (info.untracked || []).length;
+            head.innerHTML = `<span>${escapeHtml(branch)} @ ${escapeHtml(commit)}${untrackedCount ? ` · +${untrackedCount} untracked` : ""}</span>`;
+            diffPanel.appendChild(head);
+          }
+          const pre = document.createElement("pre");
+          pre.className = "inline-diff-pre";
+          if (info.patch && info.patch.trim()) {
+            pre.innerHTML = renderDiffLinesHtml(info.patch);
+          } else if (info.untracked && info.untracked.length > 0) {
+            pre.textContent = `Untracked files included:\n${info.untracked.map((f) => `+ ${f}`).join("\n")}`;
+          } else if (info.text) {
+            pre.textContent = info.text;
+          } else {
+            pre.textContent = "(Clean working tree — no uncommitted diff hunks)";
+          }
+          diffPanel.appendChild(pre);
+          diffPanel.classList.remove("hidden");
+          inspectBtn.textContent = "▾ Hide diff";
+        } catch (err) {
+          inspectBtn.textContent = "▸ Inspect diff";
+          showToast(err.message);
+        }
+      };
+
+      bar.appendChild(inspectBtn);
+      art.appendChild(bar);
+      art.appendChild(diffPanel);
+    }
+    return;
+  }
+
+  if (k.type === "artifact_published") {
+    const active = state.sessions.get(state.activeSessionId);
+    const ownerNode = active ? active.owner_node : "";
+    const href = `/api/blobs/${encodeURIComponent(k.blob_hash)}?node=${encodeURIComponent(ownerNode)}`;
+    wrap.innerHTML = `<div class="entry-system">#${ev.seq} · Shared artifact <strong>${escapeHtml(k.name)}</strong> (${formatBytes(k.bytes)} · ${escapeHtml(k.mime || "file")}) · <a href="${href}" target="_blank" rel="noopener"><code>blake3:${escapeHtml(k.blob_hash.slice(0, 12))}</code></a></div>`;
+    return;
+  }
+
+  if (k.type === "port_exposed") {
+    const active = state.sessions.get(state.activeSessionId);
+    const ownerNode = active ? active.owner_node : "";
+    const ownerName = (active && active.owner_name) || "local";
+    const lbl = k.label ? ` · ${escapeHtml(k.label)}` : "";
+    wrap.innerHTML = `
+      <div class="entry-port-card">
+        <div>
+          <strong>Remote preview available</strong>
+          <span class="mono-subtle"> · @${escapeHtml(ownerName)}:${k.port}${lbl} · #${ev.seq}</span>
+        </div>
+      </div>
+    `;
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "btn btn-primary btn-xs";
+    openBtn.textContent = `Open Preview :${k.port}`;
+    openBtn.onclick = () => openRemotePreview(ownerNode, ownerName, k.port, "/");
+    wrap.querySelector(".entry-port-card").appendChild(openBtn);
+    return;
+  }
+
+  if (k.type === "session_migrated") {
+    const fromLabel =
+      (state.peers.get(k.from_node) && state.peers.get(k.from_node).label) ||
+      String(k.from_node || "").slice(0, 8);
+    const toLabel =
+      (state.peers.get(k.to_node) && state.peers.get(k.to_node).label) ||
+      String(k.to_node || "").slice(0, 8);
+    wrap.innerHTML = `
+      <div class="entry-handoff">
+        <span class="entry-handoff-pill">Handed off @${escapeHtml(fromLabel)} → @${escapeHtml(toLabel)} · g${k.new_generation} · #${ev.seq}</span>
+      </div>
+    `;
+    return;
+  }
+
+  if (k.type === "migration_note") {
+    const isTier1 = String(k.text || "").toLowerCase().includes("tier-1");
+    wrap.innerHTML = isTier1
+      ? `<div class="entry-handoff"><span class="entry-handoff-pill">${escapeHtml(k.text)}</span></div>`
+      : `<div class="entry-system">#${ev.seq} · ${escapeHtml(k.text)}</div>`;
+    return;
+  }
+
+  if (k.type === "error") {
+    wrap.innerHTML = `<div class="entry-error">#${ev.seq} · Error: ${escapeHtml(k.message)}</div>`;
+    return;
+  }
+
+  if (k.type === "session_created") {
+    wrap.innerHTML = `<div class="entry-system">#${ev.seq} · Session created · <code>${escapeHtml(k.driver)}</code> · ${escapeHtml(formatWorkspaceTail(k.workspace.path))}</div>`;
+    return;
+  }
+
+  wrap.innerHTML = `<div class="entry-system">#${ev.seq} · ${escapeHtml(k.type)}</div>`;
+}
+
+function scheduleTimelineRender() {
+  if (state.timelineRaf) return;
+  state.timelineRaf = requestAnimationFrame(() => {
+    state.timelineRaf = null;
+    renderTimeline();
+  });
+}
+
+function renderTimeline() {
+  const container = el("timeline");
+  if (!container) return;
+  const sid = state.activeSessionId;
+  const events = state.eventsBySession.get(sid) || [];
+  const wasNearBottom =
+    container.scrollHeight - container.scrollTop - container.clientHeight < 90;
+
+  // Reset container cleanly ONLY when switching sessions
+  if (state.timelineSessionId !== sid) {
+    container.innerHTML = "";
+    state.timelineSessionId = sid;
+  }
+
+  const blocks = buildTimelineBlocks(events);
+  const existingByKey = new Map();
+  for (const child of Array.from(container.children)) {
+    if (child.dataset.blockKey) existingByKey.set(child.dataset.blockKey, child);
+  }
+
+  const keepKeys = new Set();
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    keepKeys.add(b.key);
+    const fp = blockFingerprint(b);
+    let node = existingByKey.get(b.key);
+    const isNew = !node;
+    if (!node) {
+      node = document.createElement("div");
+      node.className = "entry";
+      node.dataset.blockKey = b.key;
+    }
+
+    if (isNew || node.dataset.fp !== fp) {
+      node.dataset.fp = fp;
+      if (b.kind === "assistant") patchAssistantEntry(node, b);
+      else if (b.kind === "tool") patchToolEntry(node, b);
+      else if (b.kind === "lifecycle") patchLifecycleEntry(node, b);
+      else renderEventEntry(node, b.ev);
+    }
+
+    // Keep DOM ordering exact without tearing down untouched sibling nodes
+    const currentAtIdx = container.children[i];
+    if (currentAtIdx !== node) {
+      container.insertBefore(node, currentAtIdx || null);
+    }
+  }
+
+  // Remove stale nodes if any
+  for (const child of Array.from(container.children)) {
+    if (!keepKeys.has(child.dataset.blockKey)) {
+      child.remove();
+    }
+  }
+
+  const activeSession = state.sessions.get(sid);
+  if (activeSession) updateQuickChipsVisibility(activeSession);
   updatePreviewButtonBadge();
+
   if (wasNearBottom) {
     container.scrollTop = container.scrollHeight;
   }
+}
+
+// ── Structured, Soft-Wrapped Approval Dock + Single-Key Shortcuts ───────────
+
+function formatApprovalCompactLine(apr) {
+  const args = apr.args && typeof apr.args === "object" ? apr.args : {};
+  if (args.command || args.cmd) return `$ ${args.command || args.cmd}`;
+  if (args.path || args.file_path) return `${apr.tool}: ${args.path || args.file_path}`;
+  return `${apr.tool}: ${apr.summary}`;
 }
 
 function renderApprovals() {
@@ -922,27 +1814,66 @@ function renderApprovals() {
 
   dock.classList.remove("hidden");
   dock.innerHTML = "";
-  for (const apr of list) {
+  list.forEach((apr, idx) => {
+    const args = apr.args && typeof apr.args === "object" ? apr.args : {};
+    const cmd = args.command || args.cmd || null;
+    const cwd = args.cwd ? formatWorkspaceTail(args.cwd) : null;
+
+    let bodyHtml = "";
+    if (cmd) {
+      // Soft-wrapped command block — NEVER horizontal scrollbar!
+      bodyHtml = `<pre class="approval-cmd">$ ${escapeHtml(cmd)}</pre>`;
+    } else if (Object.keys(args).length > 0) {
+      const rows = Object.entries(args)
+        .map(
+          ([k, v]) =>
+            `<span class="approval-kv-key">${escapeHtml(k)}</span><span class="approval-kv-val">${escapeHtml(typeof v === "string" ? v : JSON.stringify(v))}</span>`
+        )
+        .join("");
+      bodyHtml = `<div class="approval-kv">${rows}</div>`;
+    } else if (apr.summary) {
+      bodyHtml = `<pre class="approval-cmd">${escapeHtml(apr.summary)}</pre>`;
+    }
+
+    // Show summary separately only if it adds non-redundant context beyond `cmd`
+    const showSummary =
+      apr.summary && (!cmd || !String(apr.summary).includes(String(cmd).slice(0, 24)));
+
+    const keyHintAllow = idx === 0 ? ` <kbd class="keycap">a</kbd>` : "";
+    const keyHintSess = idx === 0 ? ` <kbd class="keycap">A</kbd>` : "";
+    const keyHintDeny = idx === 0 ? ` <kbd class="keycap">d</kbd>` : "";
+
     const card = document.createElement("div");
     card.className = "approval-card";
     card.innerHTML = `
       <div class="approval-top">
-        <span class="approval-title">Approval Required · ${escapeHtml(apr.tool)}</span>
-        <span class="mono-subtle">${escapeHtml(apr.approval_id)}</span>
+        <span class="approval-title">
+          <span class="attention-dot"></span>
+          Approval Required · <code>${escapeHtml(apr.tool)}</code>
+        </span>
+        <span class="approval-cwd" title="${escapeHtml(args.cwd || apr.approval_id)}">
+          ${cwd ? `in ${escapeHtml(cwd)}` : escapeHtml(apr.approval_id.slice(0, 14) + "…")}
+        </span>
       </div>
-      <div class="approval-summary">${escapeHtml(apr.summary)}</div>
-      <pre class="approval-args">${escapeHtml(JSON.stringify(apr.args, null, 2))}</pre>
-      <div class="approval-buttons">
-        <button type="button" class="btn btn-primary" data-act="allow_once">Allow Once</button>
-        <button type="button" class="btn btn-secondary" data-act="allow_session">Allow Session</button>
-        <button type="button" class="btn btn-danger" data-act="deny">Deny</button>
+      ${showSummary ? `<div style="font-size:12.5px;color:var(--text-secondary);">${escapeHtml(apr.summary)}</div>` : ""}
+      ${bodyHtml}
+      <div class="approval-footer">
+        <div class="approval-buttons">
+          <button type="button" class="btn btn-allow btn-sm" data-act="allow_once">Allow Once${keyHintAllow}</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-act="allow_session">Allow Session${keyHintSess}</button>
+          <button type="button" class="btn btn-danger btn-sm" data-act="deny">Deny${keyHintDeny}</button>
+        </div>
+        <details class="approval-raw">
+          <summary>Raw JSON</summary>
+          <pre>${escapeHtml(JSON.stringify({ approval_id: apr.approval_id, tool: apr.tool, args: apr.args }, null, 2))}</pre>
+        </details>
       </div>
     `;
-    card.querySelectorAll("button").forEach((b) => {
+    card.querySelectorAll("button[data-act]").forEach((b) => {
       b.onclick = () => resolveApproval(apr.session_id, apr.approval_id, b.dataset.act);
     });
     dock.appendChild(card);
-  }
+  });
 }
 
 async function resolveApproval(sessionId, approvalId, action) {
@@ -1010,6 +1941,109 @@ function mergeEvents(sessionId, incoming) {
   state.eventsBySession.set(sessionId, list);
 }
 
+// ── Hand Off (Single Session) & Hand Off All (Shut My Laptop Drain) ─────────
+
+function evaluateHandoffPreflight(session, targetEndpointId) {
+  const targetPeer = state.peers.get(targetEndpointId);
+  const srcDrivers = getPeerDrivers(session.owner_node);
+  const dstDrivers = getPeerDrivers(targetEndpointId);
+  const srcDrv = srcDrivers.find((d) => d.name === session.driver);
+  const dstDrv = dstDrivers.find((d) => d.name === session.driver);
+  const dstHasDriver = dstDrv ? dstDrv.available : true;
+  const supportsTier1 = Boolean(
+    session.native_session_id && srcDrv && srcDrv.native_teleport && dstHasDriver
+  );
+  return {
+    targetLabel: (targetPeer && targetPeer.label) || "remote",
+    dstHasDriver,
+    supportsTier1,
+    hasNativeId: Boolean(session.native_session_id),
+  };
+}
+
+function renderMovePreflight() {
+  const box = el("move-preflight");
+  const s = state.sessions.get(state.activeSessionId);
+  const targetId = el("move-target").value;
+  if (!box || !s || !targetId) return;
+
+  const pf = evaluateHandoffPreflight(s, targetId);
+  let badge = `<span class="tier-badge tier-2">Tier-2 Replay</span>`;
+  let note = `Event log + uncommitted git diff transfer; <code>${escapeHtml(s.driver)}</code> resumes cleanly from durable transcript.`;
+
+  if (!pf.dstHasDriver) {
+    badge = `<span class="tier-badge tier-warn">Driver missing</span>`;
+    note = `<code>${escapeHtml(s.driver)}</code> is not installed on <code>@${escapeHtml(pf.targetLabel)}</code>. History & diff will still move, and you can fork to another driver there.`;
+  } else if (pf.supportsTier1) {
+    badge = `<span class="tier-badge tier-1">Tier-1 Lossless</span>`;
+    note = `Native <code>${escapeHtml(s.driver)}</code> state + uncommitted git diff stream over Iroh <code>/wisp/blob/1</code> with automatic path remapping.`;
+  }
+
+  box.innerHTML = `
+    <div class="preflight-row">
+      <span><strong>${escapeHtml(s.title)}</strong> <span class="mono-subtle">(@${escapeHtml(s.owner_name || "local")} → @${escapeHtml(pf.targetLabel)})</span></span>
+      ${badge}
+    </div>
+    <div class="mono-subtle" style="line-height:1.45;">${note}</div>
+  `;
+}
+
+function renderDrainPreview() {
+  const listEl = el("drain-session-preview");
+  const targetId = el("drain-target").value;
+  if (!listEl || !targetId) return;
+
+  const locals = getLocalSessions();
+  listEl.innerHTML = "";
+  if (locals.length === 0) {
+    listEl.innerHTML = `<div class="preflight-box mono-subtle">No local sessions to hand off.</div>`;
+    return;
+  }
+
+  for (const s of locals) {
+    const pf = evaluateHandoffPreflight(s, targetId);
+    const badge = !pf.dstHasDriver
+      ? `<span class="tier-badge tier-warn">${escapeHtml(s.driver)} missing</span>`
+      : pf.supportsTier1
+        ? `<span class="tier-badge tier-1">Tier-1 Lossless</span>`
+        : `<span class="tier-badge tier-2">Tier-2 Replay</span>`;
+
+    const row = document.createElement("div");
+    row.className = "preflight-box";
+    row.innerHTML = `
+      <div class="preflight-row">
+        <span class="truncate"><strong>${escapeHtml(s.title)}</strong> <span class="mono-subtle">· ${escapeHtml(s.driver)} · ${s.state.replace("_", " ")}</span></span>
+        ${badge}
+      </div>
+    `;
+    listEl.appendChild(row);
+  }
+}
+
+async function openDrainModal() {
+  await refreshPeers().catch(() => {});
+  const locals = getLocalSessions();
+  if (locals.length === 0) {
+    showToast("No local sessions on this node to hand off.");
+    return;
+  }
+  const remotes = getOnlineRemotePeers();
+  if (remotes.length === 0) {
+    showToast("No online remote peers available. Pair a server first.");
+    return;
+  }
+  const sel = el("drain-target");
+  sel.innerHTML = "";
+  for (const p of remotes) {
+    const opt = document.createElement("option");
+    opt.value = p.endpoint_id;
+    opt.textContent = `@${p.label} (online)`;
+    sel.appendChild(opt);
+  }
+  renderDrainPreview();
+  el("modal-drain").showModal();
+}
+
 // ── Inline @node/agent Composer Addressing ──────────────────────────────────
 
 function renderComposerRoute() {
@@ -1067,7 +2101,6 @@ function buildMentionCandidates(query) {
   const q = query.trim().toLowerCase();
   const out = [];
 
-  // Sessions across every registered node
   const sessions = Array.from(state.sessions.values()).sort(
     (a, b) => b.updated_at_ms - a.updated_at_ms
   );
@@ -1093,7 +2126,6 @@ function buildMentionCandidates(query) {
     }
   }
 
-  // Paired nodes (spawn new agent on node)
   for (const p of getSortedPeers()) {
     const label = p.label.toLowerCase();
     if (!q || label.includes(q) || `spawn ${label}`.includes(q)) {
@@ -1148,8 +2180,8 @@ function renderMentionPopover() {
 
 function applyMentionItem(item) {
   const input = el("prompt-input");
-  // Strip leading @query token
   input.value = input.value.replace(/^@\S*\s*/, "");
+  autoGrowComposer();
   if (item.type === "session" && item.sessionId === state.activeSessionId) {
     clearComposerRoute();
     closeMentionPopover();
@@ -1180,10 +2212,6 @@ function updateMentionFromInput() {
   renderMentionPopover();
 }
 
-/**
- * Parse an explicit inline `@node/title message` or `@node message` prefix when the user types
- * it directly without picking from autocomplete.
- */
 function resolveInlineAtAddress(rawText) {
   const m = rawText.match(/^@([^\s]+)\s+([\s\S]+)$/);
   if (!m) return null;
@@ -1191,7 +2219,6 @@ function resolveInlineAtAddress(rawText) {
   const body = m[2].trim();
   if (!body) return null;
 
-  // Match session by id, "node/title", or unique prefix
   const sessions = Array.from(state.sessions.values());
   const slashIdx = token.indexOf("/");
   if (slashIdx !== -1) {
@@ -1219,7 +2246,6 @@ function resolveInlineAtAddress(rawText) {
     }
   }
 
-  // Exact session ID or title match
   const sesHit = sessions.find(
     (s) =>
       s.session_id.toLowerCase() === token ||
@@ -1237,7 +2263,6 @@ function resolveInlineAtAddress(rawText) {
     };
   }
 
-  // Match paired node -> target most recent session on that node, or spawn new on node
   const peer = getSortedPeers().find(
     (p) =>
       p.label.toLowerCase() === token ||
@@ -1275,14 +2300,15 @@ function resolveInlineAtAddress(rawText) {
 async function dispatchToTarget(target, text, { kind = "direct", attachWorkspace = false } = {}) {
   if (target.type === "spawn") {
     const title = text.length > 36 ? `${text.slice(0, 36)}…` : text;
+    const driver = pickDefaultDriverForNode(target.endpointId);
     await spawnSession({
       node_id: target.endpointId,
       title,
-      driver: "mock",
+      driver,
       workspace: { path: "." },
       initial_prompt: text,
     });
-    showToast(`Spawned agent on @${target.nodeLabel}`);
+    showToast(`Spawned ${driver} agent on @${target.nodeLabel}`);
     return;
   }
 
@@ -1317,6 +2343,13 @@ async function dispatchToTarget(target, text, { kind = "direct", attachWorkspace
   }
 }
 
+function autoGrowComposer() {
+  const ta = el("prompt-input");
+  if (!ta) return;
+  ta.style.height = "auto";
+  ta.style.height = `${Math.min(180, Math.max(44, ta.scrollHeight))}px`;
+}
+
 // ── ⌘K Fleet Command Palette ────────────────────────────────────────────────
 
 function buildPaletteItems(rawQuery) {
@@ -1324,7 +2357,6 @@ function buildPaletteItems(rawQuery) {
   const ql = q.toLowerCase();
   const items = [];
 
-  // 1. Direct quick-dispatch if typing `@target message`
   const inline = resolveInlineAtAddress(q);
   if (inline) {
     const t = inline.target;
@@ -1341,7 +2373,6 @@ function buildPaletteItems(rawQuery) {
     });
   }
 
-  // 2. Needs Attention shortcut
   const urgent = getAttentionSessions();
   if (urgent.length > 0 && (!ql || "next approval attention".includes(ql))) {
     const first = urgent[0];
@@ -1354,7 +2385,6 @@ function buildPaletteItems(rawQuery) {
     });
   }
 
-  // 3. Jump to any session across nodes
   const sessions = Array.from(state.sessions.values()).sort(
     (a, b) => b.updated_at_ms - a.updated_at_ms
   );
@@ -1372,7 +2402,6 @@ function buildPaletteItems(rawQuery) {
     }
   }
 
-  // 4. Spawn on any node
   for (const p of getSortedPeers()) {
     const hay = `spawn new @${p.label} ${p.label}`.toLowerCase();
     if (!ql || hay.includes(ql)) {
@@ -1386,16 +2415,27 @@ function buildPaletteItems(rawQuery) {
     }
   }
 
-  // 5. Actions
   const actions = [
     {
-      title: "Manage Iroh Nodes & Pairing",
+      title: `Hand off all @${(state.info && state.info.node_name) || "local"} sessions to server (Shut laptop)`,
+      sub: "wisp drain",
+      keywords: "hand off drain shut laptop move all migrate server",
+      run: () => openDrainModal(),
+    },
+    {
+      title: "Manage Iroh Nodes, Drivers & Pairing",
       sub: "peers / pair / join",
-      keywords: "nodes peers pair join iroh mesh",
+      keywords: "nodes peers pair join iroh mesh drivers",
       run: async () => {
         await refreshPeers().catch(() => {});
         el("modal-peers").showModal();
       },
+    },
+    {
+      title: "Toggle Sidebar",
+      sub: "⌘\\",
+      keywords: "sidebar collapse expand panel",
+      run: () => setSidebarCollapsed(!state.sidebarCollapsed),
     },
     {
       title: "Toggle Light / Dark Theme",
@@ -1413,14 +2453,14 @@ function buildPaletteItems(rawQuery) {
         run: () => el("btn-preview").click(),
       },
       {
-        title: "Move active session to another node",
-        sub: "live migration",
-        keywords: "move migrate transfer node",
+        title: "Hand off active session to another node",
+        sub: "Tier-1 / Tier-2",
+        keywords: "hand off move migrate transfer node",
         run: () => el("btn-move").click(),
       },
       {
         title: "Message peer agent (with optional workspace diff)",
-        sub: "inter-agent envelope",
+        sub: "envelope",
         keywords: "message peer envelope workspace diff",
         run: () => el("btn-msg-peer").click(),
       },
@@ -1432,7 +2472,7 @@ function buildPaletteItems(rawQuery) {
       },
       {
         title: "Fork active session",
-        sub: "branch event log",
+        sub: "branch",
         keywords: "fork branch driver",
         run: () => el("btn-fork").click(),
       },
@@ -1532,6 +2572,16 @@ function jumpNextAttention() {
   selectSession(next.session_id);
 }
 
+function cycleSession(delta) {
+  const list = Array.from(state.sessions.values()).sort(
+    (a, b) => b.updated_at_ms - a.updated_at_ms
+  );
+  if (list.length === 0) return;
+  const idx = list.findIndex((s) => s.session_id === state.activeSessionId);
+  const nextIdx = idx === -1 ? 0 : (idx + delta + list.length) % list.length;
+  selectSession(list[nextIdx].session_id);
+}
+
 // ── WebSocket Live Stream ───────────────────────────────────────────────────
 
 function connectWs() {
@@ -1541,7 +2591,7 @@ function connectWs() {
 
   ws.onopen = () => {
     const badge = el("conn-badge");
-    badge.className = "conn-badge online";
+    badge.className = "conn-indicator online";
     el("conn-label").textContent = "live";
     ws.send(JSON.stringify({ type: "subscribe_all" }));
   };
@@ -1567,7 +2617,7 @@ function connectWs() {
       const ev = frame.event;
       mergeEvents(ev.session_id, [ev]);
       if (ev.session_id === state.activeSessionId) {
-        renderTimeline();
+        scheduleTimelineRender();
       }
       if (
         ev.kind.type === "approval_requested" ||
@@ -1580,7 +2630,7 @@ function connectWs() {
 
   ws.onclose = () => {
     const badge = el("conn-badge");
-    badge.className = "conn-badge offline";
+    badge.className = "conn-indicator offline";
     el("conn-label").textContent = "reconnecting";
     setTimeout(connectWs, 1500);
   };
@@ -1604,6 +2654,13 @@ async function refreshPeers() {
   renderPeers();
 }
 
+// ── Event Wiring ────────────────────────────────────────────────────────────
+
+function closeOverflowMenu() {
+  const menu = el("session-more-menu");
+  if (menu) menu.open = false;
+}
+
 function wireEvents() {
   // Theme toggle
   const savedTheme = localStorage.getItem("wisp-theme") || "light";
@@ -1614,16 +2671,91 @@ function wireEvents() {
     localStorage.setItem("wisp-theme", next);
   };
 
-  // Global keyboard shortcuts: ⌘K / Ctrl+K palette & Alt+A next approval
+  // Sidebar collapse/expand + Mobile drawer + Mobile Chat/Preview switch
+  el("btn-collapse-sidebar").onclick = () => {
+    if (isMobileViewport()) setMobileDrawer(false);
+    else setSidebarCollapsed(true);
+  };
+  el("btn-expand-sidebar").onclick = () => setSidebarCollapsed(false);
+  el("btn-mobile-menu").onclick = () => setMobileDrawer(!state.mobileDrawerOpen);
+  el("sidebar-backdrop").onclick = () => setMobileDrawer(false);
+  el("btn-mobile-palette").onclick = () => openPalette();
+  el("btn-mobile-attention").onclick = () => jumpNextAttention();
+  document.querySelectorAll("[data-mobile-view]").forEach((btn) => {
+    btn.onclick = () => {
+      state.mobileShowPreview = btn.dataset.mobileView === "preview";
+      applyLayoutClasses();
+    };
+  });
+
+  window.addEventListener("resize", () => {
+    if (isNarrowDesktop() && state.preview.open && !state.sidebarCollapsed) {
+      state.sidebarAutoCollapsedByPreview = true;
+      state.sidebarCollapsed = true;
+    }
+    applyLayoutClasses();
+  });
+
+  // Close header overflow menu on outside click
+  document.addEventListener("click", (e) => {
+    const menu = el("session-more-menu");
+    if (menu && menu.open && !menu.contains(e.target)) {
+      menu.open = false;
+    }
+  });
+
+  // Global keyboard shortcuts
   document.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       const dlg = el("modal-palette");
       if (dlg.open) dlg.close();
       else openPalette();
-    } else if (e.altKey && e.key.toLowerCase() === "a") {
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
+      e.preventDefault();
+      if (isMobileViewport()) setMobileDrawer(!state.mobileDrawerOpen);
+      else setSidebarCollapsed(!state.sidebarCollapsed);
+      return;
+    }
+    if (e.altKey && e.key.toLowerCase() === "a") {
       e.preventDefault();
       jumpNextAttention();
+      return;
+    }
+    if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      e.preventDefault();
+      cycleSession(e.key === "ArrowDown" ? 1 : -1);
+      return;
+    }
+    if (e.key === "Escape" && !anyModalOpen()) {
+      if (state.mobileDrawerOpen) {
+        setMobileDrawer(false);
+        return;
+      }
+      if (state.routeTarget) {
+        clearComposerRoute();
+        return;
+      }
+    }
+
+    // Single-key Approval Dock triage (`a` = Allow Once, `A` = Allow Session, `d` = Deny)
+    if (!e.metaKey && !e.ctrlKey && !e.altKey && !isEditableFocused() && !anyModalOpen()) {
+      const pending = state.approvalsBySession.get(state.activeSessionId) || [];
+      if (pending.length > 0) {
+        const first = pending[0];
+        if (e.key === "a") {
+          e.preventDefault();
+          resolveApproval(first.session_id, first.approval_id, "allow_once");
+        } else if (e.key === "A") {
+          e.preventDefault();
+          resolveApproval(first.session_id, first.approval_id, "allow_session");
+        } else if (e.key === "d") {
+          e.preventDefault();
+          resolveApproval(first.session_id, first.approval_id, "deny");
+        }
+      }
     }
   });
 
@@ -1653,7 +2785,11 @@ function wireEvents() {
     if (e.target === el("modal-palette")) el("modal-palette").close();
   });
 
-  // Needs Attention "Next" button
+  // Attention strip collapse + Next jump
+  el("btn-toggle-attention").onclick = () => {
+    state.attentionCollapsed = !state.attentionCollapsed;
+    renderAttentionInbox();
+  };
   el("btn-next-attention").onclick = () => jumpNextAttention();
 
   // Sidebar grouping tabs
@@ -1717,7 +2853,7 @@ function wireEvents() {
       for (const s of sessions) state.sessions.set(s.session_id, s);
       renderSessionList();
       renderAttentionInbox();
-      showToast(`Paired with ${peer.label} over Iroh`);
+      showToast(`Paired with @${peer.label} over Iroh`);
     } catch (err) {
       showToast(err.message);
     }
@@ -1732,6 +2868,11 @@ function wireEvents() {
       workspace: { path: "." },
       initial_prompt: "Inspect the workspace and summarize what wisp can do",
     });
+
+  // Update available drivers dynamically when Target Node changes in New Session modal
+  el("new-node").onchange = () => {
+    populateDriverSelect(el("new-driver"), getPeerDrivers(el("new-node").value));
+  };
 
   el("form-new-session").onsubmit = async (e) => {
     e.preventDefault();
@@ -1769,7 +2910,6 @@ function wireEvents() {
     };
   });
 
-  // Trigger @ mention popover from composer button or quick chip
   const triggerMentionPicker = () => {
     const input = el("prompt-input");
     if (!input.value.startsWith("@")) {
@@ -1777,18 +2917,22 @@ function wireEvents() {
     }
     input.focus();
     input.setSelectionRange(1, 1);
+    autoGrowComposer();
     updateMentionFromInput();
   };
   el("btn-composer-mention").onclick = triggerMentionPicker;
-  el("chip-mention-help").onclick = triggerMentionPicker;
 
-  // Share File modal
-  el("btn-share-file").onclick = () => {
+  // Share File modal (composer button & overflow menu)
+  const openShareModal = () => {
+    closeOverflowMenu();
     if (!state.activeSessionId) return;
     el("share-path").value = "";
     el("modal-share").showModal();
     setTimeout(() => el("share-path").focus(), 20);
   };
+  el("btn-share-file").onclick = openShareModal;
+  el("btn-menu-share").onclick = openShareModal;
+
   el("form-share").onsubmit = async (e) => {
     e.preventDefault();
     if (!state.activeSessionId) return;
@@ -1806,16 +2950,20 @@ function wireEvents() {
     }
   };
 
-  // Quick demo chips
+  // Quick demo chips (only shown on empty mock sessions)
   document.querySelectorAll(".chip[data-prompt]").forEach((chip) => {
     chip.onclick = () => {
       el("prompt-input").value = chip.dataset.prompt;
+      autoGrowComposer();
       el("composer").requestSubmit();
     };
   });
 
-  // Composer input + @ mention autocomplete navigation
-  el("prompt-input").oninput = () => updateMentionFromInput();
+  // Composer input + auto-grow + @ mention autocomplete
+  el("prompt-input").oninput = () => {
+    autoGrowComposer();
+    updateMentionFromInput();
+  };
   el("prompt-input").onkeydown = (e) => {
     if (state.mention.open && state.mention.items.length > 0) {
       const len = state.mention.items.length;
@@ -1855,12 +3003,12 @@ function wireEvents() {
     const rawText = el("prompt-input").value.trim();
     if (!rawText) return;
 
-    // 1. Explicit routed target selected via @ popover
     if (state.routeTarget) {
       const target = state.routeTarget;
       const kind = state.routeKind;
       const attachWorkspace = el("route-attach-ws") ? el("route-attach-ws").checked : false;
       el("prompt-input").value = "";
+      autoGrowComposer();
       clearComposerRoute();
       try {
         await dispatchToTarget(target, rawText, { kind, attachWorkspace });
@@ -1870,10 +3018,10 @@ function wireEvents() {
       return;
     }
 
-    // 2. Direct inline `@node/agent message` typed without opening picker
     const parsed = resolveInlineAtAddress(rawText);
     if (parsed) {
       el("prompt-input").value = "";
+      autoGrowComposer();
       try {
         await dispatchToTarget(parsed.target, parsed.body, { kind: "direct" });
       } catch (err) {
@@ -1882,9 +3030,9 @@ function wireEvents() {
       return;
     }
 
-    // 3. Normal prompt to active session
     if (!sid) return;
     el("prompt-input").value = "";
+    autoGrowComposer();
     try {
       await api(`/api/sessions/${sid}/prompt`, {
         method: "POST",
@@ -1895,7 +3043,7 @@ function wireEvents() {
     }
   };
 
-  // Header controls
+  // Preview Drawer controls
   el("btn-preview").onclick = () => {
     if (!state.activeSessionId) return;
     if (state.preview.open) {
@@ -1932,7 +3080,7 @@ function wireEvents() {
 
   el("btn-preview-refresh").onclick = () => {
     const frame = el("preview-iframe");
-    if (frame && frame.src && frame.src !== "about:blank") {
+    if (frame && !frame.classList.contains("hidden") && frame.src && frame.src !== "about:blank") {
       const url = new URL(frame.src, location.origin);
       url.searchParams.set("_wisp_reload", String(Date.now()));
       frame.src = url.toString();
@@ -1940,7 +3088,17 @@ function wireEvents() {
   };
 
   el("btn-preview-close").onclick = () => closeRemotePreview();
+  el("btn-copy-tcp").onclick = () => {
+    if (state.preview.tunnel && state.preview.tunnel.local_url) {
+      copyText(
+        state.preview.tunnel.local_url,
+        `Copied ${state.preview.tunnel.local_url}`
+      );
+    }
+  };
+  el("btn-stop-tunnel").onclick = () => stopActiveTunnel();
 
+  // Header & Overflow Menu controls
   el("btn-interrupt").onclick = async () => {
     if (!state.activeSessionId) return;
     try {
@@ -1952,6 +3110,7 @@ function wireEvents() {
   };
 
   el("btn-hibernate").onclick = async () => {
+    closeOverflowMenu();
     if (!state.activeSessionId) return;
     try {
       await api(`/api/sessions/${state.activeSessionId}/hibernate`, { method: "POST" });
@@ -1961,15 +3120,21 @@ function wireEvents() {
     }
   };
 
+  el("btn-copy-id").onclick = () => {
+    closeOverflowMenu();
+    if (state.activeSessionId) {
+      copyText(state.activeSessionId, `Copied ${state.activeSessionId}`);
+    }
+  };
+
+  // Single Session Hand Off modal (with Tier-1 / Tier-2 preflight)
   el("btn-move").onclick = async () => {
     if (!state.activeSessionId) return;
     await refreshPeers().catch(() => {});
     const s = state.sessions.get(state.activeSessionId);
-    const destinations = getSortedPeers().filter(
-      (p) => p.endpoint_id !== s.owner_node
-    );
+    const destinations = getSortedPeers().filter((p) => p.endpoint_id !== s.owner_node);
     if (destinations.length === 0) {
-      showToast("Pair another node first (click Nodes) to move this session.");
+      showToast("Pair another node first (click Nodes) to hand off this session.");
       return;
     }
     const sel = el("move-target");
@@ -1978,15 +3143,22 @@ function wireEvents() {
       const opt = document.createElement("option");
       opt.value = p.endpoint_id;
       const st = p.is_local ? "local" : p.online ? "online" : "offline";
-      opt.textContent = `${p.label} (${st})`;
+      opt.textContent = `@${p.label} (${st})`;
       sel.appendChild(opt);
     }
+    renderMovePreflight();
     el("modal-move").showModal();
   };
+
+  el("move-target").onchange = () => renderMovePreflight();
 
   el("form-move").onsubmit = async (e) => {
     e.preventDefault();
     if (!state.activeSessionId) return;
+    const btn = el("btn-confirm-move");
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Handing off…";
     try {
       const ack = await api(`/api/sessions/${state.activeSessionId}/move`, {
         method: "POST",
@@ -1997,18 +3169,70 @@ function wireEvents() {
       });
       el("move-workspace").value = "";
       el("modal-move").close();
+      const sessions = await api("/api/sessions");
+      for (const s of sessions) state.sessions.set(s.session_id, s);
+      renderSessionList();
       await selectSession(ack.session_id);
-      showToast(`Moved to ${ack.target_node_name} (gen ${ack.new_generation})`);
+      const tier = ack.tier1_teleported ? "Tier-1 lossless" : "Tier-2 replay";
+      showToast(`Handed off to @${ack.target_node_name} (g${ack.new_generation} · ${tier})`);
     } catch (err) {
       showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevText;
     }
   };
 
+  // Batch Drain ("Hand Off Local Node / Shut Laptop") modal
+  el("drain-target").onchange = () => renderDrainPreview();
+
+  el("form-drain").onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = el("btn-confirm-drain");
+    const prevText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Handing off…";
+    try {
+      const report = await api("/api/drain", {
+        method: "POST",
+        body: JSON.stringify({
+          target_node: el("drain-target").value,
+          workspace_hint: el("drain-workspace").value.trim() || null,
+        }),
+      });
+      el("drain-workspace").value = "";
+      el("modal-drain").close();
+      const sessions = await api("/api/sessions");
+      for (const s of sessions) state.sessions.set(s.session_id, s);
+      renderSessionList();
+      renderAttentionInbox();
+      if (state.activeSessionId) renderActiveHeader();
+
+      const t1 = (report.moved || []).filter((a) => a.tier1_teleported).length;
+      const movedCount = (report.moved || []).length;
+      const failCount = (report.failed || []).length;
+      if (failCount === 0) {
+        showToast(
+          `Handed off ${movedCount} session(s) to @${report.target_node_name} (${t1} Tier-1). Safe to close your laptop.`
+        );
+      } else {
+        showToast(`Handed off ${movedCount} session(s), ${failCount} failed.`);
+      }
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
+  };
+
+  // Fork modal
   el("btn-fork").onclick = () => {
+    closeOverflowMenu();
     if (!state.activeSessionId) return;
     const s = state.sessions.get(state.activeSessionId);
     el("fork-title").value = `${s.title} (fork)`;
-    el("fork-driver").value = s.driver;
+    populateDriverSelect(el("fork-driver"), getPeerDrivers(s.owner_node), s.driver);
     el("modal-fork").showModal();
   };
 
@@ -2026,13 +3250,15 @@ function wireEvents() {
       state.sessions.set(forked.session_id, forked);
       el("modal-fork").close();
       await selectSession(forked.session_id);
-      showToast(`Forked into ${forked.session_id}`);
+      showToast(`Forked "${forked.title}"`);
     } catch (err) {
       showToast(err.message);
     }
   };
 
+  // Message Peer Envelope modal
   el("btn-msg-peer").onclick = () => {
+    closeOverflowMenu();
     if (!state.activeSessionId) return;
     const sel = el("env-target");
     sel.innerHTML = "";
@@ -2046,7 +3272,7 @@ function wireEvents() {
     for (const p of peers) {
       const opt = document.createElement("option");
       opt.value = p.session_id;
-      opt.textContent = `${p.title} (@${p.owner_name || "local"} · ${p.driver} · ${p.state})`;
+      opt.textContent = `@${p.owner_name || "local"} / ${p.title} (${p.driver} · ${p.state})`;
       sel.appendChild(opt);
     }
     el("modal-envelope").showModal();
@@ -2073,8 +3299,12 @@ function wireEvents() {
       el("env-body").value = "";
       if (attachCheckbox) attachCheckbox.checked = false;
       el("modal-envelope").close();
+      const targetInfo = state.sessions.get(targetSession);
+      const targetName = targetInfo
+        ? `@${targetInfo.owner_name || "local"} / ${targetInfo.title}`
+        : targetSession;
       const suffix = env && env.workspace_ref ? " (+ workspace delta)" : "";
-      showToast(`Dispatched envelope to ${targetSession}${suffix}`, {
+      showToast(`Envelope sent to ${targetName}${suffix}`, {
         label: "Open",
         onClick: () => selectSession(targetSession),
       });
@@ -2082,10 +3312,13 @@ function wireEvents() {
       showToast(err.message);
     }
   };
+
+  wireSplitResizer();
 }
 
 async function boot() {
   wireEvents();
+  applyLayoutClasses();
   try {
     state.info = await api("/api/info");
     renderDrivers();

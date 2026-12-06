@@ -7,8 +7,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wisp_daemon::DaemonConfig;
 use wisp_net::NetMode;
 use wisp_proto::{
-    ApprovalDecision, EventKind, EventRecord, MigrationAck, PeerInfo, PortTunnelInfo, PromptMode,
-    SessionSummary, WsClientMessage, WsServerMessage,
+    ApprovalDecision, DrainReport, EventKind, EventRecord, MigrationAck, PeerInfo, PortTunnelInfo,
+    PromptMode, SessionSummary, WsClientMessage, WsServerMessage,
 };
 
 #[derive(Parser)]
@@ -137,6 +137,14 @@ enum Commands {
         #[arg(long)]
         to: String,
         /// Optional workspace path on the destination machine.
+        #[arg(long)]
+        workspace: Option<String>,
+    },
+    /// Hand off ALL local sessions to a paired remote node (e.g., before closing your laptop).
+    Drain {
+        /// Destination node name or Iroh EndpointId prefix.
+        to: String,
+        /// Optional destination workspace path hint applied to moved sessions.
         #[arg(long)]
         workspace: Option<String>,
     },
@@ -523,6 +531,54 @@ async fn main() -> Result<()> {
                 "Moved {} -> '{}' (gen {}, seq {}, {})",
                 ack.session_id, ack.target_node_name, ack.new_generation, ack.last_seq, tier
             );
+        }
+        Commands::Drain { to, workspace } => {
+            let report: DrainReport = http
+                .post(format!("{base}/api/drain"))
+                .json(&serde_json::json!({
+                    "target_node": to,
+                    "workspace_hint": workspace,
+                }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if report.moved.is_empty() && report.failed.is_empty() {
+                println!(
+                    "No local sessions on '{}' to hand off.",
+                    report.from_node_name
+                );
+            } else {
+                for ack in &report.moved {
+                    let tier = if ack.tier1_teleported {
+                        "Tier-1 lossless"
+                    } else {
+                        "Tier-2 replay"
+                    };
+                    println!(
+                        "  ✓ {} -> @{} (gen {}, seq {}, {})",
+                        ack.session_id, ack.target_node_name, ack.new_generation, ack.last_seq, tier
+                    );
+                }
+                for f in &report.failed {
+                    eprintln!("  ✗ {} ({}): {}", f.session_id, f.title, f.error);
+                }
+                if report.failed.is_empty() {
+                    println!(
+                        "Handed off {} session(s) from @{} -> @{}. Safe to close your laptop.",
+                        report.moved.len(),
+                        report.from_node_name,
+                        report.target_node_name
+                    );
+                } else {
+                    println!(
+                        "Handed off {} session(s), {} failed.",
+                        report.moved.len(),
+                        report.failed.len()
+                    );
+                }
+            }
         }
         Commands::Hibernate { session_id } => {
             let sum: SessionSummary = http

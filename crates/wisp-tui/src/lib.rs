@@ -7,19 +7,19 @@ use crossterm::ExecutableCommand;
 use futures_util::{SinkExt, StreamExt};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use std::collections::HashMap;
 use std::io::stdout;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wisp_proto::{
-    ApprovalDecision, DeltaChannel, EventKind, EventRecord, MigrationAck, NodeInfo, PeerInfo,
-    PendingApproval, PromptMode, SessionId, SessionState, SessionSummary, WsClientMessage,
-    WsServerMessage,
+    ApprovalDecision, DeltaChannel, DrainReport, EventKind, EventRecord, MigrationAck, NodeInfo,
+    PeerInfo, PendingApproval, PortTunnelInfo, PromptMode, SessionId, SessionState,
+    SessionSummary, WsClientMessage, WsServerMessage,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +31,14 @@ enum InputMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SortMode {
     ByNode,
+    ByThread,
     Recent,
+}
+
+struct MovePicker {
+    is_drain: bool,
+    peers: Vec<PeerInfo>,
+    selected: usize,
 }
 
 struct App {
@@ -53,6 +60,8 @@ struct App {
     status_msg: String,
     spawn_driver_idx: usize,
     spawn_peer_idx: usize,
+    show_help: bool,
+    move_picker: Option<MovePicker>,
 }
 
 impl App {
@@ -76,6 +85,8 @@ impl App {
             status_msg: "Connecting to wisp daemon…".into(),
             spawn_driver_idx: 0,
             spawn_peer_idx: 0,
+            show_help: false,
+            move_picker: None,
         }
     }
 
@@ -108,6 +119,13 @@ impl App {
                         .cmp(&a_local)
                         .then_with(|| a.owner_name.cmp(&b.owner_name))
                         .then_with(|| b.pending_approvals.cmp(&a.pending_approvals))
+                        .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                });
+            }
+            SortMode::ByThread => {
+                self.sessions.sort_by(|a, b| {
+                    a.thread_id
+                        .cmp(&b.thread_id)
                         .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
                 });
             }
@@ -209,7 +227,7 @@ impl App {
             self.load_session_details(&sid).await?;
         }
         self.status_msg =
-            "Ready · [i] prompt (@node/agent supported) · [!] next approval · [p] node · [n] spawn · [m] move · [g] group · [q] quit"
+            "Ready · [i] prompt · [!] approval · [m] hand off · [D] drain laptop · [o] preview tunnel · [g] group · [?] help"
                 .into();
         Ok(())
     }
@@ -475,21 +493,83 @@ impl App {
         }
     }
 
-    async fn move_active(&mut self) {
-        let Some(active) = self.active_session().cloned() else {
-            return;
+    fn open_move_picker(&mut self, is_drain: bool) {
+        let exclude_node = if is_drain {
+            self.info
+                .as_ref()
+                .map(|i| i.node_id.clone())
+                .unwrap_or_default()
+        } else {
+            let Some(active) = self.active_session() else {
+                self.status_msg = "No session selected to hand off".into();
+                return;
+            };
+            active.owner_node.clone()
         };
-        let Some(dest) = self
+
+        let candidates: Vec<PeerInfo> = self
             .peers
             .iter()
-            .find(|p| p.endpoint_id != active.owner_node && (p.is_local || p.online))
+            .filter(|p| p.endpoint_id != exclude_node && (p.is_local || p.online))
             .cloned()
-        else {
-            self.status_msg = "No other online Iroh peer available to move session".into();
+            .collect();
+
+        if candidates.is_empty() {
+            self.status_msg = "No other online Iroh peer available for hand off".into();
+            return;
+        }
+        self.move_picker = Some(MovePicker {
+            is_drain,
+            peers: candidates,
+            selected: 0,
+        });
+    }
+
+    async fn confirm_move_picker(&mut self) {
+        let Some(picker) = self.move_picker.take() else {
+            return;
+        };
+        let Some(dest) = picker.peers.get(picker.selected).cloned() else {
             return;
         };
 
-        self.status_msg = format!("Moving {} → @{}…", active.title, dest.label);
+        if picker.is_drain {
+            self.status_msg = format!("Handing off all local sessions → @{}…", dest.label);
+            match self
+                .http
+                .post(format!("{}/api/drain", self.base_url))
+                .json(&serde_json::json!({ "target_node": dest.endpoint_id }))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    if let Ok(report) = r.json::<DrainReport>().await {
+                        let t1 = report.moved.iter().filter(|a| a.tier1_teleported).count();
+                        if report.failed.is_empty() {
+                            self.status_msg = format!(
+                                "Handed off {} session(s) → @{} ({t1} Tier-1). Safe to close your laptop.",
+                                report.moved.len(),
+                                report.target_node_name
+                            );
+                        } else {
+                            self.status_msg = format!(
+                                "Handed off {} session(s), {} failed.",
+                                report.moved.len(),
+                                report.failed.len()
+                            );
+                        }
+                    }
+                }
+                Ok(r) => self.status_msg = format!("Drain failed: HTTP {}", r.status()),
+                Err(e) => self.status_msg = format!("Drain error: {e}"),
+            }
+            return;
+        }
+
+        let Some(active) = self.active_session().cloned() else {
+            return;
+        };
+        self.status_msg = format!("Handing off {} → @{}…", active.title, dest.label);
         match self
             .http
             .post(format!(
@@ -503,14 +583,65 @@ impl App {
             Ok(r) if r.status().is_success() => {
                 if let Ok(ack) = r.json::<MigrationAck>().await {
                     let _ = self.load_session_details(&ack.session_id).await;
+                    let tier = if ack.tier1_teleported {
+                        "Tier-1 lossless"
+                    } else {
+                        "Tier-2 replay"
+                    };
                     self.status_msg = format!(
-                        "Moved {} → @{} (gen {}, seq {})",
+                        "Handed off {} → @{} (g{}, #{}, {tier})",
                         active.title, ack.target_node_name, ack.new_generation, ack.last_seq
                     );
                 }
             }
-            Ok(r) => self.status_msg = format!("Move failed: HTTP {}", r.status()),
-            Err(e) => self.status_msg = format!("Move error: {e}"),
+            Ok(r) => self.status_msg = format!("Hand off failed: HTTP {}", r.status()),
+            Err(e) => self.status_msg = format!("Hand off error: {e}"),
+        }
+    }
+
+    async fn open_active_port_tunnel(&mut self) {
+        let Some(active) = self.active_session().cloned() else {
+            return;
+        };
+        let port = self
+            .events
+            .get(&active.session_id)
+            .and_then(|evs| {
+                evs.iter().rev().find_map(|ev| match &ev.kind {
+                    EventKind::PortExposed { port, .. } => Some(*port),
+                    _ => None,
+                })
+            });
+        let Some(remote_port) = port else {
+            self.status_msg =
+                "No exposed port in this session yet (use `wisp forward <node> <port>`)".into();
+            return;
+        };
+        match self
+            .http
+            .post(format!("{}/api/tunnels", self.base_url))
+            .json(&serde_json::json!({
+                "node": active.owner_node,
+                "remote_port": remote_port,
+                "label": format!("tui@{}", active.owner_name),
+            }))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                if let Ok(info) = r.json::<PortTunnelInfo>().await {
+                    self.status_msg = format!(
+                        "Tunnel active: {} -> @{}:{} (preview: {}{})",
+                        info.local_url,
+                        info.node_name,
+                        info.remote_port,
+                        self.base_url,
+                        info.preview_path
+                    );
+                }
+            }
+            Ok(r) => self.status_msg = format!("Tunnel failed: HTTP {}", r.status()),
+            Err(e) => self.status_msg = format!("Tunnel error: {e}"),
         }
     }
 
@@ -686,9 +817,42 @@ async fn run_event_loop(
                     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                         break;
                     }
+                    if app.show_help {
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
+                                app.show_help = false;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if let Some(picker) = app.move_picker.as_mut() {
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Char('q') => {
+                                app.move_picker = None;
+                            }
+                            KeyCode::Char('j') | KeyCode::Down => {
+                                if !picker.peers.is_empty() {
+                                    picker.selected = (picker.selected + 1) % picker.peers.len();
+                                }
+                            }
+                            KeyCode::Char('k') | KeyCode::Up => {
+                                if !picker.peers.is_empty() {
+                                    picker.selected = (picker.selected + picker.peers.len() - 1)
+                                        % picker.peers.len();
+                                }
+                            }
+                            KeyCode::Enter => {
+                                app.confirm_move_picker().await;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     match app.input_mode {
                         InputMode::Normal => match key.code {
                             KeyCode::Char('q') => break,
+                            KeyCode::Char('?') => app.show_help = true,
                             KeyCode::Char('j') | KeyCode::Down => {
                                 if !app.sessions.is_empty() {
                                     app.selected = (app.selected + 1).min(app.sessions.len() - 1);
@@ -710,14 +874,16 @@ async fn run_event_loop(
                             KeyCode::Char('!') => app.jump_next_attention().await,
                             KeyCode::Char('g') => {
                                 app.sort_mode = match app.sort_mode {
-                                    SortMode::ByNode => SortMode::Recent,
+                                    SortMode::ByNode => SortMode::ByThread,
+                                    SortMode::ByThread => SortMode::Recent,
                                     SortMode::Recent => SortMode::ByNode,
                                 };
                                 app.sort_sessions();
                                 app.status_msg = format!(
-                                    "Session ordering: {}",
+                                    "Session grouping: {}",
                                     match app.sort_mode {
                                         SortMode::ByNode => "By Node",
+                                        SortMode::ByThread => "By Thread",
                                         SortMode::Recent => "Recent",
                                     }
                                 );
@@ -749,7 +915,9 @@ async fn run_event_loop(
                                     }
                                 }
                             }
-                            KeyCode::Char('m') => app.move_active().await,
+                            KeyCode::Char('m') => app.open_move_picker(false),
+                            KeyCode::Char('D') => app.open_move_picker(true),
+                            KeyCode::Char('o') => app.open_active_port_tunnel().await,
                             KeyCode::Char('a') => app.resolve_first_approval(ApprovalDecision::AllowOnce).await,
                             KeyCode::Char('A') => app.resolve_first_approval(ApprovalDecision::AllowSession).await,
                             KeyCode::Char('d') => app.resolve_first_approval(ApprovalDecision::Deny { reason: Some("Denied in TUI".into()) }).await,
@@ -844,7 +1012,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
         ));
     }
     header_spans.push(Span::styled(
-        "  [p] node  [n] spawn  [i] prompt/@msg  [m] move  [g] group  [f] fork  [q] quit",
+        "  [i] prompt  [m] hand off  [D] drain  [o] tunnel  [g] group  [?] help  [q] quit",
         Style::default().fg(Color::DarkGray),
     ));
     f.render_widget(Paragraph::new(Line::from(header_spans)), root[0]);
@@ -876,6 +1044,11 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
             } else {
                 s.owner_name.as_str()
             };
+            let thread_prefix = if app.sort_mode == SortMode::ByThread {
+                format!("{} · ", &s.thread_id[..s.thread_id.len().min(8)])
+            } else {
+                String::new()
+            };
             ListItem::new(vec![
                 Line::from(vec![
                     Span::styled("● ", Style::default().fg(color)),
@@ -884,7 +1057,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
                 ]),
                 Line::from(Span::styled(
                     format!(
-                        "  @{} · {} · {} · #{}",
+                        "  {thread_prefix}@{} · {} · {} · #{}",
                         owner,
                         s.driver,
                         s.state.as_str(),
@@ -902,6 +1075,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
     }
     let sort_tag = match app.sort_mode {
         SortMode::ByNode => "By Node",
+        SortMode::ByThread => "By Thread",
         SortMode::Recent => "Recent",
     };
     let session_list = List::new(items)
@@ -917,13 +1091,46 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
         );
     f.render_stateful_widget(session_list, cols[0], &mut list_state);
 
-    // Right column
+    // Right column — dynamic wrapped height for Approval Dock so commands never clip
     let active_approvals = app
         .active_session_id()
         .and_then(|id| app.approvals.get(&id))
         .cloned()
         .unwrap_or_default();
-    let approval_height = if active_approvals.is_empty() { 0 } else { 5 };
+    let (apr_lines, approval_height) = if let Some(apr) = active_approvals.first() {
+        let cmd_line = apr
+            .args
+            .get("command")
+            .or_else(|| apr.args.get("cmd"))
+            .and_then(|v| v.as_str())
+            .map(|c| format!(" $ {c}"))
+            .unwrap_or_else(|| format!(" args: {}", apr.args));
+        let inner_w = cols[1].width.saturating_sub(4).max(20) as usize;
+        let wrapped_rows = (cmd_line.chars().count() / inner_w).saturating_add(1).min(5) as u16;
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(
+                    format!(" APPROVAL · {} ", apr.tool),
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(format!("  {}", apr.summary)),
+            ]),
+            Line::from(Span::styled(cmd_line, Style::default().fg(Color::White))),
+            Line::from(Span::styled(
+                " [a] Allow Once   [A] Allow Session   [d] Deny",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        ];
+        let h = (4 + wrapped_rows).min(10);
+        (Some(lines), h)
+    } else {
+        (None, 0)
+    };
 
     let right = Layout::default()
         .direction(Direction::Vertical)
@@ -949,7 +1156,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
             s.owner_name.as_str()
         };
         format!(
-            " {} [@{} · {} · {} · gen {} · seq {}] ",
+            " {} [@{} · {} · {} · g{} · #{}] ",
             s.title,
             owner,
             s.driver,
@@ -976,35 +1183,15 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
         .scroll((app.scroll_offset, 0));
     f.render_widget(timeline, right[0]);
 
-    // Pending approval bar
-    if let Some(apr) = active_approvals.first() {
-        let apr_lines = vec![
-            Line::from(vec![
-                Span::styled(
-                    format!(" APPROVAL REQUIRED ({}) ", apr.tool),
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(format!("  {}", apr.summary)),
-            ]),
-            Line::from(Span::styled(
-                format!(" args: {}", apr.args),
-                Style::default().fg(Color::Gray),
-            )),
-            Line::from(Span::styled(
-                " [a] Allow Once   [A] Allow Session   [d] Deny",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )),
-        ];
-        let apr_widget = Paragraph::new(apr_lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow)),
-        );
+    // Pending approval bar (wrapped so shell commands are never clipped)
+    if let Some(lines) = apr_lines {
+        let apr_widget = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow)),
+            );
         f.render_widget(apr_widget, right[1]);
     }
 
@@ -1039,6 +1226,99 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
         Style::default().fg(Color::Gray),
     )));
     f.render_widget(footer, root[2]);
+
+    // Interactive Move / Drain target picker modal
+    if let Some(ref picker) = app.move_picker {
+        let area = centered_rect(56, 42, f.area());
+        f.render_widget(Clear, area);
+        let modal_title = if picker.is_drain {
+            " Hand Off All Local Sessions (Shut Laptop) · [Enter] confirm · [Esc] cancel "
+        } else {
+            " Hand Off Active Session · [Enter] confirm · [Esc] cancel "
+        };
+        let peer_items: Vec<ListItem> = picker
+            .peers
+            .iter()
+            .map(|p| {
+                let st = if p.is_local { "local" } else { "online" };
+                let drv = p
+                    .drivers
+                    .iter()
+                    .filter(|d| d.available)
+                    .map(|d| d.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ListItem::new(format!(" @{} ({st}) · drivers: {drv}", p.label))
+            })
+            .collect();
+        let mut pstate = ListState::default();
+        pstate.select(Some(picker.selected));
+        let widget = List::new(peer_items)
+            .block(
+                Block::default()
+                    .title(modal_title)
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan)),
+            )
+            .highlight_style(
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            );
+        f.render_stateful_widget(widget, area, &mut pstate);
+    }
+
+    // [?] Keybinding cheatsheet overlay
+    if app.show_help {
+        let area = centered_rect(64, 62, f.area());
+        f.render_widget(Clear, area);
+        let help_lines = vec![
+            Line::from(Span::styled(" Navigation & Fleet", Style::default().add_modifier(Modifier::BOLD))),
+            Line::from("  j / k or ↑ / ↓     Select session"),
+            Line::from("  !                  Jump to next pending approval across fleet"),
+            Line::from("  g                  Cycle grouping (By Node → By Thread → Recent)"),
+            Line::from("  PageUp / PageDown  Scroll timeline"),
+            Line::from(""),
+            Line::from(Span::styled(" Actions & Hand Off", Style::default().add_modifier(Modifier::BOLD))),
+            Line::from("  i                  Compose prompt (prefix @node/agent to route)"),
+            Line::from("  Tab                Toggle Follow-Up vs Steer"),
+            Line::from("  a / A / d          Allow Once / Allow Session / Deny approval"),
+            Line::from("  m                  Hand off active session (opens target picker)"),
+            Line::from("  D                  Hand off ALL local sessions (shut laptop)"),
+            Line::from("  o                  Open Iroh /wisp/tunnel/1 for exposed port"),
+            Line::from("  p / N / n          Cycle node / driver / spawn session"),
+            Line::from("  f / h / x          Fork / Hibernate / Stop active turn"),
+            Line::from("  ? / Esc / q        Toggle help / close modal / quit"),
+        ];
+        let help = Paragraph::new(help_lines)
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .title(" wisp-tui Keyboard Shortcuts · [Esc / ?] close ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::White)),
+            );
+        f.render_widget(help, area);
+    }
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1])[1]
 }
 
 fn build_timeline_lines(events: &[EventRecord], out: &mut Vec<Line<'static>>) {
@@ -1199,8 +1479,22 @@ fn build_timeline_lines(events: &[EventRecord], out: &mut Vec<Line<'static>>) {
                             .map(|l| format!(" ({l})"))
                             .unwrap_or_default();
                         out.push(Line::from(Span::styled(
-                            format!("  🌐 exposed local port :{port}{lbl} — run `wisp forward <node> {port}`"),
+                            format!("  🌐 exposed local port :{port}{lbl} — press [o] to open Iroh tunnel"),
                             Style::default().fg(Color::Green),
+                        )));
+                    }
+                    EventKind::SessionMigrated {
+                        from_node,
+                        to_node,
+                        new_generation,
+                    } => {
+                        out.push(Line::from(Span::styled(
+                            format!(
+                                "  ── handed off {} → {} (g{new_generation}) ──",
+                                &from_node[..from_node.len().min(8)],
+                                &to_node[..to_node.len().min(8)]
+                            ),
+                            Style::default().fg(Color::Cyan),
                         )));
                     }
                     EventKind::SessionStateChanged { state, reason } => {

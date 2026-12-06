@@ -605,6 +605,25 @@ pub struct MigrationAck {
     pub tier1_teleported: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrainFailure {
+    pub session_id: SessionId,
+    pub title: String,
+    pub error: String,
+}
+
+/// Summary returned by `POST /api/drain` / `wisp drain` after handing off all local sessions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrainReport {
+    pub from_node: EndpointId,
+    pub from_node_name: String,
+    pub target_node: EndpointId,
+    pub target_node_name: String,
+    pub moved: Vec<MigrationAck>,
+    #[serde(default)]
+    pub failed: Vec<DrainFailure>,
+}
+
 /// Active P2P TCP/HTTP port tunnel managed by the local daemon over Iroh `/wisp/tunnel/1`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortTunnelInfo {
@@ -698,6 +717,13 @@ pub enum RpcRequest {
     },
     MigrateSession {
         bundle: MigrationBundle,
+    },
+    /// Ask the owning remote node to migrate `session_id` to `target_node` (e.g., pulling a server session back to laptop).
+    RequestMove {
+        session_id: SessionId,
+        target_node: EndpointId,
+        #[serde(default)]
+        target_workspace_hint: Option<String>,
     },
     /// Upgrades the bi-stream into a live push feed of `WsServerMessage` frames.
     Subscribe,

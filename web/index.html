@@ -11,66 +11,109 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
       rel="stylesheet"
     />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <div id="app" class="shell">
-      <aside class="sidebar" aria-label="Fleet & Sessions">
-        <header class="sidebar-header">
-          <div class="brand-row">
-            <div class="brand-left">
-              <h1 class="brand-title">wisp</h1>
-              <span id="conn-badge" class="conn-badge" title="Daemon WebSocket status">
-                <span class="status-dot"></span>
-                <span id="conn-label">connecting</span>
-              </span>
-            </div>
-            <div class="brand-controls">
-              <button
-                id="btn-palette"
-                class="kbd-trigger"
-                type="button"
-                title="Open Fleet Command Palette (Ctrl+K / ⌘K)"
-              >
-                <span>Jump</span>
-                <kbd>⌘K</kbd>
-              </button>
-              <button
-                id="theme-toggle"
-                class="icon-btn"
-                type="button"
-                title="Toggle light/dark theme"
-                aria-label="Toggle theme"
-              >
-                ◐
-              </button>
-            </div>
+      <!-- Mobile / Narrow Top Navigation Bar (< 820px) -->
+      <header class="mobile-topbar" aria-label="Mobile navigation">
+        <button
+          id="btn-mobile-menu"
+          class="icon-btn"
+          type="button"
+          aria-label="Open sessions drawer"
+          title="Sessions"
+        >
+          ☰
+        </button>
+        <div class="mobile-topbar-title">
+          <span class="brand-wordmark-sm">wisp</span>
+          <span class="sep">/</span>
+          <span id="mobile-active-title" class="truncate">Sessions</span>
+        </div>
+        <div class="mobile-topbar-actions">
+          <button
+            id="btn-mobile-attention"
+            class="mobile-attention-pill hidden"
+            type="button"
+            title="Jump to pending approval"
+          >
+            ▲ <span id="mobile-attention-count">0</span>
+          </button>
+          <div id="mobile-view-switch" class="mini-switch hidden" role="tablist">
+            <button type="button" class="mini-btn active" data-mobile-view="chat">Chat</button>
+            <button type="button" class="mini-btn" data-mobile-view="preview">Preview</button>
           </div>
-          <div class="node-meta">
-            <span id="node-name" class="mono-subtle truncate-node">local node</span>
-            <button
-              id="btn-peers"
-              class="btn btn-ghost btn-compact"
-              type="button"
-              title="View paired Iroh nodes & pair new machines"
+          <button
+            id="btn-mobile-palette"
+            class="icon-btn"
+            type="button"
+            title="Command Palette (⌘K)"
+            aria-label="Command palette"
+          >
+            ⌘
+          </button>
+        </div>
+      </header>
+
+      <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
+
+      <aside id="sidebar" class="sidebar" aria-label="Fleet & Sessions">
+        <header class="sidebar-header">
+          <div class="brand-left">
+            <h1 class="brand-title">wisp</h1>
+            <span
+              id="conn-badge"
+              class="conn-indicator"
+              title="Daemon live stream status"
+              aria-label="Connection status"
             >
-              <span id="peer-count-label">1 node</span>
+              <span class="status-dot"></span>
+              <span id="conn-label" class="conn-label">connecting</span>
+            </span>
+          </div>
+          <div class="brand-controls">
+            <button
+              id="btn-palette"
+              class="kbd-trigger"
+              type="button"
+              title="Open Fleet Command Palette (⌘K / Ctrl+K)"
+            >
+              <kbd>⌘K</kbd>
+            </button>
+            <button
+              id="theme-toggle"
+              class="icon-btn"
+              type="button"
+              title="Toggle light/dark theme"
+              aria-label="Toggle theme"
+            >
+              ◐
+            </button>
+            <button
+              id="btn-collapse-sidebar"
+              class="icon-btn"
+              type="button"
+              title="Collapse sidebar (⌘\ / Ctrl+\)"
+              aria-label="Collapse sidebar"
+            >
+              ◧
             </button>
           </div>
         </header>
 
         <div class="sidebar-actions">
-          <button id="btn-new-session" class="btn btn-primary full-width" type="button">
+          <button id="btn-new-session" class="btn btn-secondary full-width" type="button">
             + New Session
           </button>
           <input
             id="session-filter"
             class="search-input"
             type="search"
-            placeholder="Filter @node, driver, title..."
+            placeholder="Filter @node, driver, title…"
             aria-label="Filter sessions"
           />
           <div class="group-tabs" role="tablist" aria-label="Group sessions">
@@ -104,22 +147,28 @@
           </div>
         </div>
 
-        <!-- Needs Attention Fleet Inbox -->
+        <!-- Deduplicated Fleet Attention Strip (only surfaces approvals outside active session) -->
         <section
           id="attention-inbox"
           class="attention-inbox hidden"
           aria-label="Needs attention across fleet"
         >
           <div class="attention-header">
-            <span class="attention-label">
-              Needs Attention
+            <button
+              id="btn-toggle-attention"
+              type="button"
+              class="attention-toggle"
+              aria-expanded="true"
+            >
+              <span class="attention-dot"></span>
+              <span id="attention-summary-text" class="attention-label-text">Needs Attention</span>
               <span id="attention-count" class="attention-badge">0</span>
-            </span>
+            </button>
             <button
               id="btn-next-attention"
               class="text-btn"
               type="button"
-              title="Jump to next item needing attention (Alt+A)"
+              title="Jump to next pending approval (Alt+A)"
             >
               Next ↵
             </button>
@@ -130,29 +179,34 @@
         <nav id="session-list" class="session-list" aria-label="Session list"></nav>
 
         <footer class="sidebar-footer">
-          <div class="footer-row">
-            <span class="footer-heading">Mesh Fleet</span>
-            <button id="btn-footer-pair" class="text-btn" type="button">+ Pair</button>
-          </div>
-          <div id="fleet-nodes" class="fleet-nodes"></div>
-          <div class="footer-heading" style="margin-top: 9px">Local Drivers</div>
-          <div id="driver-pills" class="driver-pills"></div>
+          <button
+            id="btn-peers"
+            class="footer-status-btn"
+            type="button"
+            title="Inspect paired Iroh nodes, endpoints, and available drivers"
+          >
+            <span id="fleet-health-dot" class="status-dot"></span>
+            <span id="peer-count-label">1 node</span>
+            <span class="sep">·</span>
+            <span id="node-name" class="mono-subtle truncate">local</span>
+          </button>
+          <button id="btn-footer-pair" class="text-btn" type="button">+ Pair</button>
         </footer>
       </aside>
 
       <main class="workspace" aria-live="polite">
         <section id="empty-state" class="empty-state">
           <div class="empty-card">
-            <p class="eyebrow">Durable Actor Control Deck</p>
-            <h2>Direct agents across nodes, streams, and harnesses.</h2>
+            <p class="eyebrow">Durable Agent Control Plane</p>
+            <h2>Direct agents across machines, harnesses, and live ports.</h2>
             <p class="empty-copy">
-              Every session is backed by a local SQLite event log with monotonic sequence replay,
-              atomic tool approvals, mid-turn steering, scoped MCP tools, and authenticated Iroh
-              P2P workspace transfer.
+              Each session writes to a local SQLite event log with monotonic replay, atomic tool
+              approvals, scoped MCP tools, Tier-1 native state teleport, and authenticated Iroh
+              port previews.
             </p>
             <div class="empty-actions">
               <button id="btn-empty-demo" class="btn btn-primary" type="button">
-                Launch Demo Session (Mock)
+                Launch Demo Session
               </button>
               <button id="btn-empty-new" class="btn btn-secondary" type="button">
                 Configure Driver &amp; Node
@@ -162,286 +216,341 @@
         </section>
 
         <section id="session-view" class="session-view hidden">
-          <header class="session-header">
-            <div class="session-heading">
-              <div class="title-line">
-                <h2 id="active-title" class="session-title">Session</h2>
-                <span id="active-state-pill" class="state-pill">cold</span>
-                <span id="active-node-tag" class="meta-tag">@local</span>
-                <span id="active-driver-tag" class="meta-tag">mock</span>
+          <div class="session-main" id="session-main">
+            <header class="session-header">
+              <div class="session-header-left">
+                <button
+                  id="btn-expand-sidebar"
+                  class="icon-btn sidebar-reopen-btn hidden"
+                  type="button"
+                  title="Show sidebar (⌘\ / Ctrl+\)"
+                  aria-label="Show sidebar"
+                >
+                  ◧
+                </button>
+                <div class="session-heading">
+                  <div class="title-line">
+                    <h2 id="active-title" class="session-title">Session</h2>
+                    <span id="active-state-pill" class="state-pill">cold</span>
+                  </div>
+                  <div class="meta-line">
+                    <span id="active-node-tag" class="meta-chip">@local</span>
+                    <span class="sep">·</span>
+                    <span id="active-driver-tag" class="mono-subtle">mock</span>
+                    <span class="sep">·</span>
+                    <span id="active-workspace" class="mono-subtle truncate"></span>
+                    <span class="sep">·</span>
+                    <span id="active-gen" class="mono-subtle nowrap">g1</span>
+                    <span class="sep">·</span>
+                    <span id="active-seq" class="mono-subtle nowrap">#0</span>
+                  </div>
+                </div>
               </div>
-              <div class="meta-line">
-                <span id="active-id" class="mono-subtle">ses_...</span>
-                <span class="sep">·</span>
-                <span id="active-gen" class="mono-subtle">gen 1</span>
-                <span class="sep">·</span>
-                <span id="active-seq" class="mono-subtle">seq 0</span>
-                <span class="sep">·</span>
-                <span id="active-workspace" class="mono-subtle truncate"></span>
+
+              <div class="header-controls">
+                <button
+                  id="btn-preview"
+                  class="btn btn-ghost btn-sm"
+                  type="button"
+                  title="Preview a loopback web server on this session's node over Iroh /wisp/tunnel/1"
+                >
+                  Preview
+                </button>
+                <button
+                  id="btn-move"
+                  class="btn btn-ghost btn-sm"
+                  type="button"
+                  title="Hand off this session to another Iroh node (Tier-1 native teleport or Tier-2 replay)"
+                >
+                  Hand Off
+                </button>
+                <button
+                  id="btn-interrupt"
+                  class="btn btn-danger-ghost btn-sm hidden"
+                  type="button"
+                  title="Interrupt active turn"
+                >
+                  Stop
+                </button>
+                <details id="session-more-menu" class="overflow-menu">
+                  <summary
+                    class="icon-btn overflow-trigger"
+                    title="More session actions"
+                    aria-label="More session actions"
+                  >
+                    ···
+                  </summary>
+                  <div class="overflow-popover" role="menu">
+                    <button id="btn-msg-peer" type="button" class="menu-item" role="menuitem">
+                      <span>Message Peer…</span>
+                      <span class="menu-hint">envelope</span>
+                    </button>
+                    <button id="btn-fork" type="button" class="menu-item" role="menuitem">
+                      <span>Fork Session…</span>
+                      <span class="menu-hint">branch</span>
+                    </button>
+                    <button id="btn-hibernate" type="button" class="menu-item" role="menuitem">
+                      <span>Hibernate (Cold)</span>
+                      <span class="menu-hint">sleep</span>
+                    </button>
+                    <button id="btn-menu-share" type="button" class="menu-item" role="menuitem">
+                      <span>Share Workspace File…</span>
+                      <span class="menu-hint">blake3</span>
+                    </button>
+                    <div class="menu-divider"></div>
+                    <button id="btn-copy-id" type="button" class="menu-item" role="menuitem">
+                      <span>Copy Session ID</span>
+                      <span id="menu-session-id" class="menu-hint mono-subtle">ses_…</span>
+                    </button>
+                  </div>
+                </details>
               </div>
-            </div>
+            </header>
 
-            <div class="header-controls">
-              <button
-                id="btn-preview"
-                class="btn btn-ghost"
-                type="button"
-                title="Preview a web server running on a local port on this session's node via Iroh tunnel"
-              >
-                Preview
-              </button>
-              <button
-                id="btn-msg-peer"
-                class="btn btn-ghost"
-                type="button"
-                title="Send inter-agent envelope with optional workspace diff"
-              >
-                Message Peer
-              </button>
-              <button
-                id="btn-move"
-                class="btn btn-ghost"
-                type="button"
-                title="Live-migrate session to another Iroh node"
-              >
-                Move
-              </button>
-              <button
-                id="btn-fork"
-                class="btn btn-ghost"
-                type="button"
-                title="Fork session at current seq"
-              >
-                Fork
-              </button>
-              <button
-                id="btn-hibernate"
-                class="btn btn-ghost"
-                type="button"
-                title="Hibernate warm process to cold"
-              >
-                Hibernate
-              </button>
-              <button
-                id="btn-interrupt"
-                class="btn btn-danger-ghost"
-                type="button"
-                title="Interrupt active turn"
-              >
-                Stop
-              </button>
-            </div>
-          </header>
+            <div
+              id="timeline"
+              class="timeline"
+              role="log"
+              aria-label="Session event timeline"
+            ></div>
 
-          <div class="session-body">
-            <div class="session-main">
-              <div
-                id="timeline"
-                class="timeline"
-                role="log"
-                aria-label="Session event timeline"
-              ></div>
+            <section
+              id="approval-dock"
+              class="approval-dock hidden"
+              aria-label="Pending approvals"
+            ></section>
 
-              <section
-                id="approval-dock"
-                class="approval-dock hidden"
-                aria-label="Pending approvals"
-              ></section>
+            <form id="composer" class="composer">
+              <div id="quick-chips" class="quick-chips hidden">
+                <button
+                  type="button"
+                  class="chip"
+                  data-prompt="Inspect the repository layout and summarize architecture"
+                >
+                  Inspect workspace
+                </button>
+                <button
+                  type="button"
+                  class="chip"
+                  data-prompt="Run bash deploy check on staging environment"
+                >
+                  Trigger approval flow
+                </button>
+              </div>
 
-              <form id="composer" class="composer">
-                <div id="quick-chips" class="quick-chips hidden">
-                  <button
-                    type="button"
-                    class="chip"
-                    data-prompt="Inspect the repository layout and summarize architecture"
-                  >
-                    Inspect workspace
-                  </button>
-                  <button
-                    type="button"
-                    class="chip"
-                    data-prompt="Run bash deploy check on staging environment"
-                  >
-                    Trigger approval flow
-                  </button>
-                  <button
-                    type="button"
-                    class="chip chip-subtle"
-                    id="chip-mention-help"
-                    title="Address any agent on any paired Iroh node"
-                  >
-                    @ Address any node/agent
-                  </button>
+              <div class="composer-wrap">
+                <!-- Inline @node/agent autocomplete popover -->
+                <div
+                  id="mention-popover"
+                  class="mention-popover hidden"
+                  role="listbox"
+                  aria-label="Address agent or node"
+                >
+                  <div class="mention-popover-head">
+                    <span>Address any agent across your mesh</span>
+                    <span class="mono-subtle">↑↓ · ↵ / Tab · Esc</span>
+                  </div>
+                  <div id="mention-list" class="mention-list"></div>
                 </div>
 
-                <div class="composer-wrap">
-                  <!-- Inline @node/agent autocomplete popover -->
-                  <div
-                    id="mention-popover"
-                    class="mention-popover hidden"
-                    role="listbox"
-                    aria-label="Address agent or node"
-                  >
-                    <div class="mention-popover-head">
-                      <span>Address any agent across your mesh</span>
-                      <span class="mono-subtle">↑↓ · ↵ / Tab · Esc</span>
+                <div class="composer-box">
+                  <!-- Active Route Banner when targeting another node/session via @ -->
+                  <div id="composer-route" class="composer-route hidden">
+                    <div class="route-left">
+                      <span class="route-badge" id="route-badge-text">↪ @server-1 / Agent</span>
+                      <div id="route-kind-switch" class="mini-switch" role="radiogroup">
+                        <button
+                          type="button"
+                          class="mini-btn active"
+                          data-route-kind="direct"
+                          title="Send prompt directly to the target agent"
+                        >
+                          Direct
+                        </button>
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          data-route-kind="envelope"
+                          title="Send durable AgentEnvelope from active session"
+                        >
+                          Envelope
+                        </button>
+                      </div>
+                      <label id="route-ws-label" class="route-ws-toggle hidden">
+                        <input id="route-attach-ws" type="checkbox" />
+                        <span>+ workspace diff</span>
+                      </label>
                     </div>
-                    <div id="mention-list" class="mention-list"></div>
+                    <button
+                      id="btn-clear-route"
+                      type="button"
+                      class="text-btn"
+                      title="Return to active session (Esc)"
+                    >
+                      ✕ Reset
+                    </button>
                   </div>
 
-                  <div class="composer-box">
-                    <!-- Active Route Banner when targeting another node/session via @ -->
-                    <div id="composer-route" class="composer-route hidden">
-                      <div class="route-left">
-                        <span class="route-badge" id="route-badge-text">↪ @server-1 / Agent</span>
-                        <div id="route-kind-switch" class="mini-switch" role="radiogroup">
-                          <button
-                            type="button"
-                            class="mini-btn active"
-                            data-route-kind="direct"
-                            title="Send prompt directly to the target agent"
-                          >
-                            Direct
-                          </button>
-                          <button
-                            type="button"
-                            class="mini-btn"
-                            data-route-kind="envelope"
-                            title="Send durable AgentEnvelope from active session"
-                          >
-                            Envelope
-                          </button>
-                        </div>
-                        <label id="route-ws-label" class="route-ws-toggle hidden">
-                          <input id="route-attach-ws" type="checkbox" />
-                          <span>+ workspace diff</span>
-                        </label>
+                  <textarea
+                    id="prompt-input"
+                    rows="1"
+                    placeholder="Message this agent, or type @ to address any node… (⌘↵ / Ctrl+↵)"
+                    aria-label="Prompt input"
+                  ></textarea>
+
+                  <div class="composer-bar">
+                    <div class="composer-bar-left">
+                      <div class="mode-switch" role="radiogroup" aria-label="Prompt delivery mode">
+                        <button
+                          id="mode-follow-up"
+                          type="button"
+                          class="mode-btn active"
+                          data-mode="follow_up"
+                        >
+                          Follow-Up
+                        </button>
+                        <button
+                          id="mode-steer"
+                          type="button"
+                          class="mode-btn"
+                          data-mode="steer"
+                          title="Inject mid-turn steering note"
+                        >
+                          Steer
+                        </button>
                       </div>
                       <button
-                        id="btn-clear-route"
+                        id="btn-composer-mention"
                         type="button"
-                        class="text-btn"
-                        title="Return to active session"
+                        class="btn btn-ghost btn-xs"
+                        title="Address another agent or spawn on a remote node (@)"
                       >
-                        ✕ Reset
+                        @ Target
+                      </button>
+                      <button
+                        id="btn-share-file"
+                        type="button"
+                        class="btn btn-ghost btn-xs"
+                        title="Share a workspace file as a BLAKE3 artifact"
+                      >
+                        Share File
                       </button>
                     </div>
-
-                    <textarea
-                      id="prompt-input"
-                      rows="2"
-                      placeholder="Message this agent, or type @ to address any agent on any node... (Ctrl+Enter to send)"
-                      aria-label="Prompt input"
-                    ></textarea>
-
-                    <div class="composer-bar">
-                      <div class="composer-bar-left">
-                        <div class="mode-switch" role="radiogroup" aria-label="Prompt delivery mode">
-                          <button
-                            id="mode-follow-up"
-                            type="button"
-                            class="mode-btn active"
-                            data-mode="follow_up"
-                          >
-                            Follow-Up
-                          </button>
-                          <button
-                            id="mode-steer"
-                            type="button"
-                            class="mode-btn"
-                            data-mode="steer"
-                            title="Inject mid-turn steering note"
-                          >
-                            Steer
-                          </button>
-                        </div>
-                        <button
-                          id="btn-composer-mention"
-                          type="button"
-                          class="btn btn-ghost btn-compact"
-                          title="Address another agent or spawn on a remote node (@)"
-                        >
-                          @ Target
-                        </button>
-                        <button
-                          id="btn-share-file"
-                          type="button"
-                          class="btn btn-ghost btn-compact"
-                          title="Share a workspace file as a BLAKE3 artifact"
-                        >
-                          Share File
-                        </button>
-                      </div>
-                      <button id="btn-send" class="btn btn-primary" type="submit">Send</button>
-                    </div>
+                    <button id="btn-send" class="btn btn-primary btn-sm" type="submit">Send</button>
                   </div>
                 </div>
-              </form>
-            </div>
+              </div>
+            </form>
+          </div>
 
-            <!-- Live Remote Port Preview Split-Pane (tunneled over Iroh /wisp/tunnel/1) -->
-            <aside
-              id="preview-pane"
-              class="preview-pane hidden"
-              aria-label="Remote web preview"
-            >
-              <header class="preview-toolbar">
-                <form id="form-preview-port" class="preview-port-form">
-                  <span id="preview-node-badge" class="meta-tag">@node</span>
-                  <span class="mono-subtle">:</span>
-                  <input
-                    id="preview-port-input"
-                    type="number"
-                    min="1"
-                    max="65535"
-                    placeholder="3000"
-                    aria-label="Remote loopback port"
-                  />
-                  <button type="submit" class="btn btn-primary btn-xs">Open</button>
-                </form>
-                <div class="preview-actions">
+          <!-- Draggable 6px Split-Pane Resizer -->
+          <div
+            id="split-resizer"
+            class="split-resizer hidden"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize remote preview pane"
+            tabindex="0"
+          ></div>
+
+          <!-- Live Remote Port Preview Split-Pane (full height beside session-main) -->
+          <aside
+            id="preview-pane"
+            class="preview-pane hidden"
+            aria-label="Remote web preview"
+          >
+            <header class="preview-toolbar">
+              <form id="form-preview-port" class="preview-port-form">
+                <span id="preview-node-badge" class="meta-chip nowrap">@node</span>
+                <span class="mono-subtle">:</span>
+                <input
+                  id="preview-port-input"
+                  type="number"
+                  min="1"
+                  max="65535"
+                  placeholder="3000"
+                  aria-label="Remote loopback port"
+                />
+                <button type="submit" class="btn btn-primary btn-xs">Open</button>
+              </form>
+              <div class="preview-actions">
+                <button
+                  id="btn-preview-refresh"
+                  type="button"
+                  class="icon-btn"
+                  title="Reload preview"
+                  aria-label="Reload preview"
+                >
+                  ↻
+                </button>
+                <a
+                  id="link-preview-tab"
+                  class="btn btn-ghost btn-xs"
+                  href="#"
+                  target="_blank"
+                  rel="noopener"
+                  title="Open proxied preview in new browser tab"
+                >
+                  ↗ Tab
+                </a>
+                <button
+                  id="btn-preview-close"
+                  type="button"
+                  class="icon-btn"
+                  title="Close preview drawer"
+                  aria-label="Close preview"
+                >
+                  ✕
+                </button>
+              </div>
+            </header>
+
+            <div id="preview-meta-bar" class="preview-meta-bar">
+              <div class="preview-status-row">
+                <span id="preview-tunnel-status" class="mono-subtle preview-status-text">
+                  Enter a remote loopback port to tunnel over Iroh /wisp/tunnel/1
+                </span>
+                <div id="preview-tunnel-controls" class="preview-tunnel-controls hidden">
                   <button
-                    id="btn-preview-refresh"
+                    id="btn-copy-tcp"
                     type="button"
-                    class="icon-btn"
-                    title="Reload preview"
+                    class="btn btn-ghost btn-xs"
+                    title="Copy local TCP tunnel URL (supports HMR, WebSockets, and curl)"
                   >
-                    ↻
+                    Copy TCP
                   </button>
-                  <a
-                    id="link-preview-tab"
-                    class="btn btn-ghost btn-compact"
-                    href="#"
-                    target="_blank"
-                    rel="noopener"
-                    title="Open preview in new browser tab"
-                  >
-                    ↗ Tab
-                  </a>
                   <button
-                    id="btn-preview-close"
+                    id="btn-stop-tunnel"
                     type="button"
-                    class="icon-btn"
-                    title="Close preview drawer"
+                    class="btn btn-danger-ghost btn-xs"
+                    title="Close active Iroh tunnel on daemon"
                   >
-                    ✕
+                    Stop
                   </button>
                 </div>
-              </header>
-              <div id="preview-meta-bar" class="preview-meta-bar">
-                <span id="preview-tunnel-status" class="mono-subtle">
-                  Enter a port running on this node to tunnel over Iroh /wisp/tunnel/1
-                </span>
-                <div id="preview-detected-chips" class="preview-chips"></div>
+              </div>
+              <div id="preview-detected-chips" class="preview-chips"></div>
+            </div>
+
+            <div class="preview-stage">
+              <div id="preview-placeholder" class="preview-placeholder">
+                <p id="preview-placeholder-title" class="preview-placeholder-title">
+                  Remote loopback preview
+                </p>
+                <p id="preview-placeholder-copy" class="preview-placeholder-copy">
+                  Enter a port running on this node (e.g. 3000, 5173, 8090) or click a detected
+                  tunnel chip above. Traffic streams end-to-end encrypted over Iroh
+                  <code>/wisp/tunnel/1</code>.
+                </p>
               </div>
               <iframe
                 id="preview-iframe"
-                class="preview-iframe"
+                class="preview-iframe hidden"
                 title="Remote node web preview"
                 src="about:blank"
               ></iframe>
-            </aside>
-          </div>
+            </div>
+          </aside>
         </section>
       </main>
     </div>
@@ -456,7 +565,7 @@
             type="text"
             autocomplete="off"
             spellcheck="false"
-            placeholder="Jump to session, spawn on @node, or type @node/agent message..."
+            placeholder="Jump to session, hand off laptop, or type @node/agent message…"
             aria-label="Fleet command palette"
           />
           <kbd class="palette-esc">ESC</kbd>
@@ -466,7 +575,8 @@
           <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
           <span><kbd>↵</kbd> run</span>
           <span><kbd>Alt+A</kbd> next approval</span>
-          <span><kbd>@node msg</kbd> quick dispatch</span>
+          <span><kbd>a</kbd>/<kbd>d</kbd> approve/deny</span>
+          <span><kbd>⌘\</kbd> sidebar</span>
         </div>
       </div>
     </dialog>
@@ -499,10 +609,10 @@
           />
         </label>
         <footer class="modal-footer">
-          <button type="button" class="btn btn-secondary" data-close-modal="modal-share">
+          <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-share">
             Cancel
           </button>
-          <button type="submit" class="btn btn-primary">Publish BLAKE3 Artifact</button>
+          <button type="submit" class="btn btn-primary btn-sm">Publish BLAKE3 Artifact</button>
         </footer>
       </form>
     </dialog>
@@ -541,10 +651,10 @@
           ></textarea>
         </label>
         <footer class="modal-footer">
-          <button type="button" class="btn btn-secondary" data-close-modal="modal-new">
+          <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-new">
             Cancel
           </button>
-          <button type="submit" class="btn btn-primary">Spawn Session</button>
+          <button type="submit" class="btn btn-primary btn-sm">Spawn Session</button>
         </footer>
       </form>
     </dialog>
@@ -559,7 +669,7 @@
           </button>
         </header>
         <p class="modal-desc">
-          Branch this session's durable event log into a new actor—optionally handing off to a
+          Branch this session's durable event log into a new actor—optionally switching to a
           different harness driver.
         </p>
         <label class="field">
@@ -571,31 +681,32 @@
           <select id="fork-driver"></select>
         </label>
         <footer class="modal-footer">
-          <button type="button" class="btn btn-secondary" data-close-modal="modal-fork">
+          <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-fork">
             Cancel
           </button>
-          <button type="submit" class="btn btn-primary">Create Fork</button>
+          <button type="submit" class="btn btn-primary btn-sm">Create Fork</button>
         </footer>
       </form>
     </dialog>
 
-    <!-- Move Session Modal -->
+    <!-- Hand Off Session Modal (Single Session Migration with Tier-1 / Tier-2 Preflight) -->
     <dialog id="modal-move" class="modal">
       <form id="form-move" method="dialog" class="modal-body">
         <header class="modal-header">
-          <h3>Move Session to Another Node</h3>
+          <h3>Hand Off Session</h3>
           <button type="button" class="icon-btn" data-close-modal="modal-move" aria-label="Close">
             ✕
           </button>
         </header>
         <p class="modal-desc">
-          Freezes this session, streams its event log and uncommitted git diff over Iroh, bumps
-          generation, and tombstones the local copy.
+          Freezes this session, streams its event log, uncommitted git diff, and native driver state
+          over Iroh, bumps generation, and tombstones the source copy.
         </p>
         <label class="field">
           <span>Destination Node</span>
           <select id="move-target" required></select>
         </label>
+        <div id="move-preflight" class="preflight-box"></div>
         <label class="field">
           <span>Destination Workspace Hint (optional)</span>
           <input
@@ -605,10 +716,54 @@
           />
         </label>
         <footer class="modal-footer">
-          <button type="button" class="btn btn-secondary" data-close-modal="modal-move">
+          <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-move">
             Cancel
           </button>
-          <button type="submit" class="btn btn-primary">Move Session</button>
+          <button id="btn-confirm-move" type="submit" class="btn btn-primary btn-sm">
+            Hand Off Session
+          </button>
+        </footer>
+      </form>
+    </dialog>
+
+    <!-- Hand Off All Local Sessions ("Shut My Laptop" Batch Drain Modal) -->
+    <dialog id="modal-drain" class="modal">
+      <form id="form-drain" method="dialog" class="modal-body">
+        <header class="modal-header">
+          <h3>Hand Off Local Node</h3>
+          <button
+            type="button"
+            class="icon-btn"
+            data-close-modal="modal-drain"
+            aria-label="Close"
+          >
+            ✕
+          </button>
+        </header>
+        <p class="modal-desc">
+          Migrate every active and cold session on your local machine to a remote server so you can
+          safely close your laptop while agents keep working.
+        </p>
+        <label class="field">
+          <span>Destination Server</span>
+          <select id="drain-target" required></select>
+        </label>
+        <div id="drain-session-preview" class="preflight-list"></div>
+        <label class="field">
+          <span>Destination Workspace Hint (optional)</span>
+          <input
+            id="drain-workspace"
+            type="text"
+            placeholder="Optional base repo path on destination server"
+          />
+        </label>
+        <footer class="modal-footer">
+          <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-drain">
+            Cancel
+          </button>
+          <button id="btn-confirm-drain" type="submit" class="btn btn-primary btn-sm">
+            Hand Off All Sessions
+          </button>
         </footer>
       </form>
     </dialog>
@@ -649,19 +804,19 @@
           <span>Attach uncommitted git diff &amp; untracked files (streams via Iroh BLAKE3)</span>
         </label>
         <footer class="modal-footer">
-          <button type="button" class="btn btn-secondary" data-close-modal="modal-envelope">
+          <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-envelope">
             Cancel
           </button>
-          <button type="submit" class="btn btn-primary">Dispatch Envelope</button>
+          <button type="submit" class="btn btn-primary btn-sm">Dispatch Envelope</button>
         </footer>
       </form>
     </dialog>
 
-    <!-- Mesh Peers & Pairing Modal -->
+    <!-- Mesh Peers, Drivers & Pairing Modal -->
     <dialog id="modal-peers" class="modal">
       <div class="modal-body">
         <header class="modal-header">
-          <h3>Iroh Mesh Nodes</h3>
+          <h3>Iroh Mesh Nodes &amp; Drivers</h3>
           <button
             type="button"
             class="icon-btn"
@@ -674,7 +829,7 @@
         <div id="peers-list" class="field"></div>
         <div class="field">
           <span>Generate Pairing Ticket (valid 5m)</span>
-          <button id="btn-gen-ticket" type="button" class="btn btn-secondary">
+          <button id="btn-gen-ticket" type="button" class="btn btn-secondary btn-sm">
             Generate Ticket
           </button>
           <textarea
@@ -682,14 +837,14 @@
             rows="2"
             readonly
             class="hidden"
-            placeholder="Ticket appears here..."
+            placeholder="Ticket appears here…"
           ></textarea>
         </div>
         <form id="form-join" class="field">
-          <span>Join Another Node (paste <code>wisp1_...</code> ticket)</span>
-          <input id="join-ticket-in" type="text" placeholder="wisp1_..." required />
+          <span>Join Another Node (paste <code>wisp1_…</code> ticket)</span>
+          <input id="join-ticket-in" type="text" placeholder="wisp1_…" required />
           <footer class="modal-footer">
-            <button type="submit" class="btn btn-primary">Pair Node</button>
+            <button type="submit" class="btn btn-primary btn-sm">Pair Node</button>
           </footer>
         </form>
       </div>

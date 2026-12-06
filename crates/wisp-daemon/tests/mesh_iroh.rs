@@ -285,6 +285,24 @@ async fn iroh_mesh_pair_remote_spawn_envelope_and_live_migration() -> Result<()>
         "migrated session should run seamlessly on server-1"
     );
 
+    // 7. Bidirectional move: pull the session BACK from server-1 to laptop via routed move!
+    let back_ack = laptop
+        .move_session_routed(&laptop_ses.session_id, "laptop", None)
+        .await?;
+    assert_eq!(back_ack.new_generation, 3);
+    assert_eq!(back_ack.target_node, laptop.node_id);
+
+    // 8. Batch drain ("Shut my laptop"): hand off all local sessions on laptop -> server-1!
+    let drain = laptop.drain_local_sessions("server-1", None).await?;
+    assert!(drain.failed.is_empty(), "drain should have zero failures");
+    assert!(
+        drain
+            .moved
+            .iter()
+            .any(|a| a.session_id == laptop_ses.session_id && a.new_generation == 4),
+        "drain should migrate laptop session back to server-1 at gen 4"
+    );
+
     let _ = laptop_net.shutdown().await;
     let _ = server_net.shutdown().await;
     let _ = intruder_net.shutdown().await;
