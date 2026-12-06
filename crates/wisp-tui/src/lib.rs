@@ -17,8 +17,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wisp_proto::{
-    ApprovalDecision, DeltaChannel, EventKind, EventRecord, NodeInfo, PendingApproval, PromptMode,
-    SessionId, SessionState, SessionSummary, WsClientMessage, WsServerMessage,
+    ApprovalDecision, DeltaChannel, EventKind, EventRecord, MigrationAck, NodeInfo, PeerInfo,
+    PendingApproval, PromptMode, SessionId, SessionState, SessionSummary, WsClientMessage,
+    WsServerMessage,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,22 +28,31 @@ enum InputMode {
     Insert,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortMode {
+    ByNode,
+    Recent,
+}
+
 struct App {
     base_url: String,
     http: reqwest::Client,
     info: Option<NodeInfo>,
+    peers: Vec<PeerInfo>,
     sessions: Vec<SessionSummary>,
     selected: usize,
     events: HashMap<SessionId, Vec<EventRecord>>,
     approvals: HashMap<SessionId, Vec<PendingApproval>>,
     input_mode: InputMode,
     prompt_mode: PromptMode,
+    sort_mode: SortMode,
     input_buf: String,
     scroll_offset: u16,
     auto_follow: bool,
     connected: bool,
     status_msg: String,
     spawn_driver_idx: usize,
+    spawn_peer_idx: usize,
 }
 
 impl App {
@@ -51,18 +61,21 @@ impl App {
             base_url: base_url.trim_end_matches('/').to_string(),
             http: reqwest::Client::new(),
             info: None,
+            peers: Vec::new(),
             sessions: Vec::new(),
             selected: 0,
             events: HashMap::new(),
             approvals: HashMap::new(),
             input_mode: InputMode::Normal,
             prompt_mode: PromptMode::FollowUp,
+            sort_mode: SortMode::ByNode,
             input_buf: String::new(),
             scroll_offset: 0,
             auto_follow: true,
             connected: false,
             status_msg: "Connecting to wisp daemon…".into(),
             spawn_driver_idx: 0,
+            spawn_peer_idx: 0,
         }
     }
 
@@ -74,8 +87,68 @@ impl App {
         self.active_session().map(|s| s.session_id.clone())
     }
 
-    fn upsert_session(&mut self, summary: SessionSummary) {
+    fn total_pending_approvals(&self) -> usize {
+        self.sessions.iter().map(|s| s.pending_approvals).sum()
+    }
+
+    fn sort_sessions(&mut self) {
         let prev_active = self.active_session_id();
+        let local_id = self
+            .info
+            .as_ref()
+            .map(|i| i.node_id.clone())
+            .unwrap_or_default();
+
+        match self.sort_mode {
+            SortMode::ByNode => {
+                self.sessions.sort_by(|a, b| {
+                    let a_local = a.owner_node == local_id;
+                    let b_local = b.owner_node == local_id;
+                    b_local
+                        .cmp(&a_local)
+                        .then_with(|| a.owner_name.cmp(&b.owner_name))
+                        .then_with(|| b.pending_approvals.cmp(&a.pending_approvals))
+                        .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                });
+            }
+            SortMode::Recent => {
+                self.sessions
+                    .sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+            }
+        }
+
+        if let Some(prev) = prev_active {
+            if let Some(idx) = self.sessions.iter().position(|s| s.session_id == prev) {
+                self.selected = idx;
+            }
+        }
+        if self.selected >= self.sessions.len() && !self.sessions.is_empty() {
+            self.selected = self.sessions.len() - 1;
+        }
+    }
+
+    fn upsert_peer(&mut self, peer: PeerInfo) {
+        if let Some(existing) = self
+            .peers
+            .iter_mut()
+            .find(|p| p.endpoint_id == peer.endpoint_id)
+        {
+            *existing = peer;
+        } else {
+            self.peers.push(peer);
+        }
+        self.peers.sort_by(|a, b| {
+            b.is_local
+                .cmp(&a.is_local)
+                .then_with(|| b.online.cmp(&a.online))
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        if self.spawn_peer_idx >= self.peers.len() {
+            self.spawn_peer_idx = 0;
+        }
+    }
+
+    fn upsert_session(&mut self, summary: SessionSummary) {
         if let Some(existing) = self
             .sessions
             .iter_mut()
@@ -85,16 +158,7 @@ impl App {
         } else {
             self.sessions.push(summary);
         }
-        self.sessions
-            .sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
-        if let Some(prev) = prev_active {
-            if let Some(idx) = self.sessions.iter().position(|s| s.session_id == prev) {
-                self.selected = idx;
-            }
-        }
-        if self.selected >= self.sessions.len() && !self.sessions.is_empty() {
-            self.selected = self.sessions.len() - 1;
-        }
+        self.sort_sessions();
     }
 
     fn merge_events(&mut self, session_id: &str, incoming: Vec<EventRecord>) {
@@ -118,6 +182,20 @@ impl App {
             .await?;
         self.info = Some(info);
 
+        if let Ok(resp) = self
+            .http
+            .get(format!("{}/api/peers", self.base_url))
+            .send()
+            .await
+        {
+            if let Ok(peers) = resp.json::<Vec<PeerInfo>>().await {
+                self.peers.clear();
+                for p in peers {
+                    self.upsert_peer(p);
+                }
+            }
+        }
+
         let sessions: Vec<SessionSummary> = self
             .http
             .get(format!("{}/api/sessions", self.base_url))
@@ -126,10 +204,13 @@ impl App {
             .json()
             .await?;
         self.sessions = sessions;
+        self.sort_sessions();
         if let Some(sid) = self.active_session_id() {
             self.load_session_details(&sid).await?;
         }
-        self.status_msg = "Ready · Press [n] new session, [i] prompt, [a/d] approve/deny, [q] quit".into();
+        self.status_msg =
+            "Ready · [i] prompt (@node/agent supported) · [!] next approval · [p] node · [n] spawn · [m] move · [g] group · [q] quit"
+                .into();
         Ok(())
     }
 
@@ -166,6 +247,37 @@ impl App {
         Ok(())
     }
 
+    async fn jump_next_attention(&mut self) {
+        let urgent_indices: Vec<usize> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.pending_approvals > 0
+                    || matches!(s.state, SessionState::WaitingApproval | SessionState::Failed)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if urgent_indices.is_empty() {
+            self.status_msg = "All clear — no pending approvals across fleet".into();
+            return;
+        }
+        let next_idx = urgent_indices
+            .iter()
+            .copied()
+            .find(|&i| i > self.selected)
+            .unwrap_or(urgent_indices[0]);
+        self.selected = next_idx;
+        self.auto_follow = true;
+        if let Some(s) = self.active_session().cloned() {
+            let _ = self.load_session_details(&s.session_id).await;
+            self.status_msg = format!(
+                "Jumped to @{} / {} ({} pending approval)",
+                s.owner_name, s.title, s.pending_approvals
+            );
+        }
+    }
+
     async fn spawn_session(&mut self) {
         let driver = self
             .info
@@ -173,8 +285,16 @@ impl App {
             .and_then(|i| i.drivers.get(self.spawn_driver_idx))
             .map(|d| d.name.clone())
             .unwrap_or_else(|| "mock".into());
+        let target_peer = self.peers.get(self.spawn_peer_idx).cloned();
+        let node_id = target_peer.as_ref().map(|p| p.endpoint_id.clone());
+        let node_label = target_peer
+            .as_ref()
+            .map(|p| p.label.clone())
+            .unwrap_or_else(|| "local".into());
+
         let body = serde_json::json!({
-            "title": format!("{driver} session"),
+            "node_id": node_id,
+            "title": format!("{driver} on {node_label}"),
             "driver": driver,
             "workspace": { "path": "." },
             "initial_prompt": if driver == "mock" {
@@ -193,12 +313,13 @@ impl App {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(sum) = resp.json::<SessionSummary>().await {
                     let sid = sum.session_id.clone();
+                    let owner = sum.owner_name.clone();
                     self.upsert_session(sum);
                     if let Some(idx) = self.sessions.iter().position(|s| s.session_id == sid) {
                         self.selected = idx;
                     }
                     let _ = self.load_session_details(&sid).await;
-                    self.status_msg = format!("Spawned {sid} ({driver})");
+                    self.status_msg = format!("Spawned {sid} on @{owner} ({driver})");
                 }
             }
             Ok(resp) => {
@@ -210,15 +331,84 @@ impl App {
         }
     }
 
+    /// Resolve optional leading `@node/title` or `@node` prefix so operators can address any agent
+    /// across any paired node directly from the TUI composer.
+    fn resolve_at_target(&self, raw: &str) -> Option<(String, String, String)> {
+        let rest = raw.strip_prefix('@')?;
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let token = parts.next()?.trim().to_lowercase();
+        let body = parts.next()?.trim().to_string();
+        if token.is_empty() || body.is_empty() {
+            return None;
+        }
+
+        if let Some((node_q, title_q)) = token.split_once('/') {
+            if let Some(s) = self.sessions.iter().find(|s| {
+                let owner = s.owner_name.to_lowercase();
+                let slug = s.title.to_lowercase().replace(' ', "-");
+                owner.starts_with(node_q)
+                    && (slug.contains(title_q)
+                        || s.title.to_lowercase().contains(title_q)
+                        || s.session_id.to_lowercase().starts_with(title_q))
+            }) {
+                return Some((
+                    s.session_id.clone(),
+                    format!("@{} / {}", s.owner_name, s.title),
+                    body,
+                ));
+            }
+        }
+
+        if let Some(s) = self.sessions.iter().find(|s| {
+            s.session_id.to_lowercase() == token
+                || s.title.to_lowercase().replace(' ', "-") == token
+        }) {
+            return Some((
+                s.session_id.clone(),
+                format!("@{} / {}", s.owner_name, s.title),
+                body,
+            ));
+        }
+
+        // Match by peer label -> most recent session on that node
+        if let Some(peer) = self
+            .peers
+            .iter()
+            .find(|p| p.label.to_lowercase() == token || p.endpoint_id.to_lowercase().starts_with(&token))
+        {
+            if let Some(s) = self
+                .sessions
+                .iter()
+                .filter(|s| s.owner_node == peer.endpoint_id)
+                .max_by_key(|s| s.updated_at_ms)
+            {
+                return Some((
+                    s.session_id.clone(),
+                    format!("@{} / {}", peer.label, s.title),
+                    body,
+                ));
+            }
+        }
+
+        None
+    }
+
     async fn send_prompt(&mut self) {
-        let text = self.input_buf.trim().to_string();
-        if text.is_empty() {
+        let raw = self.input_buf.trim().to_string();
+        if raw.is_empty() {
             return;
         }
-        let Some(sid) = self.active_session_id() else {
-            self.status_msg = "No session selected — press [n] to spawn one".into();
-            return;
+
+        let (target_sid, routed_label, text) = if let Some((sid, lbl, body)) = self.resolve_at_target(&raw) {
+            (sid, Some(lbl), body)
+        } else {
+            let Some(sid) = self.active_session_id() else {
+                self.status_msg = "No session selected — press [n] to spawn one".into();
+                return;
+            };
+            (sid, None, raw)
         };
+
         self.input_buf.clear();
         let body = serde_json::json!({
             "text": text,
@@ -227,14 +417,18 @@ impl App {
         });
         match self
             .http
-            .post(format!("{}/api/sessions/{}/prompt", self.base_url, sid))
+            .post(format!("{}/api/sessions/{}/prompt", self.base_url, target_sid))
             .json(&body)
             .send()
             .await
         {
             Ok(r) if r.status().is_success() => {
                 self.auto_follow = true;
-                self.status_msg = format!("Prompt sent ({:?})", self.prompt_mode);
+                if let Some(lbl) = routed_label {
+                    self.status_msg = format!("Routed prompt → {lbl} ({:?})", self.prompt_mode);
+                } else {
+                    self.status_msg = format!("Prompt sent ({:?})", self.prompt_mode);
+                }
             }
             Ok(r) => {
                 self.status_msg = format!("Send failed: HTTP {}", r.status());
@@ -278,6 +472,45 @@ impl App {
             Err(e) => {
                 self.status_msg = format!("Approval error: {e}");
             }
+        }
+    }
+
+    async fn move_active(&mut self) {
+        let Some(active) = self.active_session().cloned() else {
+            return;
+        };
+        let Some(dest) = self
+            .peers
+            .iter()
+            .find(|p| p.endpoint_id != active.owner_node && (p.is_local || p.online))
+            .cloned()
+        else {
+            self.status_msg = "No other online Iroh peer available to move session".into();
+            return;
+        };
+
+        self.status_msg = format!("Moving {} → @{}…", active.title, dest.label);
+        match self
+            .http
+            .post(format!(
+                "{}/api/sessions/{}/move",
+                self.base_url, active.session_id
+            ))
+            .json(&serde_json::json!({ "target_node": dest.endpoint_id }))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                if let Ok(ack) = r.json::<MigrationAck>().await {
+                    let _ = self.load_session_details(&ack.session_id).await;
+                    self.status_msg = format!(
+                        "Moved {} → @{} (gen {}, seq {})",
+                        active.title, ack.target_node_name, ack.new_generation, ack.last_seq
+                    );
+                }
+            }
+            Ok(r) => self.status_msg = format!("Move failed: HTTP {}", r.status()),
+            Err(e) => self.status_msg = format!("Move error: {e}"),
         }
     }
 
@@ -418,6 +651,10 @@ async fn run_event_loop(
                     Some(Some(WsServerMessage::Pong)) => {
                         app.connected = true;
                     }
+                    Some(Some(WsServerMessage::PeerUpdated { peer })) => {
+                        app.connected = true;
+                        app.upsert_peer(peer);
+                    }
                     Some(Some(WsServerMessage::SessionUpdated { session })) => {
                         app.connected = true;
                         app.upsert_session(session);
@@ -470,6 +707,29 @@ async fn run_event_loop(
                                     }
                                 }
                             }
+                            KeyCode::Char('!') => app.jump_next_attention().await,
+                            KeyCode::Char('g') => {
+                                app.sort_mode = match app.sort_mode {
+                                    SortMode::ByNode => SortMode::Recent,
+                                    SortMode::Recent => SortMode::ByNode,
+                                };
+                                app.sort_sessions();
+                                app.status_msg = format!(
+                                    "Session ordering: {}",
+                                    match app.sort_mode {
+                                        SortMode::ByNode => "By Node",
+                                        SortMode::Recent => "Recent",
+                                    }
+                                );
+                            }
+                            KeyCode::Char('p') => {
+                                if !app.peers.is_empty() {
+                                    app.spawn_peer_idx = (app.spawn_peer_idx + 1) % app.peers.len();
+                                    let p = &app.peers[app.spawn_peer_idx];
+                                    let st = if p.is_local { "local" } else if p.online { "online" } else { "offline" };
+                                    app.status_msg = format!("Next spawn target node: @{} ({st})", p.label);
+                                }
+                            }
                             KeyCode::Char('i') => {
                                 app.input_mode = InputMode::Insert;
                             }
@@ -489,6 +749,7 @@ async fn run_event_loop(
                                     }
                                 }
                             }
+                            KeyCode::Char('m') => app.move_active().await,
                             KeyCode::Char('a') => app.resolve_first_approval(ApprovalDecision::AllowOnce).await,
                             KeyCode::Char('A') => app.resolve_first_approval(ApprovalDecision::AllowSession).await,
                             KeyCode::Char('d') => app.resolve_first_approval(ApprovalDecision::Deny { reason: Some("Denied in TUI".into()) }).await,
@@ -551,12 +812,18 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
         .as_ref()
         .map(|i| i.node_name.as_str())
         .unwrap_or("local");
+    let online_peers = app.peers.iter().filter(|p| p.is_local || p.online).count();
+    let total_peers = app.peers.len().max(1);
     let conn_span = if app.connected {
-        Span::styled(" ● live ", Style::default().fg(Color::Green))
+        Span::styled(
+            format!(" ● live ({online_peers}/{total_peers} nodes) "),
+            Style::default().fg(Color::Green),
+        )
     } else {
         Span::styled(" ○ reconnecting ", Style::default().fg(Color::Yellow))
     };
-    let header = Line::from(vec![
+    let pending_total = app.total_pending_approvals();
+    let mut header_spans = vec![
         Span::styled(
             " wisp ",
             Style::default()
@@ -564,19 +831,28 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
                 .bg(Color::White)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!(" {node_label} ")),
+        Span::raw(format!(" @{node_label} ")),
         conn_span,
-        Span::styled(
-            "  [n] new  [N] cycle driver  [i] prompt  [f] fork  [h] hibernate  [x] stop  [q] quit",
-            Style::default().fg(Color::DarkGray),
-        ),
-    ]);
-    f.render_widget(Paragraph::new(header), root[0]);
+    ];
+    if pending_total > 0 {
+        header_spans.push(Span::styled(
+            format!(" [!{pending_total} approval · press !] "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    header_spans.push(Span::styled(
+        "  [p] node  [n] spawn  [i] prompt/@msg  [m] move  [g] group  [f] fork  [q] quit",
+        Style::default().fg(Color::DarkGray),
+    ));
+    f.render_widget(Paragraph::new(Line::from(header_spans)), root[0]);
 
     // Body split: Sessions sidebar | Main timeline + approvals + composer
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(34), Constraint::Min(40)])
+        .constraints([Constraint::Length(36), Constraint::Min(40)])
         .split(root[1]);
 
     let items: Vec<ListItem> = app
@@ -607,7 +883,13 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
                     Span::styled(apr, Style::default().fg(Color::Yellow)),
                 ]),
                 Line::from(Span::styled(
-                    format!("  {} · {} · {} · #{}", owner, s.driver, s.state.as_str(), s.last_seq),
+                    format!(
+                        "  @{} · {} · {} · #{}",
+                        owner,
+                        s.driver,
+                        s.state.as_str(),
+                        s.last_seq
+                    ),
                     Style::default().fg(Color::DarkGray),
                 )),
             ])
@@ -618,10 +900,14 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
     if !app.sessions.is_empty() {
         list_state.select(Some(app.selected));
     }
+    let sort_tag = match app.sort_mode {
+        SortMode::ByNode => "By Node",
+        SortMode::Recent => "Recent",
+    };
     let session_list = List::new(items)
         .block(
             Block::default()
-                .title(format!(" Sessions ({}) ", app.sessions.len()))
+                .title(format!(" Fleet ({}) · {sort_tag} ", app.sessions.len()))
                 .borders(Borders::ALL),
         )
         .highlight_style(
@@ -672,7 +958,9 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
             s.last_seq
         )
     } else {
-        lines.push(Line::from("No sessions yet. Press [n] to spawn a demo session."));
+        lines.push(Line::from(
+            "No sessions yet. Press [p] to pick a node and [n] to spawn a session.",
+        ));
         " Timeline ".to_string()
     };
 
@@ -726,8 +1014,12 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
         PromptMode::Steer => "Steer",
     };
     let input_title = match app.input_mode {
-        InputMode::Insert => format!(" INSERT ({mode_tag}) · [Enter] send · [Tab] mode · [Esc] normal "),
-        InputMode::Normal => format!(" Prompt ({mode_tag}) · Press [i] to type · [Tab] switch mode "),
+        InputMode::Insert => {
+            format!(" INSERT ({mode_tag}) · prefix @node/agent to route · [Enter] send · [Tab] mode · [Esc] normal ")
+        }
+        InputMode::Normal => {
+            format!(" Prompt ({mode_tag}) · [i] type (or @node/agent msg) · [Tab] mode ")
+        }
     };
     let border_style = match app.input_mode {
         InputMode::Insert => Style::default().fg(Color::Green),
@@ -805,7 +1097,9 @@ fn build_timeline_lines(events: &[EventRecord], out: &mut Vec<Line<'static>>) {
                 flush_turn(out, &mut reasoning_buf, &mut assistant_buf);
                 active_turn = None;
                 match other {
-                    EventKind::PromptAccepted { source, text, mode, .. } => {
+                    EventKind::PromptAccepted {
+                        source, text, mode, ..
+                    } => {
                         out.push(Line::from(Span::styled(
                             format!("{} [{:?}] (#{})", source.label, mode, ev.seq),
                             Style::default()
@@ -824,7 +1118,11 @@ fn build_timeline_lines(events: &[EventRecord], out: &mut Vec<Line<'static>>) {
                     EventKind::ToolCallOutput {
                         output, is_error, ..
                     } => {
-                        let color = if *is_error { Color::Red } else { Color::DarkGray };
+                        let color = if *is_error {
+                            Color::Red
+                        } else {
+                            Color::DarkGray
+                        };
                         out.push(Line::from(Span::styled(
                             format!("    ↳ {output}"),
                             Style::default().fg(color),
@@ -847,18 +1145,52 @@ fn build_timeline_lines(events: &[EventRecord], out: &mut Vec<Line<'static>>) {
                         )));
                     }
                     EventKind::EnvelopeSent { envelope } => {
+                        let ws = envelope
+                            .workspace_ref
+                            .as_ref()
+                            .map(|w| {
+                                format!(
+                                    " [+workspace blake3:{}]",
+                                    &w.blob_hash[..w.blob_hash.len().min(10)]
+                                )
+                            })
+                            .unwrap_or_default();
                         out.push(Line::from(Span::styled(
-                            format!("  ✉ sent envelope -> {:?}", envelope.to),
+                            format!("  ✉ sent envelope -> {:?}{ws}", envelope.to),
                             Style::default().fg(Color::LightBlue),
                         )));
                     }
                     EventKind::EnvelopeReceived { envelope } => {
+                        let ws = envelope
+                            .workspace_ref
+                            .as_ref()
+                            .map(|w| {
+                                format!(
+                                    " [+workspace blake3:{}]",
+                                    &w.blob_hash[..w.blob_hash.len().min(10)]
+                                )
+                            })
+                            .unwrap_or_default();
                         out.push(Line::from(Span::styled(
                             format!(
-                                "  ✉ received envelope from {}: {}",
+                                "  ✉ received envelope from {}: {}{ws}",
                                 envelope.from.label, envelope.body
                             ),
                             Style::default().fg(Color::LightBlue),
+                        )));
+                    }
+                    EventKind::ArtifactPublished {
+                        name,
+                        blob_hash,
+                        bytes,
+                        ..
+                    } => {
+                        out.push(Line::from(Span::styled(
+                            format!(
+                                "  📎 shared artifact {name} ({bytes} B · blake3:{})",
+                                &blob_hash[..blob_hash.len().min(12)]
+                            ),
+                            Style::default().fg(Color::Magenta),
                         )));
                     }
                     EventKind::SessionStateChanged { state, reason } => {
