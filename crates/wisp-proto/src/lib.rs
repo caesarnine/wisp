@@ -7,6 +7,8 @@ pub const WISP_RPC_ALPN: &[u8] = b"/wisp/rpc/1";
 pub const WISP_BLOB_ALPN: &[u8] = b"/wisp/blob/1";
 /// ALPN protocol identifier for authenticated loopback TCP/HTTP port tunneling.
 pub const WISP_TUNNEL_ALPN: &[u8] = b"/wisp/tunnel/1";
+/// ALPN protocol identifier for authenticated interactive remote PTY shell streaming.
+pub const WISP_PTY_ALPN: &[u8] = b"/wisp/pty/1";
 
 pub type SessionId = String;
 pub type ThreadId = String;
@@ -650,6 +652,72 @@ pub struct ThreadStatus {
     pub can_spawn: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceFileChange {
+    pub path: String,
+    /// "modified" | "added" | "deleted" | "renamed" | "untracked"
+    pub status: String,
+    #[serde(default)]
+    pub staged: bool,
+    #[serde(default)]
+    pub insertions: u32,
+    #[serde(default)]
+    pub deletions: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceDiffStatus {
+    pub workspace_path: String,
+    pub is_git: bool,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub head_commit: Option<String>,
+    #[serde(default)]
+    pub ahead: u32,
+    #[serde(default)]
+    pub behind: u32,
+    #[serde(default)]
+    pub files: Vec<WorkspaceFileChange>,
+    #[serde(default)]
+    pub diff: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceCommitResult {
+    pub commit_hash: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspacePullResult {
+    pub applied_to: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    pub files_changed: usize,
+    pub patch_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteAuthStatus {
+    pub remote_access_enabled: bool,
+    pub require_auth_always: bool,
+    pub authenticated: bool,
+    pub bind_addr: String,
+    #[serde(default)]
+    pub public_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MobilePairLink {
+    pub pair_url: String,
+    pub bearer_token_preview: String,
+    pub expires_at_ms: i64,
+    pub qr_svg: String,
+}
+
 /// RPC requests exchanged over Iroh QUIC bi-streams on `WISP_RPC_ALPN`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -675,6 +743,10 @@ pub enum RpcRequest {
         policy: SessionPolicy,
         #[serde(default)]
         workspace_delta: Option<WorkspaceDeltaRef>,
+        #[serde(default)]
+        isolate_worktree: bool,
+        #[serde(default)]
+        branch: Option<String>,
     },
     ListEvents {
         session_id: SessionId,
@@ -725,6 +797,25 @@ pub enum RpcRequest {
         #[serde(default)]
         target_workspace_hint: Option<String>,
     },
+    /// Live workspace diff & git review operations routed to the session owner node.
+    WorkspaceDiff {
+        session_id: SessionId,
+    },
+    WorkspaceCommit {
+        session_id: SessionId,
+        message: String,
+        #[serde(default)]
+        paths: Vec<String>,
+    },
+    WorkspaceRevert {
+        session_id: SessionId,
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Pack the session's current uncommitted diff into a BLAKE3 delta so a peer can pull changes back.
+    ExportWorkspaceDelta {
+        session_id: SessionId,
+    },
     /// Upgrades the bi-stream into a live push feed of `WsServerMessage` frames.
     Subscribe,
 }
@@ -764,6 +855,15 @@ pub enum RpcResponse {
     },
     Migrated {
         ack: MigrationAck,
+    },
+    WorkspaceDiff {
+        status: WorkspaceDiffStatus,
+    },
+    WorkspaceCommit {
+        result: WorkspaceCommitResult,
+    },
+    WorkspaceDelta {
+        delta: WorkspaceDeltaRef,
     },
 }
 

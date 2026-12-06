@@ -8,7 +8,8 @@ use wisp_daemon::DaemonConfig;
 use wisp_net::NetMode;
 use wisp_proto::{
     ApprovalDecision, DrainReport, EventKind, EventRecord, MigrationAck, PeerInfo, PortTunnelInfo,
-    PromptMode, SessionSummary, WsClientMessage, WsServerMessage,
+    PromptMode, SessionSummary, WorkspaceCommitResult, WorkspaceDiffStatus, WorkspacePullResult,
+    WsClientMessage, WsServerMessage,
 };
 
 #[derive(Parser)]
@@ -46,6 +47,15 @@ enum Commands {
         /// Disable global n0 relays/DNS lookup (LAN / direct UDP only).
         #[arg(long)]
         local_only: bool,
+        /// Optional static bearer token for remote/mobile clients.
+        #[arg(long, env = "WISP_AUTH_TOKEN")]
+        auth_token: Option<String>,
+        /// Optional external HTTPS/Tailscale URL advertised in mobile QR pairing links.
+        #[arg(long, env = "WISP_PUBLIC_URL")]
+        public_url: Option<String>,
+        /// Require authentication even on loopback connections.
+        #[arg(long)]
+        require_auth: bool,
     },
     /// Launch the interactive ratatui terminal UI.
     Tui,
@@ -57,6 +67,12 @@ enum Commands {
         db: Option<PathBuf>,
         #[arg(long)]
         local_only: bool,
+        #[arg(long, env = "WISP_AUTH_TOKEN")]
+        auth_token: Option<String>,
+        #[arg(long, env = "WISP_PUBLIC_URL")]
+        public_url: Option<String>,
+        #[arg(long)]
+        require_auth: bool,
     },
     /// List this node and all paired Iroh peers.
     Peers,
@@ -80,9 +96,30 @@ enum Commands {
         title: Option<String>,
         #[arg(long, short)]
         prompt: Option<String>,
+        /// Isolate this session in its own fresh git worktree & branch.
+        #[arg(long)]
+        worktree: bool,
+        /// Optional git branch name when `--worktree` is set.
+        #[arg(long)]
+        branch: Option<String>,
     },
     /// List sessions across this node and all paired peers.
     Ls,
+    /// Inspect live uncommitted git changes & unified diff for any local or remote session.
+    Diff { session_id: String },
+    /// Stage and commit changes in a session's workspace (local or remote over Iroh).
+    Commit {
+        session_id: String,
+        #[arg(long, short)]
+        message: String,
+    },
+    /// Pull uncommitted changes from a remote (or worktree) session back into a local repo checkout.
+    Pull {
+        session_id: String,
+        /// Local target git repository path (defaults to current working directory).
+        #[arg(long)]
+        to: Option<String>,
+    },
     /// Send a prompt (follow-up or mid-turn steer) to any local or remote session.
     Send {
         session_id: String,
@@ -200,6 +237,9 @@ async fn main() -> Result<()> {
             key,
             node_name,
             local_only,
+            auth_token,
+            public_url,
+            require_auth,
         } => {
             let mut cfg = DaemonConfig::default_with_bind(bind);
             if let Some(p) = db {
@@ -216,12 +256,18 @@ async fn main() -> Result<()> {
             if local_only {
                 cfg.net_mode = NetMode::LocalOnly;
             }
+            cfg.auth_token = auth_token;
+            cfg.public_url = public_url;
+            cfg.require_auth_always = require_auth;
             wisp_daemon::run_daemon_blocking(cfg).await?;
         }
         Commands::Ui {
             bind,
             db,
             local_only,
+            auth_token,
+            public_url,
+            require_auth,
         } => {
             let mut cfg = DaemonConfig::default_with_bind(bind);
             if let Some(p) = db {
@@ -232,6 +278,9 @@ async fn main() -> Result<()> {
             if local_only {
                 cfg.net_mode = NetMode::LocalOnly;
             }
+            cfg.auth_token = auth_token;
+            cfg.public_url = public_url;
+            cfg.require_auth_always = require_auth;
             wisp_daemon::run_daemon_blocking(cfg).await?;
         }
         Commands::Tui => {
@@ -310,6 +359,8 @@ async fn main() -> Result<()> {
             workspace,
             title,
             prompt,
+            worktree,
+            branch,
         } => {
             let body = serde_json::json!({
                 "node_id": node,
@@ -317,6 +368,8 @@ async fn main() -> Result<()> {
                 "driver": driver,
                 "workspace": { "path": workspace },
                 "initial_prompt": prompt,
+                "isolate_worktree": worktree,
+                "branch": branch,
             });
             let resp: SessionSummary = http
                 .post(format!("{base}/api/sessions"))
@@ -334,6 +387,77 @@ async fn main() -> Result<()> {
                 resp.driver,
                 resp.state.as_str(),
                 resp.workspace_path
+            );
+        }
+        Commands::Diff { session_id } => {
+            let status: WorkspaceDiffStatus = http
+                .get(format!("{base}/api/sessions/{session_id}/diff"))
+                .send()
+                .await
+                .context("failed to reach wisp daemon")?
+                .error_for_status()?
+                .json()
+                .await?;
+            if !status.is_git {
+                println!("Workspace {} is not a git repository.", status.workspace_path);
+            } else {
+                println!(
+                    "Workspace: {} (branch: {}, HEAD: {})",
+                    status.workspace_path,
+                    status.branch.as_deref().unwrap_or("detached"),
+                    status.head_commit.as_deref().unwrap_or("?")
+                );
+                if status.files.is_empty() {
+                    println!("Clean working tree.");
+                } else {
+                    for f in &status.files {
+                        println!(
+                            "  {:>9}  +{} -{}  {}",
+                            f.status, f.insertions, f.deletions, f.path
+                        );
+                    }
+                    if !status.diff.is_empty() {
+                        println!("\n{}", status.diff);
+                    }
+                }
+            }
+        }
+        Commands::Commit {
+            session_id,
+            message,
+        } => {
+            let res: WorkspaceCommitResult = http
+                .post(format!("{base}/api/sessions/{session_id}/commit"))
+                .json(&serde_json::json!({ "message": message }))
+                .send()
+                .await
+                .context("failed to reach wisp daemon")?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!(
+                "Committed {} on {} — {}",
+                res.commit_hash,
+                res.branch.as_deref().unwrap_or("HEAD"),
+                res.summary
+            );
+        }
+        Commands::Pull { session_id, to } => {
+            let res: WorkspacePullResult = http
+                .post(format!("{base}/api/sessions/{session_id}/pull-back"))
+                .json(&serde_json::json!({ "target_path": to }))
+                .send()
+                .await
+                .context("failed to reach wisp daemon")?
+                .error_for_status()?
+                .json()
+                .await?;
+            println!(
+                "Pulled {} file change(s) ({} B patch) into {} ({})",
+                res.files_changed,
+                res.patch_bytes,
+                res.applied_to,
+                res.branch.as_deref().unwrap_or("HEAD")
             );
         }
         Commands::Ls => {

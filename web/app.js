@@ -45,16 +45,42 @@ const state = {
     selectedIdx: 0,
   },
 
-  // Remote Port Preview split-pane (tunneled over Iroh /wisp/tunnel/1)
+  // Remote Port Preview & Studio Workbench split-pane
+  workbenchTab: "preview", // "changes" | "terminal" | "preview"
   tunnels: [],
   preview: {
     open: false,
+    mode: "proxy", // "proxy" | "direct"
     nodeId: null,
     nodeName: null,
     port: null,
     subpath: "/",
     tunnel: null,
   },
+
+  // Live Git Changes / Diff -> Commit / Pull-Back
+  changes: {
+    sessionId: null,
+    data: null,
+    selectedFile: null,
+    loading: false,
+  },
+
+  // Embedded Interactive Shell / Remote PTY
+  terminal: {
+    ws: null,
+    sessionId: null,
+    connected: false,
+    raw: "",
+  },
+
+  // Remote Auth & OS/Browser Approval Alerts
+  auth: null,
+  alerts: {
+    enabled: localStorage.getItem("wisp-os-alerts") !== "0",
+    chime: localStorage.getItem("wisp-chime") === "1",
+  },
+  seenApprovalIds: new Set(),
 };
 
 const el = (id) => document.getElementById(id);
@@ -167,12 +193,13 @@ function isMobileViewport() {
 function isEditableFocused() {
   const a = document.activeElement;
   if (!a) return false;
+  if (a.id === "term-screen") return true;
   const tag = a.tagName;
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || a.isContentEditable;
 }
 
 function anyModalOpen() {
-  return Boolean(document.querySelector("dialog[open]"));
+  return Boolean(document.querySelector("dialog[open]")) || !el("auth-gate")?.classList.contains("hidden");
 }
 
 // ── Layout Controls (Sidebar Collapse, Split Resizer, Mobile Drawer/Tabs) ────
@@ -197,10 +224,15 @@ function applyLayoutClasses() {
     pane.style.setProperty("--preview-width", `${state.previewWidth}px`);
   }
 
-  // Mobile Chat | Preview switcher
+  // Mobile Chat | Workbench switcher
   const sw = el("mobile-view-switch");
   if (sw) {
     sw.classList.toggle("hidden", !state.preview.open);
+    const mobWb = el("btn-mobile-workbench");
+    if (mobWb) {
+      const labels = { changes: "Changes", terminal: "Term", preview: "Preview" };
+      mobWb.textContent = labels[state.workbenchTab] || "Tools";
+    }
     sw.querySelectorAll("[data-mobile-view]").forEach((btn) => {
       const target = btn.dataset.mobileView;
       const isAct = (target === "preview") === state.mobileShowPreview;
@@ -669,7 +701,8 @@ function renderAttentionInbox() {
   const countEl = el("attention-count");
   const allUrgent = getAttentionSessions();
 
-  // Mobile attention shortcut reflects total fleet pending approvals
+  // Mobile attention shortcut + browser tab title reflect total fleet pending approvals
+  updateDocumentTitleBadge();
   const mobBtn = el("btn-mobile-attention");
   if (mobBtn) {
     mobBtn.classList.toggle("hidden", allUrgent.length === 0);
@@ -1040,9 +1073,514 @@ function updatePreviewButtonBadge() {
   if (!btn || !state.activeSessionId) return;
   const ports = collectSessionPorts(state.activeSessionId);
   btn.textContent = ports.length > 0 ? `Preview (${ports.length})` : "Preview";
-  btn.classList.toggle("is-active", state.preview.open);
+  btn.classList.toggle("is-active", state.preview.open && state.workbenchTab === "preview");
   renderPreviewDetectedChips(ports);
 }
+
+function updateChangesButtonBadge() {
+  const btn = el("btn-changes");
+  const tabBadge = el("wb-changes-count");
+  const sameSession = state.changes.sessionId === state.activeSessionId;
+  const count =
+    sameSession && state.changes.data && Array.isArray(state.changes.data.files)
+      ? state.changes.data.files.length
+      : 0;
+  if (btn) {
+    btn.textContent = count > 0 ? `Changes (${count})` : "Changes";
+    btn.classList.toggle("is-active", state.preview.open && state.workbenchTab === "changes");
+  }
+  if (tabBadge) {
+    tabBadge.textContent = String(count);
+    tabBadge.classList.toggle("hidden", count === 0);
+  }
+}
+
+function syncWorkbenchUI() {
+  const tab = state.workbenchTab;
+  const isOpen = state.preview.open;
+
+  const pane = el("preview-pane");
+  const resizer = el("split-resizer");
+  if (pane) pane.classList.toggle("hidden", !isOpen);
+  if (resizer) resizer.classList.toggle("hidden", !isOpen);
+
+  document.querySelectorAll("[data-wb-tab]").forEach((btn) => {
+    const active = btn.dataset.wbTab === tab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+
+  if (el("panel-changes")) el("panel-changes").classList.toggle("hidden", tab !== "changes");
+  if (el("panel-terminal")) el("panel-terminal").classList.toggle("hidden", tab !== "terminal");
+  if (el("panel-preview")) el("panel-preview").classList.toggle("hidden", tab !== "preview");
+
+  if (el("btn-changes")) el("btn-changes").classList.toggle("is-active", isOpen && tab === "changes");
+  if (el("btn-terminal")) el("btn-terminal").classList.toggle("is-active", isOpen && tab === "terminal");
+  if (el("btn-preview")) el("btn-preview").classList.toggle("is-active", isOpen && tab === "preview");
+
+  applyLayoutClasses();
+}
+
+function openWorkbenchDrawer(tab) {
+  if (!state.activeSessionId) return;
+  if (isNarrowDesktop() && !state.sidebarCollapsed) {
+    state.sidebarAutoCollapsedByPreview = true;
+    setSidebarCollapsed(true, { manual: false });
+  }
+  if (isMobileViewport()) {
+    state.mobileShowPreview = true;
+  }
+  state.preview.open = true;
+  state.workbenchTab = tab;
+  syncWorkbenchUI();
+
+  if (tab === "changes") {
+    refreshSessionChanges(state.activeSessionId);
+  } else if (tab === "terminal") {
+    if (state.terminal.sessionId !== state.activeSessionId || !state.terminal.connected) {
+      connectTerminal(state.activeSessionId);
+    }
+    setTimeout(() => el("term-screen")?.focus(), 40);
+  } else if (tab === "preview") {
+    const active = state.sessions.get(state.activeSessionId);
+    if (
+      !state.preview.tunnel ||
+      (active && state.preview.nodeId !== active.owner_node)
+    ) {
+      const ports = collectSessionPorts(state.activeSessionId);
+      const initialPort = ports.length > 0 ? ports[0].port : null;
+      const initialSubpath = ports.length > 0 ? ports[0].subpath : "/";
+      openRemotePreview(
+        active ? active.owner_node : null,
+        active ? active.owner_name : null,
+        initialPort,
+        initialSubpath
+      );
+    }
+  }
+}
+
+function toggleWorkbenchTab(tab) {
+  if (!state.activeSessionId) return;
+  if (state.preview.open && state.workbenchTab === tab) {
+    closeRemotePreview();
+  } else {
+    openWorkbenchDrawer(tab);
+  }
+}
+
+// ── Pillar 1: Live Git Changes / Diff -> Commit / Revert / Pull-Back ────────
+
+function statusGlyph(st) {
+  switch (st) {
+    case "added":
+      return "A";
+    case "deleted":
+      return "D";
+    case "renamed":
+      return "R";
+    case "untracked":
+      return "?";
+    default:
+      return "M";
+  }
+}
+
+function extractFileDiffSection(fullDiff, filePath) {
+  if (!fullDiff || !filePath) return fullDiff || "";
+  const sections = String(fullDiff).split(/(?=^diff --git )/m);
+  const needleA = `a/${filePath}`;
+  const needleB = `b/${filePath}`;
+  const matched = sections.filter(
+    (sec) => sec.includes(needleB) || sec.includes(needleA)
+  );
+  return matched.length > 0 ? matched.join("\n") : fullDiff;
+}
+
+function renderChangesPanel() {
+  const data = state.changes.data;
+  const active = state.sessions.get(state.activeSessionId);
+  const branchEl = el("changes-branch-pill");
+  const headEl = el("changes-head-pill");
+  const pullBtn = el("btn-changes-pull");
+  const filesEl = el("changes-files");
+  const diffPre = el("changes-diff-pre");
+  const commitInput = el("commit-message-input");
+  const commitBtn = el("btn-commit-submit");
+
+  updateChangesButtonBadge();
+
+  if (!filesEl || !diffPre) return;
+
+  if (state.changes.loading && !data) {
+    filesEl.innerHTML = `<div class="changes-empty">Inspecting workspace git status…</div>`;
+    diffPre.textContent = "";
+    return;
+  }
+
+  if (!data || !data.is_git) {
+    if (branchEl) branchEl.textContent = "not git";
+    if (headEl) headEl.textContent = active ? formatWorkspaceTail(active.workspace_path) : "";
+    if (pullBtn) pullBtn.classList.add("hidden");
+    filesEl.innerHTML = `<div class="changes-empty">This session workspace is not a git repository.</div>`;
+    diffPre.textContent = "";
+    if (commitInput) commitInput.disabled = true;
+    if (commitBtn) commitBtn.disabled = true;
+    return;
+  }
+
+  const branchLabel = data.branch || "HEAD";
+  const headShort = data.head_commit ? data.head_commit.slice(0, 8) : "unborn";
+  const aheadBehind =
+    data.ahead || data.behind ? ` ↑${data.ahead} ↓${data.behind}` : "";
+  if (branchEl) branchEl.textContent = `⎇ ${branchLabel}`;
+  if (headEl) headEl.textContent = `${headShort}${aheadBehind}`;
+
+  const files = Array.isArray(data.files) ? data.files : [];
+  const isRemote = Boolean(active && state.info && active.owner_node !== state.info.node_id);
+  const isWorktree = Boolean(
+    active &&
+      (String(active.workspace_path || "").includes("worktree") ||
+        String(active.workspace_path || "").includes(".wisp"))
+  );
+  if (pullBtn) {
+    pullBtn.classList.toggle("hidden", !(files.length > 0 && (isRemote || isWorktree)));
+  }
+
+  if (commitInput) commitInput.disabled = files.length === 0;
+  if (commitBtn) commitBtn.disabled = files.length === 0;
+
+  filesEl.innerHTML = "";
+  if (files.length === 0) {
+    filesEl.innerHTML = `<div class="changes-empty">Working tree clean — no uncommitted changes.</div>`;
+    diffPre.textContent = "(Working tree clean)";
+    return;
+  }
+
+  if (
+    state.changes.selectedFile &&
+    !files.some((f) => f.path === state.changes.selectedFile)
+  ) {
+    state.changes.selectedFile = null;
+  }
+
+  // "All files" aggregate row
+  const allRow = document.createElement("div");
+  allRow.className = `change-file-row ${state.changes.selectedFile === null ? "active" : ""}`;
+  allRow.innerHTML = `
+    <span class="change-file-left">
+      <span class="change-status-tag change-status-renamed">*</span>
+      <span class="change-file-path">All changed files (${files.length})</span>
+    </span>
+  `;
+  allRow.onclick = () => {
+    state.changes.selectedFile = null;
+    renderChangesPanel();
+  };
+  filesEl.appendChild(allRow);
+
+  for (const f of files) {
+    const row = document.createElement("div");
+    row.className = `change-file-row ${state.changes.selectedFile === f.path ? "active" : ""}`;
+    const glyph = statusGlyph(f.status);
+    const insHtml = f.insertions > 0 ? `<span class="stat-ins">+${f.insertions}</span>` : "";
+    const delHtml = f.deletions > 0 ? `<span class="stat-del">-${f.deletions}</span>` : "";
+    row.innerHTML = `
+      <span class="change-file-left" title="${escapeHtml(f.path)}">
+        <span class="change-status-tag change-status-${escapeHtml(f.status)}">${glyph}</span>
+        <span class="change-file-path">${escapeHtml(f.path)}</span>
+      </span>
+      <span class="change-file-right">
+        <span class="change-stats">${insHtml}${delHtml}</span>
+      </span>
+    `;
+    const revBtn = document.createElement("button");
+    revBtn.type = "button";
+    revBtn.className = "btn btn-danger-ghost btn-xs";
+    revBtn.textContent = "Revert";
+    revBtn.title = `Discard changes to ${f.path}`;
+    revBtn.onclick = async (e) => {
+      e.stopPropagation();
+      await revertWorkspaceFile(f.path);
+    };
+    row.querySelector(".change-file-right").appendChild(revBtn);
+
+    row.onclick = () => {
+      state.changes.selectedFile = f.path;
+      renderChangesPanel();
+    };
+    filesEl.appendChild(row);
+  }
+
+  const diffText = state.changes.selectedFile
+    ? extractFileDiffSection(data.diff, state.changes.selectedFile)
+    : data.diff;
+  if (diffText && diffText.trim()) {
+    diffPre.innerHTML = renderDiffLinesHtml(diffText);
+  } else {
+    diffPre.textContent = "(Binary or empty diff)";
+  }
+}
+
+async function refreshSessionChanges(sessionId, { silent = false } = {}) {
+  if (!sessionId) return;
+  if (!silent) {
+    state.changes.loading = true;
+    if (state.changes.sessionId !== sessionId) {
+      state.changes.data = null;
+      state.changes.selectedFile = null;
+    }
+    state.changes.sessionId = sessionId;
+    renderChangesPanel();
+  }
+  try {
+    const data = await api(`/api/sessions/${sessionId}/diff`);
+    if (sessionId !== state.activeSessionId) return;
+    state.changes.sessionId = sessionId;
+    state.changes.data = data;
+    state.changes.loading = false;
+    renderChangesPanel();
+  } catch (err) {
+    if (sessionId !== state.activeSessionId) return;
+    state.changes.loading = false;
+    if (!silent) {
+      showToast(`Diff error: ${err.message}`);
+      renderChangesPanel();
+    }
+  }
+}
+
+async function revertWorkspaceFile(filePath) {
+  const sid = state.activeSessionId;
+  if (!sid) return;
+  try {
+    await api(`/api/sessions/${sid}/revert`, {
+      method: "POST",
+      body: JSON.stringify({ path: filePath }),
+    });
+    showToast(`Reverted ${filePath}`);
+    await refreshSessionChanges(sid);
+  } catch (err) {
+    showToast(`Revert failed: ${err.message}`);
+  }
+}
+
+async function commitWorkspaceChanges(message) {
+  const sid = state.activeSessionId;
+  if (!sid || !message.trim()) return;
+  const paths = state.changes.selectedFile ? [state.changes.selectedFile] : [];
+  try {
+    const res = await api(`/api/sessions/${sid}/commit`, {
+      method: "POST",
+      body: JSON.stringify({ message: message.trim(), paths }),
+    });
+    el("commit-message-input").value = "";
+    showToast(`Committed ${res.commit_hash.slice(0, 8)} — ${res.summary}`);
+    await refreshSessionChanges(sid);
+  } catch (err) {
+    showToast(`Commit failed: ${err.message}`);
+  }
+}
+
+async function pullSessionChangesBack() {
+  const sid = state.activeSessionId;
+  if (!sid) return;
+  const btn = el("btn-changes-pull");
+  const prev = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Pulling…";
+  }
+  try {
+    const res = await api(`/api/sessions/${sid}/pull-back`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    showToast(
+      `Pulled ${res.files_changed} file(s) (${formatBytes(res.patch_bytes)}) → ${formatWorkspaceTail(res.applied_to)}`
+    );
+  } catch (err) {
+    showToast(`Pull back failed: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
+  }
+}
+
+// ── Pillar 3: Embedded Interactive Shell / Remote PTY (ANSI SGR Renderer) ───
+
+function sanitizeAndRenderAnsi(raw) {
+  // Remove OSC title sequences (`\x1b]...\x07` or `\x1b]...\x1b\\`)
+  let s = String(raw || "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    // Remove bracketed-paste / CSI sequences other than SGR (`m`)
+    .replace(/\x1b\[[0-9;?]*[A-LN-Za-ln-z]/g, "")
+    .replace(/\x1b[()][A-Za-z0-9]/g, "");
+
+  // Interpret \r\n -> \n, lone \r overwrites current line, \b erases previous char
+  const lines = [""];
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\n") {
+      lines.push("");
+    } else if (ch === "\r") {
+      if (s[i + 1] === "\n") {
+        i++;
+        lines.push("");
+      } else {
+        lines[lines.length - 1] = "";
+      }
+    } else if (ch === "\b") {
+      const cur = lines[lines.length - 1];
+      if (cur.length > 0) lines[lines.length - 1] = cur.slice(0, -1);
+    } else {
+      lines[lines.length - 1] += ch;
+    }
+  }
+  const normalized = lines.slice(-600).join("\n");
+
+  // Render ANSI SGR `\x1b[...m` spans safely
+  const parts = normalized.split(/(\x1b\[[0-9;]*m)/g);
+  let fg = null;
+  let bold = false;
+  let dim = false;
+  let html = "";
+
+  for (const part of parts) {
+    if (part.startsWith("\x1b[") && part.endsWith("m")) {
+      const codes = part
+        .slice(2, -1)
+        .split(";")
+        .map((n) => (n === "" ? 0 : Number(n)));
+      for (const c of codes) {
+        if (c === 0) {
+          fg = null;
+          bold = false;
+          dim = false;
+        } else if (c === 1) {
+          bold = true;
+        } else if (c === 2) {
+          dim = true;
+        } else if (c === 22) {
+          bold = false;
+          dim = false;
+        } else if ((c >= 30 && c <= 37) || (c >= 90 && c <= 97)) {
+          fg = c;
+        } else if (c === 39) {
+          fg = null;
+        }
+      }
+      continue;
+    }
+    if (!part) continue;
+    const esc = escapeHtml(part);
+    const cls = [];
+    if (bold) cls.push("ansi-bold");
+    if (dim) cls.push("ansi-dim");
+    if (fg !== null) cls.push(`ansi-fg-${fg}`);
+    html += cls.length > 0 ? `<span class="${cls.join(" ")}">${esc}</span>` : esc;
+  }
+  return html;
+}
+
+function renderTermScreen() {
+  const screen = el("term-screen");
+  if (!screen) return;
+  screen.innerHTML = sanitizeAndRenderAnsi(state.terminal.raw);
+  screen.scrollTop = screen.scrollHeight;
+}
+
+function disconnectTerminal() {
+  if (state.terminal.ws) {
+    try {
+      state.terminal.ws.onclose = null;
+      state.terminal.ws.close();
+    } catch {
+      // ignore
+    }
+    state.terminal.ws = null;
+  }
+  state.terminal.connected = false;
+  const dot = el("term-status-dot");
+  if (dot) dot.classList.remove("online");
+}
+
+function sendTermInput(data) {
+  const ws = state.terminal.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify({ type: "input", data }));
+}
+
+function connectTerminal(sessionId) {
+  disconnectTerminal();
+  if (!sessionId) return;
+
+  const s = state.sessions.get(sessionId);
+  const label = el("term-title-label");
+  if (label && s) {
+    label.textContent = `@${s.owner_name || "local"} · ${formatWorkspaceTail(s.workspace_path)}`;
+    label.title = s.workspace_path;
+  }
+
+  const screen = el("term-screen");
+  const w = screen ? screen.clientWidth : 440;
+  const h = screen ? screen.clientHeight : 420;
+  const cols = Math.max(60, Math.min(180, Math.floor((w - 24) / 7.4) || 90));
+  const rows = Math.max(16, Math.min(60, Math.floor((h - 20) / 18) || 26));
+
+  state.terminal.sessionId = sessionId;
+  state.terminal.raw = `\x1b[90mConnecting interactive PTY → @${(s && s.owner_name) || "local"}…\x1b[0m\n`;
+  renderTermScreen();
+
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(
+    `${proto}//${location.host}/ws/terminal/${encodeURIComponent(sessionId)}?cols=${cols}&rows=${rows}`
+  );
+  state.terminal.ws = ws;
+
+  ws.onopen = () => {
+    if (state.terminal.ws !== ws) return;
+    state.terminal.connected = true;
+    state.terminal.raw = "";
+    const dot = el("term-status-dot");
+    if (dot) dot.classList.add("online");
+    renderTermScreen();
+  };
+
+  ws.onmessage = (evt) => {
+    if (state.terminal.ws !== ws) return;
+    try {
+      const msg = JSON.parse(evt.data);
+      if (msg.type === "output" && typeof msg.data === "string") {
+        state.terminal.raw += msg.data;
+        if (state.terminal.raw.length > 160000) {
+          state.terminal.raw = state.terminal.raw.slice(-120000);
+        }
+        renderTermScreen();
+      } else if (msg.type === "exited") {
+        state.terminal.raw += `\n\x1b[90m[shell exited with code ${msg.code}]\x1b[0m\n`;
+        state.terminal.connected = false;
+        el("term-status-dot")?.classList.remove("online");
+        renderTermScreen();
+      } else if (msg.type === "error") {
+        state.terminal.raw += `\n\x1b[31m[pty error: ${msg.message}]\x1b[0m\n`;
+        renderTermScreen();
+      }
+    } catch {
+      // ignore malformed frame
+    }
+  };
+
+  ws.onclose = () => {
+    if (state.terminal.ws !== ws) return;
+    state.terminal.connected = false;
+    el("term-status-dot")?.classList.remove("online");
+  };
+}
+
+// ── Pillar 4: Remote Port Preview (HTTP + WebSocket/HMR Proxy | Direct) ─────
 
 function renderPreviewDetectedChips(ports) {
   const holder = el("preview-detected-chips");
@@ -1085,9 +1623,28 @@ function showPreviewIframe(url) {
   }
 }
 
+function applyPreviewModeUrl() {
+  const tun = state.preview.tunnel;
+  document.querySelectorAll("[data-preview-mode]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.previewMode === state.preview.mode);
+  });
+  if (!tun) return;
+  const cleanSub = (state.preview.subpath || "/").replace(/^\/+/, "");
+  const targetUrl =
+    state.preview.mode === "direct"
+      ? `${tun.local_url}/${cleanSub}`
+      : `${tun.preview_path}${cleanSub}`;
+  if (el("link-preview-tab")) el("link-preview-tab").href = targetUrl;
+  const statusEl = el("preview-tunnel-status");
+  if (statusEl) {
+    const modeTag = state.preview.mode === "direct" ? "Direct TCP" : "Proxy+WS";
+    statusEl.innerHTML = `● ${modeTag} <a href="${escapeHtml(tun.local_url)}" target="_blank" rel="noopener"><code>${escapeHtml(tun.local_url)}</code></a> → @${escapeHtml(tun.node_name)}:${tun.remote_port}`;
+  }
+  showPreviewIframe(targetUrl);
+}
+
 async function openRemotePreview(nodeId, nodeName, port, subpath = "/") {
   const pane = el("preview-pane");
-  const resizer = el("split-resizer");
   if (!pane) return;
   const active = state.sessions.get(state.activeSessionId);
   const resolvedNodeId =
@@ -1095,7 +1652,6 @@ async function openRemotePreview(nodeId, nodeName, port, subpath = "/") {
   const resolvedNodeName =
     nodeName || (active && active.owner_name) || (state.info && state.info.node_name) || "local";
 
-  // Auto-collapse sidebar on laptop widths (<= 1320px) for breathing room
   if (isNarrowDesktop() && !state.sidebarCollapsed) {
     state.sidebarAutoCollapsedByPreview = true;
     setSidebarCollapsed(true, { manual: false });
@@ -1105,20 +1661,19 @@ async function openRemotePreview(nodeId, nodeName, port, subpath = "/") {
   }
 
   state.preview.open = true;
+  state.workbenchTab = "preview";
   state.preview.nodeId = resolvedNodeId;
   state.preview.nodeName = resolvedNodeName;
-  pane.classList.remove("hidden");
-  if (resizer) resizer.classList.remove("hidden");
   el("preview-node-badge").textContent = `@${resolvedNodeName}`;
+  syncWorkbenchUI();
   updatePreviewButtonBadge();
-  applyLayoutClasses();
 
   const targetPort = Number(port);
   if (!targetPort || targetPort < 1 || targetPort > 65535) {
     el("preview-tunnel-controls").classList.add("hidden");
     showPreviewPlaceholder(
       `Preview @${resolvedNodeName}`,
-      `Enter a loopback port running on <code>@${escapeHtml(resolvedNodeName)}</code> (e.g. 3000, 5173, 8090) to open an encrypted Iroh <code>/wisp/tunnel/1</code> preview.`
+      `Enter a loopback port running on <code>@${escapeHtml(resolvedNodeName)}</code> (e.g. 3000, 5173, 8090) to open an encrypted Iroh <code>/wisp/tunnel/1</code> preview (HTTP + WebSockets/HMR).`
     );
     el("preview-port-input").focus();
     return;
@@ -1140,12 +1695,8 @@ async function openRemotePreview(nodeId, nodeName, port, subpath = "/") {
       }),
     });
     state.preview.tunnel = tunnel;
-    const cleanSub = (subpath || "/").replace(/^\/+/, "");
-    const previewUrl = `${tunnel.preview_path}${cleanSub}`;
-    el("link-preview-tab").href = previewUrl;
     el("preview-tunnel-controls").classList.remove("hidden");
-    statusEl.innerHTML = `● TCP <a href="${escapeHtml(tunnel.local_url)}" target="_blank" rel="noopener" title="Use Local TCP directly for Vite/Next.js HMR, WebSockets, or curl"><code>${escapeHtml(tunnel.local_url)}</code></a> → @${escapeHtml(tunnel.node_name)}:${tunnel.remote_port}`;
-    showPreviewIframe(previewUrl);
+    applyPreviewModeUrl();
     refreshTunnels();
   } catch (err) {
     state.preview.tunnel = null;
@@ -1162,10 +1713,7 @@ async function openRemotePreview(nodeId, nodeName, port, subpath = "/") {
 function closeRemotePreview() {
   state.preview.open = false;
   state.mobileShowPreview = false;
-  const pane = el("preview-pane");
-  const resizer = el("split-resizer");
-  if (pane) pane.classList.add("hidden");
-  if (resizer) resizer.classList.add("hidden");
+  disconnectTerminal();
   showPreviewPlaceholder(
     "Remote loopback preview",
     `Enter a port running on this node or click a tunnel chip above.`
@@ -1175,7 +1723,8 @@ function closeRemotePreview() {
     setSidebarCollapsed(false, { manual: false });
   }
   updatePreviewButtonBadge();
-  applyLayoutClasses();
+  updateChangesButtonBadge();
+  syncWorkbenchUI();
 }
 
 async function stopActiveTunnel() {
@@ -1195,6 +1744,158 @@ async function stopActiveTunnel() {
   } catch (err) {
     showToast(`Failed stopping tunnel: ${err.message}`);
   }
+}
+
+// ── Pillar 2: Phone / Remote Access QR Pairing, PWA & Approval Push Alerts ──
+
+function updateAlertsPermissionUI() {
+  const badge = el("alerts-perm-badge");
+  const osToggle = el("toggle-os-alerts");
+  const chimeToggle = el("toggle-chime");
+  if (osToggle) osToggle.checked = state.alerts.enabled;
+  if (chimeToggle) chimeToggle.checked = state.alerts.chime;
+  if (!badge) return;
+  if (typeof Notification === "undefined") {
+    badge.textContent = "unsupported";
+    badge.className = "tier-badge tier-2";
+    return;
+  }
+  const p = Notification.permission;
+  badge.textContent = p;
+  badge.className =
+    p === "granted"
+      ? "tier-badge tier-1"
+      : p === "denied"
+        ? "tier-badge tier-warn"
+        : "tier-badge tier-2";
+}
+
+function playApprovalChime() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    [587.33, 880].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.0001, now + i * 0.11);
+      gain.gain.exponentialRampToValueAtTime(0.06, now + i * 0.11 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.11 + 0.16);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + i * 0.11);
+      osc.stop(now + i * 0.11 + 0.18);
+    });
+  } catch {
+    // ignore autoplay restriction
+  }
+}
+
+function fireApprovalNotification({ title, body, sessionId }) {
+  if (state.alerts.chime) playApprovalChime();
+  if (!state.alerts.enabled || typeof Notification === "undefined") return;
+  if (Notification.permission !== "granted") return;
+
+  const opts = {
+    body,
+    tag: sessionId ? `wisp-apr-${sessionId}` : "wisp-alert",
+    icon: "/icon.svg",
+    data: { session_id: sessionId || null },
+  };
+  if (navigator.serviceWorker && navigator.serviceWorker.ready) {
+    navigator.serviceWorker.ready
+      .then((reg) => {
+        if (reg && reg.showNotification) return reg.showNotification(title, opts);
+        new Notification(title, opts);
+      })
+      .catch(() => {
+        try {
+          new Notification(title, opts);
+        } catch {
+          // ignore
+        }
+      });
+  } else {
+    try {
+      const n = new Notification(title, opts);
+      n.onclick = () => {
+        window.focus();
+        if (sessionId) selectSession(sessionId);
+      };
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function updateDocumentTitleBadge() {
+  const urgentCount = getAttentionSessions().length;
+  document.title =
+    urgentCount > 0
+      ? `(${urgentCount}) wisp — Distributed Agent Harness`
+      : "wisp — Distributed Agent Harness";
+}
+
+async function generateMobilePairQr() {
+  const originInput = el("remote-origin-input");
+  const customOrigin = originInput ? originInput.value.trim() : "";
+  try {
+    const link = await api("/api/auth/mobile-link", {
+      method: "POST",
+      body: JSON.stringify({ origin: customOrigin || null }),
+    });
+    el("remote-qr-svg").innerHTML = link.qr_svg;
+    el("remote-pair-url").value = link.pair_url;
+    el("remote-token-preview").textContent = `Token ${link.bearer_token_preview}`;
+    el("remote-qr-expiry").textContent = `Valid until ${formatTime(link.expires_at_ms)} · single use`;
+    el("remote-qr-section").classList.remove("hidden");
+  } catch (err) {
+    showToast(`Failed generating QR: ${err.message}`);
+  }
+}
+
+async function openRemoteAccessModal() {
+  updateAlertsPermissionUI();
+  try {
+    state.auth = await api("/api/auth/status");
+  } catch {
+    // non-fatal
+  }
+  const box = el("remote-status-box");
+  if (box && state.auth) {
+    const modeBadge = state.auth.remote_access_enabled
+      ? `<span class="tier-badge tier-1">Remote Bound</span>`
+      : `<span class="tier-badge tier-2">Loopback Only</span>`;
+    const authPolicy = state.auth.require_auth_always
+      ? "Token required on all interfaces"
+      : "Local loopback auto-trusted · Remote clients require token/QR";
+    box.innerHTML = `
+      <div class="preflight-row">
+        <span><strong>Bind</strong> <code>${escapeHtml(state.auth.bind_addr)}</code></span>
+        ${modeBadge}
+      </div>
+      <div class="mono-subtle">${escapeHtml(authPolicy)}</div>
+    `;
+    const originInput = el("remote-origin-input");
+    if (originInput && !originInput.value && state.auth.public_url) {
+      originInput.value = state.auth.public_url;
+    }
+  }
+  el("modal-remote").showModal();
+  await generateMobilePairQr();
+}
+
+function registerPwaServiceWorker() {
+  if (!("serviceWorker" in navigator)) return;
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+  navigator.serviceWorker.addEventListener("message", (event) => {
+    if (event.data && event.data.type === "focus_session" && event.data.session_id) {
+      selectSession(event.data.session_id);
+    }
+  });
 }
 
 // ── Active Session Header & Contextual Controls ─────────────────────────────
@@ -1913,6 +2614,20 @@ async function selectSession(sessionId) {
   renderApprovals();
   renderAttentionInbox();
 
+  // Keep Changes badge & active Workbench drawer synced with the newly selected session
+  if (state.preview.open && state.workbenchTab === "changes") {
+    refreshSessionChanges(sessionId);
+  } else {
+    refreshSessionChanges(sessionId, { silent: true });
+  }
+  if (state.preview.open && state.workbenchTab === "terminal") {
+    if (state.terminal.sessionId !== sessionId) {
+      connectTerminal(sessionId);
+    }
+  } else if (state.terminal.sessionId && state.terminal.sessionId !== sessionId) {
+    disconnectTerminal();
+  }
+
   try {
     const existing = state.eventsBySession.get(sessionId) || [];
     const afterSeq = existing.length ? existing[existing.length - 1].seq : 0;
@@ -2417,6 +3132,12 @@ function buildPaletteItems(rawQuery) {
 
   const actions = [
     {
+      title: "Phone & Remote Access (QR Pairing + Push Alerts)",
+      sub: "PWA / QR / auth",
+      keywords: "phone mobile remote access qr pairing pwa notifications alerts",
+      run: () => openRemoteAccessModal(),
+    },
+    {
       title: `Hand off all @${(state.info && state.info.node_name) || "local"} sessions to server (Shut laptop)`,
       sub: "wisp drain",
       keywords: "hand off drain shut laptop move all migrate server",
@@ -2447,10 +3168,22 @@ function buildPaletteItems(rawQuery) {
   if (state.activeSessionId) {
     actions.unshift(
       {
-        title: "Open Remote Web Preview (tunnel port over Iroh)",
+        title: "Open Live Changes / Git Diff & Commit Drawer",
+        sub: "diff / commit / pull",
+        keywords: "changes git diff commit revert pull back worktree",
+        run: () => openWorkbenchDrawer("changes"),
+      },
+      {
+        title: "Open Interactive Shell / Remote PTY Terminal",
+        sub: "/wisp/pty/1",
+        keywords: "terminal shell pty bash zsh interactive remote",
+        run: () => openWorkbenchDrawer("terminal"),
+      },
+      {
+        title: "Open Remote Web Preview (HTTP + WebSocket/HMR over Iroh)",
         sub: "/wisp/tunnel/1",
-        keywords: "preview port tunnel localhost web server",
-        run: () => el("btn-preview").click(),
+        keywords: "preview port tunnel localhost web server hmr websocket",
+        run: () => openWorkbenchDrawer("preview"),
       },
       {
         title: "Hand off active session to another node",
@@ -2619,11 +3352,25 @@ function connectWs() {
       if (ev.session_id === state.activeSessionId) {
         scheduleTimelineRender();
       }
-      if (
-        ev.kind.type === "approval_requested" ||
-        ev.kind.type === "approval_resolved"
-      ) {
+      if (ev.kind.type === "approval_requested") {
         refreshApprovals(ev.session_id);
+        const aprId = ev.kind.approval_id;
+        if (aprId && !state.seenApprovalIds.has(aprId)) {
+          state.seenApprovalIds.add(aprId);
+          const sess = state.sessions.get(ev.session_id);
+          const sessTitle = sess ? `@${sess.owner_name || "local"} / ${sess.title}` : ev.session_id;
+          fireApprovalNotification({
+            title: `Approval needed · ${ev.kind.tool}`,
+            body: `${sessTitle}: ${ev.kind.summary || ""}`,
+            sessionId: ev.session_id,
+          });
+        }
+      } else if (ev.kind.type === "approval_resolved") {
+        refreshApprovals(ev.session_id);
+      } else if (ev.kind.type === "turn_completed" && ev.session_id === state.activeSessionId) {
+        refreshSessionChanges(ev.session_id, {
+          silent: !(state.preview.open && state.workbenchTab === "changes"),
+        });
       }
     }
   };
@@ -2874,18 +3621,31 @@ function wireEvents() {
     populateDriverSelect(el("new-driver"), getPeerDrivers(el("new-node").value));
   };
 
+  if (el("new-worktree")) {
+    el("new-worktree").onchange = () => {
+      el("new-branch-field")?.classList.toggle("hidden", !el("new-worktree").checked);
+    };
+  }
+
   el("form-new-session").onsubmit = async (e) => {
     e.preventDefault();
     try {
+      const isolate = Boolean(el("new-worktree") && el("new-worktree").checked);
+      const branch = isolate && el("new-branch") ? el("new-branch").value.trim() || null : null;
       await spawnSession({
         node_id: el("new-node").value || null,
         title: el("new-title").value.trim() || null,
         driver: el("new-driver").value,
         workspace: { path: el("new-workspace").value.trim() || "." },
         initial_prompt: el("new-prompt").value.trim() || null,
+        isolate_worktree: isolate,
+        branch,
       });
       el("new-title").value = "";
       el("new-prompt").value = "";
+      if (el("new-worktree")) el("new-worktree").checked = false;
+      if (el("new-branch")) el("new-branch").value = "";
+      el("new-branch-field")?.classList.add("hidden");
       el("modal-new").close();
     } catch (err) {
       showToast(err.message);
@@ -3043,24 +3803,111 @@ function wireEvents() {
     }
   };
 
-  // Preview Drawer controls
-  el("btn-preview").onclick = () => {
-    if (!state.activeSessionId) return;
-    if (state.preview.open) {
-      closeRemotePreview();
-      return;
-    }
-    const active = state.sessions.get(state.activeSessionId);
-    const ports = collectSessionPorts(state.activeSessionId);
-    const initialPort = ports.length > 0 ? ports[0].port : null;
-    const initialSubpath = ports.length > 0 ? ports[0].subpath : "/";
-    openRemotePreview(
-      active ? active.owner_node : null,
-      active ? active.owner_name : null,
-      initialPort,
-      initialSubpath
-    );
+  // Studio Workbench Drawer controls (Changes | Terminal | Preview)
+  el("btn-changes").onclick = () => toggleWorkbenchTab("changes");
+  el("btn-terminal").onclick = () => toggleWorkbenchTab("terminal");
+  el("btn-preview").onclick = () => toggleWorkbenchTab("preview");
+
+  document.querySelectorAll("[data-wb-tab]").forEach((btn) => {
+    btn.onclick = () => openWorkbenchDrawer(btn.dataset.wbTab);
+  });
+
+  // Changes tab controls
+  el("btn-changes-refresh").onclick = () => {
+    if (state.activeSessionId) refreshSessionChanges(state.activeSessionId);
   };
+  el("btn-changes-pull").onclick = () => pullSessionChangesBack();
+  el("form-commit").onsubmit = async (e) => {
+    e.preventDefault();
+    const msg = el("commit-message-input").value.trim();
+    if (!msg) return;
+    await commitWorkspaceChanges(msg);
+  };
+
+  // Terminal tab controls (direct keystrokes + paste + bottom command bar)
+  const termScreen = el("term-screen");
+  if (termScreen) {
+    termScreen.addEventListener("keydown", (e) => {
+      if (!state.terminal.connected) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") return; // keep ⌘K global palette
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "c") {
+        // Allow copy if user highlighted text; otherwise send SIGINT (^C)
+        const sel = window.getSelection();
+        if (sel && sel.toString().length > 0 && e.metaKey) return;
+        e.preventDefault();
+        sendTermInput("\x03");
+        return;
+      }
+      if (e.ctrlKey && e.key.length === 1) {
+        const code = e.key.toUpperCase().charCodeAt(0) - 64;
+        if (code >= 1 && code <= 26) {
+          e.preventDefault();
+          sendTermInput(String.fromCharCode(code));
+          return;
+        }
+      }
+      if (e.metaKey || e.altKey) return;
+
+      const specialMap = {
+        Enter: "\r",
+        Backspace: "\x7f",
+        Tab: "\t",
+        Escape: "\x1b",
+        ArrowUp: "\x1b[A",
+        ArrowDown: "\x1b[B",
+        ArrowRight: "\x1b[C",
+        ArrowLeft: "\x1b[D",
+        Home: "\x1b[H",
+        End: "\x1b[F",
+        Delete: "\x1b[3~",
+      };
+      if (specialMap[e.key]) {
+        e.preventDefault();
+        sendTermInput(specialMap[e.key]);
+      } else if (e.key.length === 1) {
+        e.preventDefault();
+        sendTermInput(e.key);
+      }
+    });
+
+    termScreen.addEventListener("paste", (e) => {
+      if (!state.terminal.connected) return;
+      const text = e.clipboardData && e.clipboardData.getData("text");
+      if (text) {
+        e.preventDefault();
+        sendTermInput(text);
+      }
+    });
+  }
+
+  el("form-term-line").onsubmit = (e) => {
+    e.preventDefault();
+    const inp = el("term-line-input");
+    const cmd = inp.value;
+    inp.value = "";
+    if (!state.terminal.connected && state.activeSessionId) {
+      connectTerminal(state.activeSessionId);
+      setTimeout(() => sendTermInput(`${cmd}\r`), 350);
+    } else {
+      sendTermInput(`${cmd}\r`);
+    }
+  };
+  el("btn-term-ctrlc").onclick = () => sendTermInput("\x03");
+  el("btn-term-clear").onclick = () => {
+    state.terminal.raw = "";
+    renderTermScreen();
+  };
+  el("btn-term-reconnect").onclick = () => {
+    if (state.activeSessionId) connectTerminal(state.activeSessionId);
+  };
+
+  // Preview tab controls (HTTP + WebSocket/HMR Proxy | Direct TCP)
+  document.querySelectorAll("[data-preview-mode]").forEach((btn) => {
+    btn.onclick = () => {
+      state.preview.mode = btn.dataset.previewMode;
+      applyPreviewModeUrl();
+    };
+  });
 
   el("form-preview-port").onsubmit = (e) => {
     e.preventDefault();
@@ -3097,6 +3944,71 @@ function wireEvents() {
     }
   };
   el("btn-stop-tunnel").onclick = () => stopActiveTunnel();
+
+  // Phone & Remote Access QR + Push Alerts controls
+  el("btn-remote-access").onclick = () => openRemoteAccessModal();
+  el("btn-gen-qr").onclick = () => generateMobilePairQr();
+  el("btn-copy-pair-url").onclick = () => {
+    const url = el("remote-pair-url").value;
+    if (url) copyText(url, "Mobile pairing link copied");
+  };
+  el("toggle-os-alerts").onchange = async () => {
+    const checked = el("toggle-os-alerts").checked;
+    state.alerts.enabled = checked;
+    localStorage.setItem("wisp-os-alerts", checked ? "1" : "0");
+    if (checked && typeof Notification !== "undefined" && Notification.permission === "default") {
+      try {
+        await Notification.requestPermission();
+      } catch {
+        // ignore
+      }
+    }
+    updateAlertsPermissionUI();
+  };
+  el("toggle-chime").onchange = () => {
+    const checked = el("toggle-chime").checked;
+    state.alerts.chime = checked;
+    localStorage.setItem("wisp-chime", checked ? "1" : "0");
+    if (checked) playApprovalChime();
+  };
+  el("btn-test-alert").onclick = async () => {
+    if (typeof Notification !== "undefined" && Notification.permission === "default") {
+      try {
+        await Notification.requestPermission();
+      } catch {
+        // ignore
+      }
+      updateAlertsPermissionUI();
+    }
+    playApprovalChime();
+    fireApprovalNotification({
+      title: "wisp · Test Alert",
+      body: "Approval alerts are active on this device.",
+      sessionId: state.activeSessionId,
+    });
+    showToast("Test alert triggered");
+  };
+
+  // Remote Auth Gate sign-in form
+  el("form-auth-login").onsubmit = async (e) => {
+    e.preventDefault();
+    const token = el("auth-token-input").value.trim();
+    const errEl = el("auth-error");
+    if (!token) return;
+    errEl.classList.add("hidden");
+    try {
+      state.auth = await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ token }),
+      });
+      el("auth-token-input").value = "";
+      el("auth-gate").classList.add("hidden");
+      await loadControlPlane();
+    } catch (err) {
+      errEl.textContent = err.message || "Invalid access token";
+      errEl.classList.remove("hidden");
+    }
+  };
 
   // Header & Overflow Menu controls
   el("btn-interrupt").onclick = async () => {
@@ -3316,9 +4228,7 @@ function wireEvents() {
   wireSplitResizer();
 }
 
-async function boot() {
-  wireEvents();
-  applyLayoutClasses();
+async function loadControlPlane() {
   try {
     state.info = await api("/api/info");
     renderDrivers();
@@ -3330,13 +4240,34 @@ async function boot() {
     }
     renderSessionList();
     renderAttentionInbox();
-    if (sessions.length > 0) {
+    const deepSession = new URLSearchParams(location.search).get("session");
+    if (deepSession && state.sessions.has(deepSession)) {
+      await selectSession(deepSession);
+    } else if (sessions.length > 0) {
       await selectSession(sessions[0].session_id);
     }
   } catch (err) {
     showToast(`Failed to reach daemon: ${err.message}`);
   }
   connectWs();
+}
+
+async function boot() {
+  wireEvents();
+  applyLayoutClasses();
+  registerPwaServiceWorker();
+  try {
+    const auth = await api("/api/auth/status");
+    state.auth = auth;
+    if (!auth.authenticated) {
+      el("auth-gate").classList.remove("hidden");
+      setTimeout(() => el("auth-token-input")?.focus(), 40);
+      return;
+    }
+  } catch {
+    // Fallback to normal load if daemon predates auth endpoint
+  }
+  await loadControlPlane();
 }
 
 boot();

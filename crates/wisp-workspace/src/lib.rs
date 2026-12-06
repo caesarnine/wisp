@@ -3,11 +3,15 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use wisp_proto::{BlobAttachment, WorkspaceDeltaRef};
+use wisp_proto::{
+    BlobAttachment, WorkspaceCommitResult, WorkspaceDeltaRef, WorkspaceDiffStatus,
+    WorkspaceFileChange, WorkspacePullResult,
+};
 
 const MAX_SINGLE_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SNAPSHOT_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
@@ -641,6 +645,501 @@ fn guess_mime(filename: &str) -> &'static str {
     }
 }
 
+/// Create an isolated per-session git worktree on a dedicated branch (`wisp/<id>` or custom).
+/// Falls back cleanly to `base_workspace` if the path is not inside a git repository.
+pub fn create_session_worktree(
+    base_workspace: &Path,
+    data_dir: &Path,
+    session_id: &str,
+    branch_override: Option<&str>,
+) -> Result<PathBuf> {
+    let Some(git_root) = detect_git_root(base_workspace) else {
+        return Ok(base_workspace.to_path_buf());
+    };
+    let head = git_stdout(&git_root, &["rev-parse", "HEAD"])
+        .ok_or_else(|| anyhow!("git repository has no HEAD commit yet"))?;
+
+    let wt_root = data_dir.join("worktrees");
+    fs::create_dir_all(&wt_root)?;
+    let safe_sid: String = session_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let wt_path = wt_root.join(&safe_sid);
+    if wt_path.exists() {
+        let _ = fs::remove_dir_all(&wt_path);
+    }
+
+    let branch_name = branch_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            let short = &safe_sid[..safe_sid.len().min(14)];
+            format!("wisp/{short}")
+        });
+
+    // Try creating new branch at HEAD; if branch already exists, attach detached worktree at HEAD
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&git_root)
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            &branch_name,
+            &wt_path.to_string_lossy(),
+            &head,
+        ])
+        .output()
+        .context("running git worktree add")?;
+
+    if !status.status.success() {
+        let fallback = Command::new("git")
+            .arg("-C")
+            .arg(&git_root)
+            .args([
+                "worktree",
+                "add",
+                "--detach",
+                &wt_path.to_string_lossy(),
+                &head,
+            ])
+            .output()
+            .context("running git worktree add --detach")?;
+        if !fallback.status.success() {
+            bail!(
+                "git worktree add failed: {}",
+                String::from_utf8_lossy(&fallback.stderr).trim()
+            );
+        }
+    }
+
+    Ok(wt_path)
+}
+
+/// Inspect live uncommitted changes, file stats, branch status, and unified diff for a session workspace.
+pub fn inspect_workspace_diff(workspace: &Path) -> Result<WorkspaceDiffStatus> {
+    let ws_str = workspace.display().to_string();
+    let Some(git_root) = detect_git_root(workspace) else {
+        return Ok(WorkspaceDiffStatus {
+            workspace_path: ws_str,
+            is_git: false,
+            branch: None,
+            head_commit: None,
+            ahead: 0,
+            behind: 0,
+            files: Vec::new(),
+            diff: String::new(),
+        });
+    };
+
+    let branch = git_stdout(&git_root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let head_commit = git_stdout(&git_root, &["rev-parse", "--short", "HEAD"]);
+
+    let (ahead, behind) = if let Some(ab) =
+        git_stdout(&git_root, &["rev-list", "--left-right", "--count", "@{u}...HEAD"])
+    {
+        let mut parts = ab.split_whitespace();
+        let b = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let a = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        (a, b)
+    } else {
+        (0, 0)
+    };
+
+    // Per-file numstat for tracked changes vs HEAD
+    let mut numstats: HashMap<String, (u32, u32)> = HashMap::new();
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(&git_root)
+        .args(["diff", "HEAD", "--numstat"])
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.splitn(3, '\t');
+                let ins = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                let del = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                if let Some(p) = parts.next() {
+                    numstats.insert(p.trim().to_string(), (ins, del));
+                }
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    let mut untracked_paths = Vec::new();
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(&git_root)
+        .args(["status", "--porcelain=v1", "-uall"])
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let x = line.as_bytes()[0] as char;
+                let y = line.as_bytes()[1] as char;
+                let raw_path = line[3..].trim();
+                let path = raw_path
+                    .split(" -> ")
+                    .last()
+                    .unwrap_or(raw_path)
+                    .trim_matches('"')
+                    .to_string();
+                let (status, staged) = if x == '?' && y == '?' {
+                    untracked_paths.push(path.clone());
+                    ("untracked".to_string(), false)
+                } else if x == 'A' || y == 'A' {
+                    ("added".to_string(), x == 'A')
+                } else if x == 'D' || y == 'D' {
+                    ("deleted".to_string(), x == 'D')
+                } else if x == 'R' || y == 'R' {
+                    ("renamed".to_string(), x == 'R')
+                } else {
+                    ("modified".to_string(), x != ' ' && x != '?')
+                };
+
+                let (mut ins, del) = numstats.get(&path).copied().unwrap_or((0, 0));
+                if status == "untracked" {
+                    if let Ok(text) = fs::read_to_string(git_root.join(&path)) {
+                        ins = text.lines().count() as u32;
+                    }
+                }
+                files.push(WorkspaceFileChange {
+                    path,
+                    status,
+                    staged,
+                    insertions: ins,
+                    deletions: del,
+                });
+            }
+        }
+    }
+
+    // Unified diff vs HEAD (capped cleanly at 512 KB for snappy UI streaming)
+    const MAX_DIFF_BYTES: usize = 512 * 1024;
+    let mut diff = String::new();
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(&git_root)
+        .args(["diff", "HEAD"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.len() > MAX_DIFF_BYTES {
+                diff.push_str(&text[..MAX_DIFF_BYTES]);
+                diff.push_str("\n... [diff truncated at 512 KB] ...\n");
+            } else {
+                diff.push_str(&text);
+            }
+        }
+    }
+
+    // Synthesize unified diff sections for untracked text files so the Changes drawer shows them cleanly
+    for rel in untracked_paths {
+        if diff.len() >= MAX_DIFF_BYTES {
+            break;
+        }
+        let full = git_root.join(&rel);
+        let Ok(meta) = fs::metadata(&full) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 128 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&full) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue; // skip binary untracked file preview
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let line_count = text.lines().count();
+        if !diff.is_empty() && !diff.ends_with('\n') {
+            diff.push('\n');
+        }
+        diff.push_str(&format!(
+            "diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{line_count} @@\n"
+        ));
+        for line in text.lines() {
+            diff.push('+');
+            diff.push_str(line);
+            diff.push('\n');
+        }
+    }
+
+    Ok(WorkspaceDiffStatus {
+        workspace_path: git_root.display().to_string(),
+        is_git: true,
+        branch,
+        head_commit,
+        ahead,
+        behind,
+        files,
+        diff,
+    })
+}
+
+/// Stage and commit changes in a session's git workspace (either specified paths or all changes).
+pub fn commit_workspace_changes(
+    workspace: &Path,
+    message: &str,
+    paths: &[String],
+) -> Result<WorkspaceCommitResult> {
+    let msg = message.trim();
+    if msg.is_empty() {
+        bail!("commit message cannot be empty");
+    }
+    let git_root = detect_git_root(workspace)
+        .ok_or_else(|| anyhow!("workspace '{}' is not a git repository", workspace.display()))?;
+
+    let mut add = Command::new("git");
+    add.arg("-C").arg(&git_root).arg("add");
+    if paths.is_empty() {
+        add.arg("-A");
+    } else {
+        add.arg("--");
+        for p in paths {
+            let _ = safe_relative_subpath(p)?;
+            add.arg(p);
+        }
+    }
+    let add_out = add.output().context("running git add")?;
+    if !add_out.status.success() {
+        bail!(
+            "git add failed: {}",
+            String::from_utf8_lossy(&add_out.stderr).trim()
+        );
+    }
+
+    let mut commit = Command::new("git");
+    commit.arg("-C").arg(&git_root).args(["commit", "-m", msg]);
+    // Ensure commits succeed cleanly even in fresh containers without global git user config
+    if git_stdout(&git_root, &["config", "user.name"]).is_none() {
+        commit.env("GIT_AUTHOR_NAME", "wisp");
+        commit.env("GIT_COMMITTER_NAME", "wisp");
+    }
+    if git_stdout(&git_root, &["config", "user.email"]).is_none() {
+        commit.env("GIT_AUTHOR_EMAIL", "wisp@local");
+        commit.env("GIT_COMMITTER_EMAIL", "wisp@local");
+    }
+    let commit_out = commit.output().context("running git commit")?;
+    if !commit_out.status.success() {
+        let stderr = String::from_utf8_lossy(&commit_out.stderr);
+        let stdout = String::from_utf8_lossy(&commit_out.stdout);
+        bail!(
+            "git commit failed: {}",
+            if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            }
+        );
+    }
+
+    let commit_hash = git_stdout(&git_root, &["rev-parse", "--short", "HEAD"])
+        .unwrap_or_else(|| "HEAD".into());
+    let branch = git_stdout(&git_root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let summary = git_stdout(&git_root, &["log", "-1", "--pretty=%s"])
+        .unwrap_or_else(|| msg.to_string());
+
+    Ok(WorkspaceCommitResult {
+        commit_hash,
+        branch,
+        summary,
+    })
+}
+
+/// Revert either a single path (tracked checkout or untracked removal) or all uncommitted changes.
+pub fn revert_workspace_changes(workspace: &Path, path: Option<&str>) -> Result<()> {
+    let git_root = detect_git_root(workspace)
+        .ok_or_else(|| anyhow!("workspace '{}' is not a git repository", workspace.display()))?;
+
+    if let Some(raw_rel) = path.map(str::trim).filter(|s| !s.is_empty()) {
+        let rel = safe_relative_subpath(raw_rel)?;
+        let target = git_root.join(&rel);
+        // Check if file is tracked in HEAD
+        let tracked = Command::new("git")
+            .arg("-C")
+            .arg(&git_root)
+            .args(["ls-files", "--error-unmatch", "--", &rel.to_string_lossy()])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if tracked {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&git_root)
+                .args(["reset", "HEAD", "--", &rel.to_string_lossy()])
+                .output();
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&git_root)
+                .args(["checkout", "HEAD", "--", &rel.to_string_lossy()])
+                .output()
+                .context("running git checkout HEAD -- path")?;
+            if !out.status.success() {
+                bail!(
+                    "git revert failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+        } else if target.exists() {
+            // Untracked file inside repo root — remove safely
+            let canon_root = fs::canonicalize(&git_root)?;
+            let canon_target = fs::canonicalize(&target)?;
+            if !canon_target.starts_with(&canon_root) {
+                bail!("path escapes workspace root");
+            }
+            if canon_target.is_file() {
+                fs::remove_file(&canon_target)?;
+            } else if canon_target.is_dir() {
+                fs::remove_dir_all(&canon_target)?;
+            }
+        }
+        return Ok(());
+    }
+
+    // Revert entire working tree to HEAD (tracked files)
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&git_root)
+        .args(["reset", "--hard", "HEAD"])
+        .output()
+        .context("running git reset --hard HEAD")?;
+    if !out.status.success() {
+        bail!(
+            "git reset failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Apply a packed `git_delta` archive fetched over `/wisp/blob/1` directly onto an existing local workspace
+/// (powering 1-click "Pull changes back from @server-1 → @laptop").
+pub fn apply_delta_to_workspace(
+    target_workspace: &Path,
+    archive_bytes: &[u8],
+) -> Result<WorkspacePullResult> {
+    let git_root = detect_git_root(target_workspace)
+        .unwrap_or_else(|| target_workspace.to_path_buf());
+    let staging = std::env::temp_dir().join(format!(
+        "wisp_pull_{}",
+        ulid::Ulid::new().to_string().to_lowercase()
+    ));
+    fs::create_dir_all(&staging)?;
+
+    let unpack_res = (|| -> Result<WorkspacePullResult> {
+        let dec = GzDecoder::new(archive_bytes);
+        let mut archive = tar::Archive::new(dec);
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            let rel = entry.path()?.into_owned();
+            let safe = safe_relative_subpath(&rel.to_string_lossy())?;
+            let dst = staging.join(safe);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if entry.header().entry_type().is_file() {
+                let mut out = File::create(&dst)?;
+                std::io::copy(&mut entry, &mut out)?;
+            }
+        }
+
+        let mut files_changed = 0usize;
+        let mut patch_bytes = 0usize;
+
+        let patch_path = staging.join("diff.patch");
+        if patch_path.is_file() {
+            let bytes = fs::read(&patch_path)?;
+            patch_bytes = bytes.len();
+            if !bytes.is_empty() {
+                let patch_text = String::from_utf8_lossy(&bytes);
+                files_changed += patch_text
+                    .lines()
+                    .filter(|l| l.starts_with("diff --git "))
+                    .count();
+                let apply = Command::new("git")
+                    .arg("-C")
+                    .arg(&git_root)
+                    .args([
+                        "apply",
+                        "--3way",
+                        "--whitespace=nowarn",
+                        &patch_path.to_string_lossy(),
+                    ])
+                    .output()
+                    .context("applying remote diff.patch")?;
+                if !apply.status.success() {
+                    bail!(
+                        "failed applying remote patch to {}: {}",
+                        git_root.display(),
+                        String::from_utf8_lossy(&apply.stderr).trim()
+                    );
+                }
+            }
+        }
+
+        let untracked_root = staging.join("untracked");
+        if untracked_root.is_dir() {
+            files_changed += copy_tree_overwrite(&untracked_root, &git_root)?;
+        }
+
+        let branch = git_stdout(&git_root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        Ok(WorkspacePullResult {
+            applied_to: git_root.display().to_string(),
+            branch,
+            files_changed,
+            patch_bytes,
+        })
+    })();
+
+    let _ = fs::remove_dir_all(&staging);
+    unpack_res
+}
+
+fn copy_tree_overwrite(src_dir: &Path, dst_dir: &Path) -> Result<usize> {
+    let mut copied = 0usize;
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let name = entry.file_name();
+        let dst_path = dst_dir.join(&name);
+        if src_path.is_dir() {
+            fs::create_dir_all(&dst_path)?;
+            copied += copy_tree_overwrite(&src_path, &dst_path)?;
+        } else if src_path.is_file() {
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&src_path, &dst_path)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+fn safe_relative_subpath(raw: &str) -> Result<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            _ => bail!("invalid path component in '{raw}'"),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        bail!("empty relative path");
+    }
+    Ok(clean)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +1216,68 @@ mod tests {
             .arg("-C")
             .arg(&repo)
             .args(["worktree", "remove", "--force", &wt_dest.to_string_lossy()])
+            .status();
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn session_worktree_diff_revert_commit_and_pull_back() -> Result<()> {
+        let root = temp_dir("workbench");
+        let repo = root.join("repo");
+        let data_dir = root.join("data");
+        let blobs = BlobStore::open(data_dir.join("blobs"))?;
+        fs::create_dir_all(&repo)?;
+
+        assert!(Command::new("git").arg("-C").arg(&repo).args(["init"]).status()?.success());
+        assert!(Command::new("git").arg("-C").arg(&repo).args(["config", "user.email", "test@wisp.dev"]).status()?.success());
+        assert!(Command::new("git").arg("-C").arg(&repo).args(["config", "user.name", "Wisp Test"]).status()?.success());
+        fs::write(repo.join("lib.rs"), "pub fn ver() -> u32 { 1 }\n")?;
+        assert!(Command::new("git").arg("-C").arg(&repo).args(["add", "."]).status()?.success());
+        assert!(Command::new("git").arg("-C").arg(&repo).args(["commit", "-m", "init"]).status()?.success());
+
+        // 1. Create isolated per-session worktree
+        let wt = create_session_worktree(&repo, &data_dir, "ses_wt_test", Some("feat/wt-test"))?;
+        assert!(wt.is_dir());
+        assert_ne!(fs::canonicalize(&wt)?, fs::canonicalize(&repo)?);
+
+        // 2. Edit + add untracked file inside isolated worktree -> main repo stays untouched!
+        fs::write(wt.join("lib.rs"), "pub fn ver() -> u32 { 2 }\n")?;
+        fs::write(wt.join("scratch.txt"), "discard me\n")?;
+        fs::write(wt.join("feature.rs"), "pub fn hello() -> &'static str { \"hi\" }\n")?;
+        assert_eq!(fs::read_to_string(repo.join("lib.rs"))?, "pub fn ver() -> u32 { 1 }\n");
+
+        // 3. Inspect live diff
+        let status = inspect_workspace_diff(&wt)?;
+        assert!(status.is_git);
+        assert_eq!(status.branch.as_deref(), Some("feat/wt-test"));
+        assert_eq!(status.files.len(), 3);
+        assert!(status.diff.contains("+pub fn ver() -> u32 { 2 }"));
+        assert!(status.diff.contains("+pub fn hello()"));
+
+        // 4. Revert single untracked file cleanly
+        revert_workspace_changes(&wt, Some("scratch.txt"))?;
+        assert!(!wt.join("scratch.txt").exists());
+        assert!(revert_workspace_changes(&wt, Some("../outside")).is_err());
+
+        // 5. Pack delta & pull changes directly back into base repo (simulating @server-1 -> @laptop pull-back!)
+        let delta = pack_workspace_delta(&wt, &blobs, "server-1")?;
+        let archive_bytes = blobs.read_bytes(&delta.blob_hash)?;
+        let pull_res = apply_delta_to_workspace(&repo, &archive_bytes)?;
+        assert!(pull_res.files_changed >= 2);
+        assert_eq!(fs::read_to_string(repo.join("lib.rs"))?, "pub fn ver() -> u32 { 2 }\n");
+        assert!(repo.join("feature.rs").is_file());
+
+        // 6. Commit inside worktree
+        let committed = commit_workspace_changes(&wt, "feat: bump version", &[])?;
+        assert!(!committed.commit_hash.is_empty());
+        let after = inspect_workspace_diff(&wt)?;
+        assert!(after.files.is_empty(), "worktree should be clean after commit");
+
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "remove", "--force", &wt.to_string_lossy()])
             .status();
         let _ = fs::remove_dir_all(&root);
         Ok(())

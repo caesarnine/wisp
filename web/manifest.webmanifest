@@ -1,0 +1,17 @@
+{
+  "name": "wisp — Distributed Agent Harness",
+  "short_name": "wisp",
+  "description": "Peer-to-peer durable AI coding agent harness over Iroh",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0d0e11",
+  "theme_color": "#121418",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

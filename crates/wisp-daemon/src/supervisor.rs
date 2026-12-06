@@ -1,3 +1,5 @@
+use crate::auth::RemoteAuth;
+use crate::pty::spawn_workspace_pty;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -13,18 +15,20 @@ use tracing::{debug, error, info, warn};
 use wisp_drivers::{
     DriverEvent, DriverHandle, DriverRegistry, DriverStartContext, McpInjectionContext,
 };
-use wisp_net::{NetNode, RpcHandler};
+use wisp_net::{NetNode, PtyFrame, RpcHandler};
 use wisp_proto::{
     ActorRef, AgentEnvelope, ApprovalDecision, BlobAttachment, DeliveryPriority, DrainFailure,
     DrainReport, EndpointId, EventKind, EventRecord, MigrationAck, MigrationBundle, NativeStateRef,
     NodeInfo, PairingTicket, PeerInfo, PeerRole, PendingApproval, PortTunnelInfo, PromptMode,
     RpcRequest, RpcResponse, SessionId, SessionPolicy, SessionState, SessionSummary, TargetRef,
-    ThreadId, ThreadStatus, WorkspaceDeltaRef, WorkspaceSpec, WsServerMessage, new_approval_id,
-    new_message_id, now_ms,
+    ThreadId, ThreadStatus, WorkspaceCommitResult, WorkspaceDeltaRef, WorkspaceDiffStatus,
+    WorkspacePullResult, WorkspaceSpec, WsServerMessage, new_approval_id, new_message_id, now_ms,
 };
 use wisp_store::{ApprovalResolveOutcome, Store};
 use wisp_workspace::{
-    BlobStore, MaterializedWorkspace, materialize_workspace_delta, pack_workspace_delta,
+    BlobStore, MaterializedWorkspace, apply_delta_to_workspace, commit_workspace_changes,
+    create_session_worktree, inspect_workspace_diff, materialize_workspace_delta,
+    pack_workspace_delta, revert_workspace_changes,
 };
 
 #[derive(Debug, Clone)]
@@ -68,6 +72,8 @@ pub struct Supervisor {
     watched_peers: Mutex<HashSet<EndpointId>>,
     /// Active local TCP listeners forwarding traffic to remote nodes over `/wisp/tunnel/1`.
     tunnels: RwLock<HashMap<String, ActiveTunnel>>,
+    /// Dual-trust Remote & Phone Access authentication manager.
+    remote_auth: RwLock<Option<Arc<RemoteAuth>>>,
 }
 
 impl Supervisor {
@@ -120,6 +126,7 @@ impl Supervisor {
             online_peers: RwLock::new(HashSet::new()),
             watched_peers: Mutex::new(HashSet::new()),
             tunnels: RwLock::new(HashMap::new()),
+            remote_auth: RwLock::new(None),
         });
 
         if let Ok(local_sessions) = sup.list_local_sessions() {
@@ -136,6 +143,14 @@ impl Supervisor {
 
     pub async fn set_local_http_url(&self, url: String) {
         *self.local_http_url.write().await = Some(url);
+    }
+
+    pub async fn set_remote_auth(&self, auth: Arc<RemoteAuth>) {
+        *self.remote_auth.write().await = Some(auth);
+    }
+
+    pub async fn remote_auth(&self) -> Option<Arc<RemoteAuth>> {
+        self.remote_auth.read().await.clone()
     }
 
     pub async fn issue_mcp_token(&self, session_id: &str) -> String {
@@ -768,6 +783,35 @@ impl Supervisor {
         policy: SessionPolicy,
         workspace_delta: Option<WorkspaceDeltaRef>,
     ) -> Result<SessionSummary> {
+        self.spawn_session_on_opts(
+            target_node,
+            title,
+            thread_id,
+            driver_name,
+            workspace,
+            initial_prompt,
+            policy,
+            workspace_delta,
+            false,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_session_on_opts(
+        self: &Arc<Self>,
+        target_node: Option<String>,
+        title: Option<String>,
+        thread_id: Option<ThreadId>,
+        driver_name: String,
+        workspace: WorkspaceSpec,
+        initial_prompt: Option<String>,
+        policy: SessionPolicy,
+        workspace_delta: Option<WorkspaceDeltaRef>,
+        isolate_worktree: bool,
+        branch: Option<String>,
+    ) -> Result<SessionSummary> {
         if let Some(q) = target_node.filter(|s| !s.trim().is_empty()) {
             if let Some(peer) = self.resolve_peer_query(&q).await? {
                 match self
@@ -781,6 +825,8 @@ impl Supervisor {
                             initial_prompt,
                             policy,
                             workspace_delta,
+                            isolate_worktree,
+                            branch,
                         },
                     )
                     .await?
@@ -793,7 +839,7 @@ impl Supervisor {
                 }
             }
         }
-        self.spawn_session_with_delta(
+        self.spawn_session_with_opts(
             title,
             thread_id,
             driver_name,
@@ -801,6 +847,8 @@ impl Supervisor {
             initial_prompt,
             policy,
             workspace_delta,
+            isolate_worktree,
+            branch,
         )
         .await
     }
@@ -814,13 +862,15 @@ impl Supervisor {
         initial_prompt: Option<String>,
         policy: SessionPolicy,
     ) -> Result<SessionSummary> {
-        self.spawn_session_with_delta(
+        self.spawn_session_with_opts(
             title,
             thread_id,
             driver_name,
             workspace,
             initial_prompt,
             policy,
+            None,
+            false,
             None,
         )
         .await
@@ -836,6 +886,33 @@ impl Supervisor {
         initial_prompt: Option<String>,
         policy: SessionPolicy,
         workspace_delta: Option<WorkspaceDeltaRef>,
+    ) -> Result<SessionSummary> {
+        self.spawn_session_with_opts(
+            title,
+            thread_id,
+            driver_name,
+            workspace,
+            initial_prompt,
+            policy,
+            workspace_delta,
+            false,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_session_with_opts(
+        self: &Arc<Self>,
+        title: Option<String>,
+        thread_id: Option<ThreadId>,
+        driver_name: String,
+        workspace: WorkspaceSpec,
+        initial_prompt: Option<String>,
+        policy: SessionPolicy,
+        workspace_delta: Option<WorkspaceDeltaRef>,
+        isolate_worktree: bool,
+        branch: Option<String>,
     ) -> Result<SessionSummary> {
         if self.drivers.get(&driver_name).is_none() {
             bail!("unknown driver '{driver_name}'");
@@ -858,6 +935,25 @@ impl Supervisor {
                 .await?;
             materialized_note = Some(mat.summary);
             mat.path
+        } else if isolate_worktree {
+            let base = resolve_workspace_path(&workspace.path);
+            let wt_tag = format!("wt_{}", ulid::Ulid::new().to_string().to_lowercase());
+            let data_dir = self.data_dir.clone();
+            let br = branch.clone();
+            let wt = tokio::task::spawn_blocking(move || {
+                create_session_worktree(&base, &data_dir, &wt_tag, br.as_deref())
+            })
+            .await??;
+            materialized_note = Some(format!(
+                "Isolated git worktree created at {}{}",
+                wt.display(),
+                branch
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|b| format!(" (branch {b})"))
+                    .unwrap_or_default()
+            ));
+            wt
         } else {
             resolve_workspace_path(&workspace.path)
         };
@@ -2530,6 +2626,221 @@ impl RpcHandler for Supervisor {
     }
 }
 
+impl Supervisor {
+    // ── Live Workspace Diff, Commit, Revert & Pull-Back (Pillar 1) ───────────
+
+    pub async fn workspace_diff_routed(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<WorkspaceDiffStatus> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => self.workspace_diff_local(session_id).await,
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::WorkspaceDiff {
+                            session_id: session_id.to_string(),
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::WorkspaceDiff { status } => Ok(status),
+                    other => bail!("unexpected remote WorkspaceDiff response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    async fn workspace_diff_local(&self, session_id: &str) -> Result<WorkspaceDiffStatus> {
+        let row = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow!("session {session_id} not found"))?;
+        let ws = PathBuf::from(row.summary.workspace_path);
+        tokio::task::spawn_blocking(move || inspect_workspace_diff(&ws)).await?
+    }
+
+    pub async fn workspace_commit_routed(
+        self: &Arc<Self>,
+        session_id: &str,
+        message: String,
+        paths: Vec<String>,
+    ) -> Result<WorkspaceCommitResult> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => {
+                self.workspace_commit_local(session_id, message, paths).await
+            }
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::WorkspaceCommit {
+                            session_id: session_id.to_string(),
+                            message,
+                            paths,
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::WorkspaceCommit { result } => Ok(result),
+                    other => bail!("unexpected remote WorkspaceCommit response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    async fn workspace_commit_local(
+        &self,
+        session_id: &str,
+        message: String,
+        paths: Vec<String>,
+    ) -> Result<WorkspaceCommitResult> {
+        let row = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow!("session {session_id} not found"))?;
+        let ws = PathBuf::from(row.summary.workspace_path);
+        tokio::task::spawn_blocking(move || commit_workspace_changes(&ws, &message, &paths)).await?
+    }
+
+    pub async fn workspace_revert_routed(
+        self: &Arc<Self>,
+        session_id: &str,
+        path: Option<String>,
+    ) -> Result<()> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => self.workspace_revert_local(session_id, path).await,
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::WorkspaceRevert {
+                            session_id: session_id.to_string(),
+                            path,
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::Ok => Ok(()),
+                    other => bail!("unexpected remote WorkspaceRevert response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    async fn workspace_revert_local(
+        &self,
+        session_id: &str,
+        path: Option<String>,
+    ) -> Result<()> {
+        let row = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow!("session {session_id} not found"))?;
+        let ws = PathBuf::from(row.summary.workspace_path);
+        tokio::task::spawn_blocking(move || revert_workspace_changes(&ws, path.as_deref())).await?
+    }
+
+    async fn export_session_workspace_delta(&self, session_id: &str) -> Result<WorkspaceDeltaRef> {
+        let row = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow!("session {session_id} not found"))?;
+        let ws = PathBuf::from(row.summary.workspace_path);
+        self.pack_local_workspace(&ws).await
+    }
+
+    /// Pull uncommitted changes from a session (remote over Iroh `/wisp/blob/1`, or local worktree)
+    /// directly onto a target local checkout on this machine.
+    pub async fn pull_session_workspace_back(
+        self: &Arc<Self>,
+        session_id: &str,
+        target_local_path: Option<String>,
+    ) -> Result<WorkspacePullResult> {
+        let delta = match self.route_owner(session_id)? {
+            SessionOwner::Local => self.export_session_workspace_delta(session_id).await?,
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::ExportWorkspaceDelta {
+                            session_id: session_id.to_string(),
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::WorkspaceDelta { delta } => delta,
+                    other => bail!("unexpected ExportWorkspaceDelta response: {other:?}"),
+                }
+            }
+        };
+
+        let archive_bytes = self
+            .read_blob_bytes(&delta.blob_hash, Some(&delta.source_node))
+            .await?;
+
+        let target_path = match target_local_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => resolve_workspace_path(p),
+            None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+
+        tokio::task::spawn_blocking(move || apply_delta_to_workspace(&target_path, &archive_bytes))
+            .await?
+    }
+
+    // ── Interactive Session PTY (Local + Remote over `/wisp/pty/1`, Pillar 3) ─
+
+    pub async fn open_local_pty(
+        &self,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+        let row = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow!("session {session_id} not found on this node"))?;
+        let ws = PathBuf::from(row.summary.workspace_path);
+        spawn_workspace_pty(&ws, cols, rows)
+    }
+
+    pub async fn open_session_pty(
+        self: &Arc<Self>,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => self.open_local_pty(session_id, cols, rows).await,
+            SessionOwner::Remote(peer_id) => {
+                let net = self
+                    .net
+                    .read()
+                    .await
+                    .clone()
+                    .ok_or_else(|| anyhow!("iroh networking not enabled for remote PTY"))?;
+                let peer = self
+                    .store
+                    .get_peer(&peer_id)?
+                    .ok_or_else(|| anyhow!("peer '{peer_id}' not found"))?;
+                net.open_remote_pty(
+                    &peer.endpoint_id,
+                    peer.addr_json.as_deref(),
+                    session_id,
+                    cols,
+                    rows,
+                )
+                .await
+            }
+        }
+    }
+}
+
 pub struct SupervisorRpc(pub Arc<Supervisor>);
 
 #[async_trait]
@@ -2540,6 +2851,15 @@ impl RpcHandler for SupervisorRpc {
 
     fn subscribe_local_bus(&self) -> broadcast::Receiver<WsServerMessage> {
         self.0.subscribe_local_bus()
+    }
+
+    async fn open_local_pty(
+        &self,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+        self.0.open_local_pty(session_id, cols, rows).await
     }
 
     async fn handle_rpc(&self, remote_id: String, req: RpcRequest) -> RpcResponse {
@@ -2570,9 +2890,11 @@ impl RpcHandler for SupervisorRpc {
                         initial_prompt,
                         policy,
                         workspace_delta,
+                        isolate_worktree,
+                        branch,
                     } => match self
                         .0
-                        .spawn_session_with_delta(
+                        .spawn_session_with_opts(
                             title,
                             thread_id,
                             driver,
@@ -2580,6 +2902,8 @@ impl RpcHandler for SupervisorRpc {
                             initial_prompt,
                             policy,
                             workspace_delta,
+                            isolate_worktree,
+                            branch,
                         )
                         .await
                     {
@@ -2673,6 +2997,44 @@ impl RpcHandler for SupervisorRpc {
                             message: e.to_string(),
                         },
                     },
+                    RpcRequest::WorkspaceDiff { session_id } => {
+                        match self.0.workspace_diff_local(&session_id).await {
+                            Ok(status) => RpcResponse::WorkspaceDiff { status },
+                            Err(e) => RpcResponse::Error {
+                                message: e.to_string(),
+                            },
+                        }
+                    }
+                    RpcRequest::WorkspaceCommit {
+                        session_id,
+                        message,
+                        paths,
+                    } => match self
+                        .0
+                        .workspace_commit_local(&session_id, message, paths)
+                        .await
+                    {
+                        Ok(result) => RpcResponse::WorkspaceCommit { result },
+                        Err(e) => RpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    },
+                    RpcRequest::WorkspaceRevert { session_id, path } => {
+                        match self.0.workspace_revert_local(&session_id, path).await {
+                            Ok(()) => RpcResponse::Ok,
+                            Err(e) => RpcResponse::Error {
+                                message: e.to_string(),
+                            },
+                        }
+                    }
+                    RpcRequest::ExportWorkspaceDelta { session_id } => {
+                        match self.0.export_session_workspace_delta(&session_id).await {
+                            Ok(delta) => RpcResponse::WorkspaceDelta { delta },
+                            Err(e) => RpcResponse::Error {
+                                message: e.to_string(),
+                            },
+                        }
+                    }
                     RpcRequest::Subscribe
                     | RpcRequest::Pair { .. }
                     | RpcRequest::NodeStatus

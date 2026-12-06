@@ -917,11 +917,14 @@ a {
 .footer-status-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
   border: none;
   background: transparent;
-  padding: 4px 6px;
+  padding: 4px 5px;
   border-radius: var(--radius-sm);
   font-size: 11.5px;
   color: var(--text-secondary);
@@ -2727,3 +2730,493 @@ a {
     max-width: none;
   }
 }
+
+/* ── Sidebar Footer Actions ───────────────────────────────────────────────── */
+
+.footer-right-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* ── Studio Workbench Drawer: Changes | Terminal | Preview ────────────────── */
+
+.workbench-header {
+  padding: 0 8px 0 10px;
+}
+
+.workbench-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 100%;
+  min-width: 0;
+}
+
+.wb-tab {
+  position: relative;
+  height: 100%;
+  padding: 0 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: color 100ms ease;
+}
+
+.wb-tab:hover {
+  color: var(--text-primary);
+}
+
+.wb-tab.active {
+  color: var(--text-primary);
+}
+
+.wb-tab.active::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--text-primary);
+}
+
+.wb-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 0 5px;
+  line-height: 16px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.wb-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+.wb-subbar {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  min-height: 40px;
+}
+
+.wb-subbar-left,
+.wb-subbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wb-subbar-right {
+  flex-shrink: 0;
+}
+
+/* ── Live Git Changes / Diff -> Commit / Pull-Back Panel ──────────────────── */
+
+.changes-files {
+  max-height: 185px;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  padding: 4px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.changes-empty {
+  padding: 12px 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.change-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  transition: background 90ms ease, border-color 90ms ease;
+}
+
+.change-file-row:hover {
+  background: var(--bg-hover);
+}
+
+.change-file-row.active {
+  background: var(--bg-surface);
+  border-color: var(--border-strong);
+}
+
+.change-file-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.change-status-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.change-status-modified {
+  background: var(--state-approval-soft);
+  color: var(--state-approval);
+}
+
+.change-status-added,
+.change-status-untracked {
+  background: var(--state-running-soft);
+  color: var(--state-running);
+}
+
+.change-status-deleted {
+  background: var(--state-danger-soft);
+  color: var(--state-danger);
+}
+
+.change-status-renamed {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.change-file-path {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.change-file-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.change-stats {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  gap: 4px;
+}
+
+.stat-ins {
+  color: var(--diff-add-ink);
+}
+
+.stat-del {
+  color: var(--diff-del-ink);
+}
+
+.changes-diff-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--code-bg);
+}
+
+.changes-diff-pre {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  white-space: pre;
+  min-height: 100%;
+}
+
+.commit-bar {
+  padding: 8px 10px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.commit-bar input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+}
+
+.commit-bar input:focus {
+  border-color: var(--accent);
+}
+
+/* ── Embedded Interactive Shell / Remote PTY Terminal ─────────────────────── */
+
+.term-screen {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: auto;
+  padding: 10px 12px;
+  background: #0b0c10;
+  color: #e4e6ec;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.48;
+  white-space: pre-wrap;
+  word-break: break-all;
+  outline: none;
+  cursor: text;
+  color-scheme: dark;
+}
+
+.term-screen:focus {
+  box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.45);
+}
+
+.term-input-bar {
+  padding: 7px 10px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.term-input-bar input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  outline: none;
+}
+
+.term-input-bar input:focus {
+  border-color: var(--accent);
+}
+
+/* ANSI 16-Color SGR Classes */
+.ansi-bold {
+  font-weight: 600;
+}
+.ansi-dim {
+  opacity: 0.65;
+}
+.ansi-fg-30 {
+  color: #6b7280;
+}
+.ansi-fg-31 {
+  color: #f87171;
+}
+.ansi-fg-32 {
+  color: #34d399;
+}
+.ansi-fg-33 {
+  color: #fbbf24;
+}
+.ansi-fg-34 {
+  color: #60a5fa;
+}
+.ansi-fg-35 {
+  color: #c084fc;
+}
+.ansi-fg-36 {
+  color: #22d3ee;
+}
+.ansi-fg-37 {
+  color: #e5e7eb;
+}
+.ansi-fg-90 {
+  color: #9ca3af;
+}
+.ansi-fg-91 {
+  color: #fca5a5;
+}
+.ansi-fg-92 {
+  color: #6ee7b7;
+}
+.ansi-fg-93 {
+  color: #fde68a;
+}
+.ansi-fg-94 {
+  color: #93c5fd;
+}
+.ansi-fg-95 {
+  color: #d8b4fe;
+}
+.ansi-fg-96 {
+  color: #67e8f9;
+}
+.ansi-fg-97 {
+  color: #ffffff;
+}
+
+/* ── Phone / Remote Access QR Modal & Push Alerts ─────────────────────────── */
+
+.remote-qr-section {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.qr-box {
+  width: 164px;
+  height: 164px;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  background: #ffffff;
+  border: 1px solid #d4d7de;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.qr-box svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.copy-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.copy-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.modal-section-title {
+  margin: 4px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* ── Full-Screen Remote Auth Gate Overlay ─────────────────────────────────── */
+
+.auth-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg-canvas);
+}
+
+.auth-card {
+  width: min(400px, 94vw);
+  padding: 24px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-card h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.auth-error {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--state-danger-soft);
+  border: 1px solid var(--state-danger-border);
+  color: var(--state-danger);
+  font-size: 12px;
+}
+
+/* Keep session header clean on narrow desktop splits */
+@media (max-width: 1060px) {
+  .session-header {
+    padding: 0 10px;
+    gap: 8px;
+  }
+
+  .header-controls .btn-sm {
+    padding: 4px 7px;
+    font-size: 11.5px;
+  }
+}
+

@@ -15,7 +15,8 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tracing::{debug, info, warn};
 use wisp_proto::{
-    RpcRequest, RpcResponse, WISP_BLOB_ALPN, WISP_RPC_ALPN, WISP_TUNNEL_ALPN, WsServerMessage,
+    RpcRequest, RpcResponse, WISP_BLOB_ALPN, WISP_PTY_ALPN, WISP_RPC_ALPN, WISP_TUNNEL_ALPN,
+    WsServerMessage,
 };
 use wisp_workspace::BlobStore;
 
@@ -31,12 +32,31 @@ pub enum NetMode {
     LocalOnly,
 }
 
-/// Application callback implemented by `wisp-daemon` to serve incoming Iroh RPCs.
+/// Interactive PTY frames multiplexed over local channels or Iroh `/wisp/pty/1`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PtyFrame {
+    Input { data: Vec<u8> },
+    Resize { cols: u16, rows: u16 },
+    Output { data: Vec<u8> },
+    Exited { code: i32 },
+}
+
+/// Application callback implemented by `wisp-daemon` to serve incoming Iroh RPCs and PTYs.
 #[async_trait]
 pub trait RpcHandler: Send + Sync + 'static {
     async fn handle_rpc(&self, remote_id: String, req: RpcRequest) -> RpcResponse;
     async fn authorize_subscriber(&self, remote_id: &str) -> bool;
     fn subscribe_local_bus(&self) -> broadcast::Receiver<WsServerMessage>;
+
+    async fn open_local_pty(
+        &self,
+        _session_id: &str,
+        _cols: u16,
+        _rows: u16,
+    ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+        bail!("interactive PTY is not enabled on this node")
+    }
 }
 
 /// Load a persisted 32-byte Ed25519 SecretKey or generate & save a new one.
@@ -374,13 +394,114 @@ impl ProtocolHandler for WispTunnelProtocol {
     }
 }
 
-/// Live Iroh 1.6 networking node managing QUIC endpoint, RPC + Blob + Tunnel routers, and pooled connections.
+#[derive(Debug, Serialize, Deserialize)]
+struct PtyOpenRequest {
+    session_id: String,
+    cols: u16,
+    rows: u16,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum PtyOpenResponse {
+    Ok,
+    Error { message: String },
+}
+
+/// Authenticated interactive PTY streaming protocol mounted on `WISP_PTY_ALPN` (`/wisp/pty/1`).
+#[derive(Clone)]
+struct WispPtyProtocol {
+    handler: Arc<dyn RpcHandler>,
+}
+
+impl std::fmt::Debug for WispPtyProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WispPtyProtocol").finish()
+    }
+}
+
+impl ProtocolHandler for WispPtyProtocol {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let remote_id = conn.remote_id().to_string();
+        if !self.handler.authorize_subscriber(&remote_id).await {
+            debug!(remote_id, "rejecting unauthorized peer on /wisp/pty/1");
+            if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                let _ = read_frame::<PtyOpenRequest>(&mut recv).await;
+                let _ = write_frame(
+                    &mut send,
+                    &PtyOpenResponse::Error {
+                        message: format!("unauthorized peer {remote_id}"),
+                    },
+                )
+                .await;
+                let _ = send.finish();
+            }
+            return Ok(());
+        }
+
+        loop {
+            let (mut send, mut recv) = match conn.accept_bi().await {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let handler = Arc::clone(&self.handler);
+            tokio::spawn(async move {
+                let req: PtyOpenRequest = match read_frame(&mut recv).await {
+                    Ok(r) => r,
+                    Err(_) => return,
+                };
+                let (pty_tx, mut pty_rx) = match handler
+                    .open_local_pty(&req.session_id, req.cols, req.rows)
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = write_frame(
+                            &mut send,
+                            &PtyOpenResponse::Error {
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                        let _ = send.finish();
+                        return;
+                    }
+                };
+                if write_frame(&mut send, &PtyOpenResponse::Ok).await.is_err() {
+                    return;
+                }
+
+                let quic_to_pty = async {
+                    while let Ok(frame) = read_frame::<PtyFrame>(&mut recv).await {
+                        if pty_tx.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                let pty_to_quic = async {
+                    while let Some(frame) = pty_rx.recv().await {
+                        if write_frame(&mut send, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = send.finish();
+                };
+                tokio::join!(quic_to_pty, pty_to_quic);
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// Live Iroh 1.6 networking node managing QUIC endpoint, RPC + Blob + Tunnel + PTY routers, and pooled connections.
 pub struct NetNode {
     endpoint: Endpoint,
     router: Router,
     rpc_conns: Mutex<HashMap<EndpointId, Connection>>,
     blob_conns: Mutex<HashMap<EndpointId, Connection>>,
     tunnel_conns: Mutex<HashMap<EndpointId, Connection>>,
+    pty_conns: Mutex<HashMap<EndpointId, Connection>>,
 }
 
 impl NetNode {
@@ -410,18 +531,22 @@ impl NetNode {
             handler: Arc::clone(&handler),
             blobs,
         };
-        let tunnel_proto = WispTunnelProtocol { handler };
+        let tunnel_proto = WispTunnelProtocol {
+            handler: Arc::clone(&handler),
+        };
+        let pty_proto = WispPtyProtocol { handler };
 
         let router = Router::builder(endpoint.clone())
             .accept(WISP_RPC_ALPN, rpc_proto)
             .accept(WISP_BLOB_ALPN, blob_proto)
             .accept(WISP_TUNNEL_ALPN, tunnel_proto)
+            .accept(WISP_PTY_ALPN, pty_proto)
             .spawn();
 
         info!(
             endpoint_id = %endpoint.id(),
             ?mode,
-            "iroh endpoint bound with RPC + BLAKE3 Blob + Port Tunnel protocols"
+            "iroh endpoint bound with RPC + BLAKE3 Blob + Port Tunnel + PTY protocols"
         );
 
         Ok(Arc::new(Self {
@@ -430,6 +555,7 @@ impl NetNode {
             rpc_conns: Mutex::new(HashMap::new()),
             blob_conns: Mutex::new(HashMap::new()),
             tunnel_conns: Mutex::new(HashMap::new()),
+            pty_conns: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -659,6 +785,87 @@ impl NetNode {
                 bail!("remote tunnel rejected port {remote_port}: {message}")
             }
         }
+    }
+
+    /// Open an authenticated interactive PTY stream to a session hosted on a paired remote peer over `/wisp/pty/1`.
+    pub async fn open_remote_pty(
+        &self,
+        endpoint_id: &str,
+        addr_json: Option<&str>,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+        let addr = self.resolve_target_addr(endpoint_id, addr_json)?;
+        let id = addr.id;
+        let conn = self
+            .get_or_connect_alpn(&self.pty_conns, addr.clone(), WISP_PTY_ALPN)
+            .await?;
+
+        let open_on = |c: Connection| {
+            let sid = session_id.to_string();
+            async move {
+                let (mut send, mut recv) = c
+                    .open_bi()
+                    .await
+                    .context("opening QUIC bi-stream for remote PTY")?;
+                write_frame(
+                    &mut send,
+                    &PtyOpenRequest {
+                        session_id: sid,
+                        cols,
+                        rows,
+                    },
+                )
+                .await?;
+                let ack: PtyOpenResponse = read_frame(&mut recv).await?;
+                match ack {
+                    PtyOpenResponse::Ok => Ok((send, recv)),
+                    PtyOpenResponse::Error { message } => {
+                        bail!("remote PTY rejected: {message}")
+                    }
+                }
+            }
+        };
+
+        let (mut send, mut recv) = match open_on(conn).await {
+            Ok(pair) => pair,
+            Err(first_err) => {
+                if first_err.to_string().contains("remote PTY rejected") {
+                    return Err(first_err);
+                }
+                self.pty_conns.lock().await.remove(&id);
+                let fresh = self
+                    .get_or_connect_alpn(&self.pty_conns, addr, WISP_PTY_ALPN)
+                    .await
+                    .map_err(|_| first_err)?;
+                open_on(fresh).await?
+            }
+        };
+
+        let (in_tx, mut in_rx) = mpsc::channel::<PtyFrame>(64);
+        let (out_tx, out_rx) = mpsc::channel::<PtyFrame>(64);
+
+        tokio::spawn(async move {
+            let to_quic = async {
+                while let Some(frame) = in_rx.recv().await {
+                    if write_frame(&mut send, &frame).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = send.finish();
+            };
+            let from_quic = async {
+                while let Ok(frame) = read_frame::<PtyFrame>(&mut recv).await {
+                    if out_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::join!(to_quic, from_quic);
+        });
+
+        Ok((in_tx, out_rx))
     }
 
     pub async fn subscribe_peer(

@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod claude;
 pub mod codex;
 pub mod mock;
@@ -159,6 +160,7 @@ impl Default for DriverRegistry {
         reg.register(Arc::new(claude::ClaudeCodeDriver::default()));
         reg.register(Arc::new(codex::CodexDriver::default()));
         reg.register(Arc::new(pi::PiDriver::default()));
+        reg.register(Arc::new(acp::AcpDriver::default()));
         reg
     }
 }

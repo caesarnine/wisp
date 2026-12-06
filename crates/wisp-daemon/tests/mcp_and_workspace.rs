@@ -56,6 +56,9 @@ async fn spawn_http_node(
         data_dir: node_dir.join("data"),
         node_name: name.into(),
         net_mode: NetMode::LocalOnly,
+        auth_token: None,
+        public_url: None,
+        require_auth_always: false,
     };
     let (addr, sup) = start_daemon(cfg).await?;
     Ok((format!("http://{addr}"), sup))

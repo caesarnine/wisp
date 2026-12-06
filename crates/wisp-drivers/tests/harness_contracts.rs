@@ -374,3 +374,154 @@ rl.on("line", (line) => {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn acp_driver_jsonrpc_protocol_and_permission_roundtrip() -> Result<()> {
+    let tmp = TempGuard::new("acp_contract")?;
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws)?;
+
+    let acp_shim = write_executable_script(
+        tmp.path(),
+        "fake_acp.js",
+        r#"#!/usr/bin/env node
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+let promptReqId = null;
+let sawMcp = false;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }));
+  } else if (msg.method === 'session/new') {
+    sawMcp = Array.isArray(msg.params.mcpServers) && msg.params.mcpServers.some(s => s.name === 'wisp');
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp_ses_42' } }));
+  } else if (msg.method === 'session/prompt') {
+    promptReqId = msg.id;
+    console.log(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Checking repo...' } } }
+    }));
+    console.log(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { update: { sessionUpdate: 'tool_call', toolCallId: 'tc_1', title: 'bash', rawInput: { command: 'echo ok' } } }
+    }));
+    console.log(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 99,
+      method: 'session/request_permission',
+      params: {
+        toolCall: { toolCallId: 'tc_1', kind: 'bash', title: 'Run echo ok', rawInput: { command: 'echo ok' } },
+        options: [
+          { optionId: 'opt_allow', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'opt_deny', kind: 'reject_once', name: 'Deny' }
+        ]
+      }
+    }));
+  } else if (msg.id === 99 && msg.result && msg.result.outcome) {
+    const picked = msg.result.outcome.optionId;
+    console.log(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc_1', status: 'completed', rawOutput: { stdout: 'ok', picked } } }
+    }));
+    console.log(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ACP done (mcp=${sawMcp}, picked=${picked})` } } }
+    }));
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: promptReqId, result: { stopReason: 'end_turn' } }));
+  }
+});
+"#,
+    )?;
+
+    let driver = wisp_drivers::acp::AcpDriver::with_command(acp_shim.display().to_string(), vec![]);
+    assert!(driver.is_available());
+
+    let (handle, mut rx) = driver
+        .start(DriverStartContext {
+            session_id: "ses_acp_1".into(),
+            workspace_path: ws.clone(),
+            native_session_id: None,
+            handoff_context: None,
+            mcp: Some(McpInjectionContext {
+                wisp_binary: "wisp".into(),
+                daemon_url: "http://127.0.0.1:7420".into(),
+                session_id: "ses_acp_1".into(),
+                token: "tok_acp".into(),
+                config_file_path: tmp.path().join("mcp.json"),
+            }),
+        })
+        .await?;
+
+    let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("driver channel closed before NativeSessionBound"))?;
+    assert!(matches!(ev, DriverEvent::NativeSessionBound { ref native_id } if native_id == "acp_ses_42"));
+
+    handle
+        .send_turn("Run check", PromptMode::FollowUp, &[])
+        .await?;
+
+    let mut saw_thought = false;
+    let mut saw_tool_start = false;
+    let mut saw_tool_out = false;
+    let mut assistant = String::new();
+
+    for _ in 0..16 {
+        let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("driver channel closed mid-turn"))?;
+        match ev {
+            DriverEvent::MessageDelta {
+                channel: wisp_proto::DeltaChannel::Reasoning,
+                text,
+                ..
+            } => {
+                if text.contains("Checking repo") {
+                    saw_thought = true;
+                }
+            }
+            DriverEvent::ToolCallStarted { name, .. } => {
+                if name == "bash" {
+                    saw_tool_start = true;
+                }
+            }
+            DriverEvent::ApprovalRequested {
+                vendor_request_id, ..
+            } => {
+                handle
+                    .resolve_approval(&vendor_request_id, ApprovalDecision::AllowOnce)
+                    .await?;
+            }
+            DriverEvent::ToolCallOutput { is_error, .. } => {
+                assert!(!is_error);
+                saw_tool_out = true;
+            }
+            DriverEvent::MessageDelta {
+                channel: wisp_proto::DeltaChannel::Assistant,
+                text,
+                ..
+            } => assistant.push_str(&text),
+            DriverEvent::TurnCompleted { stop_reason, .. } => {
+                assert_eq!(stop_reason, "end_turn");
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_thought, "should capture ACP reasoning chunk");
+    assert!(saw_tool_start && saw_tool_out, "should capture ACP tool lifecycle");
+    assert!(
+        assistant.contains("mcp=true") && assistant.contains("picked=opt_allow"),
+        "ACP reply should confirm MCP injection & optionId resolution: {assistant}"
+    );
+
+    handle.shutdown().await?;
+    Ok(())
+}

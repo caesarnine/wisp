@@ -14,6 +14,9 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
       rel="stylesheet"
     />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <meta name="theme-color" content="#121418" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
@@ -45,7 +48,14 @@
           </button>
           <div id="mobile-view-switch" class="mini-switch hidden" role="tablist">
             <button type="button" class="mini-btn active" data-mobile-view="chat">Chat</button>
-            <button type="button" class="mini-btn" data-mobile-view="preview">Preview</button>
+            <button
+              id="btn-mobile-workbench"
+              type="button"
+              class="mini-btn"
+              data-mobile-view="preview"
+            >
+              Tools
+            </button>
           </div>
           <button
             id="btn-mobile-palette"
@@ -190,7 +200,17 @@
             <span class="sep">·</span>
             <span id="node-name" class="mono-subtle truncate">local</span>
           </button>
-          <button id="btn-footer-pair" class="text-btn" type="button">+ Pair</button>
+          <div class="footer-right-actions">
+            <button
+              id="btn-remote-access"
+              class="text-btn"
+              type="button"
+              title="Phone / Remote Access QR pairing & OS push alerts"
+            >
+              Phone
+            </button>
+            <button id="btn-footer-pair" class="text-btn" type="button">+ Pair</button>
+          </div>
         </footer>
       </aside>
 
@@ -200,9 +220,9 @@
             <p class="eyebrow">Durable Agent Control Plane</p>
             <h2>Direct agents across machines, harnesses, and live ports.</h2>
             <p class="empty-copy">
-              Each session writes to a local SQLite event log with monotonic replay, atomic tool
-              approvals, scoped MCP tools, Tier-1 native state teleport, and authenticated Iroh
-              port previews.
+              Each session writes to a local SQLite event log with monotonic replay, isolated git
+              worktrees, live diff &amp; commit review, interactive remote terminals, Tier-1 state
+              teleport, and authenticated Iroh port previews.
             </p>
             <div class="empty-actions">
               <button id="btn-empty-demo" class="btn btn-primary" type="button">
@@ -248,6 +268,22 @@
               </div>
 
               <div class="header-controls">
+                <button
+                  id="btn-changes"
+                  class="btn btn-ghost btn-sm"
+                  type="button"
+                  title="Inspect live git changes, diff, commit, or pull back changes"
+                >
+                  Changes
+                </button>
+                <button
+                  id="btn-terminal"
+                  class="btn btn-ghost btn-sm"
+                  type="button"
+                  title="Open interactive shell / PTY inside this session's workspace (local or remote over Iroh)"
+                >
+                  Term
+                </button>
                 <button
                   id="btn-preview"
                   class="btn btn-ghost btn-sm"
@@ -449,107 +485,255 @@
             class="split-resizer hidden"
             role="separator"
             aria-orientation="vertical"
-            aria-label="Resize remote preview pane"
+            aria-label="Resize studio workbench pane"
             tabindex="0"
           ></div>
 
-          <!-- Live Remote Port Preview Split-Pane (full height beside session-main) -->
+          <!-- Unified Studio Workbench Split-Pane: Changes | Terminal | Preview -->
           <aside
             id="preview-pane"
             class="preview-pane hidden"
-            aria-label="Remote web preview"
+            aria-label="Studio workbench drawer"
           >
-            <header class="preview-toolbar">
-              <form id="form-preview-port" class="preview-port-form">
-                <span id="preview-node-badge" class="meta-chip nowrap">@node</span>
-                <span class="mono-subtle">:</span>
-                <input
-                  id="preview-port-input"
-                  type="number"
-                  min="1"
-                  max="65535"
-                  placeholder="3000"
-                  aria-label="Remote loopback port"
-                />
-                <button type="submit" class="btn btn-primary btn-xs">Open</button>
-              </form>
-              <div class="preview-actions">
+            <header class="preview-toolbar workbench-header">
+              <div class="workbench-tabs" role="tablist" aria-label="Workbench tools">
                 <button
-                  id="btn-preview-refresh"
                   type="button"
-                  class="icon-btn"
-                  title="Reload preview"
-                  aria-label="Reload preview"
+                  id="tab-wb-changes"
+                  class="wb-tab"
+                  data-wb-tab="changes"
+                  role="tab"
                 >
-                  ↻
+                  Changes <span id="wb-changes-count" class="wb-badge hidden">0</span>
                 </button>
-                <a
-                  id="link-preview-tab"
-                  class="btn btn-ghost btn-xs"
-                  href="#"
-                  target="_blank"
-                  rel="noopener"
-                  title="Open proxied preview in new browser tab"
-                >
-                  ↗ Tab
-                </a>
                 <button
-                  id="btn-preview-close"
                   type="button"
-                  class="icon-btn"
-                  title="Close preview drawer"
-                  aria-label="Close preview"
+                  id="tab-wb-terminal"
+                  class="wb-tab"
+                  data-wb-tab="terminal"
+                  role="tab"
                 >
-                  ✕
+                  Terminal
+                </button>
+                <button
+                  type="button"
+                  id="tab-wb-preview"
+                  class="wb-tab active"
+                  data-wb-tab="preview"
+                  role="tab"
+                >
+                  Preview
                 </button>
               </div>
+              <button
+                id="btn-preview-close"
+                type="button"
+                class="icon-btn"
+                title="Close workbench drawer"
+                aria-label="Close workbench"
+              >
+                ✕
+              </button>
             </header>
 
-            <div id="preview-meta-bar" class="preview-meta-bar">
-              <div class="preview-status-row">
-                <span id="preview-tunnel-status" class="mono-subtle preview-status-text">
-                  Enter a remote loopback port to tunnel over Iroh /wisp/tunnel/1
-                </span>
-                <div id="preview-tunnel-controls" class="preview-tunnel-controls hidden">
+            <!-- Tab 1: Live Git Changes / Diff -> Commit / Pull-Back -->
+            <section id="panel-changes" class="wb-panel hidden" aria-label="Workspace changes">
+              <div class="wb-subbar">
+                <div class="wb-subbar-left">
+                  <span id="changes-branch-pill" class="meta-chip">git</span>
+                  <span id="changes-head-pill" class="mono-subtle"></span>
+                </div>
+                <div class="wb-subbar-right">
                   <button
-                    id="btn-copy-tcp"
+                    id="btn-changes-pull"
                     type="button"
-                    class="btn btn-ghost btn-xs"
-                    title="Copy local TCP tunnel URL (supports HMR, WebSockets, and curl)"
+                    class="btn btn-ghost btn-xs hidden"
+                    title="Pull this session's uncommitted changes back into your local checkout over Iroh"
                   >
-                    Copy TCP
+                    ↓ Pull Local
                   </button>
                   <button
-                    id="btn-stop-tunnel"
+                    id="btn-changes-refresh"
                     type="button"
-                    class="btn btn-danger-ghost btn-xs"
-                    title="Close active Iroh tunnel on daemon"
+                    class="icon-btn"
+                    title="Refresh git diff"
+                    aria-label="Refresh changes"
                   >
-                    Stop
+                    ↻
                   </button>
                 </div>
               </div>
-              <div id="preview-detected-chips" class="preview-chips"></div>
-            </div>
-
-            <div class="preview-stage">
-              <div id="preview-placeholder" class="preview-placeholder">
-                <p id="preview-placeholder-title" class="preview-placeholder-title">
-                  Remote loopback preview
-                </p>
-                <p id="preview-placeholder-copy" class="preview-placeholder-copy">
-                  Enter a port running on this node (e.g. 3000, 5173, 8090) or click a detected
-                  tunnel chip above. Traffic streams end-to-end encrypted over Iroh
-                  <code>/wisp/tunnel/1</code>.
-                </p>
+              <div id="changes-files" class="changes-files"></div>
+              <div id="changes-diff-stage" class="changes-diff-stage">
+                <pre id="changes-diff-pre" class="changes-diff-pre"></pre>
               </div>
-              <iframe
-                id="preview-iframe"
-                class="preview-iframe hidden"
-                title="Remote node web preview"
-                src="about:blank"
-              ></iframe>
-            </div>
+              <form id="form-commit" class="commit-bar">
+                <input
+                  id="commit-message-input"
+                  type="text"
+                  placeholder="Commit message for workspace changes…"
+                  aria-label="Commit message"
+                />
+                <button id="btn-commit-submit" type="submit" class="btn btn-primary btn-xs">
+                  Commit
+                </button>
+              </form>
+            </section>
+
+            <!-- Tab 2: Live Interactive Shell / PTY (Local or Remote over /wisp/pty/1) -->
+            <section id="panel-terminal" class="wb-panel hidden" aria-label="Interactive terminal">
+              <div class="wb-subbar">
+                <div class="wb-subbar-left">
+                  <span id="term-status-dot" class="status-dot"></span>
+                  <span id="term-title-label" class="mono-subtle truncate">@local · shell</span>
+                </div>
+                <div class="wb-subbar-right">
+                  <button
+                    id="btn-term-ctrlc"
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    title="Send Ctrl+C (SIGINT)"
+                  >
+                    ^C
+                  </button>
+                  <button
+                    id="btn-term-clear"
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    title="Clear terminal buffer"
+                  >
+                    Clear
+                  </button>
+                  <button
+                    id="btn-term-reconnect"
+                    type="button"
+                    class="icon-btn"
+                    title="Restart interactive shell"
+                    aria-label="Reconnect terminal"
+                  >
+                    ↻
+                  </button>
+                </div>
+              </div>
+              <div
+                id="term-screen"
+                class="term-screen"
+                tabindex="0"
+                role="textbox"
+                aria-label="Interactive shell terminal output (click and type)"
+              ></div>
+              <form id="form-term-line" class="term-input-bar">
+                <span class="mono-subtle">$</span>
+                <input
+                  id="term-line-input"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Type a command and press Enter (or click terminal above for raw keys)…"
+                  aria-label="Run shell command"
+                />
+                <button type="submit" class="btn btn-secondary btn-xs">Run</button>
+              </form>
+            </section>
+
+            <!-- Tab 3: Remote Port Preview (HTTP + WebSocket/HMR Proxy | Direct TCP) -->
+            <section id="panel-preview" class="wb-panel" aria-label="Remote web preview">
+              <div class="wb-subbar">
+                <form id="form-preview-port" class="preview-port-form">
+                  <span id="preview-node-badge" class="meta-chip nowrap">@node</span>
+                  <span class="mono-subtle">:</span>
+                  <input
+                    id="preview-port-input"
+                    type="number"
+                    min="1"
+                    max="65535"
+                    placeholder="3000"
+                    aria-label="Remote loopback port"
+                  />
+                  <button type="submit" class="btn btn-primary btn-xs">Open</button>
+                </form>
+                <div class="preview-actions">
+                  <div
+                    id="preview-mode-switch"
+                    class="mini-switch"
+                    role="radiogroup"
+                    title="Proxy supports remote phones + WebSocket/HMR; Direct TCP uses local 127.0.0.1 origin"
+                  >
+                    <button type="button" class="mini-btn active" data-preview-mode="proxy">
+                      Proxy
+                    </button>
+                    <button type="button" class="mini-btn" data-preview-mode="direct">
+                      Direct
+                    </button>
+                  </div>
+                  <button
+                    id="btn-preview-refresh"
+                    type="button"
+                    class="icon-btn"
+                    title="Reload preview"
+                    aria-label="Reload preview"
+                  >
+                    ↻
+                  </button>
+                  <a
+                    id="link-preview-tab"
+                    class="btn btn-ghost btn-xs"
+                    href="#"
+                    target="_blank"
+                    rel="noopener"
+                    title="Open preview in new browser tab"
+                  >
+                    ↗ Tab
+                  </a>
+                </div>
+              </div>
+
+              <div id="preview-meta-bar" class="preview-meta-bar">
+                <div class="preview-status-row">
+                  <span id="preview-tunnel-status" class="mono-subtle preview-status-text">
+                    Enter a remote loopback port to tunnel over Iroh /wisp/tunnel/1
+                  </span>
+                  <div id="preview-tunnel-controls" class="preview-tunnel-controls hidden">
+                    <button
+                      id="btn-copy-tcp"
+                      type="button"
+                      class="btn btn-ghost btn-xs"
+                      title="Copy local TCP tunnel URL (supports HMR, WebSockets, and curl)"
+                    >
+                      Copy TCP
+                    </button>
+                    <button
+                      id="btn-stop-tunnel"
+                      type="button"
+                      class="btn btn-danger-ghost btn-xs"
+                      title="Close active Iroh tunnel on daemon"
+                    >
+                      Stop
+                    </button>
+                  </div>
+                </div>
+                <div id="preview-detected-chips" class="preview-chips"></div>
+              </div>
+
+              <div class="preview-stage">
+                <div id="preview-placeholder" class="preview-placeholder">
+                  <p id="preview-placeholder-title" class="preview-placeholder-title">
+                    Remote loopback preview
+                  </p>
+                  <p id="preview-placeholder-copy" class="preview-placeholder-copy">
+                    Enter a port running on this node (e.g. 3000, 5173, 8090) or click a detected
+                    tunnel chip above. Traffic (HTTP + WebSockets/HMR) streams encrypted over Iroh
+                    <code>/wisp/tunnel/1</code>.
+                  </p>
+                </div>
+                <iframe
+                  id="preview-iframe"
+                  class="preview-iframe hidden"
+                  title="Remote node web preview"
+                  src="about:blank"
+                ></iframe>
+              </div>
+            </section>
           </aside>
         </section>
       </main>
@@ -641,6 +825,14 @@
         <label class="field">
           <span>Workspace Path</span>
           <input id="new-workspace" type="text" value="." required />
+        </label>
+        <label class="field field-checkbox">
+          <input id="new-worktree" type="checkbox" />
+          <span>Isolate in new git worktree (parallel branch without touching main checkout)</span>
+        </label>
+        <label id="new-branch-field" class="field hidden">
+          <span>Worktree Branch Name (optional)</span>
+          <input id="new-branch" type="text" placeholder="e.g., wisp/auth-fix (auto-generated if blank)" />
         </label>
         <label class="field">
           <span>Initial Prompt (optional)</span>
@@ -849,6 +1041,108 @@
         </form>
       </div>
     </dialog>
+
+    <!-- Phone & Remote Access QR Pairing + Push Alerts Modal -->
+    <dialog id="modal-remote" class="modal">
+      <div class="modal-body">
+        <header class="modal-header">
+          <h3>Phone &amp; Remote Access</h3>
+          <button
+            type="button"
+            class="icon-btn"
+            data-close-modal="modal-remote"
+            aria-label="Close"
+          >
+            ✕
+          </button>
+        </header>
+        <p class="modal-desc">
+          Scan a single-use QR link from your phone (LAN, Tailscale, or reverse proxy) to install
+          <strong>wisp</strong> as a PWA with a BLAKE3-signed <code>HttpOnly</code> session cookie.
+        </p>
+
+        <div id="remote-status-box" class="preflight-box"></div>
+
+        <label class="field">
+          <span>Reachable URL / Origin (optional override)</span>
+          <input
+            id="remote-origin-input"
+            type="url"
+            placeholder="Auto-detected or e.g. https://macbook.tailnet.ts.net:7420"
+          />
+        </label>
+
+        <div style="display: flex; align-items: center; gap: 8px">
+          <button id="btn-gen-qr" type="button" class="btn btn-primary btn-sm">
+            Generate Pairing QR
+          </button>
+          <span id="remote-token-preview" class="mono-subtle"></span>
+        </div>
+
+        <div id="remote-qr-section" class="remote-qr-section hidden">
+          <div id="remote-qr-svg" class="qr-box" aria-label="Mobile pairing QR code"></div>
+          <span id="remote-qr-expiry" class="mono-subtle">Valid 10 minutes · single use</span>
+          <div class="copy-row">
+            <input id="remote-pair-url" type="text" readonly aria-label="Mobile pairing URL" />
+            <button id="btn-copy-pair-url" type="button" class="btn btn-secondary btn-xs">
+              Copy Link
+            </button>
+          </div>
+        </div>
+
+        <div class="menu-divider"></div>
+
+        <div class="modal-section-title">
+          <span>Approval &amp; Push Alerts</span>
+          <span id="alerts-perm-badge" class="tier-badge tier-2">checking…</span>
+        </div>
+
+        <label class="field field-checkbox">
+          <input id="toggle-os-alerts" type="checkbox" />
+          <span>Notify via OS / Browser alerts when any agent requests approval</span>
+        </label>
+
+        <label class="field field-checkbox">
+          <input id="toggle-chime" type="checkbox" />
+          <span>Play subtle audio chime on new pending approval</span>
+        </label>
+
+        <footer class="modal-footer">
+          <button id="btn-test-alert" type="button" class="btn btn-secondary btn-sm">
+            Send Test Alert
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-remote">
+            Done
+          </button>
+        </footer>
+      </div>
+    </dialog>
+
+    <!-- Full-Screen Remote Auth Gate (Hidden on trusted local loopback) -->
+    <div id="auth-gate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-label="Remote sign in">
+      <form id="form-auth-login" class="auth-card">
+        <p class="eyebrow">wisp · Remote Access</p>
+        <h2>Sign in to control plane</h2>
+        <p class="modal-desc">
+          Remote connections require your daemon access token or a single-use pairing QR scanned
+          from the desktop UI.
+        </p>
+        <label class="field">
+          <span>Access Token</span>
+          <input
+            id="auth-token-input"
+            type="password"
+            autocomplete="current-password"
+            placeholder="Paste token from wisp daemon startup logs…"
+            required
+          />
+        </label>
+        <p id="auth-error" class="auth-error hidden"></p>
+        <button id="btn-auth-submit" type="submit" class="btn btn-primary full-width">
+          Sign In
+        </button>
+      </form>
+    </div>
 
     <div id="toast" class="toast hidden" role="status"></div>
     <script type="module" src="/app.js"></script>

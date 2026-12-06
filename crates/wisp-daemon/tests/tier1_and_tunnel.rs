@@ -80,6 +80,9 @@ async fn spawn_custom_node(
         data_dir: node_dir.join("data"),
         node_name: name.into(),
         net_mode: NetMode::LocalOnly,
+        auth_token: None,
+        public_url: None,
+        require_auth_always: false,
     };
     let (addr, sup) = start_daemon_with_drivers(cfg, Arc::new(drivers)).await?;
     Ok((format!("http://{addr}"), sup))

@@ -1,7 +1,10 @@
+pub mod auth;
 pub mod http;
+pub mod pty;
 pub mod supervisor;
 
 use anyhow::Result;
+use auth::RemoteAuth;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +26,12 @@ pub struct DaemonConfig {
     pub data_dir: PathBuf,
     pub node_name: String,
     pub net_mode: NetMode,
+    /// Optional static bearer token for remote/mobile clients (otherwise persisted in `<data_dir>/remote_auth.secret`).
+    pub auth_token: Option<String>,
+    /// Optional external HTTPS/Tailscale/LAN URL advertised in mobile QR pairing links.
+    pub public_url: Option<String>,
+    /// Require bearer/cookie authentication even on local loopback connections.
+    pub require_auth_always: bool,
 }
 
 impl DaemonConfig {
@@ -41,6 +50,9 @@ impl DaemonConfig {
             data_dir: dir,
             node_name,
             net_mode: NetMode::N0,
+            auth_token: None,
+            public_url: None,
+            require_auth_always: false,
         }
     }
 
@@ -97,12 +109,21 @@ pub async fn start_daemon_with_drivers(
     }
     supervisor.attach_net(net).await;
 
-    let app = http::build_router(supervisor.clone());
     let listener = TcpListener::bind(config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    let remote_auth = Arc::new(RemoteAuth::load_or_create(
+        &config.data_dir,
+        local_addr,
+        config.auth_token.clone(),
+        config.public_url.clone(),
+        config.require_auth_always,
+    )?);
+    supervisor.set_remote_auth(remote_auth).await;
     supervisor
         .set_local_http_url(format!("http://{local_addr}"))
         .await;
+
+    let app = http::build_router(supervisor.clone());
 
     info!(
         addr = %local_addr,
@@ -112,7 +133,12 @@ pub async fn start_daemon_with_drivers(
     );
 
     tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, app).await {
+        if let Err(err) = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        {
             tracing::error!(?err, "axum server terminated with error");
         }
     });
@@ -148,12 +174,21 @@ pub async fn run_daemon_blocking(config: DaemonConfig) -> Result<()> {
     }
     supervisor.attach_net(net).await;
 
-    let app = http::build_router(supervisor.clone());
     let listener = TcpListener::bind(config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    let remote_auth = Arc::new(RemoteAuth::load_or_create(
+        &config.data_dir,
+        local_addr,
+        config.auth_token.clone(),
+        config.public_url.clone(),
+        config.require_auth_always,
+    )?);
+    supervisor.set_remote_auth(remote_auth.clone()).await;
     supervisor
         .set_local_http_url(format!("http://{local_addr}"))
         .await;
+
+    let app = http::build_router(supervisor.clone());
 
     info!(
         addr = %local_addr,
@@ -164,8 +199,18 @@ pub async fn run_daemon_blocking(config: DaemonConfig) -> Result<()> {
     println!("wisp node '{}' online", supervisor.node_name);
     println!("  Iroh EndpointId : {}", supervisor.node_id);
     println!("  HTTP / Web UI   : http://{local_addr}/");
+    if remote_auth.is_non_loopback_bind() || remote_auth.public_url.is_some() || remote_auth.require_auth_always {
+        println!(
+            "  Remote Auth     : enabled (secret in {}/remote_auth.secret)",
+            config.data_dir.display()
+        );
+    }
     println!("  Blobs / Data    : {}", config.data_dir.display());
 
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
