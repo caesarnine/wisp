@@ -5227,6 +5227,7 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "tracing-subscriber",
  "wisp-daemon",
+ "wisp-drivers",
  "wisp-mcp",
  "wisp-net",
  "wisp-proto",

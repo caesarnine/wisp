@@ -3207,6 +3207,170 @@ a {
   font-size: 12px;
 }
 
+/* ── Unified Connect Device & Harnesses Setup UI ─────────────────────────── */
+
+.modal-wide {
+  width: min(600px, 95vw);
+}
+
+.connect-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.connect-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.connect-tab.active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-sm);
+}
+
+.connect-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 68vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.connect-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.connect-details {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  padding: 8px 10px;
+}
+
+.connect-details > summary {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.connect-details-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lan-pair-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 16px;
+  background: var(--state-approval-soft);
+  border-bottom: 1px solid var(--state-approval-border);
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.sas-code-pill {
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  padding: 2px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+}
+
+.origin-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.origin-pill {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.origin-pill.active {
+  border-color: var(--accent);
+  color: var(--text-primary);
+  background: var(--bg-subtle);
+  font-weight: 500;
+}
+
+.paired-success-banner {
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  background: var(--state-running-soft);
+  border: 1px solid var(--state-running);
+  color: var(--state-running);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.tier-danger {
+  background: var(--state-danger-soft);
+  color: var(--state-danger);
+  border: 1px solid var(--state-danger-border);
+}
+
+.setup-term-wrap {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: #0d0e11;
+  color: #e5e7eb;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.setup-term-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.setup-term-screen {
+  margin: 0;
+  padding: 8px;
+  min-height: 140px;
+  max-height: 220px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  outline: none;
+}
+
 /* Keep session header clean on narrow desktop splits */
 @media (max-width: 1060px) {
   .session-header {

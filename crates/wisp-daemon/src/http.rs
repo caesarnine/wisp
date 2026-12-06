@@ -42,10 +42,18 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/mobile-link", post(create_mobile_pair_link))
+        .route("/api/auth/enable-remote", post(enable_remote_access))
+        .route("/api/auth/disable-remote", post(disable_remote_access))
+        .route("/api/auth/clients/{client_id}/revoke", post(revoke_paired_client))
         .route("/api/info", get(get_info))
+        .route("/api/drivers/refresh", post(refresh_drivers))
         .route("/api/peers", get(list_peers))
         .route("/api/pair", post(create_pair_ticket))
         .route("/api/join", post(join_pair_ticket))
+        .route("/api/lan/peers", get(list_lan_peers))
+        .route("/api/lan/pair", post(propose_lan_pair))
+        .route("/api/lan/pair/{id}/approve", post(approve_lan_pair))
+        .route("/api/lan/pair/{id}/decline", post(decline_lan_pair))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{id}/events", get(list_events))
         .route("/api/sessions/{id}/prompt", post(send_prompt))
@@ -74,6 +82,7 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
         .route("/api/mcp/call", post(call_mcp_tool))
         .route("/ws", get(ws_handler))
         .route("/ws/terminal/{id}", get(ws_terminal_handler))
+        .route("/ws/setup-shell", get(ws_setup_shell_handler))
         .layer(middleware::from_fn_with_state(
             supervisor.clone(),
             remote_auth_middleware,
@@ -205,6 +214,9 @@ fn default_pair_ttl() -> u64 {
 #[derive(Serialize)]
 struct PairResponse {
     ticket: String,
+    join_command: String,
+    bootstrap_command: String,
+    qr_svg: String,
     endpoint_id: String,
     node_name: String,
     expires_at_ms: i64,
@@ -216,15 +228,77 @@ async fn create_pair_ticket(
 ) -> Response {
     let req = req.map(|j| j.0).unwrap_or_default();
     match sup.create_pairing_ticket(req.role, req.ttl_secs).await {
-        Ok((encoded, ticket)) => Json(PairResponse {
-            ticket: encoded,
-            endpoint_id: ticket.endpoint_id,
-            node_name: ticket.node_name,
-            expires_at_ms: ticket.expires_at_ms,
-        })
-        .into_response(),
+        Ok((encoded, ticket)) => {
+            let join_command = format!("wisp join {encoded}");
+            let bootstrap_command = format!(
+                "curl -fsSL https://raw.githubusercontent.com/caesarnine/wisp/main/install.sh | sh -s -- --join {encoded}"
+            );
+            let qr_svg = crate::auth::render_qr_svg(&encoded);
+            Json(PairResponse {
+                ticket: encoded,
+                join_command,
+                bootstrap_command,
+                qr_svg,
+                endpoint_id: ticket.endpoint_id,
+                node_name: ticket.node_name,
+                expires_at_ms: ticket.expires_at_ms,
+            })
+            .into_response()
+        }
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
+}
+
+async fn refresh_drivers(State(sup): State<Arc<Supervisor>>) -> impl IntoResponse {
+    Json(sup.refresh_drivers().await)
+}
+
+#[derive(Serialize)]
+struct LanPeersResponse {
+    peers: Vec<wisp_proto::DiscoveredLanPeer>,
+    pending_requests: Vec<wisp_proto::PendingLanPairRequest>,
+}
+
+async fn list_lan_peers(State(sup): State<Arc<Supervisor>>) -> impl IntoResponse {
+    let peers = sup.list_lan_peers().await;
+    let pending_requests = sup.list_pending_lan_pairs().await;
+    Json(LanPeersResponse {
+        peers,
+        pending_requests,
+    })
+}
+
+#[derive(Deserialize)]
+struct LanPairProposeRequest {
+    endpoint_id: String,
+}
+
+async fn propose_lan_pair(
+    State(sup): State<Arc<Supervisor>>,
+    Json(req): Json<LanPairProposeRequest>,
+) -> Response {
+    match sup.propose_lan_pair(&req.endpoint_id).await {
+        Ok(pending) => (StatusCode::ACCEPTED, Json(pending)).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn approve_lan_pair(
+    State(sup): State<Arc<Supervisor>>,
+    Path(id): Path<String>,
+) -> Response {
+    match sup.approve_lan_pair(&id).await {
+        Ok(peer) => Json(peer).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn decline_lan_pair(
+    State(sup): State<Arc<Supervisor>>,
+    Path(id): Path<String>,
+) -> Response {
+    let _ = sup.decline_lan_pair(&id).await;
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[derive(Deserialize)]
@@ -265,19 +339,40 @@ fn infer_request_origin(headers: &HeaderMap, fallback_bind: &str) -> String {
 }
 
 async fn auth_status(State(sup): State<Arc<Supervisor>>, req: Request) -> Response {
-    if let Some(auth) = sup.remote_auth().await {
+    let authed = if let Some(auth) = sup.remote_auth().await {
         let ip = request_peer_ip(&req);
-        let authed = auth.is_authorized(ip, req.headers());
-        Json(auth.status(authed)).into_response()
+        auth.is_authorized(ip, req.headers())
     } else {
-        Json(wisp_proto::RemoteAuthStatus {
-            remote_access_enabled: false,
-            require_auth_always: false,
-            authenticated: true,
-            bind_addr: "127.0.0.1".into(),
-            public_url: None,
-        })
-        .into_response()
+        true
+    };
+    Json(sup.remote_auth_status(authed).await).into_response()
+}
+
+async fn enable_remote_access(State(sup): State<Arc<Supervisor>>) -> Response {
+    match sup.enable_remote_http_listeners().await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn disable_remote_access(State(sup): State<Arc<Supervisor>>) -> Response {
+    match sup.disable_remote_http_listeners().await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn revoke_paired_client(
+    State(sup): State<Arc<Supervisor>>,
+    Path(client_id): Path<String>,
+) -> Response {
+    let Some(auth) = sup.remote_auth().await else {
+        return api_err(StatusCode::BAD_REQUEST, "remote auth not initialized");
+    };
+    if auth.revoke_paired_client(&client_id) {
+        Json(sup.remote_auth_status(true).await).into_response()
+    } else {
+        api_err(StatusCode::NOT_FOUND, format!("paired client '{client_id}' not found"))
     }
 }
 
@@ -302,8 +397,14 @@ async fn auth_login(
         .and_then(|v| v.to_str().ok())
         .map(|p| p.eq_ignore_ascii_case("https"))
         .unwrap_or(false);
-    let cookie = auth.issue_cookie_header(is_https);
-    let mut resp = Json(auth.status(true)).into_response();
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let client = auth.register_paired_client(ua, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let cookie = auth.issue_client_cookie_header(Some(&client.client_id), is_https);
+    sup.emit_client_paired(client);
+    let mut resp = Json(sup.remote_auth_status(true).await).into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().append(header::SET_COOKIE, hv);
     }
@@ -338,38 +439,73 @@ async fn create_mobile_pair_link(
         .and_then(|Json(r)| r.origin)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let fallback = custom_origin
-        .unwrap_or_else(|| infer_request_origin(&headers, &auth.bind_addr.to_string()));
-    Json(auth.mint_mobile_pair_link(&fallback)).into_response()
-}
-
-#[derive(Deserialize)]
-struct PairClientQuery {
-    code: String,
+    let chosen_origin = if let Some(custom) = custom_origin {
+        custom
+    } else if let Some(ref pub_url) = auth.public_url {
+        pub_url.clone()
+    } else if auth.is_non_loopback_bind() || auth.is_lan_listener_active() {
+        let detected = sup.detect_reachable_origins().await;
+        if let Some(best) = detected
+            .iter()
+            .find(|o| o.recommended)
+            .or_else(|| detected.first())
+        {
+            best.url.clone()
+        } else {
+            infer_request_origin(&headers, &auth.bind_addr.to_string())
+        }
+    } else {
+        // Loopback-only listener: only use an HTTPS reverse proxy (e.g. `tailscale serve`) if present,
+        // otherwise honor the request's actual reachable origin.
+        let detected = sup.detect_reachable_origins().await;
+        if let Some(https_proxy) = detected
+            .iter()
+            .find(|o| o.kind == "tailscale" && o.url.starts_with("https://"))
+        {
+            https_proxy.url.clone()
+        } else {
+            infer_request_origin(&headers, &auth.bind_addr.to_string())
+        }
+    };
+    Json(auth.mint_mobile_pair_link(&chosen_origin)).into_response()
 }
 
 async fn pair_client_redirect(
     State(sup): State<Arc<Supervisor>>,
-    headers: HeaderMap,
-    Query(q): Query<PairClientQuery>,
+    req: Request,
 ) -> Response {
+    let query_str = req.uri().query().unwrap_or("");
+    let code = query_str
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("code="))
+        .unwrap_or("")
+        .to_string();
     let Some(auth) = sup.remote_auth().await else {
         return Redirect::temporary("/").into_response();
     };
-    if !auth.consume_mobile_code(&q.code) {
+    if code.is_empty() || !auth.consume_mobile_code(&code) {
         return (
             StatusCode::UNAUTHORIZED,
             Html("<!doctype html><html><body style='font-family:sans-serif;padding:32px;background:#0d0e11;color:#eceef2'><h3>Pairing link expired or already used</h3><p>Generate a fresh mobile pairing QR code from your desktop Wisp UI.</p><p><a href='/' style='color:#60a5fa'>Go to sign in</a></p></body></html>"),
         )
             .into_response();
     }
+    let headers = req.headers();
+    let peer_ip = request_peer_ip(&req);
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let is_https = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
         .map(|p| p.eq_ignore_ascii_case("https"))
         .unwrap_or(false);
+    let client = auth.register_paired_client(ua, peer_ip);
+    let cookie = auth.issue_client_cookie_header(Some(&client.client_id), is_https);
+    sup.emit_client_paired(client);
     let mut resp = Redirect::temporary("/").into_response();
-    if let Ok(hv) = HeaderValue::from_str(&auth.issue_cookie_header(is_https)) {
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().append(header::SET_COOKIE, hv);
     }
     resp
@@ -1291,6 +1427,131 @@ async fn handle_ws_terminal(
                 .await
                 .is_err()
             {
+                break;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = ws_to_pty => {}
+        _ = pty_to_ws => {}
+    }
+}
+
+#[derive(Deserialize)]
+struct SetupShellQuery {
+    driver: String,
+    action: String,
+    #[serde(default = "default_term_cols")]
+    cols: u16,
+    #[serde(default = "default_term_rows")]
+    rows: u16,
+}
+
+async fn ws_setup_shell_handler(
+    ws: WebSocketUpgrade,
+    State(sup): State<Arc<Supervisor>>,
+    Query(q): Query<SetupShellQuery>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_setup_shell(socket, sup, q))
+}
+
+async fn handle_ws_setup_shell(socket: WebSocket, sup: Arc<Supervisor>, q: SetupShellQuery) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let Some((label, shell_cmd)) = wisp_drivers::setup_command_for(&q.driver, &q.action) else {
+        let msg = serde_json::json!({
+            "type": "error",
+            "message": format!("unsupported setup action '{}/{}'", q.driver, q.action),
+        })
+        .to_string();
+        let _ = ws_tx.send(Message::Text(msg.into())).await;
+        return;
+    };
+
+    let banner = serde_json::json!({
+        "type": "output",
+        "data": format!("\x1b[90m# {label}: {shell_cmd}\x1b[0m\r\n"),
+    })
+    .to_string();
+    let _ = ws_tx.send(Message::Text(banner.into())).await;
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let (pty_tx, mut pty_rx) =
+        match crate::pty::spawn_command_pty(&cwd, shell_cmd, q.cols, q.rows) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let msg = serde_json::json!({
+                    "type": "error",
+                    "message": err.to_string(),
+                })
+                .to_string();
+                let _ = ws_tx.send(Message::Text(msg.into())).await;
+                return;
+            }
+        };
+
+    let ws_to_pty = async {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            match msg {
+                Message::Text(txt) => {
+                    if let Ok(parsed) = serde_json::from_str::<WsTermClientMsg>(&txt) {
+                        let frame = match parsed {
+                            WsTermClientMsg::Input { data } => PtyFrame::Input {
+                                data: data.into_bytes(),
+                            },
+                            WsTermClientMsg::Resize { cols, rows } => {
+                                PtyFrame::Resize { cols, rows }
+                            }
+                        };
+                        if pty_tx.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Message::Binary(bin) => {
+                    if pty_tx
+                        .send(PtyFrame::Input { data: bin.to_vec() })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    };
+
+    let sup_refresh = Arc::clone(&sup);
+    let pty_to_ws = async move {
+        while let Some(frame) = pty_rx.recv().await {
+            let (payload, done) = match frame {
+                PtyFrame::Output { data } => (
+                    serde_json::json!({
+                        "type": "output",
+                        "data": String::from_utf8_lossy(&data),
+                    }),
+                    false,
+                ),
+                PtyFrame::Exited { code } => (
+                    serde_json::json!({
+                        "type": "exited",
+                        "code": code,
+                    }),
+                    true,
+                ),
+                _ => continue,
+            };
+            if ws_tx
+                .send(Message::Text(payload.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if done {
+                let _ = sup_refresh.refresh_drivers().await;
                 break;
             }
         }

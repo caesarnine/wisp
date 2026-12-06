@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod http;
+pub mod network;
 pub mod pty;
 pub mod supervisor;
 
@@ -122,6 +123,10 @@ pub async fn start_daemon_with_drivers(
     supervisor
         .set_local_http_url(format!("http://{local_addr}"))
         .await;
+    supervisor.set_http_port(local_addr.port()).await;
+    if config.net_mode == NetMode::N0 {
+        supervisor.start_lan_discovery();
+    }
 
     let app = http::build_router(supervisor.clone());
 
@@ -187,6 +192,10 @@ pub async fn run_daemon_blocking(config: DaemonConfig) -> Result<()> {
     supervisor
         .set_local_http_url(format!("http://{local_addr}"))
         .await;
+    supervisor.set_http_port(local_addr.port()).await;
+    if config.net_mode == NetMode::N0 {
+        supervisor.start_lan_discovery();
+    }
 
     let app = http::build_router(supervisor.clone());
 

@@ -3,7 +3,8 @@ use crate::teleport::{
     remap_workspace_in_jsonl,
 };
 use crate::{
-    AgentDriver, DriverCapabilities, DriverEvent, DriverHandle, DriverStartContext, binary_in_path,
+    AgentDriver, DriverCapabilities, DriverDiagnostic, DriverEvent, DriverHandle,
+    DriverStartContext, binary_in_path, resolve_binary_path, run_probe_cmd,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -14,7 +15,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc};
-use wisp_proto::{ApprovalDecision, DeltaChannel, PromptMode, new_turn_id};
+use wisp_proto::{ApprovalDecision, DeltaChannel, DriverHealth, PromptMode, new_turn_id};
 
 /// Subprocess adapter driving Pi (`pi.dev`) via `pi --mode rpc` stdio JSON-RPC.
 pub struct PiDriver {
@@ -124,6 +125,67 @@ impl AgentDriver for PiDriver {
 
     fn is_available(&self) -> bool {
         binary_in_path(&self.binary)
+    }
+
+    fn diagnose(&self) -> DriverDiagnostic {
+        let install_cmd = Some("npm install -g @mariozechner/pi-coding-agent".to_string());
+        let login_cmd = Some("pi".to_string());
+        let Some(path) = resolve_binary_path(&self.binary) else {
+            return DriverDiagnostic {
+                available: false,
+                health: DriverHealth::NotInstalled,
+                version: None,
+                binary_path: None,
+                status_detail: Some("Pi CLI not found on PATH".into()),
+                install_command: install_cmd,
+                login_command: login_cmd,
+            };
+        };
+        let path_str = path.display().to_string();
+        let ver_out = run_probe_cmd(&path_str, &["--version"], 2000);
+        let version = ver_out
+            .as_ref()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .next()
+                    .map(|s| s.trim().to_string())
+            })
+            .filter(|s| !s.is_empty());
+        let ok = ver_out.as_ref().map(|o| o.status.success()).unwrap_or(false);
+        if !ok {
+            return DriverDiagnostic {
+                available: false,
+                health: DriverHealth::Broken,
+                version: None,
+                binary_path: Some(path_str),
+                status_detail: Some("`pi --version` failed".into()),
+                install_command: install_cmd,
+                login_command: login_cmd,
+            };
+        }
+        let has_auth = self.effective_agent_dir().join("auth.json").is_file()
+            || ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"]
+                .iter()
+                .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
+        DriverDiagnostic {
+            available: true,
+            health: if has_auth {
+                DriverHealth::Ready
+            } else {
+                DriverHealth::NeedsAuth
+            },
+            version,
+            binary_path: Some(path_str),
+            status_detail: Some(if has_auth {
+                "Ready".into()
+            } else {
+                "Installed — run `pi` to configure provider auth".into()
+            }),
+            install_command: install_cmd,
+            login_command: login_cmd,
+        }
     }
 
     async fn start(

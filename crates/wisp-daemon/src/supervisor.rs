@@ -1,4 +1,7 @@
 use crate::auth::RemoteAuth;
+use crate::network::{
+    derive_sas_code, detect_reachable_origins, non_loopback_bind_ips, spawn_lan_discovery,
+};
 use crate::pty::spawn_workspace_pty;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -17,12 +20,14 @@ use wisp_drivers::{
 };
 use wisp_net::{NetNode, PtyFrame, RpcHandler};
 use wisp_proto::{
-    ActorRef, AgentEnvelope, ApprovalDecision, BlobAttachment, DeliveryPriority, DrainFailure,
-    DrainReport, EndpointId, EventKind, EventRecord, MigrationAck, MigrationBundle, NativeStateRef,
-    NodeInfo, PairingTicket, PeerInfo, PeerRole, PendingApproval, PortTunnelInfo, PromptMode,
-    RpcRequest, RpcResponse, SessionId, SessionPolicy, SessionState, SessionSummary, TargetRef,
-    ThreadId, ThreadStatus, WorkspaceCommitResult, WorkspaceDeltaRef, WorkspaceDiffStatus,
-    WorkspacePullResult, WorkspaceSpec, WsServerMessage, new_approval_id, new_message_id, now_ms,
+    ActorRef, AgentEnvelope, ApprovalDecision, BlobAttachment, DeliveryPriority, DiscoveredLanPeer,
+    DrainFailure, DrainReport, DriverDescriptor, DriverHealth, EndpointId, EventKind, EventRecord,
+    MigrationAck, MigrationBundle, NativeStateRef, NodeInfo, PairedClientInfo, PairingTicket,
+    PeerInfo, PeerRole, PendingApproval, PendingLanPairRequest, PortTunnelInfo, PromptMode,
+    ReachableOrigin, RemoteAuthStatus, RpcRequest, RpcResponse, SessionId, SessionPolicy,
+    SessionState, SessionSummary, TargetRef, ThreadId, ThreadStatus, WorkspaceCommitResult,
+    WorkspaceDeltaRef, WorkspaceDiffStatus, WorkspacePullResult, WorkspaceSpec, WsServerMessage,
+    new_approval_id, new_message_id, now_ms,
 };
 use wisp_store::{ApprovalResolveOutcome, Store};
 use wisp_workspace::{
@@ -49,6 +54,14 @@ pub struct EnvelopeOptions {
     pub priority: DeliveryPriority,
 }
 
+#[derive(Debug, Clone)]
+struct StoredLanPair {
+    request: PendingLanPairRequest,
+    nonce: String,
+    remote_addr_json: String,
+    remote_drivers: Vec<DriverDescriptor>,
+}
+
 /// Durable Actor Supervisor + Iroh P2P Mesh Coordinator for a wisp node.
 pub struct Supervisor {
     pub node_id: EndpointId,
@@ -62,6 +75,7 @@ pub struct Supervisor {
     /// Ephemeral per-session tokens authenticating local MCP bridges to this daemon.
     mcp_tokens: Mutex<HashMap<SessionId, String>>,
     local_http_url: RwLock<Option<String>>,
+    http_port: RwLock<u16>,
     /// Broadcast bus consumed by local Web UI/TUI WebSockets.
     bus: broadcast::Sender<WsServerMessage>,
     /// Local-origin bus forwarded to remote Iroh subscribers (avoids relay loops).
@@ -74,6 +88,12 @@ pub struct Supervisor {
     tunnels: RwLock<HashMap<String, ActiveTunnel>>,
     /// Dual-trust Remote & Phone Access authentication manager.
     remote_auth: RwLock<Option<Arc<RemoteAuth>>>,
+    /// Dynamically hot-bound non-loopback HTTP listeners for 1-click LAN/Tailscale phone pairing.
+    extra_http_listeners: Mutex<Vec<JoinHandle<()>>>,
+    /// Nearby Wisp nodes discovered on the local Wi-Fi/LAN via UDP multicast beacon.
+    lan_peers: RwLock<HashMap<EndpointId, DiscoveredLanPeer>>,
+    /// In-flight LAN 6-digit SAS pairing proposals (`request_id -> StoredLanPair`).
+    pending_lan_pairs: Mutex<HashMap<String, StoredLanPair>>,
 }
 
 impl Supervisor {
@@ -119,6 +139,7 @@ impl Supervisor {
             wake_locks: Mutex::new(HashMap::new()),
             mcp_tokens: Mutex::new(HashMap::new()),
             local_http_url: RwLock::new(None),
+            http_port: RwLock::new(7420),
             bus,
             local_origin_bus,
             net: RwLock::new(None),
@@ -127,6 +148,9 @@ impl Supervisor {
             watched_peers: Mutex::new(HashSet::new()),
             tunnels: RwLock::new(HashMap::new()),
             remote_auth: RwLock::new(None),
+            extra_http_listeners: Mutex::new(Vec::new()),
+            lan_peers: RwLock::new(HashMap::new()),
+            pending_lan_pairs: Mutex::new(HashMap::new()),
         });
 
         if let Ok(local_sessions) = sup.list_local_sessions() {
@@ -145,12 +169,400 @@ impl Supervisor {
         *self.local_http_url.write().await = Some(url);
     }
 
+    pub async fn set_http_port(&self, port: u16) {
+        *self.http_port.write().await = port;
+    }
+
+    pub async fn http_port(&self) -> u16 {
+        *self.http_port.read().await
+    }
+
     pub async fn set_remote_auth(&self, auth: Arc<RemoteAuth>) {
         *self.remote_auth.write().await = Some(auth);
     }
 
     pub async fn remote_auth(&self) -> Option<Arc<RemoteAuth>> {
         self.remote_auth.read().await.clone()
+    }
+
+    /// Re-run live health & auth diagnostics on all drivers and broadcast the refreshed descriptors.
+    pub async fn refresh_drivers(&self) -> Vec<DriverDescriptor> {
+        let drivers = Arc::clone(&self.drivers);
+        let refreshed = tokio::task::spawn_blocking(move || drivers.refresh_diagnostics())
+            .await
+            .unwrap_or_else(|_| self.drivers.descriptors());
+        let _ = self.bus.send(WsServerMessage::DriversUpdated {
+            drivers: refreshed.clone(),
+        });
+        if let Ok(peers) = self.list_peers().await {
+            if let Some(local) = peers.into_iter().find(|p| p.is_local) {
+                let _ = self.bus.send(WsServerMessage::PeerUpdated { peer: local });
+            }
+        }
+        refreshed
+    }
+
+    /// Detect reachable non-loopback HTTP/HTTPS origins (Public URL, Tailscale, Wi-Fi/LAN) for QR pairing.
+    pub async fn detect_reachable_origins(&self) -> Vec<ReachableOrigin> {
+        let port = self.http_port().await;
+        let pub_url = self
+            .remote_auth()
+            .await
+            .and_then(|a| a.public_url.clone());
+        tokio::task::spawn_blocking(move || detect_reachable_origins(port, pub_url.as_deref()))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Return current Remote & Phone access auth status enriched with auto-detected LAN/Tailscale origins.
+    pub async fn remote_auth_status(&self, authenticated: bool) -> RemoteAuthStatus {
+        let origins = self.detect_reachable_origins().await;
+        if let Some(auth) = self.remote_auth().await {
+            auth.status_with_origins(authenticated, origins)
+        } else {
+            RemoteAuthStatus {
+                remote_access_enabled: false,
+                require_auth_always: false,
+                authenticated: true,
+                bind_addr: "127.0.0.1:7420".into(),
+                public_url: None,
+                lan_listener_active: false,
+                detected_origins: origins,
+                paired_clients: Vec::new(),
+            }
+        }
+    }
+
+    pub fn emit_client_paired(&self, client: PairedClientInfo) {
+        let _ = self.bus.send(WsServerMessage::ClientPaired { client });
+    }
+
+    /// Hot-bind authenticated HTTP/WS listeners on non-loopback LAN/Tailscale IPv4 interfaces
+    /// without restarting the daemon or interrupting existing localhost WebSockets.
+    pub async fn enable_remote_http_listeners(self: &Arc<Self>) -> Result<RemoteAuthStatus> {
+        let Some(auth) = self.remote_auth().await else {
+            bail!("remote auth not initialized");
+        };
+        if auth.is_non_loopback_bind() || auth.is_lan_listener_active() {
+            return Ok(self.remote_auth_status(true).await);
+        }
+        let port = self.http_port().await;
+        let ips = tokio::task::spawn_blocking(non_loopback_bind_ips)
+            .await
+            .unwrap_or_default();
+        if ips.is_empty() {
+            bail!("no active Wi-Fi/LAN or Tailscale IPv4 interface detected on this machine");
+        }
+
+        let mut tasks = self.extra_http_listeners.lock().await;
+        let mut bound_any = false;
+        let mut last_err: Option<anyhow::Error> = None;
+        for ip in ips {
+            let bind_addr = std::net::SocketAddr::new(ip, port);
+            match TcpListener::bind(bind_addr).await {
+                Ok(listener) => {
+                    let app = crate::http::build_router(Arc::clone(self));
+                    info!(addr = %bind_addr, "hot-bound remote LAN/Tailscale listener for phone access");
+                    let handle = tokio::spawn(async move {
+                        if let Err(err) = axum::serve(
+                            listener,
+                            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                        )
+                        .await
+                        {
+                            warn!(?err, "hot-bound remote listener stopped");
+                        }
+                    });
+                    tasks.push(handle);
+                    bound_any = true;
+                }
+                Err(err) => {
+                    warn!(addr = %bind_addr, ?err, "failed hot-binding interface");
+                    last_err = Some(err.into());
+                }
+            }
+        }
+        drop(tasks);
+
+        if !bound_any {
+            if let Some(err) = last_err {
+                return Err(err).context("binding LAN/Tailscale interface for phone access");
+            }
+            bail!("could not bind any LAN/Tailscale interface on port {port}");
+        }
+        auth.set_lan_listener_active(true);
+        Ok(self.remote_auth_status(true).await)
+    }
+
+    pub async fn disable_remote_http_listeners(&self) -> Result<RemoteAuthStatus> {
+        let mut tasks = self.extra_http_listeners.lock().await;
+        for handle in tasks.drain(..) {
+            handle.abort();
+        }
+        if let Some(auth) = self.remote_auth().await {
+            auth.set_lan_listener_active(false);
+        }
+        Ok(self.remote_auth_status(true).await)
+    }
+
+    /// Start background UDP multicast LAN discovery so nearby Wisp machines appear automatically.
+    pub fn start_lan_discovery(self: &Arc<Self>) {
+        let sup_snap = Arc::clone(self);
+        let snapshot: crate::network::LocalBeaconSnapshot = Arc::new(move || {
+            let net = sup_snap.net.try_read().ok()?.clone()?;
+            let addr_json = net.addr_json().ok()?;
+            let port = sup_snap.http_port.try_read().ok().map(|p| *p).unwrap_or(7420);
+            let drivers_ready: Vec<String> = sup_snap
+                .drivers
+                .descriptors()
+                .into_iter()
+                .filter(|d| d.name != "mock" && d.health == DriverHealth::Ready)
+                .map(|d| d.name)
+                .collect();
+            Some((
+                sup_snap.node_id.clone(),
+                sup_snap.node_name.clone(),
+                addr_json,
+                port,
+                drivers_ready,
+            ))
+        });
+
+        let sup_rx = Arc::clone(self);
+        let on_discovered: crate::network::LanBeaconCallback = Arc::new(move |mut peer| {
+            let sup = Arc::clone(&sup_rx);
+            tokio::spawn(async move {
+                peer.already_paired = sup
+                    .store
+                    .is_peer_authorized(&peer.endpoint_id)
+                    .unwrap_or(false);
+                let is_new_or_changed = {
+                    let mut map = sup.lan_peers.write().await;
+                    let changed = map
+                        .get(&peer.endpoint_id)
+                        .map(|old| {
+                            old.node_name != peer.node_name
+                                || old.already_paired != peer.already_paired
+                                || old.lan_ip != peer.lan_ip
+                        })
+                        .unwrap_or(true);
+                    map.insert(peer.endpoint_id.clone(), peer.clone());
+                    changed
+                };
+                if is_new_or_changed {
+                    let _ = sup.bus.send(WsServerMessage::LanPeerDiscovered { peer });
+                }
+            });
+        });
+
+        spawn_lan_discovery(snapshot, on_discovered);
+    }
+
+    pub async fn register_lan_peer(&self, peer: DiscoveredLanPeer) {
+        if peer.endpoint_id == self.node_id {
+            return;
+        }
+        self.lan_peers
+            .write()
+            .await
+            .insert(peer.endpoint_id.clone(), peer);
+    }
+
+    pub async fn list_lan_peers(&self) -> Vec<DiscoveredLanPeer> {
+        let cutoff = now_ms() - 15_000;
+        let mut map = self.lan_peers.write().await;
+        map.retain(|_, p| p.last_seen_ms >= cutoff);
+        let mut out: Vec<DiscoveredLanPeer> = map
+            .values()
+            .cloned()
+            .map(|mut p| {
+                p.already_paired = self
+                    .store
+                    .is_peer_authorized(&p.endpoint_id)
+                    .unwrap_or(false);
+                p
+            })
+            .collect();
+        out.sort_by(|a, b| a.node_name.cmp(&b.node_name));
+        out
+    }
+
+    pub async fn list_pending_lan_pairs(&self) -> Vec<PendingLanPairRequest> {
+        let now = now_ms();
+        let mut map = self.pending_lan_pairs.lock().await;
+        map.retain(|_, v| v.request.expires_at_ms > now);
+        let mut out: Vec<PendingLanPairRequest> =
+            map.values().map(|v| v.request.clone()).collect();
+        out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        out
+    }
+
+    /// Initiate zero-copy-paste LAN pairing with a discovered peer; returns a 6-digit SAS code.
+    pub async fn propose_lan_pair(
+        self: &Arc<Self>,
+        target_endpoint_id: &str,
+    ) -> Result<PendingLanPairRequest> {
+        let discovered = self
+            .lan_peers
+            .read()
+            .await
+            .get(target_endpoint_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("LAN peer '{target_endpoint_id}' not found (expired or offline)"))?;
+        if discovered.endpoint_id == self.node_id {
+            bail!("cannot pair a node with itself");
+        }
+        let net = self
+            .net
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("iroh networking not enabled"))?;
+
+        let request_id = format!("lpr_{}", ulid::Ulid::new().to_string().to_lowercase());
+        let nonce = format!("n_{}", ulid::Ulid::new().to_string().to_lowercase());
+        let sas_code = derive_sas_code(&self.node_id, &discovered.endpoint_id, &nonce);
+        let now = now_ms();
+        let req = PendingLanPairRequest {
+            request_id: request_id.clone(),
+            remote_endpoint_id: discovered.endpoint_id.clone(),
+            remote_name: discovered.node_name.clone(),
+            sas_code: sas_code.clone(),
+            direction: "outgoing".into(),
+            created_at_ms: now,
+            expires_at_ms: now + 5 * 60 * 1000,
+        };
+
+        self.pending_lan_pairs.lock().await.insert(
+            request_id.clone(),
+            StoredLanPair {
+                request: req.clone(),
+                nonce: nonce.clone(),
+                remote_addr_json: discovered.addr_json.clone(),
+                remote_drivers: Vec::new(),
+            },
+        );
+
+        let resp = net
+            .call_addr(
+                &discovered.addr_json,
+                RpcRequest::LanPairPropose {
+                    request_id: request_id.clone(),
+                    nonce,
+                    node_name: self.node_name.clone(),
+                    addr_json: net.addr_json()?,
+                    drivers: self.drivers.descriptors(),
+                },
+            )
+            .await;
+
+        match resp {
+            Ok(RpcResponse::Ok) => Ok(req),
+            Ok(RpcResponse::Error { message }) => {
+                self.pending_lan_pairs.lock().await.remove(&request_id);
+                bail!("LAN pair proposal rejected: {message}")
+            }
+            Err(err) => {
+                self.pending_lan_pairs.lock().await.remove(&request_id);
+                Err(err)
+            }
+            other => {
+                self.pending_lan_pairs.lock().await.remove(&request_id);
+                bail!("unexpected LAN pair proposal response: {other:?}")
+            }
+        }
+    }
+
+    /// Approve an incoming LAN pairing request (matching by `request_id` or 6-digit SAS code).
+    pub async fn approve_lan_pair(self: &Arc<Self>, id_or_code: &str) -> Result<PeerInfo> {
+        let needle = id_or_code.trim().replace([' ', '-'], "");
+        let stored = {
+            let mut map = self.pending_lan_pairs.lock().await;
+            let now = now_ms();
+            map.retain(|_, v| v.request.expires_at_ms > now);
+            let key = map
+                .iter()
+                .find(|(k, v)| {
+                    v.request.direction == "incoming"
+                        && (k.as_str() == id_or_code.trim()
+                            || v.request.sas_code.replace([' ', '-'], "") == needle)
+                })
+                .map(|(k, _)| k.clone())
+                .ok_or_else(|| anyhow!("no incoming LAN pairing request matching '{id_or_code}'"))?;
+            map.remove(&key).unwrap()
+        };
+
+        let net = self
+            .net
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("iroh networking not enabled"))?;
+
+        // Call back the initiator to complete mutual authorization
+        let resp = net
+            .call_addr(
+                &stored.remote_addr_json,
+                RpcRequest::LanPairApprove {
+                    request_id: stored.request.request_id.clone(),
+                    nonce: stored.nonce,
+                    node_name: self.node_name.clone(),
+                    addr_json: net.addr_json()?,
+                    drivers: self.drivers.descriptors(),
+                },
+            )
+            .await?;
+
+        match resp {
+            RpcResponse::Paired {
+                node_id,
+                node_name,
+                role,
+                addr_json,
+                drivers,
+            } => {
+                let peer = PeerInfo {
+                    endpoint_id: node_id.clone(),
+                    label: node_name.clone(),
+                    role,
+                    is_local: false,
+                    online: true,
+                    addr_json: Some(addr_json),
+                    drivers: if drivers.is_empty() {
+                        stored.remote_drivers
+                    } else {
+                        drivers
+                    },
+                    last_seen_ms: Some(now_ms()),
+                };
+                self.store.upsert_peer(&peer)?;
+                self.online_peers.write().await.insert(node_id.clone());
+                let _ = self.bus.send(WsServerMessage::PeerUpdated {
+                    peer: peer.clone(),
+                });
+                let _ = self.bus.send(WsServerMessage::LanPairResolved {
+                    request_id: stored.request.request_id,
+                    approved: true,
+                    peer_label: Some(node_name),
+                });
+                self.ensure_peer_watcher(node_id).await;
+                Ok(peer)
+            }
+            RpcResponse::Error { message } => bail!("initiator rejected LAN approval: {message}"),
+            other => bail!("unexpected LanPairApprove response: {other:?}"),
+        }
+    }
+
+    pub async fn decline_lan_pair(&self, request_id: &str) -> bool {
+        let removed = self.pending_lan_pairs.lock().await.remove(request_id).is_some();
+        if removed {
+            let _ = self.bus.send(WsServerMessage::LanPairResolved {
+                request_id: request_id.to_string(),
+                approved: false,
+                peer_label: None,
+            });
+        }
+        removed
     }
 
     pub async fn issue_mcp_token(&self, session_id: &str) -> String {
@@ -2603,6 +3015,113 @@ impl RpcHandler for Supervisor {
             };
         }
 
+        if let RpcRequest::LanPairPropose {
+            request_id,
+            nonce,
+            node_name,
+            addr_json,
+            drivers,
+        } = req
+        {
+            let sas_code = derive_sas_code(&self.node_id, &remote_id, &nonce);
+            let now = now_ms();
+            let pending_req = PendingLanPairRequest {
+                request_id: request_id.clone(),
+                remote_endpoint_id: remote_id.clone(),
+                remote_name: node_name.clone(),
+                sas_code: sas_code.clone(),
+                direction: "incoming".into(),
+                created_at_ms: now,
+                expires_at_ms: now + 5 * 60 * 1000,
+            };
+            {
+                let mut map = self.pending_lan_pairs.lock().await;
+                map.retain(|_, v| v.request.expires_at_ms > now);
+                map.insert(
+                    request_id,
+                    StoredLanPair {
+                        request: pending_req.clone(),
+                        nonce,
+                        remote_addr_json: addr_json,
+                        remote_drivers: drivers,
+                    },
+                );
+            }
+            info!(
+                from = %node_name,
+                sas_code = %sas_code,
+                "incoming LAN pairing request — approve in Web UI or run `wisp pair --approve {}`",
+                sas_code.replace(' ', "")
+            );
+            let _ = self.bus.send(WsServerMessage::LanPairRequested {
+                request: pending_req,
+            });
+            return RpcResponse::Ok;
+        }
+
+        if let RpcRequest::LanPairApprove {
+            request_id,
+            nonce,
+            node_name,
+            addr_json,
+            drivers,
+        } = req
+        {
+            let matched = {
+                let mut map = self.pending_lan_pairs.lock().await;
+                let now = now_ms();
+                map.retain(|_, v| v.request.expires_at_ms > now);
+                let ok = map
+                    .get(&request_id)
+                    .map(|s| {
+                        s.request.direction == "outgoing"
+                            && s.request.remote_endpoint_id == remote_id
+                            && s.nonce == nonce
+                    })
+                    .unwrap_or(false);
+                if ok { map.remove(&request_id) } else { None }
+            };
+            if matched.is_none() {
+                return RpcResponse::Error {
+                    message: "no matching outgoing LAN pairing request (expired or invalid nonce)"
+                        .into(),
+                };
+            }
+            let peer = PeerInfo {
+                endpoint_id: remote_id.clone(),
+                label: node_name.clone(),
+                role: PeerRole::Owner,
+                is_local: false,
+                online: true,
+                addr_json: Some(addr_json),
+                drivers,
+                last_seen_ms: Some(now_ms()),
+            };
+            if let Err(e) = self.store.upsert_peer(&peer) {
+                return RpcResponse::Error {
+                    message: format!("failed saving LAN peer: {e}"),
+                };
+            }
+            self.online_peers.write().await.insert(remote_id.clone());
+            let _ = self.bus.send(WsServerMessage::PeerUpdated { peer });
+            let _ = self.bus.send(WsServerMessage::LanPairResolved {
+                request_id,
+                approved: true,
+                peer_label: Some(node_name),
+            });
+            let our_addr = match self.net.read().await.as_ref() {
+                Some(n) => n.addr_json().unwrap_or_default(),
+                None => String::new(),
+            };
+            return RpcResponse::Paired {
+                node_id: self.node_id.clone(),
+                node_name: self.node_name.clone(),
+                role: PeerRole::Owner,
+                addr_json: our_addr,
+                drivers: self.drivers.descriptors(),
+            };
+        }
+
         if !self.store.is_peer_authorized(&remote_id).unwrap_or(false) {
             return RpcResponse::Error {
                 message: format!("unauthorized peer {remote_id}"),
@@ -2887,7 +3406,9 @@ impl RpcHandler for SupervisorRpc {
 
     async fn handle_rpc(&self, remote_id: String, req: RpcRequest) -> RpcResponse {
         match req {
-            RpcRequest::Pair { .. } => {
+            RpcRequest::Pair { .. }
+            | RpcRequest::LanPairPropose { .. }
+            | RpcRequest::LanPairApprove { .. } => {
                 let resp = self.0.handle_rpc(remote_id.clone(), req).await;
                 if matches!(resp, RpcResponse::Paired { .. }) {
                     self.0.ensure_peer_watcher(remote_id).await;
@@ -3060,6 +3581,8 @@ impl RpcHandler for SupervisorRpc {
                     }
                     RpcRequest::Subscribe
                     | RpcRequest::Pair { .. }
+                    | RpcRequest::LanPairPropose { .. }
+                    | RpcRequest::LanPairApprove { .. }
                     | RpcRequest::NodeStatus
                     | RpcRequest::ListSessions
                     | RpcRequest::ListEvents { .. }

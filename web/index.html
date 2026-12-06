@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>wisp — Distributed Agent Harness</title>
+    <title>wisp</title>
     <meta
       name="description"
-      content="Event-sourced, peer-to-peer durable agent harness controlling Claude Code, Codex, Pi, and local actors across Iroh nodes."
+      content="Run Claude Code, Codex, and Pi across your laptop, remote servers, and phone."
     />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -90,7 +90,7 @@
               id="btn-palette"
               class="kbd-trigger"
               type="button"
-              title="Open Fleet Command Palette (⌘K / Ctrl+K)"
+              title="Quick Switcher (⌘K / Ctrl+K)"
             >
               <kbd>⌘K</kbd>
             </button>
@@ -123,7 +123,7 @@
             id="session-filter"
             class="search-input"
             type="search"
-            placeholder="Filter @node, driver, title…"
+            placeholder="Filter sessions…"
             aria-label="Filter sessions"
           />
           <div class="group-tabs" role="tablist" aria-label="Group sessions">
@@ -134,7 +134,7 @@
               role="tab"
               aria-selected="true"
             >
-              By Node
+              By Machine
             </button>
             <button
               type="button"
@@ -193,43 +193,52 @@
             id="btn-peers"
             class="footer-status-btn"
             type="button"
-            title="Inspect paired Iroh nodes, endpoints, and available drivers"
+            title="Connected machines"
           >
             <span id="fleet-health-dot" class="status-dot"></span>
-            <span id="peer-count-label">1 node</span>
-            <span class="sep">·</span>
-            <span id="node-name" class="mono-subtle truncate">local</span>
+            <span id="peer-count-label" class="truncate">local</span>
+            <span id="node-name" class="hidden">local</span>
           </button>
           <div class="footer-right-actions">
+            <button
+              id="btn-harnesses"
+              class="text-btn"
+              type="button"
+              title="Check, install, or sign in to coding agents"
+            >
+              Agents
+            </button>
             <button
               id="btn-remote-access"
               class="text-btn"
               type="button"
-              title="Phone / Remote Access QR pairing & OS push alerts"
+              title="Phone access & notifications"
             >
               Phone
             </button>
-            <button id="btn-footer-pair" class="text-btn" type="button">+ Pair</button>
+            <button id="btn-footer-pair" class="text-btn" type="button">+ Connect</button>
           </div>
         </footer>
       </aside>
 
       <main class="workspace" aria-live="polite">
+        <div id="lan-pair-banner" class="lan-pair-banner hidden" role="status"></div>
         <section id="empty-state" class="empty-state">
           <div class="empty-card">
-            <p class="eyebrow">Durable Agent Control Plane</p>
-            <h2>Direct agents across machines, harnesses, and live ports.</h2>
+            <h2>Start a coding session</h2>
             <p class="empty-copy">
-              Each session writes to a local SQLite event log with monotonic replay, isolated git
-              worktrees, live diff &amp; commit review, interactive remote terminals, Tier-1 state
-              teleport, and authenticated Iroh port previews.
+              Run Claude Code, Codex, or Pi on this machine or any paired server. Review diffs,
+              open a terminal, preview local servers, or approve tool calls from your phone.
             </p>
             <div class="empty-actions">
-              <button id="btn-empty-demo" class="btn btn-primary" type="button">
-                Launch Demo Session
+              <button id="btn-empty-new" class="btn btn-primary" type="button">
+                + New Session
               </button>
-              <button id="btn-empty-new" class="btn btn-secondary" type="button">
-                Configure Driver &amp; Node
+              <button id="btn-empty-setup" class="btn btn-secondary" type="button">
+                Setup Agents
+              </button>
+              <button id="btn-empty-demo" class="btn btn-ghost" type="button">
+                Try Demo
               </button>
             </div>
           </div>
@@ -251,7 +260,7 @@
                 <div class="session-heading">
                   <div class="title-line">
                     <h2 id="active-title" class="session-title">Session</h2>
-                    <span id="active-state-pill" class="state-pill">cold</span>
+                    <span id="active-state-pill" class="state-pill">paused</span>
                   </div>
                   <div class="meta-line">
                     <span id="active-node-tag" class="meta-chip">@local</span>
@@ -259,10 +268,6 @@
                     <span id="active-driver-tag" class="mono-subtle">mock</span>
                     <span class="sep">·</span>
                     <span id="active-workspace" class="mono-subtle truncate"></span>
-                    <span class="sep">·</span>
-                    <span id="active-gen" class="mono-subtle nowrap">g1</span>
-                    <span class="sep">·</span>
-                    <span id="active-seq" class="mono-subtle nowrap">#0</span>
                   </div>
                 </div>
               </div>
@@ -272,7 +277,7 @@
                   id="btn-changes"
                   class="btn btn-ghost btn-sm"
                   type="button"
-                  title="Inspect live git changes, diff, commit, or pull back changes"
+                  title="View git diff, commit, or pull changes locally"
                 >
                   Changes
                 </button>
@@ -280,15 +285,15 @@
                   id="btn-terminal"
                   class="btn btn-ghost btn-sm"
                   type="button"
-                  title="Open interactive shell / PTY inside this session's workspace (local or remote over Iroh)"
+                  title="Open a shell in this session's workspace"
                 >
-                  Term
+                  Terminal
                 </button>
                 <button
                   id="btn-preview"
                   class="btn btn-ghost btn-sm"
                   type="button"
-                  title="Preview a loopback web server on this session's node over Iroh /wisp/tunnel/1"
+                  title="Preview a local web server running on this machine"
                 >
                   Preview
                 </button>
@@ -296,42 +301,38 @@
                   id="btn-move"
                   class="btn btn-ghost btn-sm"
                   type="button"
-                  title="Hand off this session to another Iroh node (Tier-1 native teleport or Tier-2 replay)"
+                  title="Move this session to another machine"
                 >
-                  Hand Off
+                  Move
                 </button>
                 <button
                   id="btn-interrupt"
                   class="btn btn-danger-ghost btn-sm hidden"
                   type="button"
-                  title="Interrupt active turn"
+                  title="Stop current response"
                 >
                   Stop
                 </button>
                 <details id="session-more-menu" class="overflow-menu">
                   <summary
                     class="icon-btn overflow-trigger"
-                    title="More session actions"
+                    title="More actions"
                     aria-label="More session actions"
                   >
                     ···
                   </summary>
                   <div class="overflow-popover" role="menu">
                     <button id="btn-msg-peer" type="button" class="menu-item" role="menuitem">
-                      <span>Message Peer…</span>
-                      <span class="menu-hint">envelope</span>
+                      <span>Message Session…</span>
                     </button>
                     <button id="btn-fork" type="button" class="menu-item" role="menuitem">
                       <span>Fork Session…</span>
-                      <span class="menu-hint">branch</span>
                     </button>
                     <button id="btn-hibernate" type="button" class="menu-item" role="menuitem">
-                      <span>Hibernate (Cold)</span>
-                      <span class="menu-hint">sleep</span>
+                      <span>Pause Session</span>
                     </button>
                     <button id="btn-menu-share" type="button" class="menu-item" role="menuitem">
-                      <span>Share Workspace File…</span>
-                      <span class="menu-hint">blake3</span>
+                      <span>Share File…</span>
                     </button>
                     <div class="menu-divider"></div>
                     <button id="btn-copy-id" type="button" class="menu-item" role="menuitem">
@@ -383,7 +384,7 @@
                   aria-label="Address agent or node"
                 >
                   <div class="mention-popover-head">
-                    <span>Address any agent across your mesh</span>
+                    <span>Send to another session or machine</span>
                     <span class="mono-subtle">↑↓ · ↵ / Tab · Esc</span>
                   </div>
                   <div id="mention-list" class="mention-list"></div>
@@ -393,28 +394,28 @@
                   <!-- Active Route Banner when targeting another node/session via @ -->
                   <div id="composer-route" class="composer-route hidden">
                     <div class="route-left">
-                      <span class="route-badge" id="route-badge-text">↪ @server-1 / Agent</span>
+                      <span class="route-badge" id="route-badge-text">↪ @server-1 / Session</span>
                       <div id="route-kind-switch" class="mini-switch" role="radiogroup">
                         <button
                           type="button"
                           class="mini-btn active"
                           data-route-kind="direct"
-                          title="Send prompt directly to the target agent"
+                          title="Send directly as a prompt"
                         >
-                          Direct
+                          Prompt
                         </button>
                         <button
                           type="button"
                           class="mini-btn"
                           data-route-kind="envelope"
-                          title="Send durable AgentEnvelope from active session"
+                          title="Hand off a message from the current session"
                         >
-                          Envelope
+                          Handoff
                         </button>
                       </div>
                       <label id="route-ws-label" class="route-ws-toggle hidden">
                         <input id="route-attach-ws" type="checkbox" />
-                        <span>+ workspace diff</span>
+                        <span>+ attach changes</span>
                       </label>
                     </div>
                     <button
@@ -430,7 +431,7 @@
                   <textarea
                     id="prompt-input"
                     rows="1"
-                    placeholder="Message this agent, or type @ to address any node… (⌘↵ / Ctrl+↵)"
+                    placeholder="Ask anything, or type @ to message another session… (⌘↵)"
                     aria-label="Prompt input"
                   ></textarea>
 
@@ -450,7 +451,7 @@
                           type="button"
                           class="mode-btn"
                           data-mode="steer"
-                          title="Inject mid-turn steering note"
+                          title="Send a course-correction while the agent is still working"
                         >
                           Steer
                         </button>
@@ -459,15 +460,15 @@
                         id="btn-composer-mention"
                         type="button"
                         class="btn btn-ghost btn-xs"
-                        title="Address another agent or spawn on a remote node (@)"
+                        title="Message another session or start one on another machine (@)"
                       >
-                        @ Target
+                        @ Send to
                       </button>
                       <button
                         id="btn-share-file"
                         type="button"
                         class="btn btn-ghost btn-xs"
-                        title="Share a workspace file as a BLAKE3 artifact"
+                        title="Share a file from this workspace"
                       >
                         Share File
                       </button>
@@ -548,7 +549,7 @@
                     id="btn-changes-pull"
                     type="button"
                     class="btn btn-ghost btn-xs hidden"
-                    title="Pull this session's uncommitted changes back into your local checkout over Iroh"
+                    title="Pull this session's uncommitted changes into your local repo"
                   >
                     ↓ Pull Local
                   </button>
@@ -657,7 +658,7 @@
                     id="preview-mode-switch"
                     class="mini-switch"
                     role="radiogroup"
-                    title="Proxy supports remote phones + WebSocket/HMR; Direct TCP uses local 127.0.0.1 origin"
+                    title="Proxy works on phones and remote browsers; Direct opens a local port on this computer"
                   >
                     <button type="button" class="mini-btn active" data-preview-mode="proxy">
                       Proxy
@@ -691,22 +692,22 @@
               <div id="preview-meta-bar" class="preview-meta-bar">
                 <div class="preview-status-row">
                   <span id="preview-tunnel-status" class="mono-subtle preview-status-text">
-                    Enter a remote loopback port to tunnel over Iroh /wisp/tunnel/1
+                    Enter a port to preview a web server running on this machine
                   </span>
                   <div id="preview-tunnel-controls" class="preview-tunnel-controls hidden">
                     <button
                       id="btn-copy-tcp"
                       type="button"
                       class="btn btn-ghost btn-xs"
-                      title="Copy local TCP tunnel URL (supports HMR, WebSockets, and curl)"
+                      title="Copy local forwarded URL"
                     >
-                      Copy TCP
+                      Copy URL
                     </button>
                     <button
                       id="btn-stop-tunnel"
                       type="button"
                       class="btn btn-danger-ghost btn-xs"
-                      title="Close active Iroh tunnel on daemon"
+                      title="Stop preview tunnel"
                     >
                       Stop
                     </button>
@@ -718,12 +719,11 @@
               <div class="preview-stage">
                 <div id="preview-placeholder" class="preview-placeholder">
                   <p id="preview-placeholder-title" class="preview-placeholder-title">
-                    Remote loopback preview
+                    Web Preview
                   </p>
                   <p id="preview-placeholder-copy" class="preview-placeholder-copy">
-                    Enter a port running on this node (e.g. 3000, 5173, 8090) or click a detected
-                    tunnel chip above. Traffic (HTTP + WebSockets/HMR) streams encrypted over Iroh
-                    <code>/wisp/tunnel/1</code>.
+                    Enter a port running on this machine (e.g. 3000, 5173, 8080) or click a
+                    detected port above. Supports live reload and WebSockets.
                   </p>
                 </div>
                 <iframe
@@ -749,8 +749,8 @@
             type="text"
             autocomplete="off"
             spellcheck="false"
-            placeholder="Jump to session, hand off laptop, or type @node/agent message…"
-            aria-label="Fleet command palette"
+            placeholder="Jump to a session, run an action, or type @machine message…"
+            aria-label="Quick switcher"
           />
           <kbd class="palette-esc">ESC</kbd>
         </div>
@@ -765,11 +765,11 @@
       </div>
     </dialog>
 
-    <!-- Share Workspace Artifact Modal -->
+    <!-- Share File Modal -->
     <dialog id="modal-share" class="modal">
       <form id="form-share" method="dialog" class="modal-body">
         <header class="modal-header">
-          <h3>Share Workspace Artifact</h3>
+          <h3>Share File</h3>
           <button
             type="button"
             class="icon-btn"
@@ -780,11 +780,10 @@
           </button>
         </header>
         <p class="modal-desc">
-          Ingests a file from the active session's workspace into the content-addressed BLAKE3 blob
-          store so peers on any paired Iroh node can fetch it.
+          Share a file from this workspace so it can be downloaded or referenced by other sessions.
         </p>
         <label class="field">
-          <span>Workspace File Path</span>
+          <span>File Path</span>
           <input
             id="share-path"
             type="text"
@@ -796,7 +795,7 @@
           <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-share">
             Cancel
           </button>
-          <button type="submit" class="btn btn-primary btn-sm">Publish BLAKE3 Artifact</button>
+          <button type="submit" class="btn btn-primary btn-sm">Share File</button>
         </footer>
       </form>
     </dialog>
@@ -805,13 +804,13 @@
     <dialog id="modal-new" class="modal">
       <form id="form-new-session" method="dialog" class="modal-body">
         <header class="modal-header">
-          <h3>New Agent Session</h3>
+          <h3>New Session</h3>
           <button type="button" class="icon-btn" data-close-modal="modal-new" aria-label="Close">
             ✕
           </button>
         </header>
         <label class="field">
-          <span>Target Node</span>
+          <span>Machine</span>
           <select id="new-node"></select>
         </label>
         <label class="field">
@@ -819,34 +818,34 @@
           <input id="new-title" type="text" placeholder="e.g., Auth refactor, Staging migration" />
         </label>
         <label class="field">
-          <span>Driver</span>
+          <span>Agent</span>
           <select id="new-driver"></select>
         </label>
         <label class="field">
-          <span>Workspace Path</span>
+          <span>Folder</span>
           <input id="new-workspace" type="text" value="." required />
         </label>
         <label class="field field-checkbox">
           <input id="new-worktree" type="checkbox" />
-          <span>Isolate in new git worktree (parallel branch without touching main checkout)</span>
+          <span>Run in a separate git worktree (own branch, leaves main checkout untouched)</span>
         </label>
         <label id="new-branch-field" class="field hidden">
-          <span>Worktree Branch Name (optional)</span>
+          <span>Branch Name (optional)</span>
           <input id="new-branch" type="text" placeholder="e.g., wisp/auth-fix (auto-generated if blank)" />
         </label>
         <label class="field">
-          <span>Initial Prompt (optional)</span>
+          <span>First Prompt (optional)</span>
           <textarea
             id="new-prompt"
             rows="3"
-            placeholder="What should this agent start working on?"
+            placeholder="What should this session work on?"
           ></textarea>
         </label>
         <footer class="modal-footer">
           <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-new">
             Cancel
           </button>
-          <button type="submit" class="btn btn-primary btn-sm">Spawn Session</button>
+          <button type="submit" class="btn btn-primary btn-sm">Start Session</button>
         </footer>
       </form>
     </dialog>
@@ -861,15 +860,14 @@
           </button>
         </header>
         <p class="modal-desc">
-          Branch this session's durable event log into a new actor—optionally switching to a
-          different harness driver.
+          Start a new session from this conversation, optionally switching to a different agent.
         </p>
         <label class="field">
           <span>New Title</span>
           <input id="fork-title" type="text" placeholder="Optional fork title" />
         </label>
         <label class="field">
-          <span>Target Driver</span>
+          <span>Agent</span>
           <select id="fork-driver"></select>
         </label>
         <footer class="modal-footer">
@@ -881,30 +879,30 @@
       </form>
     </dialog>
 
-    <!-- Hand Off Session Modal (Single Session Migration with Tier-1 / Tier-2 Preflight) -->
+    <!-- Move Session Modal -->
     <dialog id="modal-move" class="modal">
       <form id="form-move" method="dialog" class="modal-body">
         <header class="modal-header">
-          <h3>Hand Off Session</h3>
+          <h3>Move Session</h3>
           <button type="button" class="icon-btn" data-close-modal="modal-move" aria-label="Close">
             ✕
           </button>
         </header>
         <p class="modal-desc">
-          Freezes this session, streams its event log, uncommitted git diff, and native driver state
-          over Iroh, bumps generation, and tombstones the source copy.
+          Move this session, its conversation context, and any uncommitted changes to another
+          machine.
         </p>
         <label class="field">
-          <span>Destination Node</span>
+          <span>Destination Machine</span>
           <select id="move-target" required></select>
         </label>
         <div id="move-preflight" class="preflight-box"></div>
         <label class="field">
-          <span>Destination Workspace Hint (optional)</span>
+          <span>Destination Folder (optional)</span>
           <input
             id="move-workspace"
             type="text"
-            placeholder="Leave blank to reuse path or remote cwd"
+            placeholder="Leave blank to match current folder"
           />
         </label>
         <footer class="modal-footer">
@@ -912,17 +910,17 @@
             Cancel
           </button>
           <button id="btn-confirm-move" type="submit" class="btn btn-primary btn-sm">
-            Hand Off Session
+            Move Session
           </button>
         </footer>
       </form>
     </dialog>
 
-    <!-- Hand Off All Local Sessions ("Shut My Laptop" Batch Drain Modal) -->
+    <!-- Move All Local Sessions Modal -->
     <dialog id="modal-drain" class="modal">
       <form id="form-drain" method="dialog" class="modal-body">
         <header class="modal-header">
-          <h3>Hand Off Local Node</h3>
+          <h3>Move All Sessions</h3>
           <button
             type="button"
             class="icon-btn"
@@ -933,8 +931,8 @@
           </button>
         </header>
         <p class="modal-desc">
-          Migrate every active and cold session on your local machine to a remote server so you can
-          safely close your laptop while agents keep working.
+          Move all sessions on this machine to a remote server so you can close your laptop while
+          they keep running.
         </p>
         <label class="field">
           <span>Destination Server</span>
@@ -942,11 +940,11 @@
         </label>
         <div id="drain-session-preview" class="preflight-list"></div>
         <label class="field">
-          <span>Destination Workspace Hint (optional)</span>
+          <span>Destination Folder (optional)</span>
           <input
             id="drain-workspace"
             type="text"
-            placeholder="Optional base repo path on destination server"
+            placeholder="Optional repo path on the destination server"
           />
         </label>
         <footer class="modal-footer">
@@ -954,17 +952,17 @@
             Cancel
           </button>
           <button id="btn-confirm-drain" type="submit" class="btn btn-primary btn-sm">
-            Hand Off All Sessions
+            Move All Sessions
           </button>
         </footer>
       </form>
     </dialog>
 
-    <!-- Inter-Agent Envelope Modal -->
+    <!-- Message Another Session Modal -->
     <dialog id="modal-envelope" class="modal">
       <form id="form-envelope" method="dialog" class="modal-body">
         <header class="modal-header">
-          <h3>Send Inter-Agent Message</h3>
+          <h3>Message Another Session</h3>
           <button
             type="button"
             class="icon-btn"
@@ -975,8 +973,8 @@
           </button>
         </header>
         <p class="modal-desc">
-          Dispatches a durable <code>AgentEnvelope</code> into the recipient's inbox (local or
-          remote over Iroh) and wakes it automatically.
+          Send a message to another session on this machine or a paired server. If it's paused, it
+          will wake up automatically.
         </p>
         <label class="field">
           <span>Recipient Session</span>
@@ -993,139 +991,277 @@
         </label>
         <label class="field field-checkbox">
           <input id="env-attach-workspace" type="checkbox" />
-          <span>Attach uncommitted git diff &amp; untracked files (streams via Iroh BLAKE3)</span>
+          <span>Include uncommitted git changes from this workspace</span>
         </label>
         <footer class="modal-footer">
           <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-envelope">
             Cancel
           </button>
-          <button type="submit" class="btn btn-primary btn-sm">Dispatch Envelope</button>
+          <button type="submit" class="btn btn-primary btn-sm">Send Message</button>
         </footer>
       </form>
     </dialog>
 
-    <!-- Mesh Peers, Drivers & Pairing Modal -->
-    <dialog id="modal-peers" class="modal">
+    <!-- Unified Connect Modal -->
+    <dialog id="modal-connect" class="modal modal-wide">
       <div class="modal-body">
         <header class="modal-header">
-          <h3>Iroh Mesh Nodes &amp; Drivers</h3>
+          <h3>Connect &amp; Setup</h3>
           <button
             type="button"
             class="icon-btn"
-            data-close-modal="modal-peers"
+            data-close-modal="modal-connect"
             aria-label="Close"
           >
             ✕
           </button>
         </header>
-        <div id="peers-list" class="field"></div>
-        <div class="field">
-          <span>Generate Pairing Ticket (valid 5m)</span>
-          <button id="btn-gen-ticket" type="button" class="btn btn-secondary btn-sm">
-            Generate Ticket
-          </button>
-          <textarea
-            id="pair-ticket-out"
-            rows="2"
-            readonly
-            class="hidden"
-            placeholder="Ticket appears here…"
-          ></textarea>
-        </div>
-        <form id="form-join" class="field">
-          <span>Join Another Node (paste <code>wisp1_…</code> ticket)</span>
-          <input id="join-ticket-in" type="text" placeholder="wisp1_…" required />
-          <footer class="modal-footer">
-            <button type="submit" class="btn btn-primary btn-sm">Pair Node</button>
-          </footer>
-        </form>
-      </div>
-    </dialog>
 
-    <!-- Phone & Remote Access QR Pairing + Push Alerts Modal -->
-    <dialog id="modal-remote" class="modal">
-      <div class="modal-body">
-        <header class="modal-header">
-          <h3>Phone &amp; Remote Access</h3>
+        <div class="connect-tabs" role="tablist" aria-label="Connect options">
           <button
             type="button"
-            class="icon-btn"
-            data-close-modal="modal-remote"
-            aria-label="Close"
+            class="connect-tab active"
+            data-connect-tab="nodes"
+            role="tab"
+            aria-selected="true"
           >
-            ✕
+            Machines
           </button>
-        </header>
-        <p class="modal-desc">
-          Scan a single-use QR link from your phone (LAN, Tailscale, or reverse proxy) to install
-          <strong>wisp</strong> as a PWA with a BLAKE3-signed <code>HttpOnly</code> session cookie.
-        </p>
-
-        <div id="remote-status-box" class="preflight-box"></div>
-
-        <label class="field">
-          <span>Reachable URL / Origin (optional override)</span>
-          <input
-            id="remote-origin-input"
-            type="url"
-            placeholder="Auto-detected or e.g. https://macbook.tailnet.ts.net:7420"
-          />
-        </label>
-
-        <div style="display: flex; align-items: center; gap: 8px">
-          <button id="btn-gen-qr" type="button" class="btn btn-primary btn-sm">
-            Generate Pairing QR
+          <button
+            type="button"
+            class="connect-tab"
+            data-connect-tab="phone"
+            role="tab"
+            aria-selected="false"
+          >
+            Phone
           </button>
-          <span id="remote-token-preview" class="mono-subtle"></span>
+          <button
+            type="button"
+            class="connect-tab"
+            data-connect-tab="harnesses"
+            role="tab"
+            aria-selected="false"
+          >
+            Agents
+          </button>
         </div>
 
-        <div id="remote-qr-section" class="remote-qr-section hidden">
-          <div id="remote-qr-svg" class="qr-box" aria-label="Mobile pairing QR code"></div>
-          <span id="remote-qr-expiry" class="mono-subtle">Valid 10 minutes · single use</span>
-          <div class="copy-row">
-            <input id="remote-pair-url" type="text" readonly aria-label="Mobile pairing URL" />
-            <button id="btn-copy-pair-url" type="button" class="btn btn-secondary btn-xs">
-              Copy Link
+        <!-- Tab 1: Machines -->
+        <section id="connect-panel-nodes" class="connect-panel">
+          <div id="lan-pending-box" class="hidden"></div>
+
+          <div class="modal-section-title">
+            <span>Nearby on Wi-Fi</span>
+            <button id="btn-lan-refresh" type="button" class="text-btn">Refresh</button>
+          </div>
+          <div id="lan-peers-list" class="connect-list"></div>
+
+          <div class="modal-section-title">
+            <span>Add a Server via SSH</span>
+          </div>
+          <div class="preflight-box">
+            <div class="copy-row">
+              <input
+                id="ssh-target-input"
+                type="text"
+                placeholder="user@my-server (e.g. ubuntu@gpu-box)"
+                aria-label="SSH target host"
+              />
+              <button id="btn-copy-ssh-cmd" type="button" class="btn btn-secondary btn-xs">
+                Copy Command
+              </button>
+            </div>
+            <div id="ssh-cmd-preview" class="mono-subtle">
+              Run <code>wisp add-node user@server</code> in your terminal to install, start, and pair automatically.
+            </div>
+          </div>
+
+          <div class="modal-section-title">
+            <span>Connected Machines</span>
+          </div>
+          <div id="peers-list" class="connect-list"></div>
+
+          <details class="connect-details">
+            <summary>Pair with an Invite Code (no LAN or SSH)</summary>
+            <div class="connect-details-body">
+              <div class="preflight-row">
+                <span class="mono-subtle">Generate a 5-minute single-use invite</span>
+                <button id="btn-gen-ticket" type="button" class="btn btn-secondary btn-xs">
+                  Generate Invite
+                </button>
+              </div>
+              <div id="pair-invite-out" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
+                <div class="copy-row">
+                  <input id="pair-join-cmd" type="text" readonly aria-label="wisp join command" />
+                  <button id="btn-copy-join-cmd" type="button" class="btn btn-primary btn-xs">
+                    Copy Join
+                  </button>
+                </div>
+                <div class="copy-row">
+                  <input
+                    id="pair-bootstrap-cmd"
+                    type="text"
+                    readonly
+                    aria-label="Fresh server install + join one-liner"
+                  />
+                  <button id="btn-copy-bootstrap-cmd" type="button" class="btn btn-secondary btn-xs">
+                    Copy Fresh Install
+                  </button>
+                </div>
+              </div>
+              <form id="form-join" class="copy-row" style="margin-top:4px;">
+                <input
+                  id="join-ticket-in"
+                  type="text"
+                  placeholder="Paste `wisp join wisp1_…` or invite code"
+                  required
+                />
+                <button type="submit" class="btn btn-primary btn-xs">Pair</button>
+              </form>
+            </div>
+          </details>
+        </section>
+
+        <!-- Tab 2: Phone -->
+        <section id="connect-panel-phone" class="connect-panel hidden">
+          <div id="remote-status-box" class="preflight-box"></div>
+
+          <div id="remote-enable-cta" class="preflight-box hidden">
+            <div class="preflight-row">
+              <span><strong>Phone access is off</strong></span>
+            </div>
+            <div class="mono-subtle">
+              Allow your phone to connect over Wi-Fi or Tailscale. Only devices that scan this QR
+              code can sign in.
+            </div>
+            <div style="margin-top:4px;">
+              <button id="btn-enable-remote" type="button" class="btn btn-primary btn-sm">
+                Turn On Phone Access
+              </button>
+            </div>
+          </div>
+
+          <div id="remote-paired-banner" class="paired-success-banner hidden"></div>
+
+          <div id="remote-qr-container" class="hidden">
+            <div id="remote-origin-pills" class="origin-pills"></div>
+            <div id="remote-qr-section" class="remote-qr-section">
+              <div id="remote-qr-svg" class="qr-box" aria-label="Mobile pairing QR code"></div>
+              <span id="remote-qr-expiry" class="mono-subtle">Valid 10 minutes · single use</span>
+              <div class="copy-row">
+                <input id="remote-pair-url" type="text" readonly aria-label="Mobile pairing URL" />
+                <button id="btn-copy-pair-url" type="button" class="btn btn-secondary btn-xs">
+                  Copy Link
+                </button>
+                <button id="btn-gen-qr" type="button" class="btn btn-ghost btn-xs">Refresh</button>
+              </div>
+            </div>
+            <details class="connect-details" style="margin-top:6px;">
+              <summary>Custom URL (Tailscale Serve / Reverse Proxy)</summary>
+              <div class="connect-details-body">
+                <div class="copy-row">
+                  <input
+                    id="remote-origin-input"
+                    type="url"
+                    placeholder="https://macbook.tailnet.ts.net"
+                  />
+                  <button id="btn-apply-origin" type="button" class="btn btn-secondary btn-xs">
+                    Update QR
+                  </button>
+                </div>
+                <span id="remote-token-preview" class="mono-subtle"></span>
+              </div>
+            </details>
+          </div>
+
+          <div class="modal-section-title">
+            <span>Paired Devices</span>
+          </div>
+          <div id="paired-clients-list" class="connect-list"></div>
+
+          <div class="menu-divider"></div>
+
+          <div class="modal-section-title">
+            <span>Notifications</span>
+            <span id="alerts-perm-badge" class="tier-badge tier-2">checking…</span>
+          </div>
+
+          <label class="field field-checkbox">
+            <input id="toggle-os-alerts" type="checkbox" />
+            <span>Send a desktop/browser notification when a session asks for approval</span>
+          </label>
+
+          <label class="field field-checkbox">
+            <input id="toggle-chime" type="checkbox" />
+            <span>Play a subtle chime on new approvals</span>
+          </label>
+
+          <div class="preflight-row">
+            <button id="btn-test-alert" type="button" class="btn btn-secondary btn-xs">
+              Send Test Notification
+            </button>
+            <button
+              id="btn-disable-remote"
+              type="button"
+              class="btn btn-danger-ghost btn-xs hidden"
+            >
+              Turn Off Phone Access
             </button>
           </div>
-        </div>
+        </section>
 
-        <div class="menu-divider"></div>
+        <!-- Tab 3: Agents -->
+        <section id="connect-panel-harnesses" class="connect-panel hidden">
+          <div class="modal-section-title">
+            <span>Coding Agents on This Machine</span>
+            <button id="btn-drivers-refresh" type="button" class="btn btn-secondary btn-xs">
+              Re-check
+            </button>
+          </div>
+          <div id="harnesses-list" class="connect-list"></div>
 
-        <div class="modal-section-title">
-          <span>Approval &amp; Push Alerts</span>
-          <span id="alerts-perm-badge" class="tier-badge tier-2">checking…</span>
-        </div>
-
-        <label class="field field-checkbox">
-          <input id="toggle-os-alerts" type="checkbox" />
-          <span>Notify via OS / Browser alerts when any agent requests approval</span>
-        </label>
-
-        <label class="field field-checkbox">
-          <input id="toggle-chime" type="checkbox" />
-          <span>Play subtle audio chime on new pending approval</span>
-        </label>
+          <div id="setup-term-wrap" class="setup-term-wrap hidden">
+            <div class="setup-term-header">
+              <span id="setup-term-title" class="mono-subtle">Setup terminal</span>
+              <div style="display:flex;gap:6px;">
+                <button id="btn-setup-ctrlc" type="button" class="btn btn-ghost btn-xs">^C</button>
+                <button id="btn-setup-close" type="button" class="btn btn-ghost btn-xs">Close</button>
+              </div>
+            </div>
+            <pre
+              id="setup-term-screen"
+              class="setup-term-screen"
+              tabindex="0"
+              aria-label="Interactive setup terminal"
+            ></pre>
+            <form id="form-setup-input" class="copy-row">
+              <input
+                id="setup-term-input"
+                type="text"
+                placeholder="Type input or press Enter…"
+                autocomplete="off"
+              />
+              <button type="submit" class="btn btn-secondary btn-xs">Send</button>
+            </form>
+          </div>
+        </section>
 
         <footer class="modal-footer">
-          <button id="btn-test-alert" type="button" class="btn btn-secondary btn-sm">
-            Send Test Alert
-          </button>
-          <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-remote">
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-connect">
             Done
           </button>
         </footer>
       </div>
     </dialog>
 
-    <!-- Full-Screen Remote Auth Gate (Hidden on trusted local loopback) -->
-    <div id="auth-gate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-label="Remote sign in">
+    <!-- Full-Screen Remote Auth Gate -->
+    <div id="auth-gate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-label="Sign in">
       <form id="form-auth-login" class="auth-card">
-        <p class="eyebrow">wisp · Remote Access</p>
-        <h2>Sign in to control plane</h2>
+        <p class="eyebrow">wisp</p>
+        <h2>Sign in</h2>
         <p class="modal-desc">
-          Remote connections require your daemon access token or a single-use pairing QR scanned
-          from the desktop UI.
+          Scan the QR code from Wisp on your computer, or paste your access token below.
         </p>
         <label class="field">
           <span>Access Token</span>
@@ -1133,7 +1269,7 @@
             id="auth-token-input"
             type="password"
             autocomplete="current-password"
-            placeholder="Paste token from wisp daemon startup logs…"
+            placeholder="Paste access token…"
             required
           />
         </label>

@@ -5,9 +5,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use wisp_proto::{MobilePairLink, RemoteAuthStatus, now_ms};
+use std::sync::atomic::{AtomicBool, Ordering};
+use wisp_proto::{MobilePairLink, PairedClientInfo, ReachableOrigin, RemoteAuthStatus, now_ms};
 
 pub const AUTH_COOKIE_NAME: &str = "wisp_session";
 const PAIR_TTL_MS: i64 = 10 * 60 * 1000; // 10 minutes
@@ -26,8 +27,14 @@ pub struct RemoteAuth {
     pub bind_addr: SocketAddr,
     pub public_url: Option<String>,
     pub require_auth_always: bool,
+    /// Path for persisted paired mobile/browser clients.
+    clients_path: PathBuf,
+    /// True when hot-bound LAN/Tailscale listeners are active alongside a loopback primary bind.
+    lan_listener_active: AtomicBool,
     /// Ephemeral one-time mobile pairing codes (`code -> expires_at_ms`).
     mobile_codes: Mutex<HashMap<String, i64>>,
+    /// Active paired browser/phone clients (`client_id -> PairedClientInfo`).
+    paired_clients: Mutex<HashMap<String, PairedClientInfo>>,
 }
 
 impl RemoteAuth {
@@ -69,6 +76,12 @@ impl RemoteAuth {
         };
 
         let mac_key = *blake3::hash(format!("wisp-cookie-key:{bearer_token}").as_bytes()).as_bytes();
+        let clients_path = data_dir.join("paired_clients.json");
+        let loaded_clients: HashMap<String, PairedClientInfo> = fs::read_to_string(&clients_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<PairedClientInfo>>(&s).ok())
+            .map(|list| list.into_iter().map(|c| (c.client_id.clone(), c)).collect())
+            .unwrap_or_default();
 
         Ok(Self {
             mac_key,
@@ -76,8 +89,63 @@ impl RemoteAuth {
             bind_addr,
             public_url: public_url.map(|u| u.trim_end_matches('/').to_string()),
             require_auth_always,
+            clients_path,
+            lan_listener_active: AtomicBool::new(false),
             mobile_codes: Mutex::new(HashMap::new()),
+            paired_clients: Mutex::new(loaded_clients),
         })
+    }
+
+    pub fn set_lan_listener_active(&self, active: bool) {
+        self.lan_listener_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn is_lan_listener_active(&self) -> bool {
+        self.lan_listener_active.load(Ordering::Relaxed)
+    }
+
+    pub fn list_paired_clients(&self) -> Vec<PairedClientInfo> {
+        let mut list: Vec<PairedClientInfo> = self
+            .paired_clients
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        list.sort_by(|a, b| b.paired_at_ms.cmp(&a.paired_at_ms));
+        list
+    }
+
+    pub fn register_paired_client(&self, user_agent: &str, ip: IpAddr) -> PairedClientInfo {
+        let client_id = format!("cli_{}", ulid::Ulid::new().to_string().to_lowercase());
+        let info = PairedClientInfo {
+            client_id: client_id.clone(),
+            label: summarize_user_agent(user_agent),
+            user_agent: user_agent.chars().take(160).collect(),
+            ip: ip.to_string(),
+            paired_at_ms: now_ms(),
+        };
+        if let Ok(mut map) = self.paired_clients.lock() {
+            map.insert(client_id, info.clone());
+            self.persist_clients_locked(&map);
+        }
+        info
+    }
+
+    pub fn revoke_paired_client(&self, client_id: &str) -> bool {
+        if let Ok(mut map) = self.paired_clients.lock() {
+            let removed = map.remove(client_id).is_some();
+            if removed {
+                self.persist_clients_locked(&map);
+            }
+            return removed;
+        }
+        false
+    }
+
+    fn persist_clients_locked(&self, map: &HashMap<String, PairedClientInfo>) {
+        let list: Vec<&PairedClientInfo> = map.values().collect();
+        if let Ok(bytes) = serde_json::to_vec_pretty(&list) {
+            let _ = fs::write(&self.clients_path, bytes);
+        }
     }
 
     pub fn bearer_token(&self) -> &str {
@@ -136,8 +204,16 @@ impl RemoteAuth {
 
     /// Issue a signed `wisp_session` cookie value valid for 30 days.
     pub fn issue_cookie_header(&self, secure: bool) -> String {
+        self.issue_client_cookie_header(None, secure)
+    }
+
+    /// Issue a signed per-client `wisp_session` cookie (`v2.<client_id>.<exp>.<sig>`) that can be revoked individually.
+    pub fn issue_client_cookie_header(&self, client_id: Option<&str>, secure: bool) -> String {
         let exp = now_ms() + 30 * 24 * 60 * 60 * 1000;
-        let payload = format!("v1.{exp}");
+        let payload = match client_id {
+            Some(cid) => format!("v2.{cid}.{exp}"),
+            None => format!("v1.{exp}"),
+        };
         let sig = blake3::keyed_hash(&self.mac_key, payload.as_bytes());
         let val = format!("{payload}.{}", URL_SAFE_NO_PAD.encode(sig.as_bytes()));
         let sec = if secure { "; Secure" } else { "" };
@@ -151,31 +227,66 @@ impl RemoteAuth {
     }
 
     fn verify_cookie_value(&self, val: &str) -> bool {
-        let mut parts = val.splitn(3, '.');
-        let Some(ver) = parts.next() else { return false };
-        let Some(exp_str) = parts.next() else { return false };
-        let Some(sig_b64) = parts.next() else { return false };
-        if ver != "v1" {
-            return false;
+        let parts: Vec<&str> = val.split('.').collect();
+        match parts.as_slice() {
+            ["v1", exp_str, sig_b64] => {
+                let Ok(exp) = exp_str.parse::<i64>() else {
+                    return false;
+                };
+                if now_ms() > exp {
+                    return false;
+                }
+                let expected = blake3::keyed_hash(&self.mac_key, format!("v1.{exp_str}").as_bytes());
+                let expected_b64 = URL_SAFE_NO_PAD.encode(expected.as_bytes());
+                constant_time_eq(sig_b64.as_bytes(), expected_b64.as_bytes())
+            }
+            ["v2", client_id, exp_str, sig_b64] => {
+                let Ok(exp) = exp_str.parse::<i64>() else {
+                    return false;
+                };
+                if now_ms() > exp {
+                    return false;
+                }
+                let is_active = self
+                    .paired_clients
+                    .lock()
+                    .map(|m| m.contains_key(*client_id))
+                    .unwrap_or(false);
+                if !is_active {
+                    return false;
+                }
+                let expected = blake3::keyed_hash(
+                    &self.mac_key,
+                    format!("v2.{client_id}.{exp_str}").as_bytes(),
+                );
+                let expected_b64 = URL_SAFE_NO_PAD.encode(expected.as_bytes());
+                constant_time_eq(sig_b64.as_bytes(), expected_b64.as_bytes())
+            }
+            _ => false,
         }
-        let Ok(exp) = exp_str.parse::<i64>() else {
-            return false;
-        };
-        if now_ms() > exp {
-            return false;
-        }
-        let expected = blake3::keyed_hash(&self.mac_key, format!("{ver}.{exp_str}").as_bytes());
-        let expected_b64 = URL_SAFE_NO_PAD.encode(expected.as_bytes());
-        constant_time_eq(sig_b64.as_bytes(), expected_b64.as_bytes())
     }
 
     pub fn status(&self, authenticated: bool) -> RemoteAuthStatus {
+        self.status_with_origins(authenticated, Vec::new())
+    }
+
+    pub fn status_with_origins(
+        &self,
+        authenticated: bool,
+        detected_origins: Vec<ReachableOrigin>,
+    ) -> RemoteAuthStatus {
+        let lan_active = self.is_lan_listener_active();
         RemoteAuthStatus {
-            remote_access_enabled: self.is_non_loopback_bind() || self.public_url.is_some(),
+            remote_access_enabled: self.is_non_loopback_bind()
+                || self.public_url.is_some()
+                || lan_active,
             require_auth_always: self.require_auth_always,
             authenticated,
             bind_addr: self.bind_addr.to_string(),
             public_url: self.public_url.clone(),
+            lan_listener_active: lan_active,
+            detected_origins,
+            paired_clients: self.list_paired_clients(),
         }
     }
 
@@ -226,6 +337,38 @@ impl RemoteAuth {
         map.retain(|_, exp| *exp > now);
         map.remove(code).map(|exp| exp > now).unwrap_or(false)
     }
+}
+
+fn summarize_user_agent(ua: &str) -> String {
+    let lower = ua.to_ascii_lowercase();
+    let device = if lower.contains("iphone") {
+        "iPhone"
+    } else if lower.contains("ipad") {
+        "iPad"
+    } else if lower.contains("android") {
+        "Android"
+    } else if lower.contains("macintosh") || lower.contains("mac os") {
+        "Mac"
+    } else if lower.contains("windows") {
+        "Windows"
+    } else if lower.contains("linux") {
+        "Linux"
+    } else {
+        "Browser"
+    };
+    let browser = if lower.contains("crios") || (lower.contains("chrome") && !lower.contains("edg"))
+    {
+        "Chrome"
+    } else if lower.contains("firefox") || lower.contains("fxios") {
+        "Firefox"
+    } else if lower.contains("edg") {
+        "Edge"
+    } else if lower.contains("safari") {
+        "Safari"
+    } else {
+        "Client"
+    };
+    format!("{device} · {browser}")
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -566,6 +709,27 @@ mod tests {
         let mut cookie_hdrs = HeaderMap::new();
         cookie_hdrs.insert(axum::http::header::COOKIE, cookie_pair.parse().unwrap());
         assert!(auth.is_authorized(remote, &cookie_hdrs));
+
+        // Signed v2 per-client session cookie authorizes remote and can be individually revoked
+        let client = auth.register_paired_client(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+            remote,
+        );
+        assert_eq!(client.label, "iPhone · Safari");
+        assert_eq!(auth.list_paired_clients().len(), 1);
+
+        let set_v2 = auth.issue_client_cookie_header(Some(&client.client_id), false);
+        let v2_pair = set_v2.split(';').next().unwrap();
+        let mut v2_hdrs = HeaderMap::new();
+        v2_hdrs.insert(axum::http::header::COOKIE, v2_pair.parse().unwrap());
+        assert!(auth.is_authorized(remote, &v2_hdrs));
+
+        assert!(auth.revoke_paired_client(&client.client_id));
+        assert!(
+            !auth.is_authorized(remote, &v2_hdrs),
+            "revoked client cookie must be immediately rejected"
+        );
+        assert!(auth.list_paired_clients().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

@@ -1,5 +1,6 @@
 use crate::{
-    AgentDriver, DriverCapabilities, DriverEvent, DriverHandle, DriverStartContext, binary_in_path,
+    AgentDriver, DriverCapabilities, DriverDiagnostic, DriverEvent, DriverHandle,
+    DriverStartContext, binary_in_path, resolve_binary_path,
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -12,7 +13,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc};
-use wisp_proto::{ApprovalDecision, DeltaChannel, PromptMode, new_turn_id};
+use wisp_proto::{ApprovalDecision, DeltaChannel, DriverHealth, PromptMode, new_turn_id};
 
 /// Generic Agent Client Protocol (ACP) JSON-RPC 2.0 driver over stdio.
 ///
@@ -245,6 +246,41 @@ impl AgentDriver for AcpDriver {
 
     fn is_available(&self) -> bool {
         self.resolve_launch().is_some()
+    }
+
+    fn diagnose(&self) -> DriverDiagnostic {
+        let install_cmd = Some("npm install -g opencode-ai".to_string());
+        if let Some((bin, args)) = self.resolve_launch() {
+            let resolved = resolve_binary_path(&bin)
+                .map(|p| p.display().to_string())
+                .unwrap_or(bin.clone());
+            let detail = if args.is_empty() {
+                format!("Using `{bin}`")
+            } else {
+                format!("Using `{bin} {}`", args.join(" "))
+            };
+            DriverDiagnostic {
+                available: true,
+                health: DriverHealth::Ready,
+                version: None,
+                binary_path: Some(resolved),
+                status_detail: Some(detail),
+                install_command: install_cmd,
+                login_command: None,
+            }
+        } else {
+            DriverDiagnostic {
+                available: false,
+                health: DriverHealth::NotInstalled,
+                version: None,
+                binary_path: None,
+                status_detail: Some(
+                    "No ACP CLI found (install `opencode` or set `WISP_ACP_CMD`)".into(),
+                ),
+                install_command: install_cmd,
+                login_command: None,
+            }
+        }
     }
 
     async fn start(

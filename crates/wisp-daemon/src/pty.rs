@@ -15,6 +15,26 @@ pub fn spawn_workspace_pty(
     cols: u16,
     rows: u16,
 ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+    spawn_pty_internal(workspace, None, cols, rows)
+}
+
+/// Spawn a POSIX PTY executing a single allowlisted command (`<shell> -lc <command>`) so
+/// interactive installers and OAuth sign-in flows (`claude auth login`, `codex login`) work live.
+pub fn spawn_command_pty(
+    workspace: &Path,
+    command_str: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+    spawn_pty_internal(workspace, Some(command_str), cols, rows)
+}
+
+fn spawn_pty_internal(
+    workspace: &Path,
+    command_str: Option<&str>,
+    cols: u16,
+    rows: u16,
+) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
     let mut master_raw: libc::c_int = -1;
     let mut slave_raw: libc::c_int = -1;
     let mut ws = libc::winsize {
@@ -67,6 +87,9 @@ pub fn spawn_workspace_pty(
     };
 
     let mut cmd = Command::new(&shell);
+    if let Some(script) = command_str {
+        cmd.args(["-lc", script]);
+    }
     cmd.current_dir(&cwd)
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
@@ -87,9 +110,10 @@ pub fn spawn_workspace_pty(
         });
     }
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawning interactive shell '{shell}'"))?;
+    let child = std::sync::Arc::new(std::sync::Mutex::new(
+        cmd.spawn()
+            .with_context(|| format!("spawning interactive shell '{shell}'"))?,
+    ));
 
     // Drop parent's copy of slave fd so EOF propagates cleanly when child exits
     drop(slave_fd);
@@ -101,8 +125,9 @@ pub fn spawn_workspace_pty(
     let (in_tx, mut in_rx) = mpsc::channel::<PtyFrame>(64);
     let (out_tx, out_rx) = mpsc::channel::<PtyFrame>(128);
 
-    // Blocking reader thread: streams PTY output into async `out_tx`
+    // Blocking reader thread: streams PTY output into async `out_tx` and emits `Exited` on EOF.
     let out_tx_read = out_tx.clone();
+    let child_read = std::sync::Arc::clone(&child);
     std::thread::spawn(move || {
         let mut reader = File::from(reader_fd);
         let mut buf = [0u8; 4096];
@@ -122,9 +147,16 @@ pub fn spawn_workspace_pty(
                 Err(_) => break,
             }
         }
+        let code = child_read
+            .lock()
+            .ok()
+            .and_then(|mut c| c.wait().ok())
+            .and_then(|s| s.code())
+            .unwrap_or(0);
+        let _ = out_tx_read.blocking_send(PtyFrame::Exited { code });
     });
 
-    // Writer + lifecycle thread: writes input, applies TIOCSWINSZ resize, kills shell on channel drop
+    // Writer + lifecycle thread: writes input, applies TIOCSWINSZ resize, kills child on channel drop.
     std::thread::spawn(move || {
         let mut writer = File::from(writer_fd);
         while let Some(frame) = in_rx.blocking_recv() {
@@ -150,13 +182,10 @@ pub fn spawn_workspace_pty(
                 _ => {}
             }
         }
-        let _ = child.kill();
-        let code = child
-            .wait()
-            .ok()
-            .and_then(|s| s.code())
-            .unwrap_or(-1);
-        let _ = out_tx.blocking_send(PtyFrame::Exited { code });
+        if let Ok(mut c) = child.lock() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     });
 
     Ok((in_tx, out_rx))

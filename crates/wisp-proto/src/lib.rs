@@ -465,6 +465,27 @@ pub struct SessionSummary {
     pub owner_name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverHealth {
+    #[default]
+    Ready,
+    NeedsAuth,
+    Broken,
+    NotInstalled,
+}
+
+impl DriverHealth {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::NeedsAuth => "needs_auth",
+            Self::Broken => "broken",
+            Self::NotInstalled => "not_installed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriverDescriptor {
     pub name: String,
@@ -474,6 +495,18 @@ pub struct DriverDescriptor {
     pub approvals: bool,
     pub mid_turn_steer: bool,
     pub native_teleport: bool,
+    #[serde(default)]
+    pub health: DriverHealth,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub status_detail: Option<String>,
+    #[serde(default)]
+    pub install_command: Option<String>,
+    #[serde(default)]
+    pub login_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -555,7 +588,12 @@ impl PairingTicket {
 
     pub fn decode(raw: &str) -> Result<Self, String> {
         use base64::Engine;
-        let trimmed = raw.trim();
+        let mut trimmed = raw.trim();
+        // Tolerate users pasting a full `wisp join wisp1_...` or quoted command
+        if let Some(idx) = trimmed.find("wisp1_") {
+            trimmed = trimmed[idx..].split_whitespace().next().unwrap_or(trimmed);
+            trimmed = trimmed.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | ';' | ')'));
+        }
         let body = trimmed
             .strip_prefix("wisp1_")
             .ok_or_else(|| "ticket must start with 'wisp1_'".to_string())?;
@@ -701,6 +739,27 @@ pub struct WorkspacePullResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReachableOrigin {
+    pub label: String,
+    /// "public" | "tailscale" | "lan" | "loopback"
+    pub kind: String,
+    pub url: String,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairedClientInfo {
+    pub client_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub user_agent: String,
+    #[serde(default)]
+    pub ip: String,
+    pub paired_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteAuthStatus {
     pub remote_access_enabled: bool,
     pub require_auth_always: bool,
@@ -708,6 +767,12 @@ pub struct RemoteAuthStatus {
     pub bind_addr: String,
     #[serde(default)]
     pub public_url: Option<String>,
+    #[serde(default)]
+    pub lan_listener_active: bool,
+    #[serde(default)]
+    pub detected_origins: Vec<ReachableOrigin>,
+    #[serde(default)]
+    pub paired_clients: Vec<PairedClientInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -718,12 +783,55 @@ pub struct MobilePairLink {
     pub qr_svg: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredLanPeer {
+    pub endpoint_id: EndpointId,
+    pub node_name: String,
+    pub addr_json: String,
+    pub lan_ip: String,
+    pub http_port: u16,
+    #[serde(default)]
+    pub drivers_ready: Vec<String>,
+    #[serde(default)]
+    pub already_paired: bool,
+    pub last_seen_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingLanPairRequest {
+    pub request_id: String,
+    pub remote_endpoint_id: EndpointId,
+    pub remote_name: String,
+    pub sas_code: String,
+    /// "incoming" | "outgoing"
+    pub direction: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
 /// RPC requests exchanged over Iroh QUIC bi-streams on `WISP_RPC_ALPN`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcRequest {
     Pair {
         token: String,
+        node_name: String,
+        addr_json: String,
+        drivers: Vec<DriverDescriptor>,
+    },
+    /// LAN auto-discovery pairing step 1: initiator proposes pairing with a random nonce;
+    /// both nodes derive the identical 6-digit SAS verification code from `(id_a, id_b, nonce)`.
+    LanPairPropose {
+        request_id: String,
+        nonce: String,
+        node_name: String,
+        addr_json: String,
+        drivers: Vec<DriverDescriptor>,
+    },
+    /// LAN auto-discovery pairing step 2: target confirms SAS code and completes mutual pairing.
+    LanPairApprove {
+        request_id: String,
+        nonce: String,
         node_name: String,
         addr_json: String,
         drivers: Vec<DriverDescriptor>,
@@ -888,5 +996,44 @@ pub enum WsServerMessage {
     SessionUpdated { session: SessionSummary },
     PeerUpdated { peer: PeerInfo },
     ReplayComplete { session_id: SessionId, last_seq: u64 },
+    ClientPaired { client: PairedClientInfo },
+    LanPeerDiscovered { peer: DiscoveredLanPeer },
+    LanPairRequested { request: PendingLanPairRequest },
+    LanPairResolved {
+        request_id: String,
+        approved: bool,
+        #[serde(default)]
+        peer_label: Option<String>,
+    },
+    DriversUpdated { drivers: Vec<DriverDescriptor> },
     Pong,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_ticket_decode_accepts_full_wisp_join_command() {
+        let ticket = PairingTicket {
+            endpoint_id: "node_abc".into(),
+            node_name: "laptop".into(),
+            addr_json: r#"{"id":"node_abc"}"#.into(),
+            token: "tok_12345".into(),
+            role: PeerRole::default(),
+            expires_at_ms: 9_999_999_999_999,
+        };
+        let encoded = ticket.encode().expect("encode");
+        assert!(encoded.starts_with("wisp1_"));
+
+        // Raw ticket
+        let d1 = PairingTicket::decode(&encoded).expect("raw decode");
+        assert_eq!(d1.token, "tok_12345");
+
+        // Full pasted `wisp join wisp1_...` command with whitespace/quotes
+        let pasted = format!("  wisp join '{encoded}'  \n");
+        let d2 = PairingTicket::decode(&pasted).expect("forgiving decode");
+        assert_eq!(d2.endpoint_id, "node_abc");
+        assert_eq!(d2.token, "tok_12345");
+    }
 }

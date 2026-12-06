@@ -308,3 +308,47 @@ async fn iroh_mesh_pair_remote_spawn_envelope_and_live_migration() -> Result<()>
     let _ = intruder_net.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn lan_pair_sas_handshake_mutually_authorizes_peers() -> Result<()> {
+    let (macbook, macbook_store, mac_net) = spawn_test_node("macbook").await?;
+    let (studio, studio_store, studio_net) = spawn_test_node("studio").await?;
+
+    // Simulate UDP multicast beacon having discovered `studio` on the LAN
+    macbook
+        .register_lan_peer(wisp_proto::DiscoveredLanPeer {
+            endpoint_id: studio.node_id.clone(),
+            node_name: studio.node_name.clone(),
+            addr_json: studio_net.addr_json()?,
+            lan_ip: "192.168.1.42".into(),
+            http_port: 7420,
+            drivers_ready: vec!["mock".into()],
+            already_paired: false,
+            last_seen_ms: wisp_proto::now_ms(),
+        })
+        .await;
+
+    // Step 1: MacBook proposes LAN pairing -> receives 6-digit SAS code
+    let outgoing = macbook.propose_lan_pair(&studio.node_id).await?;
+    assert_eq!(outgoing.direction, "outgoing");
+    assert_eq!(outgoing.sas_code.len(), 7);
+
+    // Step 2: Studio must now hold an incoming request with the EXACT same SAS code
+    let incoming_list = studio.list_pending_lan_pairs().await;
+    assert_eq!(incoming_list.len(), 1);
+    assert_eq!(incoming_list[0].direction, "incoming");
+    assert_eq!(incoming_list[0].sas_code, outgoing.sas_code);
+
+    // Step 3: Studio approves by typing the SAS code (even with a hyphen instead of space)
+    let hyphenated_code = outgoing.sas_code.replace(' ', "-");
+    let paired_mac = studio.approve_lan_pair(&hyphenated_code).await?;
+    assert_eq!(paired_mac.endpoint_id, macbook.node_id);
+
+    // Step 4: Both sides must now be mutually authorized in SQLite!
+    assert!(studio_store.is_peer_authorized(&macbook.node_id)?);
+    assert!(macbook_store.is_peer_authorized(&studio.node_id)?);
+
+    let _ = mac_net.shutdown().await;
+    let _ = studio_net.shutdown().await;
+    Ok(())
+}

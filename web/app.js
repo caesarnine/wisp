@@ -81,6 +81,19 @@ const state = {
     chime: localStorage.getItem("wisp-chime") === "1",
   },
   seenApprovalIds: new Set(),
+
+  // Unified Connect Device & Harnesses Modal State
+  connectTab: "nodes", // "nodes" | "phone" | "harnesses"
+  lanPeers: [],
+  lanPendingRequests: [],
+  selectedOrigin: null,
+  setupTerm: {
+    ws: null,
+    raw: "",
+    running: false,
+    driver: null,
+    action: null,
+  },
 };
 
 const el = (id) => document.getElementById(id);
@@ -133,6 +146,19 @@ function escapeHtml(s) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+function formatStateLabel(st) {
+  switch (st) {
+    case "cold":
+      return "paused";
+    case "waiting_approval":
+      return "needs approval";
+    case "migrating":
+      return "moving";
+    default:
+      return String(st || "").replace("_", " ");
+  }
 }
 
 function formatTime(ms) {
@@ -193,7 +219,7 @@ function isMobileViewport() {
 function isEditableFocused() {
   const a = document.activeElement;
   if (!a) return false;
-  if (a.id === "term-screen") return true;
+  if (a.id === "term-screen" || a.id === "setup-term-screen") return true;
   const tag = a.tagName;
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || a.isContentEditable;
 }
@@ -570,6 +596,10 @@ function pickDefaultDriverForNode(endpointId) {
   const drivers = getPeerDrivers(endpointId);
   const preferred = ["claude", "codex", "pi", "mock"];
   for (const name of preferred) {
+    const hit = drivers.find((d) => d.name === name && d.health === "ready");
+    if (hit) return hit.name;
+  }
+  for (const name of preferred) {
     const hit = drivers.find((d) => d.name === name && d.available);
     if (hit) return hit.name;
   }
@@ -595,17 +625,26 @@ function populateDriverSelect(selectEl, drivers, selectedValue = null) {
   for (const d of drivers) {
     const opt = document.createElement("option");
     opt.value = d.name;
-    const avail = d.available ? "" : " (not installed)";
-    const t1 = d.native_teleport ? " · Tier-1" : "";
-    opt.textContent = `${d.name}${t1}${avail}`;
+    let statusSuffix = "";
+    if (!d.available) {
+      statusSuffix = d.health === "broken" ? " (broken)" : " (not installed)";
+    } else if (d.health === "needs_auth") {
+      statusSuffix = " (sign in needed)";
+    }
+    opt.textContent = `${d.name}${statusSuffix}`;
     opt.disabled = !d.available;
     selectEl.appendChild(opt);
   }
   if (current && Array.from(selectEl.options).some((o) => o.value === current && !o.disabled)) {
     selectEl.value = current;
   } else {
-    const firstEnabled = Array.from(selectEl.options).find((o) => !o.disabled);
-    if (firstEnabled) selectEl.value = firstEnabled.value;
+    const firstReady = drivers.find((d) => d.available && d.health === "ready" && d.name !== "mock");
+    if (firstReady) {
+      selectEl.value = firstReady.name;
+    } else {
+      const firstEnabled = Array.from(selectEl.options).find((o) => !o.disabled);
+      if (firstEnabled) selectEl.value = firstEnabled.value;
+    }
   }
 }
 
@@ -625,8 +664,13 @@ function renderDrivers() {
 function renderPeers() {
   const peers = getSortedPeers();
   const onlineCount = peers.filter((p) => p.is_local || p.online).length;
-  el("peer-count-label").textContent =
-    peers.length === 1 ? "1 node" : `${onlineCount}/${peers.length} nodes`;
+  const peerLabel = el("peer-count-label");
+  if (peerLabel) {
+    const localName = (state.info && state.info.node_name) || "local";
+    peerLabel.textContent =
+      peers.length <= 1 ? localName : `${onlineCount}/${peers.length} machines`;
+    peerLabel.title = peers.length <= 1 ? `${localName} (this machine)` : `${onlineCount} of ${peers.length} machines online`;
+  }
 
   const dot = el("fleet-health-dot");
   if (dot) {
@@ -663,12 +707,13 @@ function renderPeers() {
       const drivers = Array.isArray(p.drivers) ? p.drivers : [];
       const driversHtml = drivers.length
         ? drivers
+            .filter((d) => d.name !== "mock")
             .map(
               (d) =>
-                `<span class="driver-tag ${d.available ? "" : "unavailable"}" title="${escapeHtml(d.description || d.name)}">${escapeHtml(d.name)}${d.native_teleport && d.available ? " · T1" : ""}</span>`
+                `<span class="driver-tag ${d.available ? "" : "unavailable"}" title="${escapeHtml(d.status_detail || d.description || d.name)}">${escapeHtml(d.name)}</span>`
             )
             .join("")
-        : `<span class="mono-subtle">No driver info yet</span>`;
+        : `<span class="mono-subtle">No agents detected</span>`;
 
       card.innerHTML = `
         <div class="peer-card-top">
@@ -806,7 +851,7 @@ function createSessionButton(s, { showOwner = false } = {}) {
     </div>
     <div class="session-item-meta">
       <span class="dot-state dot-${s.state}"></span>
-      <span>${escapeHtml(ownerPrefix)}${escapeHtml(s.driver)} · ${s.state.replace("_", " ")} · #${s.last_seq}</span>
+      <span>${escapeHtml(ownerPrefix)}${escapeHtml(s.driver)} · ${escapeHtml(formatStateLabel(s.state))}</span>
     </div>
   `;
   return btn;
@@ -1531,7 +1576,7 @@ function connectTerminal(sessionId) {
   const rows = Math.max(16, Math.min(60, Math.floor((h - 20) / 18) || 26));
 
   state.terminal.sessionId = sessionId;
-  state.terminal.raw = `\x1b[90mConnecting interactive PTY → @${(s && s.owner_name) || "local"}…\x1b[0m\n`;
+  state.terminal.raw = `\x1b[90mConnecting shell on @${(s && s.owner_name) || "local"}…\x1b[0m\n`;
   renderTermScreen();
 
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -1637,7 +1682,7 @@ function applyPreviewModeUrl() {
   if (el("link-preview-tab")) el("link-preview-tab").href = targetUrl;
   const statusEl = el("preview-tunnel-status");
   if (statusEl) {
-    const modeTag = state.preview.mode === "direct" ? "Direct TCP" : "Proxy+WS";
+    const modeTag = state.preview.mode === "direct" ? "Direct" : "Proxy";
     statusEl.innerHTML = `● ${modeTag} <a href="${escapeHtml(tun.local_url)}" target="_blank" rel="noopener"><code>${escapeHtml(tun.local_url)}</code></a> → @${escapeHtml(tun.node_name)}:${tun.remote_port}`;
   }
   showPreviewIframe(targetUrl);
@@ -1673,7 +1718,7 @@ async function openRemotePreview(nodeId, nodeName, port, subpath = "/") {
     el("preview-tunnel-controls").classList.add("hidden");
     showPreviewPlaceholder(
       `Preview @${resolvedNodeName}`,
-      `Enter a loopback port running on <code>@${escapeHtml(resolvedNodeName)}</code> (e.g. 3000, 5173, 8090) to open an encrypted Iroh <code>/wisp/tunnel/1</code> preview (HTTP + WebSockets/HMR).`
+      `Enter a port running on <code>@${escapeHtml(resolvedNodeName)}</code> (e.g. 3000, 5173, 8080) to preview it right here.`
     );
     el("preview-port-input").focus();
     return;
@@ -1683,7 +1728,7 @@ async function openRemotePreview(nodeId, nodeName, port, subpath = "/") {
   state.preview.subpath = subpath || "/";
   el("preview-port-input").value = String(targetPort);
   const statusEl = el("preview-tunnel-status");
-  statusEl.textContent = `Opening Iroh /wisp/tunnel/1 → @${resolvedNodeName}:${targetPort}…`;
+  statusEl.textContent = `Connecting to @${resolvedNodeName}:${targetPort}…`;
 
   try {
     const tunnel = await api("/api/tunnels", {
@@ -1701,12 +1746,12 @@ async function openRemotePreview(nodeId, nodeName, port, subpath = "/") {
   } catch (err) {
     state.preview.tunnel = null;
     el("preview-tunnel-controls").classList.add("hidden");
-    statusEl.textContent = `Tunnel error: ${err.message}`;
+    statusEl.textContent = `Connection error: ${err.message}`;
     showPreviewPlaceholder(
-      "Could not open remote tunnel",
-      `${escapeHtml(err.message)}. Verify a web server is listening on <code>127.0.0.1:${targetPort}</code> on <code>@${escapeHtml(resolvedNodeName)}</code>.`
+      "Could not connect to preview",
+      `${escapeHtml(err.message)}. Make sure a dev server is listening on port <code>${targetPort}</code> on <code>@${escapeHtml(resolvedNodeName)}</code>.`
     );
-    showToast(`Failed opening preview tunnel: ${err.message}`);
+    showToast(`Could not open preview: ${err.message}`);
   }
 }
 
@@ -1715,8 +1760,8 @@ function closeRemotePreview() {
   state.mobileShowPreview = false;
   disconnectTerminal();
   showPreviewPlaceholder(
-    "Remote loopback preview",
-    `Enter a port running on this node or click a tunnel chip above.`
+    "Web Preview",
+    `Enter a port running on this machine or click a detected port above.`
   );
   if (state.sidebarAutoCollapsedByPreview) {
     state.sidebarAutoCollapsedByPreview = false;
@@ -1734,15 +1779,15 @@ async function stopActiveTunnel() {
     await api(`/api/tunnels/${encodeURIComponent(tun.tunnel_id)}`, { method: "DELETE" });
     state.preview.tunnel = null;
     el("preview-tunnel-controls").classList.add("hidden");
-    el("preview-tunnel-status").textContent = `Tunnel closed (@${tun.node_name}:${tun.remote_port})`;
+    el("preview-tunnel-status").textContent = `Preview stopped (@${tun.node_name}:${tun.remote_port})`;
     showPreviewPlaceholder(
-      "Tunnel stopped",
-      `Closed local forwarder on port <code>${tun.local_port}</code>. Re-open anytime above.`
+      "Preview stopped",
+      `Stopped forwarding port <code>${tun.remote_port}</code>. You can reopen it anytime above.`
     );
     await refreshTunnels();
-    showToast(`Closed tunnel to @${tun.node_name}:${tun.remote_port}`);
+    showToast(`Stopped preview for @${tun.node_name}:${tun.remote_port}`);
   } catch (err) {
-    showToast(`Failed stopping tunnel: ${err.message}`);
+    showToast(`Failed stopping preview: ${err.message}`);
   }
 }
 
@@ -1833,15 +1878,155 @@ function fireApprovalNotification({ title, body, sessionId }) {
 
 function updateDocumentTitleBadge() {
   const urgentCount = getAttentionSessions().length;
-  document.title =
-    urgentCount > 0
-      ? `(${urgentCount}) wisp — Distributed Agent Harness`
-      : "wisp — Distributed Agent Harness";
+  document.title = urgentCount > 0 ? `(${urgentCount}) wisp` : "wisp";
 }
 
-async function generateMobilePairQr() {
+// ── Unified Connect Device & Harnesses Modal (Nodes | Phone | Harnesses) ────
+
+function flashClientPairedBanner(client) {
+  const banner = el("remote-paired-banner");
+  if (!banner || !client) return;
+  const ipNote = client.ip ? ` (${client.ip})` : "";
+  banner.textContent = `✓ Paired ${client.label}${ipNote} — ready to monitor & approve agents`;
+  banner.classList.remove("hidden");
+  clearTimeout(flashClientPairedBanner._t);
+  flashClientPairedBanner._t = setTimeout(() => banner.classList.add("hidden"), 10000);
+}
+
+function getEffectiveOrigins() {
+  const detected = (state.auth && Array.isArray(state.auth.detected_origins))
+    ? state.auth.detected_origins
+    : [];
+  const nonLoopback = detected.filter((o) => o.kind !== "loopback");
+  return nonLoopback.length > 0 ? nonLoopback : detected;
+}
+
+function renderOriginPills() {
+  const holder = el("remote-origin-pills");
+  if (!holder) return;
+  const origins = getEffectiveOrigins();
+  holder.innerHTML = "";
+  if (origins.length === 0) return;
+
+  if (!state.selectedOrigin || !origins.some((o) => o.url === state.selectedOrigin)) {
+    const rec = origins.find((o) => o.recommended) || origins[0];
+    state.selectedOrigin = rec ? rec.url : null;
+  }
+
+  for (const o of origins) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `origin-pill ${o.url === state.selectedOrigin ? "active" : ""}`;
+    btn.textContent = o.label;
+    btn.title = o.url;
+    btn.onclick = () => {
+      state.selectedOrigin = o.url;
+      const inp = el("remote-origin-input");
+      if (inp) inp.value = "";
+      renderOriginPills();
+      generateMobilePairQr(o.url);
+    };
+    holder.appendChild(btn);
+  }
+}
+
+function renderPairedClientsList() {
+  const list = el("paired-clients-list");
+  if (!list) return;
+  const clients = (state.auth && Array.isArray(state.auth.paired_clients))
+    ? state.auth.paired_clients
+    : [];
+  list.innerHTML = "";
+  if (clients.length === 0) {
+    list.innerHTML = `<div class="preflight-box mono-subtle">No phones or remote browsers paired yet. Scan the QR code above with your phone camera.</div>`;
+    return;
+  }
+  for (const c of clients) {
+    const row = document.createElement("div");
+    row.className = "preflight-box";
+    const meta = [c.ip || null, c.paired_at_ms ? formatTime(c.paired_at_ms) : null]
+      .filter(Boolean)
+      .join(" · ");
+    row.innerHTML = `
+      <div class="preflight-row">
+        <div>
+          <strong>${escapeHtml(c.label || "Remote Browser")}</strong>
+          <div class="mono-subtle">${escapeHtml(meta || c.client_id)}</div>
+        </div>
+        <button type="button" class="btn btn-danger-ghost btn-xs" data-revoke-client="${escapeHtml(c.client_id)}">Revoke</button>
+      </div>
+    `;
+    const btn = row.querySelector("[data-revoke-client]");
+    btn.onclick = async () => {
+      try {
+        state.auth = await api(`/api/auth/clients/${encodeURIComponent(c.client_id)}/revoke`, {
+          method: "POST",
+        });
+        renderPhonePanel();
+        showToast(`Revoked ${c.label}`);
+      } catch (err) {
+        showToast(`Revoke failed: ${err.message}`);
+      }
+    };
+    list.appendChild(row);
+  }
+}
+
+function renderPhonePanel() {
+  updateAlertsPermissionUI();
+  const box = el("remote-status-box");
+  const cta = el("remote-enable-cta");
+  const qrWrap = el("remote-qr-container");
+  const disableBtn = el("btn-disable-remote");
+  const auth = state.auth;
+  if (!auth) return;
+
+  if (box) {
+    const modeBadge = auth.remote_access_enabled
+      ? `<span class="tier-badge tier-1">Phone Access On</span>`
+      : `<span class="tier-badge tier-2">This Computer Only</span>`;
+    const authPolicy = auth.require_auth_always
+      ? "Token required for all connections"
+      : auth.remote_access_enabled
+        ? "This computer stays signed in · Phones require scanning the QR code"
+        : "Only accessible from this computer right now";
+    box.innerHTML = `
+      <div class="preflight-row">
+        <span><strong>Status</strong></span>
+        ${modeBadge}
+      </div>
+      <div class="mono-subtle">${escapeHtml(authPolicy)}</div>
+    `;
+  }
+
   const originInput = el("remote-origin-input");
-  const customOrigin = originInput ? originInput.value.trim() : "";
+  if (originInput && !originInput.value && auth.public_url) {
+    originInput.value = auth.public_url;
+  }
+
+  if (cta) cta.classList.toggle("hidden", Boolean(auth.remote_access_enabled));
+  if (qrWrap) qrWrap.classList.toggle("hidden", !auth.remote_access_enabled);
+  if (disableBtn) disableBtn.classList.toggle("hidden", !auth.lan_listener_active);
+
+  renderOriginPills();
+  renderPairedClientsList();
+}
+
+async function refreshAuthStatus() {
+  try {
+    state.auth = await api("/api/auth/status");
+    renderPhonePanel();
+  } catch {
+    // non-fatal
+  }
+}
+
+async function generateMobilePairQr(explicitOrigin = null) {
+  if (state.auth && !state.auth.remote_access_enabled && !explicitOrigin) {
+    return;
+  }
+  const originInput = el("remote-origin-input");
+  const customOrigin = explicitOrigin || (originInput ? originInput.value.trim() : "") || state.selectedOrigin || "";
   try {
     const link = await api("/api/auth/mobile-link", {
       method: "POST",
@@ -1857,35 +2042,415 @@ async function generateMobilePairQr() {
   }
 }
 
-async function openRemoteAccessModal() {
-  updateAlertsPermissionUI();
+// ── LAN Auto-Discovery & SAS Pairing ────────────────────────────────────────
+
+function renderLanPendingRequests() {
+  const modalBox = el("lan-pending-box");
+  const globalBanner = el("lan-pair-banner");
+  const reqs = Array.isArray(state.lanPendingRequests) ? state.lanPendingRequests : [];
+
+  const incoming = reqs.filter((r) => r.direction === "incoming");
+  if (globalBanner) {
+    if (incoming.length === 0) {
+      globalBanner.classList.add("hidden");
+      globalBanner.innerHTML = "";
+    } else {
+      const r = incoming[0];
+      globalBanner.classList.remove("hidden");
+      globalBanner.innerHTML = `
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span><strong>@${escapeHtml(r.remote_name)}</strong> on your LAN wants to pair · Verify code:</span>
+          <span class="sas-code-pill">${escapeHtml(r.sas_code)}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button type="button" class="btn btn-allow btn-xs" id="btn-banner-approve-lan">Approve</button>
+          <button type="button" class="btn btn-danger-ghost btn-xs" id="btn-banner-decline-lan">Decline</button>
+        </div>
+      `;
+      el("btn-banner-approve-lan").onclick = () => approveLanPair(r.request_id);
+      el("btn-banner-decline-lan").onclick = () => declineLanPair(r.request_id);
+    }
+  }
+
+  if (!modalBox) return;
+  if (reqs.length === 0) {
+    modalBox.classList.add("hidden");
+    modalBox.innerHTML = "";
+    return;
+  }
+
+  modalBox.classList.remove("hidden");
+  modalBox.innerHTML = "";
+  for (const r of reqs) {
+    const card = document.createElement("div");
+    card.className = "preflight-box";
+    if (r.direction === "incoming") {
+      card.innerHTML = `
+        <div class="preflight-row">
+          <span><strong>@${escapeHtml(r.remote_name)}</strong> wants to pair</span>
+          <span class="sas-code-pill">${escapeHtml(r.sas_code)}</span>
+        </div>
+        <div class="preflight-row">
+          <span class="mono-subtle">Confirm this 6-digit code matches on @${escapeHtml(r.remote_name)}</span>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn btn-allow btn-xs" data-approve="${escapeHtml(r.request_id)}">Approve</button>
+            <button type="button" class="btn btn-danger-ghost btn-xs" data-decline="${escapeHtml(r.request_id)}">Decline</button>
+          </div>
+        </div>
+      `;
+      card.querySelector("[data-approve]").onclick = () => approveLanPair(r.request_id);
+      card.querySelector("[data-decline]").onclick = () => declineLanPair(r.request_id);
+    } else {
+      card.innerHTML = `
+        <div class="preflight-row">
+          <span>Waiting for <strong>@${escapeHtml(r.remote_name)}</strong> to approve…</span>
+          <span class="sas-code-pill">${escapeHtml(r.sas_code)}</span>
+        </div>
+        <div class="preflight-row">
+          <span class="mono-subtle">Approve on @${escapeHtml(r.remote_name)} or run <code>wisp pair --approve ${escapeHtml(r.sas_code)}</code></span>
+          <button type="button" class="btn btn-ghost btn-xs" data-cancel="${escapeHtml(r.request_id)}">Cancel</button>
+        </div>
+      `;
+      card.querySelector("[data-cancel]").onclick = () => declineLanPair(r.request_id);
+    }
+    modalBox.appendChild(card);
+  }
+}
+
+function renderLanPeers() {
+  const list = el("lan-peers-list");
+  if (!list) return;
+  const peers = Array.isArray(state.lanPeers) ? state.lanPeers : [];
+  list.innerHTML = "";
+
+  if (peers.length === 0) {
+    list.innerHTML = `<div class="preflight-box mono-subtle">Listening for nearby Wisp nodes on your Wi-Fi / LAN… Start Wisp on another computer on the same network and it will appear here automatically.</div>`;
+    return;
+  }
+
+  for (const p of peers) {
+    const alreadyPaired = Boolean(p.already_paired || state.peers.has(p.endpoint_id));
+    const pendingOut = state.lanPendingRequests.find(
+      (r) => r.remote_endpoint_id === p.endpoint_id && r.direction === "outgoing"
+    );
+    const card = document.createElement("div");
+    card.className = "peer-card";
+    const driversStr = Array.isArray(p.drivers_ready) && p.drivers_ready.length > 0
+      ? ` · ${p.drivers_ready.join(", ")}`
+      : "";
+    card.innerHTML = `
+      <div class="peer-card-top">
+        <div>
+          <strong style="font-size:12.5px;">@${escapeHtml(p.node_name)}</strong>
+          <div class="mono-subtle">${escapeHtml(p.lan_ip)}:${p.http_port}${escapeHtml(driversStr)}</div>
+        </div>
+        <div class="lan-peer-action"></div>
+      </div>
+    `;
+    const slot = card.querySelector(".lan-peer-action");
+    if (alreadyPaired) {
+      slot.innerHTML = `<span class="tier-badge tier-1">Paired</span>`;
+    } else if (pendingOut) {
+      slot.innerHTML = `<span class="sas-code-pill">${escapeHtml(pendingOut.sas_code)}</span>`;
+    } else {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-primary btn-xs";
+      btn.textContent = "Pair";
+      btn.onclick = () => proposeLanPair(p.endpoint_id);
+      slot.appendChild(btn);
+    }
+    list.appendChild(card);
+  }
+}
+
+async function refreshLanPeers() {
   try {
-    state.auth = await api("/api/auth/status");
+    const resp = await api("/api/lan/peers");
+    state.lanPeers = Array.isArray(resp.peers) ? resp.peers : [];
+    state.lanPendingRequests = Array.isArray(resp.pending_requests) ? resp.pending_requests : [];
+    renderLanPendingRequests();
+    renderLanPeers();
   } catch {
     // non-fatal
   }
-  const box = el("remote-status-box");
-  if (box && state.auth) {
-    const modeBadge = state.auth.remote_access_enabled
-      ? `<span class="tier-badge tier-1">Remote Bound</span>`
-      : `<span class="tier-badge tier-2">Loopback Only</span>`;
-    const authPolicy = state.auth.require_auth_always
-      ? "Token required on all interfaces"
-      : "Local loopback auto-trusted · Remote clients require token/QR";
-    box.innerHTML = `
-      <div class="preflight-row">
-        <span><strong>Bind</strong> <code>${escapeHtml(state.auth.bind_addr)}</code></span>
-        ${modeBadge}
-      </div>
-      <div class="mono-subtle">${escapeHtml(authPolicy)}</div>
-    `;
-    const originInput = el("remote-origin-input");
-    if (originInput && !originInput.value && state.auth.public_url) {
-      originInput.value = state.auth.public_url;
-    }
+}
+
+async function proposeLanPair(endpointId) {
+  try {
+    const req = await api("/api/lan/pair", {
+      method: "POST",
+      body: JSON.stringify({ endpoint_id: endpointId }),
+    });
+    state.lanPendingRequests = [
+      ...state.lanPendingRequests.filter((r) => r.request_id !== req.request_id),
+      req,
+    ];
+    renderLanPendingRequests();
+    renderLanPeers();
+    showToast(`Verify code ${req.sas_code} on @${req.remote_name}`);
+  } catch (err) {
+    showToast(`LAN pair failed: ${err.message}`);
   }
-  el("modal-remote").showModal();
-  await generateMobilePairQr();
+}
+
+async function approveLanPair(requestId) {
+  try {
+    const peer = await api(`/api/lan/pair/${encodeURIComponent(requestId)}/approve`, {
+      method: "POST",
+    });
+    state.lanPendingRequests = state.lanPendingRequests.filter((r) => r.request_id !== requestId);
+    renderLanPendingRequests();
+    await refreshPeers().catch(() => {});
+    await refreshLanPeers().catch(() => {});
+    const sessions = await api("/api/sessions").catch(() => []);
+    for (const s of sessions) state.sessions.set(s.session_id, s);
+    renderSessionList();
+    renderAttentionInbox();
+    showToast(`Paired with @${peer.label}`);
+  } catch (err) {
+    showToast(`Approve failed: ${err.message}`);
+  }
+}
+
+async function declineLanPair(requestId) {
+  try {
+    await api(`/api/lan/pair/${encodeURIComponent(requestId)}/decline`, { method: "POST" });
+  } catch {
+    // ignore
+  }
+  state.lanPendingRequests = state.lanPendingRequests.filter((r) => r.request_id !== requestId);
+  renderLanPendingRequests();
+  renderLanPeers();
+}
+
+// ── Harnesses Diagnostics & 1-Click Setup PTY ───────────────────────────────
+
+function driverHealthMeta(d) {
+  const h = d.health || (d.available ? "ready" : "not_installed");
+  switch (h) {
+    case "ready":
+      return { text: "Ready", cls: "tier-badge tier-1", key: "ready" };
+    case "needs_auth":
+      return { text: "Sign in needed", cls: "tier-badge tier-warn", key: "needs_auth" };
+    case "broken":
+      return { text: "Broken", cls: "tier-badge tier-danger", key: "broken" };
+    default:
+      return { text: "Not installed", cls: "tier-badge tier-2", key: "not_installed" };
+  }
+}
+
+function renderHarnessesPanel() {
+  const list = el("harnesses-list");
+  if (!list) return;
+  const drivers = (state.info && Array.isArray(state.info.drivers)) ? state.info.drivers : [];
+  list.innerHTML = "";
+
+  const ordered = [...drivers].sort((a, b) => {
+    if (a.name === "mock") return 1;
+    if (b.name === "mock") return -1;
+    return 0;
+  });
+
+  for (const d of ordered) {
+    const hm = driverHealthMeta(d);
+    const card = document.createElement("div");
+    card.className = "peer-card";
+    const ver = d.version ? ` <span class="mono-subtle">${escapeHtml(d.version)}</span>` : "";
+    const detail = d.status_detail || d.description || "";
+    const pathLine = d.binary_path
+      ? `<div class="mono-subtle truncate" title="${escapeHtml(d.binary_path)}">${escapeHtml(d.binary_path)}</div>`
+      : "";
+
+    card.innerHTML = `
+      <div class="peer-card-top">
+        <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <strong style="font-size:13px;">${escapeHtml(d.name)}</strong>${ver}
+        </span>
+        <span class="${hm.cls}">${hm.text}</span>
+      </div>
+      <div class="mono-subtle" style="line-height:1.45;">${escapeHtml(detail)}</div>
+      ${pathLine}
+      <div class="harness-actions" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;"></div>
+    `;
+
+    const actions = card.querySelector(".harness-actions");
+    if (d.install_command) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isPrimary = hm.key === "not_installed" || hm.key === "broken";
+      btn.className = isPrimary ? "btn btn-primary btn-xs" : "btn btn-ghost btn-xs";
+      btn.textContent =
+        hm.key === "not_installed"
+          ? "Install"
+          : hm.key === "broken"
+            ? "Repair / Reinstall"
+            : "Reinstall";
+      btn.onclick = () =>
+        openSetupTerminal(d.name, "install", `${btn.textContent} ${d.name}`);
+      actions.appendChild(btn);
+
+      if (isPrimary) {
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn btn-secondary btn-xs";
+        copyBtn.textContent = "Copy Cmd";
+        copyBtn.onclick = () => copyText(d.install_command, `Copied ${d.name} install command`);
+        actions.appendChild(copyBtn);
+      }
+    }
+    if (d.login_command && hm.key !== "not_installed") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = hm.key === "needs_auth" ? "btn btn-primary btn-xs" : "btn btn-ghost btn-xs";
+      btn.textContent = hm.key === "needs_auth" ? "Sign In" : "Re-authenticate";
+      btn.onclick = () => openSetupTerminal(d.name, "login", `Sign in to ${d.name}`);
+      actions.appendChild(btn);
+    }
+
+    if (actions.children.length === 0) {
+      actions.remove();
+    }
+    list.appendChild(card);
+  }
+}
+
+async function refreshDriversStatus({ toast = false } = {}) {
+  try {
+    const drivers = await api("/api/drivers/refresh", { method: "POST" });
+    if (state.info && Array.isArray(drivers)) {
+      state.info.drivers = drivers;
+      const localPeer = state.peers.get(state.info.node_id);
+      if (localPeer) {
+        localPeer.drivers = drivers;
+      }
+      renderDrivers();
+      renderPeers();
+      renderHarnessesPanel();
+      if (toast) showToast("Agent status updated");
+    }
+  } catch (err) {
+    if (toast) showToast(`Refresh failed: ${err.message}`);
+  }
+}
+
+function renderSetupTermScreen() {
+  const screen = el("setup-term-screen");
+  if (!screen) return;
+  screen.innerHTML = sanitizeAndRenderAnsi(state.setupTerm.raw);
+  screen.scrollTop = screen.scrollHeight;
+}
+
+function sendSetupTermInput(data) {
+  const ws = state.setupTerm.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify({ type: "input", data }));
+}
+
+function closeSetupTerminal() {
+  if (state.setupTerm.ws) {
+    try {
+      state.setupTerm.ws.onclose = null;
+      state.setupTerm.ws.close();
+    } catch {
+      // ignore
+    }
+    state.setupTerm.ws = null;
+  }
+  state.setupTerm.running = false;
+  el("setup-term-wrap")?.classList.add("hidden");
+}
+
+function openSetupTerminal(driver, action, label) {
+  closeSetupTerminal();
+  const wrap = el("setup-term-wrap");
+  const title = el("setup-term-title");
+  if (!wrap) return;
+
+  state.setupTerm.driver = driver;
+  state.setupTerm.action = action;
+  state.setupTerm.raw = `\x1b[90mStarting ${label}…\x1b[0m\n`;
+  state.setupTerm.running = true;
+
+  if (title) title.textContent = label;
+  wrap.classList.remove("hidden");
+  renderSetupTermScreen();
+
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(
+    `${proto}//${location.host}/ws/setup-shell?driver=${encodeURIComponent(driver)}&action=${encodeURIComponent(action)}&cols=90&rows=18`
+  );
+  state.setupTerm.ws = ws;
+
+  ws.onmessage = (evt) => {
+    if (state.setupTerm.ws !== ws) return;
+    try {
+      const msg = JSON.parse(evt.data);
+      if (msg.type === "output" && typeof msg.data === "string") {
+        state.setupTerm.raw += msg.data;
+        if (state.setupTerm.raw.length > 160000) {
+          state.setupTerm.raw = state.setupTerm.raw.slice(-120000);
+        }
+        renderSetupTermScreen();
+      } else if (msg.type === "exited") {
+        state.setupTerm.running = false;
+        const ok = msg.code === 0;
+        state.setupTerm.raw += ok
+          ? `\n\x1b[32m[done — re-checking agent status…]\x1b[0m\n`
+          : `\n\x1b[31m[exited with code ${msg.code}]\x1b[0m\n`;
+        renderSetupTermScreen();
+        refreshDriversStatus();
+      } else if (msg.type === "error") {
+        state.setupTerm.running = false;
+        state.setupTerm.raw += `\n\x1b[31m[error: ${msg.message}]\x1b[0m\n`;
+        renderSetupTermScreen();
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  ws.onclose = () => {
+    if (state.setupTerm.ws !== ws) return;
+    state.setupTerm.running = false;
+  };
+
+  setTimeout(() => el("setup-term-screen")?.focus(), 40);
+}
+
+async function switchConnectTab(tab) {
+  state.connectTab = tab;
+  document.querySelectorAll("[data-connect-tab]").forEach((btn) => {
+    const active = btn.dataset.connectTab === tab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+  el("connect-panel-nodes")?.classList.toggle("hidden", tab !== "nodes");
+  el("connect-panel-phone")?.classList.toggle("hidden", tab !== "phone");
+  el("connect-panel-harnesses")?.classList.toggle("hidden", tab !== "harnesses");
+
+  if (tab === "nodes") {
+    await Promise.all([refreshPeers().catch(() => {}), refreshLanPeers().catch(() => {})]);
+  } else if (tab === "phone") {
+    await refreshAuthStatus();
+    if (state.auth && state.auth.remote_access_enabled) {
+      await generateMobilePairQr();
+    }
+  } else if (tab === "harnesses") {
+    renderHarnessesPanel();
+    await refreshDriversStatus();
+  }
+}
+
+async function openConnectModal(tab = "nodes") {
+  const dlg = el("modal-connect");
+  if (!dlg) return;
+  if (!dlg.open) dlg.showModal();
+  await switchConnectTab(tab);
+}
+
+async function openRemoteAccessModal() {
+  return openConnectModal("phone");
 }
 
 function registerPwaServiceWorker() {
@@ -1915,12 +2480,10 @@ function renderActiveHeader() {
   if (el("mobile-active-title")) el("mobile-active-title").textContent = s.title;
 
   const pill = el("active-state-pill");
-  pill.textContent = s.state.replace("_", " ");
+  pill.textContent = formatStateLabel(s.state);
   pill.className = `state-pill state-${s.state}`;
   el("active-node-tag").textContent = `@${s.owner_name || "local"}`;
   el("active-driver-tag").textContent = s.driver;
-  el("active-gen").textContent = `g${s.generation}`;
-  el("active-seq").textContent = `#${s.last_seq}`;
 
   const wsEl = el("active-workspace");
   wsEl.textContent = formatWorkspaceTail(s.workspace_path);
@@ -2025,16 +2588,16 @@ function formatLifecycleLine(ev) {
   switch (k.type) {
     case "session_state_changed": {
       const reason = k.reason ? ` (${k.reason})` : "";
-      return `#${ev.seq} · State → ${k.state.replace("_", " ")}${reason}`;
+      return `Status: ${formatStateLabel(k.state)}${reason}`;
     }
     case "approval_requested":
-      return `#${ev.seq} · Approval requested · ${k.tool}: ${k.summary}`;
+      return `Approval requested · ${k.tool}: ${k.summary}`;
     case "approval_resolved":
-      return `#${ev.seq} · Approval ${k.decision.type.replace("_", " ")} by ${k.resolved_by}`;
+      return `Approval ${k.decision.type.replace("_", " ")} by ${k.resolved_by}`;
     case "native_session_bound":
-      return `#${ev.seq} · Bound ${k.driver} native session ${k.native_id}`;
+      return `Connected ${k.driver} session`;
     default:
-      return `#${ev.seq} · ${k.type}`;
+      return k.type.replaceAll("_", " ");
   }
 }
 
@@ -2151,9 +2714,9 @@ function blockFingerprint(b) {
 }
 
 function patchAssistantEntry(wrap, b) {
-  const footer = b.usage
-    ? `${b.usage.input_tokens}↑ ${b.usage.output_tokens}↓ · ${b.stop_reason || "done"}`
-    : b.stop_reason || "streaming…";
+  const usageStr = b.usage ? `${b.usage.input_tokens}↑ ${b.usage.output_tokens}↓` : null;
+  const statusStr = b.stop_reason ? null : "working…";
+  const footerParts = [formatTime(b.ts), usageStr, statusStr].filter(Boolean);
 
   if (!wrap.firstElementChild) {
     wrap.innerHTML = `
@@ -2163,7 +2726,7 @@ function patchAssistantEntry(wrap, b) {
           <span class="assistant-footer"></span>
         </div>
         <details class="reasoning-details hidden">
-          <summary>Reasoning trace</summary>
+          <summary>Reasoning</summary>
           <div class="reasoning-body"></div>
         </details>
         <div class="md-content"></div>
@@ -2172,7 +2735,7 @@ function patchAssistantEntry(wrap, b) {
     `;
   }
 
-  wrap.querySelector(".assistant-footer").textContent = `#${b.seq} · ${formatTime(b.ts)} · ${footer}`;
+  wrap.querySelector(".assistant-footer").textContent = footerParts.join(" · ");
 
   const rBox = wrap.querySelector(".reasoning-details");
   if (b.reasoning) {
@@ -2231,7 +2794,7 @@ function patchToolEntry(wrap, b) {
           <span class="tool-name-tag">${escapeHtml(b.name)}</span>
           <span class="tool-arg-preview">${escapeHtml(argPreview)}</span>
         </span>
-        <span class="tool-status ${statusCls}">${statusText} · #${b.seq}</span>
+        <span class="tool-status ${statusCls}">${statusText}</span>
       </summary>
       <div class="tool-body">
         <div>
@@ -2255,7 +2818,7 @@ function patchLifecycleEntry(wrap, b) {
   const label =
     count === 1
       ? formatLifecycleLine(last)
-      : `${count} lifecycle events (#${b.events[0].seq}–#${last.seq})`;
+      : `${count} status updates`;
   const rows = b.events.map((ev) => `<div>${escapeHtml(formatLifecycleLine(ev))}</div>`).join("");
   wrap.innerHTML = `
     <details class="entry-lifecycle" ${wasOpen ? "open" : ""}>
@@ -2268,11 +2831,12 @@ function patchLifecycleEntry(wrap, b) {
 function renderEventEntry(wrap, ev) {
   const k = ev.kind;
   if (k.type === "prompt_accepted") {
+    const modeLabel = k.mode === "steer" ? " · steer" : "";
     wrap.innerHTML = `
       <article class="entry-prompt">
         <div class="entry-meta">
-          <span class="entry-role">${escapeHtml(k.source.label)} · ${k.mode.replace("_", " ")}</span>
-          <span>#${ev.seq} · ${formatTime(ev.timestamp_ms)}</span>
+          <span class="entry-role">${escapeHtml(k.source.label === "operator" ? "you" : k.source.label)}${modeLabel}</span>
+          <span>${formatTime(ev.timestamp_ms)}</span>
         </div>
         <div class="entry-text">${escapeHtml(k.text)}</div>
       </article>
@@ -2288,18 +2852,18 @@ function renderEventEntry(wrap, ev) {
     const peerDisplay = peerSession
       ? `@${peerSession.owner_name || "local"} / ${peerSession.title}`
       : isSent
-        ? (env.to && (env.to.session_id || env.to.node)) || "peer"
+        ? (env.to && (env.to.session_id || env.to.node)) || "session"
         : env.from.label;
 
     const dirLabel = isSent
-      ? `→ Sent to ${peerDisplay} (hop ${env.hop_count})`
-      : `← Received from ${peerDisplay} (hop ${env.hop_count})`;
+      ? `→ Sent to ${peerDisplay}`
+      : `← From ${peerDisplay}`;
 
     wrap.innerHTML = `
       <article class="entry-envelope">
         <div class="entry-meta">
           <span class="entry-role">${escapeHtml(dirLabel)}</span>
-          <span class="envelope-meta-right">#${ev.seq} · ${formatTime(ev.timestamp_ms)}</span>
+          <span class="envelope-meta-right">${formatTime(ev.timestamp_ms)}</span>
         </div>
         <div class="entry-text">${escapeHtml(env.body)}</div>
       </article>
@@ -2315,7 +2879,6 @@ function renderEventEntry(wrap, ev) {
       wrap.querySelector(".envelope-meta-right").appendChild(jump);
     }
 
-    // Inline lazy diff inspector for attached workspace_ref BLAKE3 delta
     if (env.workspace_ref) {
       const wsRef = env.workspace_ref;
       const bar = document.createElement("div");
@@ -2323,14 +2886,14 @@ function renderEventEntry(wrap, ev) {
       const rawHref = `/api/blobs/${encodeURIComponent(wsRef.blob_hash)}?node=${encodeURIComponent(wsRef.source_node || "")}`;
       bar.innerHTML = `
         <span class="mono-subtle">
-          Workspace delta · <code>${escapeHtml(wsRef.kind || "git_delta")}</code> · ${formatBytes(wsRef.bytes)} ·
-          <a href="${rawHref}" target="_blank" rel="noopener">blake3:${escapeHtml(wsRef.blob_hash.slice(0, 12))}</a>
+          Attached workspace changes · ${formatBytes(wsRef.bytes)} ·
+          <a href="${rawHref}" target="_blank" rel="noopener">Download</a>
         </span>
       `;
       const inspectBtn = document.createElement("button");
       inspectBtn.type = "button";
       inspectBtn.className = "btn btn-ghost btn-xs";
-      inspectBtn.textContent = "▸ Inspect diff";
+      inspectBtn.textContent = "▸ View diff";
 
       const diffPanel = document.createElement("div");
       diffPanel.className = "inline-diff-panel hidden";
@@ -2338,7 +2901,7 @@ function renderEventEntry(wrap, ev) {
       inspectBtn.onclick = async () => {
         if (!diffPanel.classList.contains("hidden")) {
           diffPanel.classList.add("hidden");
-          inspectBtn.textContent = "▸ Inspect diff";
+          inspectBtn.textContent = "▸ View diff";
           return;
         }
         inspectBtn.textContent = "Loading…";
@@ -2351,7 +2914,7 @@ function renderEventEntry(wrap, ev) {
             const branch = info.manifest.branch || "HEAD";
             const commit = (info.manifest.base_commit || "").slice(0, 8);
             const untrackedCount = (info.untracked || []).length;
-            head.innerHTML = `<span>${escapeHtml(branch)} @ ${escapeHtml(commit)}${untrackedCount ? ` · +${untrackedCount} untracked` : ""}</span>`;
+            head.innerHTML = `<span>${escapeHtml(branch)} @ ${escapeHtml(commit)}${untrackedCount ? ` · +${untrackedCount} new files` : ""}</span>`;
             diffPanel.appendChild(head);
           }
           const pre = document.createElement("pre");
@@ -2359,17 +2922,17 @@ function renderEventEntry(wrap, ev) {
           if (info.patch && info.patch.trim()) {
             pre.innerHTML = renderDiffLinesHtml(info.patch);
           } else if (info.untracked && info.untracked.length > 0) {
-            pre.textContent = `Untracked files included:\n${info.untracked.map((f) => `+ ${f}`).join("\n")}`;
+            pre.textContent = `New files included:\n${info.untracked.map((f) => `+ ${f}`).join("\n")}`;
           } else if (info.text) {
             pre.textContent = info.text;
           } else {
-            pre.textContent = "(Clean working tree — no uncommitted diff hunks)";
+            pre.textContent = "(No uncommitted changes)";
           }
           diffPanel.appendChild(pre);
           diffPanel.classList.remove("hidden");
           inspectBtn.textContent = "▾ Hide diff";
         } catch (err) {
-          inspectBtn.textContent = "▸ Inspect diff";
+          inspectBtn.textContent = "▸ View diff";
           showToast(err.message);
         }
       };
@@ -2385,7 +2948,7 @@ function renderEventEntry(wrap, ev) {
     const active = state.sessions.get(state.activeSessionId);
     const ownerNode = active ? active.owner_node : "";
     const href = `/api/blobs/${encodeURIComponent(k.blob_hash)}?node=${encodeURIComponent(ownerNode)}`;
-    wrap.innerHTML = `<div class="entry-system">#${ev.seq} · Shared artifact <strong>${escapeHtml(k.name)}</strong> (${formatBytes(k.bytes)} · ${escapeHtml(k.mime || "file")}) · <a href="${href}" target="_blank" rel="noopener"><code>blake3:${escapeHtml(k.blob_hash.slice(0, 12))}</code></a></div>`;
+    wrap.innerHTML = `<div class="entry-system">Shared file <a href="${href}" target="_blank" rel="noopener"><strong>${escapeHtml(k.name)}</strong></a> (${formatBytes(k.bytes)})</div>`;
     return;
   }
 
@@ -2397,15 +2960,15 @@ function renderEventEntry(wrap, ev) {
     wrap.innerHTML = `
       <div class="entry-port-card">
         <div>
-          <strong>Remote preview available</strong>
-          <span class="mono-subtle"> · @${escapeHtml(ownerName)}:${k.port}${lbl} · #${ev.seq}</span>
+          <strong>Preview ready</strong>
+          <span class="mono-subtle"> · @${escapeHtml(ownerName)}:${k.port}${lbl}</span>
         </div>
       </div>
     `;
     const openBtn = document.createElement("button");
     openBtn.type = "button";
     openBtn.className = "btn btn-primary btn-xs";
-    openBtn.textContent = `Open Preview :${k.port}`;
+    openBtn.textContent = `Open :${k.port}`;
     openBtn.onclick = () => openRemotePreview(ownerNode, ownerName, k.port, "/");
     wrap.querySelector(".entry-port-card").appendChild(openBtn);
     return;
@@ -2420,31 +2983,32 @@ function renderEventEntry(wrap, ev) {
       String(k.to_node || "").slice(0, 8);
     wrap.innerHTML = `
       <div class="entry-handoff">
-        <span class="entry-handoff-pill">Handed off @${escapeHtml(fromLabel)} → @${escapeHtml(toLabel)} · g${k.new_generation} · #${ev.seq}</span>
+        <span class="entry-handoff-pill">Moved @${escapeHtml(fromLabel)} → @${escapeHtml(toLabel)}</span>
       </div>
     `;
     return;
   }
 
   if (k.type === "migration_note") {
-    const isTier1 = String(k.text || "").toLowerCase().includes("tier-1");
-    wrap.innerHTML = isTier1
-      ? `<div class="entry-handoff"><span class="entry-handoff-pill">${escapeHtml(k.text)}</span></div>`
-      : `<div class="entry-system">#${ev.seq} · ${escapeHtml(k.text)}</div>`;
+    const text = String(k.text || "");
+    const clean = text
+      .replace(/^Tier-1 native state teleported:\s*/i, "Transferred full context: ")
+      .replace(/^Tier-2 replay:\s*/i, "");
+    wrap.innerHTML = `<div class="entry-system">${escapeHtml(clean)}</div>`;
     return;
   }
 
   if (k.type === "error") {
-    wrap.innerHTML = `<div class="entry-error">#${ev.seq} · Error: ${escapeHtml(k.message)}</div>`;
+    wrap.innerHTML = `<div class="entry-error">Error: ${escapeHtml(k.message)}</div>`;
     return;
   }
 
   if (k.type === "session_created") {
-    wrap.innerHTML = `<div class="entry-system">#${ev.seq} · Session created · <code>${escapeHtml(k.driver)}</code> · ${escapeHtml(formatWorkspaceTail(k.workspace.path))}</div>`;
+    wrap.innerHTML = `<div class="entry-system">Session started · <code>${escapeHtml(k.driver)}</code> · ${escapeHtml(formatWorkspaceTail(k.workspace.path))}</div>`;
     return;
   }
 
-  wrap.innerHTML = `<div class="entry-system">#${ev.seq} · ${escapeHtml(k.type)}</div>`;
+  wrap.innerHTML = `<div class="entry-system">${escapeHtml(k.type.replaceAll("_", " "))}</div>`;
 }
 
 function scheduleTimelineRender() {
@@ -2707,15 +3271,15 @@ function renderMovePreflight() {
   if (!box || !s || !targetId) return;
 
   const pf = evaluateHandoffPreflight(s, targetId);
-  let badge = `<span class="tier-badge tier-2">Tier-2 Replay</span>`;
-  let note = `Event log + uncommitted git diff transfer; <code>${escapeHtml(s.driver)}</code> resumes cleanly from durable transcript.`;
+  let badge = `<span class="tier-badge tier-2">Transcript</span>`;
+  let note = `Conversation history and uncommitted git changes will move; <code>${escapeHtml(s.driver)}</code> will resume from the transcript.`;
 
   if (!pf.dstHasDriver) {
-    badge = `<span class="tier-badge tier-warn">Driver missing</span>`;
-    note = `<code>${escapeHtml(s.driver)}</code> is not installed on <code>@${escapeHtml(pf.targetLabel)}</code>. History & diff will still move, and you can fork to another driver there.`;
+    badge = `<span class="tier-badge tier-warn">${escapeHtml(s.driver)} not installed</span>`;
+    note = `<code>${escapeHtml(s.driver)}</code> isn't installed on <code>@${escapeHtml(pf.targetLabel)}</code>. History and git changes will still move, and you can fork to another agent there.`;
   } else if (pf.supportsTier1) {
-    badge = `<span class="tier-badge tier-1">Tier-1 Lossless</span>`;
-    note = `Native <code>${escapeHtml(s.driver)}</code> state + uncommitted git diff stream over Iroh <code>/wisp/blob/1</code> with automatic path remapping.`;
+    badge = `<span class="tier-badge tier-1">Full context</span>`;
+    note = `Native <code>${escapeHtml(s.driver)}</code> context and uncommitted git changes will transfer seamlessly.`;
   }
 
   box.innerHTML = `
@@ -2735,7 +3299,7 @@ function renderDrainPreview() {
   const locals = getLocalSessions();
   listEl.innerHTML = "";
   if (locals.length === 0) {
-    listEl.innerHTML = `<div class="preflight-box mono-subtle">No local sessions to hand off.</div>`;
+    listEl.innerHTML = `<div class="preflight-box mono-subtle">No local sessions to move.</div>`;
     return;
   }
 
@@ -2744,14 +3308,14 @@ function renderDrainPreview() {
     const badge = !pf.dstHasDriver
       ? `<span class="tier-badge tier-warn">${escapeHtml(s.driver)} missing</span>`
       : pf.supportsTier1
-        ? `<span class="tier-badge tier-1">Tier-1 Lossless</span>`
-        : `<span class="tier-badge tier-2">Tier-2 Replay</span>`;
+        ? `<span class="tier-badge tier-1">Full context</span>`
+        : `<span class="tier-badge tier-2">Transcript</span>`;
 
     const row = document.createElement("div");
     row.className = "preflight-box";
     row.innerHTML = `
       <div class="preflight-row">
-        <span class="truncate"><strong>${escapeHtml(s.title)}</strong> <span class="mono-subtle">· ${escapeHtml(s.driver)} · ${s.state.replace("_", " ")}</span></span>
+        <span class="truncate"><strong>${escapeHtml(s.title)}</strong> <span class="mono-subtle">· ${escapeHtml(s.driver)} · ${escapeHtml(formatStateLabel(s.state))}</span></span>
         ${badge}
       </div>
     `;
@@ -2763,12 +3327,12 @@ async function openDrainModal() {
   await refreshPeers().catch(() => {});
   const locals = getLocalSessions();
   if (locals.length === 0) {
-    showToast("No local sessions on this node to hand off.");
+    showToast("No local sessions on this machine to move.");
     return;
   }
   const remotes = getOnlineRemotePeers();
   if (remotes.length === 0) {
-    showToast("No online remote peers available. Pair a server first.");
+    showToast("No online remote machines available. Connect a server first.");
     return;
   }
   const sel = el("drain-target");
@@ -2808,13 +3372,13 @@ function renderComposerRoute() {
     wsLabel.classList.toggle("hidden", state.routeKind !== "envelope");
     sendBtn.textContent =
       state.routeKind === "envelope"
-        ? `Envelope → @${state.routeTarget.ownerName}`
+        ? `Handoff → @${state.routeTarget.ownerName}`
         : `Send → @${state.routeTarget.ownerName}`;
   } else {
-    badge.textContent = `↪ Spawn new agent on @${state.routeTarget.nodeLabel}`;
+    badge.textContent = `↪ Start new session on @${state.routeTarget.nodeLabel}`;
     kindSwitch.classList.add("hidden");
     wsLabel.classList.add("hidden");
-    sendBtn.textContent = `Spawn on @${state.routeTarget.nodeLabel}`;
+    sendBtn.textContent = `Start on @${state.routeTarget.nodeLabel}`;
   }
 }
 
@@ -3047,7 +3611,7 @@ async function dispatchToTarget(target, text, { kind = "direct", attachWorkspace
       workspace: { path: "." },
       initial_prompt: text,
     });
-    showToast(`Spawned ${driver} agent on @${target.nodeLabel}`);
+    showToast(`Started ${driver} session on @${target.nodeLabel}`);
     return;
   }
 
@@ -3062,8 +3626,8 @@ async function dispatchToTarget(target, text, { kind = "direct", attachWorkspace
         priority: state.promptMode === "steer" ? "interrupt" : "normal",
       }),
     });
-    const suffix = env && env.workspace_ref ? " (+ workspace delta)" : "";
-    showToast(`Envelope sent to @${target.ownerName} / ${target.title}${suffix}`, {
+    const suffix = env && env.workspace_ref ? " (with git changes)" : "";
+    showToast(`Sent to @${target.ownerName} / ${target.title}${suffix}`, {
       label: "Open",
       onClick: () => selectSession(target.sessionId),
     });
@@ -3132,9 +3696,9 @@ function buildPaletteItems(rawQuery) {
     const hay = `@${owner} ${owner}/${s.title} ${s.title} ${s.driver} ${s.session_id}`.toLowerCase();
     if (!ql || hay.includes(ql)) {
       items.push({
-        group: "Sessions Across Fleet",
+        group: "Sessions",
         title: `@${owner} / ${s.title}`,
-        sub: `${s.driver} · ${s.state.replace("_", " ")}${s.pending_approvals > 0 ? ` · ${s.pending_approvals} apr` : ""}`,
+        sub: `${s.driver} · ${formatStateLabel(s.state)}${s.pending_approvals > 0 ? ` · ${s.pending_approvals} pending` : ""}`,
         dotClass: `dot-${s.state}`,
         run: () => selectSession(s.session_id),
       });
@@ -3142,12 +3706,12 @@ function buildPaletteItems(rawQuery) {
   }
 
   for (const p of getSortedPeers()) {
-    const hay = `spawn new @${p.label} ${p.label}`.toLowerCase();
+    const hay = `new session start @${p.label} ${p.label}`.toLowerCase();
     if (!ql || hay.includes(ql)) {
       items.push({
-        group: "Nodes & Spawn",
-        title: `Spawn new session on @${p.label}`,
-        sub: p.is_local ? "local" : p.online ? "online" : "offline",
+        group: "Machines",
+        title: `New session on @${p.label}`,
+        sub: p.is_local ? "this computer" : p.online ? "online" : "offline",
         dotClass: p.is_local || p.online ? "dot-running" : "dot-cold",
         run: () => openNewSessionForNode(p.endpoint_id),
       });
@@ -3156,25 +3720,28 @@ function buildPaletteItems(rawQuery) {
 
   const actions = [
     {
-      title: "Phone & Remote Access (QR Pairing + Push Alerts)",
-      sub: "PWA / QR / auth",
+      title: "Connect your phone (QR code & notifications)",
+      sub: "phone",
       keywords: "phone mobile remote access qr pairing pwa notifications alerts",
       run: () => openRemoteAccessModal(),
     },
     {
-      title: `Hand off all @${(state.info && state.info.node_name) || "local"} sessions to server (Shut laptop)`,
-      sub: "wisp drain",
+      title: `Move all @${(state.info && state.info.node_name) || "local"} sessions to a server`,
+      sub: "close laptop",
       keywords: "hand off drain shut laptop move all migrate server",
       run: () => openDrainModal(),
     },
     {
-      title: "Manage Iroh Nodes, Drivers & Pairing",
-      sub: "peers / pair / join",
-      keywords: "nodes peers pair join iroh mesh drivers",
-      run: async () => {
-        await refreshPeers().catch(() => {});
-        el("modal-peers").showModal();
-      },
+      title: "Connect a computer or server",
+      sub: "machines",
+      keywords: "nodes peers pair join lan ssh server connect machines",
+      run: () => openConnectModal("nodes"),
+    },
+    {
+      title: "Setup coding agents (Claude, Codex, Pi)",
+      sub: "agents",
+      keywords: "agents harnesses drivers claude codex pi acp install setup doctor auth login",
+      run: () => openConnectModal("harnesses"),
     },
     {
       title: "Toggle Sidebar",
@@ -3184,7 +3751,7 @@ function buildPaletteItems(rawQuery) {
     },
     {
       title: "Toggle Light / Dark Theme",
-      sub: "appearance",
+      sub: "theme",
       keywords: "theme light dark mode",
       run: () => el("theme-toggle").click(),
     },
@@ -3192,51 +3759,51 @@ function buildPaletteItems(rawQuery) {
   if (state.activeSessionId) {
     actions.unshift(
       {
-        title: "Open Live Changes / Git Diff & Commit Drawer",
-        sub: "diff / commit / pull",
+        title: "Open Changes (git diff, commit, pull)",
+        sub: "git",
         keywords: "changes git diff commit revert pull back worktree",
         run: () => openWorkbenchDrawer("changes"),
       },
       {
-        title: "Open Interactive Shell / Remote PTY Terminal",
-        sub: "/wisp/pty/1",
+        title: "Open Terminal",
+        sub: "shell",
         keywords: "terminal shell pty bash zsh interactive remote",
         run: () => openWorkbenchDrawer("terminal"),
       },
       {
-        title: "Open Remote Web Preview (HTTP + WebSocket/HMR over Iroh)",
-        sub: "/wisp/tunnel/1",
+        title: "Open Web Preview",
+        sub: "localhost",
         keywords: "preview port tunnel localhost web server hmr websocket",
         run: () => openWorkbenchDrawer("preview"),
       },
       {
-        title: "Hand off active session to another node",
-        sub: "Tier-1 / Tier-2",
-        keywords: "hand off move migrate transfer node",
+        title: "Move this session to another machine",
+        sub: "move",
+        keywords: "hand off move migrate transfer node machine",
         run: () => el("btn-move").click(),
       },
       {
-        title: "Message peer agent (with optional workspace diff)",
-        sub: "envelope",
-        keywords: "message peer envelope workspace diff",
+        title: "Message another session",
+        sub: "handoff",
+        keywords: "message peer session envelope workspace diff",
         run: () => el("btn-msg-peer").click(),
       },
       {
-        title: "Share workspace file as BLAKE3 artifact",
-        sub: "blob store",
-        keywords: "share artifact file blob",
+        title: "Share a file from this workspace",
+        sub: "file",
+        keywords: "share artifact file",
         run: () => el("btn-share-file").click(),
       },
       {
-        title: "Fork active session",
-        sub: "branch",
-        keywords: "fork branch driver",
+        title: "Fork this session",
+        sub: "fork",
+        keywords: "fork branch driver agent",
         run: () => el("btn-fork").click(),
       },
       {
-        title: "Hibernate active session",
-        sub: "warm → cold",
-        keywords: "hibernate sleep cold",
+        title: "Pause this session",
+        sub: "pause",
+        keywords: "pause hibernate sleep cold",
         run: () => el("btn-hibernate").click(),
       }
     );
@@ -3321,7 +3888,7 @@ async function runPaletteItem(idx) {
 function jumpNextAttention() {
   const urgent = getAttentionSessions();
   if (urgent.length === 0) {
-    showToast("All clear — no pending approvals across your fleet.");
+    showToast("No pending approvals.");
     return;
   }
   const curIdx = urgent.findIndex((s) => s.session_id === state.activeSessionId);
@@ -3370,6 +3937,63 @@ function connectWs() {
     } else if (frame.type === "peer_updated") {
       state.peers.set(frame.peer.endpoint_id, frame.peer);
       renderPeers();
+      renderLanPeers();
+    } else if (frame.type === "client_paired") {
+      flashClientPairedBanner(frame.client);
+      showToast(`Phone / client paired: ${frame.client.label}`);
+      refreshAuthStatus().then(() => {
+        if (el("modal-connect")?.open && state.connectTab === "phone") {
+          generateMobilePairQr();
+        }
+      });
+    } else if (frame.type === "lan_peer_discovered") {
+      state.lanPeers = [
+        ...state.lanPeers.filter((p) => p.endpoint_id !== frame.peer.endpoint_id),
+        frame.peer,
+      ];
+      renderLanPeers();
+    } else if (frame.type === "lan_pair_requested") {
+      state.lanPendingRequests = [
+        ...state.lanPendingRequests.filter((r) => r.request_id !== frame.request.request_id),
+        frame.request,
+      ];
+      renderLanPendingRequests();
+      renderLanPeers();
+      if (frame.request.direction === "incoming") {
+        showToast(
+          `@${frame.request.remote_name} wants to pair (code ${frame.request.sas_code})`,
+          {
+            label: "Review",
+            onClick: () => openConnectModal("nodes"),
+          }
+        );
+      }
+    } else if (frame.type === "lan_pair_resolved") {
+      state.lanPendingRequests = state.lanPendingRequests.filter(
+        (r) => r.request_id !== frame.request_id
+      );
+      renderLanPendingRequests();
+      refreshPeers().catch(() => {});
+      refreshLanPeers().catch(() => {});
+      if (frame.approved) {
+        api("/api/sessions")
+          .then((sessions) => {
+            for (const s of sessions) state.sessions.set(s.session_id, s);
+            renderSessionList();
+            renderAttentionInbox();
+          })
+          .catch(() => {});
+        showToast(`Paired with @${frame.peer_label || "machine"}`);
+      }
+    } else if (frame.type === "drivers_updated") {
+      if (state.info) {
+        state.info.drivers = frame.drivers;
+        const localPeer = state.peers.get(state.info.node_id);
+        if (localPeer) localPeer.drivers = frame.drivers;
+      }
+      renderDrivers();
+      renderPeers();
+      renderHarnessesPanel();
     } else if (frame.type === "event") {
       const ev = frame.event;
       mergeEvents(ev.session_id, [ev]);
@@ -3589,25 +4213,68 @@ function wireEvents() {
     btn.onclick = () => el(btn.dataset.closeModal).close();
   });
 
-  const openPeersModal = async () => {
-    await refreshPeers().catch(() => {});
-    el("modal-peers").showModal();
-  };
-  el("btn-peers").onclick = openPeersModal;
-  el("btn-footer-pair").onclick = openPeersModal;
+  const openNodesModal = () => openConnectModal("nodes");
+  el("btn-peers").onclick = openNodesModal;
+  el("btn-footer-pair").onclick = openNodesModal;
+  if (el("btn-harnesses")) el("btn-harnesses").onclick = () => openConnectModal("harnesses");
+  if (el("btn-empty-setup")) el("btn-empty-setup").onclick = () => openConnectModal("harnesses");
+
+  document.querySelectorAll("[data-connect-tab]").forEach((btn) => {
+    btn.onclick = () => switchConnectTab(btn.dataset.connectTab);
+  });
+
+  const connectDlg = el("modal-connect");
+  if (connectDlg) {
+    connectDlg.addEventListener("close", () => closeSetupTerminal());
+  }
+
+  if (el("btn-lan-refresh")) {
+    el("btn-lan-refresh").onclick = () => refreshLanPeers();
+  }
+
+  const sshInput = el("ssh-target-input");
+  const sshPreview = el("ssh-cmd-preview");
+  if (sshInput && sshPreview) {
+    sshInput.oninput = () => {
+      const target = sshInput.value.trim() || "user@server";
+      sshPreview.innerHTML = `Run <code>wisp add-node ${escapeHtml(target)}</code> in your terminal to install, start, and pair automatically.`;
+    };
+  }
+  if (el("btn-copy-ssh-cmd")) {
+    el("btn-copy-ssh-cmd").onclick = () => {
+      const target = (sshInput && sshInput.value.trim()) || "user@server";
+      copyText(`wisp add-node ${target}`, `Copied: wisp add-node ${target}`);
+    };
+  }
 
   el("btn-gen-ticket").onclick = async () => {
     try {
       const resp = await api("/api/pair", { method: "POST", body: JSON.stringify({}) });
-      const out = el("pair-ticket-out");
-      out.value = resp.ticket;
-      out.classList.remove("hidden");
-      out.select();
-      showToast("Pairing ticket generated (valid 5m)");
+      const box = el("pair-invite-out");
+      const joinOut = el("pair-join-cmd");
+      const bootOut = el("pair-bootstrap-cmd");
+      if (joinOut) joinOut.value = resp.join_command || `wisp join ${resp.ticket}`;
+      if (bootOut) bootOut.value = resp.bootstrap_command || "";
+      if (box) box.classList.remove("hidden");
+      if (joinOut) joinOut.select();
+      showToast("Pairing invite generated (valid 5m)");
     } catch (err) {
       showToast(err.message);
     }
   };
+
+  if (el("btn-copy-join-cmd")) {
+    el("btn-copy-join-cmd").onclick = () => {
+      const cmd = el("pair-join-cmd")?.value;
+      if (cmd) copyText(cmd, "Copied wisp join command");
+    };
+  }
+  if (el("btn-copy-bootstrap-cmd")) {
+    el("btn-copy-bootstrap-cmd").onclick = () => {
+      const cmd = el("pair-bootstrap-cmd")?.value;
+      if (cmd) copyText(cmd, "Copied fresh-server 1-liner");
+    };
+  }
 
   el("form-join").onsubmit = async (e) => {
     e.preventDefault();
@@ -3624,7 +4291,7 @@ function wireEvents() {
       for (const s of sessions) state.sessions.set(s.session_id, s);
       renderSessionList();
       renderAttentionInbox();
-      showToast(`Paired with @${peer.label} over Iroh`);
+      showToast(`Paired with @${peer.label}`);
     } catch (err) {
       showToast(err.message);
     }
@@ -3634,7 +4301,7 @@ function wireEvents() {
   el("btn-empty-new").onclick = () => openNewSessionForNode(null);
   el("btn-empty-demo").onclick = () =>
     spawnSession({
-      title: "Demo Actor",
+      title: "Demo Session",
       driver: "mock",
       workspace: { path: "." },
       initial_prompt: "Inspect the workspace and summarize what wisp can do",
@@ -3728,7 +4395,7 @@ function wireEvents() {
         body: JSON.stringify({ path }),
       });
       el("modal-share").close();
-      showToast(`Shared ${att.name} (blake3:${att.blob_hash.slice(0, 12)})`);
+      showToast(`Shared ${att.name}`);
     } catch (err) {
       showToast(err.message);
     }
@@ -3969,13 +4636,110 @@ function wireEvents() {
   };
   el("btn-stop-tunnel").onclick = () => stopActiveTunnel();
 
-  // Phone & Remote Access QR + Push Alerts controls
-  el("btn-remote-access").onclick = () => openRemoteAccessModal();
+  // Phone & Remote Access QR + Hot-Bind + Push Alerts controls
+  el("btn-remote-access").onclick = () => openConnectModal("phone");
   el("btn-gen-qr").onclick = () => generateMobilePairQr();
+  if (el("btn-apply-origin")) {
+    el("btn-apply-origin").onclick = () => {
+      const custom = el("remote-origin-input")?.value.trim();
+      generateMobilePairQr(custom || null);
+    };
+  }
+  if (el("btn-enable-remote")) {
+    el("btn-enable-remote").onclick = async () => {
+      const btn = el("btn-enable-remote");
+      const prev = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Enabling Wi-Fi / Tailscale listener…";
+      try {
+        state.auth = await api("/api/auth/enable-remote", { method: "POST" });
+        state.selectedOrigin = null;
+        renderPhonePanel();
+        await generateMobilePairQr();
+        showToast("Phone access turned on. Scan the QR code with your phone.");
+      } catch (err) {
+        showToast(`Enable failed: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prev;
+      }
+    };
+  }
+  if (el("btn-disable-remote")) {
+    el("btn-disable-remote").onclick = async () => {
+      try {
+        state.auth = await api("/api/auth/disable-remote", { method: "POST" });
+        renderPhonePanel();
+        showToast("Phone access turned off");
+      } catch (err) {
+        showToast(`Disable failed: ${err.message}`);
+      }
+    };
+  }
   el("btn-copy-pair-url").onclick = () => {
     const url = el("remote-pair-url").value;
     if (url) copyText(url, "Mobile pairing link copied");
   };
+
+  // Harnesses & Interactive Setup PTY controls
+  if (el("btn-drivers-refresh")) {
+    el("btn-drivers-refresh").onclick = () => refreshDriversStatus({ toast: true });
+  }
+  if (el("btn-setup-ctrlc")) {
+    el("btn-setup-ctrlc").onclick = () => sendSetupTermInput("\x03");
+  }
+  if (el("btn-setup-close")) {
+    el("btn-setup-close").onclick = () => closeSetupTerminal();
+  }
+  if (el("form-setup-input")) {
+    el("form-setup-input").onsubmit = (e) => {
+      e.preventDefault();
+      const inp = el("setup-term-input");
+      if (!inp) return;
+      const val = inp.value;
+      inp.value = "";
+      sendSetupTermInput(`${val}\r`);
+    };
+  }
+  const setupScreen = el("setup-term-screen");
+  if (setupScreen) {
+    setupScreen.addEventListener("keydown", (e) => {
+      if (!state.setupTerm.ws || state.setupTerm.ws.readyState !== WebSocket.OPEN) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "c") {
+        const sel = window.getSelection();
+        if (sel && sel.toString().length > 0 && e.metaKey) return;
+        e.preventDefault();
+        sendSetupTermInput("\x03");
+        return;
+      }
+      if (e.metaKey || e.altKey) return;
+      const specialMap = {
+        Enter: "\r",
+        Backspace: "\x7f",
+        Tab: "\t",
+        Escape: "\x1b",
+        ArrowUp: "\x1b[A",
+        ArrowDown: "\x1b[B",
+        ArrowRight: "\x1b[C",
+        ArrowLeft: "\x1b[D",
+      };
+      if (specialMap[e.key]) {
+        e.preventDefault();
+        sendSetupTermInput(specialMap[e.key]);
+      } else if (e.key.length === 1) {
+        e.preventDefault();
+        sendSetupTermInput(e.key);
+      }
+    });
+    setupScreen.addEventListener("paste", (e) => {
+      if (!state.setupTerm.ws || state.setupTerm.ws.readyState !== WebSocket.OPEN) return;
+      const text = e.clipboardData && e.clipboardData.getData("text");
+      if (text) {
+        e.preventDefault();
+        sendSetupTermInput(text);
+      }
+    });
+  }
   el("toggle-os-alerts").onchange = async () => {
     const checked = el("toggle-os-alerts").checked;
     state.alerts.enabled = checked;
@@ -4050,7 +4814,7 @@ function wireEvents() {
     if (!state.activeSessionId) return;
     try {
       await api(`/api/sessions/${state.activeSessionId}/hibernate`, { method: "POST" });
-      showToast("Session hibernated (cold). Next prompt will wake it.");
+      showToast("Session paused. Send a message anytime to resume.");
     } catch (err) {
       showToast(err.message);
     }
@@ -4070,7 +4834,10 @@ function wireEvents() {
     const s = state.sessions.get(state.activeSessionId);
     const destinations = getSortedPeers().filter((p) => p.endpoint_id !== s.owner_node);
     if (destinations.length === 0) {
-      showToast("Pair another node first (click Nodes) to hand off this session.");
+      showToast("Connect another machine first to move this session.", {
+        label: "Connect",
+        onClick: () => openConnectModal("nodes"),
+      });
       return;
     }
     const sel = el("move-target");
@@ -4094,7 +4861,7 @@ function wireEvents() {
     const btn = el("btn-confirm-move");
     const prevText = btn.textContent;
     btn.disabled = true;
-    btn.textContent = "Handing off…";
+    btn.textContent = "Moving…";
     try {
       const ack = await api(`/api/sessions/${state.activeSessionId}/move`, {
         method: "POST",
@@ -4109,8 +4876,7 @@ function wireEvents() {
       for (const s of sessions) state.sessions.set(s.session_id, s);
       renderSessionList();
       await selectSession(ack.session_id);
-      const tier = ack.tier1_teleported ? "Tier-1 lossless" : "Tier-2 replay";
-      showToast(`Handed off to @${ack.target_node_name} (g${ack.new_generation} · ${tier})`);
+      showToast(`Moved to @${ack.target_node_name}`);
     } catch (err) {
       showToast(err.message);
     } finally {
@@ -4127,7 +4893,7 @@ function wireEvents() {
     const btn = el("btn-confirm-drain");
     const prevText = btn.textContent;
     btn.disabled = true;
-    btn.textContent = "Handing off…";
+    btn.textContent = "Moving…";
     try {
       const report = await api("/api/drain", {
         method: "POST",
@@ -4144,15 +4910,14 @@ function wireEvents() {
       renderAttentionInbox();
       if (state.activeSessionId) renderActiveHeader();
 
-      const t1 = (report.moved || []).filter((a) => a.tier1_teleported).length;
       const movedCount = (report.moved || []).length;
       const failCount = (report.failed || []).length;
       if (failCount === 0) {
         showToast(
-          `Handed off ${movedCount} session(s) to @${report.target_node_name} (${t1} Tier-1). Safe to close your laptop.`
+          `Moved ${movedCount} session${movedCount === 1 ? "" : "s"} to @${report.target_node_name}. Safe to close your laptop.`
         );
       } else {
-        showToast(`Handed off ${movedCount} session(s), ${failCount} failed.`);
+        showToast(`Moved ${movedCount} session${movedCount === 1 ? "" : "s"}, ${failCount} failed.`);
       }
     } catch (err) {
       showToast(err.message);
@@ -4202,13 +4967,13 @@ function wireEvents() {
       (s) => s.session_id !== state.activeSessionId
     );
     if (peers.length === 0) {
-      showToast("Spawn a second session first to send an inter-agent envelope.");
+      showToast("Start a second session first to message between sessions.");
       return;
     }
     for (const p of peers) {
       const opt = document.createElement("option");
       opt.value = p.session_id;
-      opt.textContent = `@${p.owner_name || "local"} / ${p.title} (${p.driver} · ${p.state})`;
+      opt.textContent = `@${p.owner_name || "local"} / ${p.title} (${p.driver} · ${formatStateLabel(p.state)})`;
       sel.appendChild(opt);
     }
     el("modal-envelope").showModal();
@@ -4239,8 +5004,8 @@ function wireEvents() {
       const targetName = targetInfo
         ? `@${targetInfo.owner_name || "local"} / ${targetInfo.title}`
         : targetSession;
-      const suffix = env && env.workspace_ref ? " (+ workspace delta)" : "";
-      showToast(`Envelope sent to ${targetName}${suffix}`, {
+      const suffix = env && env.workspace_ref ? " (with git changes)" : "";
+      showToast(`Sent to ${targetName}${suffix}`, {
         label: "Open",
         onClick: () => selectSession(targetSession),
       });
@@ -4257,6 +5022,7 @@ async function loadControlPlane() {
     state.info = await api("/api/info");
     renderDrivers();
     await refreshPeers();
+    await refreshLanPeers();
     await refreshTunnels();
     const sessions = await api("/api/sessions");
     for (const s of sessions) {

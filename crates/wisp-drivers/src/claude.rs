@@ -3,7 +3,8 @@ use crate::teleport::{
     normalize_path_str, remap_workspace_in_jsonl,
 };
 use crate::{
-    AgentDriver, DriverCapabilities, DriverEvent, DriverHandle, DriverStartContext, binary_in_path,
+    AgentDriver, DriverCapabilities, DriverDiagnostic, DriverEvent, DriverHandle,
+    DriverStartContext, binary_in_path, resolve_binary_path, run_probe_cmd,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -17,7 +18,9 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc};
-use wisp_proto::{ApprovalDecision, DeltaChannel, PromptMode, TokenUsage, new_turn_id};
+use wisp_proto::{
+    ApprovalDecision, DeltaChannel, DriverHealth, PromptMode, TokenUsage, new_turn_id,
+};
 
 /// Subprocess adapter driving Claude Code via bidirectional NDJSON (`stream-json`).
 pub struct ClaudeCodeDriver {
@@ -55,6 +58,19 @@ impl ClaudeCodeDriver {
         std::env::var("CLAUDE_CONFIG_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| home_dir().join(".claude"))
+    }
+
+    fn resolved_binary(&self) -> String {
+        if binary_in_path(&self.binary) {
+            return self.binary.clone();
+        }
+        if self.binary == "claude" {
+            let local_bin = home_dir().join(".local/bin/claude");
+            if local_bin.is_file() {
+                return local_bin.display().to_string();
+            }
+        }
+        self.binary.clone()
     }
 }
 
@@ -217,14 +233,126 @@ impl AgentDriver for ClaudeCodeDriver {
     }
 
     fn is_available(&self) -> bool {
-        binary_in_path(&self.binary)
+        binary_in_path(&self.resolved_binary())
+    }
+
+    fn diagnose(&self) -> DriverDiagnostic {
+        let install_cmd = Some("curl -fsSL https://claude.ai/install.sh | bash".to_string());
+        let login_cmd = Some("claude auth login".to_string());
+        let bin = self.resolved_binary();
+        let Some(path) = resolve_binary_path(&bin) else {
+            return DriverDiagnostic {
+                available: false,
+                health: DriverHealth::NotInstalled,
+                version: None,
+                binary_path: None,
+                status_detail: Some("Claude Code CLI not found on PATH or ~/.local/bin".into()),
+                install_command: install_cmd,
+                login_command: login_cmd,
+            };
+        };
+        let path_str = path.display().to_string();
+        let Some(ver_out) = run_probe_cmd(&path_str, &["--version"], 2000) else {
+            return DriverDiagnostic {
+                available: false,
+                health: DriverHealth::Broken,
+                version: None,
+                binary_path: Some(path_str),
+                status_detail: Some("`claude --version` timed out or could not execute".into()),
+                install_command: install_cmd,
+                login_command: login_cmd,
+            };
+        };
+        if !ver_out.status.success() {
+            let err = String::from_utf8_lossy(&ver_out.stderr).trim().to_string();
+            return DriverDiagnostic {
+                available: false,
+                health: DriverHealth::Broken,
+                version: None,
+                binary_path: Some(path_str),
+                status_detail: Some(if err.is_empty() {
+                    "`claude --version` exited with error".into()
+                } else {
+                    err.lines().next().unwrap_or(&err).to_string()
+                }),
+                install_command: install_cmd,
+                login_command: login_cmd,
+            };
+        }
+        let version = String::from_utf8_lossy(&ver_out.stdout)
+            .lines()
+            .next()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // Fast env/file auth check, corroborated with `claude auth status`
+        let has_env_auth = [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ]
+        .iter()
+        .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
+
+        let (logged_in, detail) = if let Some(auth_out) =
+            run_probe_cmd(&path_str, &["auth", "status"], 2000)
+        {
+            let text = String::from_utf8_lossy(&auth_out.stdout);
+            if let Ok(v) = serde_json::from_str::<Value>(text.trim()) {
+                let ok = v.get("loggedIn").and_then(Value::as_bool).unwrap_or(false);
+                let provider = v
+                    .get("apiProvider")
+                    .and_then(Value::as_str)
+                    .or_else(|| v.get("authMethod").and_then(Value::as_str));
+                if ok {
+                    (
+                        true,
+                        provider
+                            .map(|p| format!("Authenticated ({p})"))
+                            .unwrap_or_else(|| "Authenticated".into()),
+                    )
+                } else if has_env_auth {
+                    (true, "Authenticated via environment variables".into())
+                } else {
+                    (false, "Installed, but not signed in yet".into())
+                }
+            } else if has_env_auth || self.effective_config_dir().join(".credentials.json").is_file() {
+                (true, "Credentials detected".into())
+            } else {
+                (true, "CLI ready".into())
+            }
+        } else if has_env_auth
+            || self.effective_config_dir().join(".credentials.json").is_file()
+            || home_dir().join(".claude.json").is_file()
+        {
+            (true, "Credentials detected".into())
+        } else {
+            (false, "Installed — sign in with `claude auth login`".into())
+        };
+
+        DriverDiagnostic {
+            available: true,
+            health: if logged_in {
+                DriverHealth::Ready
+            } else {
+                DriverHealth::NeedsAuth
+            },
+            version,
+            binary_path: Some(path_str),
+            status_detail: Some(detail),
+            install_command: install_cmd,
+            login_command: login_cmd,
+        }
     }
 
     async fn start(
         &self,
         ctx: DriverStartContext,
     ) -> Result<(Box<dyn DriverHandle>, mpsc::Receiver<DriverEvent>)> {
-        let mut cmd = Command::new(&self.binary);
+        let bin = self.resolved_binary();
+        let mut cmd = Command::new(&bin);
         cmd.current_dir(&ctx.workspace_path)
             .args([
                 "-p",

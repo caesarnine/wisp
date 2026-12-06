@@ -3,7 +3,8 @@ use crate::teleport::{
     remap_workspace_in_jsonl,
 };
 use crate::{
-    AgentDriver, DriverCapabilities, DriverEvent, DriverHandle, DriverStartContext, binary_in_path,
+    AgentDriver, DriverCapabilities, DriverDiagnostic, DriverEvent, DriverHandle,
+    DriverStartContext, binary_in_path, resolve_binary_path, run_probe_cmd,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -17,7 +18,9 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
-use wisp_proto::{ApprovalDecision, DeltaChannel, PromptMode, TokenUsage, new_turn_id};
+use wisp_proto::{
+    ApprovalDecision, DeltaChannel, DriverHealth, PromptMode, TokenUsage, new_turn_id,
+};
 
 /// Subprocess adapter driving OpenAI Codex via `codex app-server --listen stdio://` JSON-RPC 2.0.
 pub struct CodexDriver {
@@ -84,6 +87,14 @@ impl CodexDriver {
         std::env::var("CODEX_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|_| home_dir().join(".codex"))
+    }
+
+    fn resolved_binary(&self) -> String {
+        if self.binary == "codex" {
+            resolve_default_codex_binary()
+        } else {
+            self.binary.clone()
+        }
     }
 }
 
@@ -319,14 +330,99 @@ impl AgentDriver for CodexDriver {
     }
 
     fn is_available(&self) -> bool {
-        binary_in_path(&self.binary)
+        binary_in_path(&self.resolved_binary())
+    }
+
+    fn diagnose(&self) -> DriverDiagnostic {
+        let install_cmd = Some("npm install -g @openai/codex".to_string());
+        let login_cmd = Some("codex login".to_string());
+        let bin = self.resolved_binary();
+        let Some(path) = resolve_binary_path(&bin) else {
+            return DriverDiagnostic {
+                available: false,
+                health: DriverHealth::NotInstalled,
+                version: None,
+                binary_path: None,
+                status_detail: Some("Codex CLI not found on PATH".into()),
+                install_command: install_cmd,
+                login_command: login_cmd,
+            };
+        };
+        let path_str = path.display().to_string();
+        let Some(ver_out) = run_probe_cmd(&path_str, &["--version"], 2000) else {
+            return DriverDiagnostic {
+                available: false,
+                health: DriverHealth::Broken,
+                version: None,
+                binary_path: Some(path_str),
+                status_detail: Some("`codex --version` timed out or could not execute".into()),
+                install_command: install_cmd,
+                login_command: login_cmd,
+            };
+        };
+        if !ver_out.status.success() {
+            let err = String::from_utf8_lossy(&ver_out.stderr).trim().to_string();
+            return DriverDiagnostic {
+                available: false,
+                health: DriverHealth::Broken,
+                version: None,
+                binary_path: Some(path_str),
+                status_detail: Some(if err.is_empty() {
+                    "`codex --version` failed — reinstall via npm".into()
+                } else {
+                    err.lines().next().unwrap_or(&err).to_string()
+                }),
+                install_command: install_cmd,
+                login_command: login_cmd,
+            };
+        }
+        let version = String::from_utf8_lossy(&ver_out.stdout)
+            .lines()
+            .next()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let has_auth = std::env::var("OPENAI_API_KEY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+            || self
+                .effective_codex_home()
+                .join("auth.json")
+                .metadata()
+                .map(|m| m.len() > 2)
+                .unwrap_or(false);
+
+        let using_bundle_fallback = path_str.contains("/Applications/");
+        let detail = match (has_auth, using_bundle_fallback) {
+            (true, true) => {
+                "Authenticated (using bundled macOS Codex CLI fallback — PATH `codex` is broken)"
+                    .into()
+            }
+            (true, false) => "Authenticated".into(),
+            (false, _) => "Installed — sign in with `codex login` or set OPENAI_API_KEY".into(),
+        };
+
+        DriverDiagnostic {
+            available: true,
+            health: if has_auth {
+                DriverHealth::Ready
+            } else {
+                DriverHealth::NeedsAuth
+            },
+            version,
+            binary_path: Some(path_str),
+            status_detail: Some(detail),
+            install_command: install_cmd,
+            login_command: login_cmd,
+        }
     }
 
     async fn start(
         &self,
         ctx: DriverStartContext,
     ) -> Result<(Box<dyn DriverHandle>, mpsc::Receiver<DriverEvent>)> {
-        let mut cmd = Command::new(&self.binary);
+        let bin = self.resolved_binary();
+        let mut cmd = Command::new(&bin);
         cmd.current_dir(&ctx.workspace_path)
             .args(["app-server", "--listen", "stdio://"])
             .stdin(Stdio::piped())

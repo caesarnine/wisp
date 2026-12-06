@@ -1,4 +1,7 @@
-use crate::{AgentDriver, DriverCapabilities, DriverEvent, DriverHandle, DriverStartContext};
+use crate::{
+    AgentDriver, DriverCapabilities, DriverDiagnostic, DriverEvent, DriverHandle,
+    DriverStartContext,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -6,7 +9,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc, oneshot};
-use wisp_proto::{ApprovalDecision, DeltaChannel, PromptMode, TokenUsage, new_turn_id};
+use wisp_proto::{
+    ApprovalDecision, DeltaChannel, DriverHealth, PromptMode, TokenUsage, new_turn_id,
+};
 
 /// Deterministic, zero-cost interactive driver that exercises every wisp actor primitive:
 /// streaming reasoning/assistant tokens, tool calls, blocking approval pauses, mid-turn steering,
@@ -87,6 +92,18 @@ impl AgentDriver for MockDriver {
 
     fn is_available(&self) -> bool {
         true
+    }
+
+    fn diagnose(&self) -> DriverDiagnostic {
+        DriverDiagnostic {
+            available: true,
+            health: DriverHealth::Ready,
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            binary_path: Some("built-in".into()),
+            status_detail: Some("Always ready (zero-cost simulator)".into()),
+            install_command: None,
+            login_command: None,
+        }
     }
 
     async fn start(
