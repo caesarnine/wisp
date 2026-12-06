@@ -1,0 +1,479 @@
+use crate::{AgentDriver, DriverCapabilities, DriverEvent, DriverHandle, DriverStartContext};
+use anyhow::Result;
+use async_trait::async_trait;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use wisp_proto::{ApprovalDecision, DeltaChannel, PromptMode, TokenUsage, new_turn_id};
+
+/// Deterministic, zero-cost interactive driver that exercises every wisp actor primitive:
+/// streaming reasoning/assistant tokens, tool calls, blocking approval pauses, mid-turn steering,
+/// cold-wake resume, and inter-agent messaging (`wisp:send <session_id> <message>`).
+pub struct MockDriver;
+
+enum MockCommand {
+    Prompt { prompt: String, mode: PromptMode },
+    Interrupt,
+    Shutdown,
+}
+
+struct MockHandle {
+    cmd_tx: mpsc::Sender<MockCommand>,
+    steer_notes: Arc<Mutex<Vec<String>>>,
+    pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
+    interrupted: Arc<Mutex<bool>>,
+}
+
+#[async_trait]
+impl DriverHandle for MockHandle {
+    async fn send_turn(
+        &self,
+        prompt: &str,
+        mode: PromptMode,
+        _attachments: &[PathBuf],
+    ) -> Result<()> {
+        if mode == PromptMode::Steer {
+            self.steer_notes.lock().await.push(prompt.to_string());
+        }
+        self.cmd_tx
+            .send(MockCommand::Prompt {
+                prompt: prompt.to_string(),
+                mode,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("mock actor loop stopped"))
+    }
+
+    async fn resolve_approval(
+        &self,
+        vendor_request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<()> {
+        if let Some(tx) = self.pending_approvals.lock().await.remove(vendor_request_id) {
+            let _ = tx.send(decision);
+        }
+        Ok(())
+    }
+
+    async fn interrupt(&self) -> Result<()> {
+        *self.interrupted.lock().await = true;
+        let _ = self.cmd_tx.try_send(MockCommand::Interrupt);
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<()> {
+        let _ = self.cmd_tx.send(MockCommand::Shutdown).await;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AgentDriver for MockDriver {
+    fn name(&self) -> &'static str {
+        "mock"
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            description: "Built-in interactive simulator (streaming, tools, approvals, steer, messaging)",
+            structured_events: true,
+            approvals: true,
+            mid_turn_steer: true,
+            native_teleport: true,
+        }
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    async fn start(
+        &self,
+        ctx: DriverStartContext,
+    ) -> Result<(Box<dyn DriverHandle>, mpsc::Receiver<DriverEvent>)> {
+        let (event_tx, event_rx) = mpsc::channel(256);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<MockCommand>(64);
+        let steer_notes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let interrupted = Arc::new(Mutex::new(false));
+
+        let steer_clone = steer_notes.clone();
+        let approvals_clone = pending_approvals.clone();
+        let interrupted_clone = interrupted.clone();
+
+        tokio::spawn(async move {
+            let resumed = ctx.native_session_id.is_some();
+            let native_id = ctx
+                .native_session_id
+                .unwrap_or_else(|| format!("mock_{}", ulid::Ulid::new().to_string().to_lowercase()));
+            let _ = event_tx
+                .send(DriverEvent::NativeSessionBound {
+                    native_id: native_id.clone(),
+                })
+                .await;
+
+            let mut allow_session_tools = false;
+            let mut turn_counter: u32 = 0;
+
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    MockCommand::Shutdown => break,
+                    MockCommand::Interrupt => {
+                        *interrupted_clone.lock().await = false;
+                        continue;
+                    }
+                    MockCommand::Prompt { prompt, mode } => {
+                        if mode == PromptMode::Steer {
+                            // If a steer arrived while idle, treat it as a normal turn
+                            let mut notes = steer_clone.lock().await;
+                            notes.retain(|n| n != &prompt);
+                        }
+                        *interrupted_clone.lock().await = false;
+                        turn_counter += 1;
+                        let turn_id = new_turn_id();
+
+                        let lower = prompt.to_lowercase();
+
+                        // 1. Stream reasoning delta
+                        let reasoning = if resumed && turn_counter == 1 {
+                            format!(
+                                "Cold-resumed native session {} in {}. Reviewing request: \"{}\"",
+                                native_id,
+                                ctx.workspace_path.display(),
+                                truncate(&prompt, 80)
+                            )
+                        } else {
+                            format!(
+                                "Analyzing workspace {} for request: \"{}\"",
+                                ctx.workspace_path.display(),
+                                truncate(&prompt, 80)
+                            )
+                        };
+                        for chunk in chunk_words(&reasoning, 4) {
+                            if *interrupted_clone.lock().await {
+                                break;
+                            }
+                            let _ = event_tx
+                                .send(DriverEvent::MessageDelta {
+                                    turn_id: turn_id.clone(),
+                                    channel: DeltaChannel::Reasoning,
+                                    text: chunk,
+                                    raw: None,
+                                })
+                                .await;
+                            tokio::time::sleep(Duration::from_millis(28)).await;
+                        }
+
+                        if *interrupted_clone.lock().await {
+                            let _ = event_tx
+                                .send(DriverEvent::TurnCompleted {
+                                    turn_id,
+                                    usage: None,
+                                    stop_reason: "interrupted".into(),
+                                    raw: None,
+                                })
+                                .await;
+                            continue;
+                        }
+
+                        // 2. Support `wisp:send <session_id> <message>` for quick inter-agent testing
+                        if let Some(rest) = prompt.trim().strip_prefix("wisp:send ") {
+                            let mut parts = rest.splitn(2, ' ');
+                            if let (Some(target), Some(body)) = (parts.next(), parts.next()) {
+                                let call_id = format!("call_{}", ulid::Ulid::new());
+                                let _ = event_tx
+                                    .send(DriverEvent::ToolCallStarted {
+                                        call_id: call_id.clone(),
+                                        name: "wisp_send".into(),
+                                        input: serde_json::json!({
+                                            "target_session": target,
+                                            "body": body,
+                                        }),
+                                        raw: None,
+                                    })
+                                    .await;
+                                let _ = event_tx
+                                    .send(DriverEvent::OutboundAgentMessage {
+                                        target_session: target.to_string(),
+                                        body: body.to_string(),
+                                    })
+                                    .await;
+                                let _ = event_tx
+                                    .send(DriverEvent::ToolCallOutput {
+                                        call_id,
+                                        output: serde_json::json!({
+                                            "status": "dispatched",
+                                            "target_session": target,
+                                        }),
+                                        is_error: false,
+                                        raw: None,
+                                    })
+                                    .await;
+                                stream_assistant(
+                                    &event_tx,
+                                    &turn_id,
+                                    &interrupted_clone,
+                                    &format!(
+                                        "Dispatched async message to `{}` via `wisp_send`. I'll go idle now and wake up automatically if a reply hits my inbox.",
+                                        target
+                                    ),
+                                )
+                                .await;
+                                finish_turn(&event_tx, turn_id, &prompt).await;
+                                continue;
+                            }
+                        }
+
+                        // 3. Always demonstrate a safe read tool call
+                        let read_call_id = format!("call_{}", ulid::Ulid::new());
+                        let _ = event_tx
+                            .send(DriverEvent::ToolCallStarted {
+                                call_id: read_call_id.clone(),
+                                name: "inspect_workspace".into(),
+                                input: serde_json::json!({
+                                    "path": ctx.workspace_path.display().to_string(),
+                                    "mode": "git_status",
+                                }),
+                                raw: None,
+                            })
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(160)).await;
+                        let _ = event_tx
+                            .send(DriverEvent::ToolCallOutput {
+                                call_id: read_call_id,
+                                output: serde_json::json!({
+                                    "workspace": ctx.workspace_path.display().to_string(),
+                                    "branch": "main",
+                                    "clean": true,
+                                    "handoff_present": ctx.handoff_context.is_some(),
+                                }),
+                                is_error: false,
+                                raw: None,
+                            })
+                            .await;
+
+                        // 4. Trigger a real blocking approval when the prompt asks for a risky action
+                        let needs_approval = [
+                            "deploy", "delete", "rm ", "migrate", "bash", "shell", "approve",
+                            "run ",
+                        ]
+                        .iter()
+                        .any(|kw| lower.contains(kw));
+
+                        let mut approval_note = String::new();
+                        if needs_approval {
+                            let bash_cmd = format!(
+                                "sh -c 'echo \"executing requested action for: {}\"'",
+                                truncate(&prompt.replace('\'', ""), 48)
+                            );
+                            let mut approved = allow_session_tools;
+                            if !approved {
+                                let vendor_req_id = format!("mock_apr_{}", ulid::Ulid::new());
+                                let (tx, rx) = oneshot::channel();
+                                approvals_clone
+                                    .lock()
+                                    .await
+                                    .insert(vendor_req_id.clone(), tx);
+
+                                let _ = event_tx
+                                    .send(DriverEvent::ApprovalRequested {
+                                        vendor_request_id: vendor_req_id.clone(),
+                                        tool: "bash".into(),
+                                        summary: format!("Run shell command: {}", bash_cmd),
+                                        args: serde_json::json!({
+                                            "command": bash_cmd,
+                                            "cwd": ctx.workspace_path.display().to_string(),
+                                        }),
+                                    })
+                                    .await;
+
+                                match rx.await {
+                                    Ok(ApprovalDecision::AllowOnce) => {
+                                        approved = true;
+                                        approval_note =
+                                            "Approval granted (Allow Once). ".to_string();
+                                    }
+                                    Ok(ApprovalDecision::AllowSession) => {
+                                        approved = true;
+                                        allow_session_tools = true;
+                                        approval_note =
+                                            "Approval granted (Allow Session). ".to_string();
+                                    }
+                                    Ok(ApprovalDecision::Deny { reason }) => {
+                                        approved = false;
+                                        let r = reason.unwrap_or_else(|| "denied by operator".into());
+                                        approval_note = format!(
+                                            "Command blocked — approval denied ({}). No changes were executed.",
+                                            r
+                                        );
+                                    }
+                                    Err(_) => {
+                                        approved = false;
+                                        approval_note = "Approval channel closed.".into();
+                                    }
+                                }
+                            } else {
+                                approval_note =
+                                    "Auto-approved by prior Allow Session policy. ".to_string();
+                            }
+
+                            if approved {
+                                let call_id = format!("call_{}", ulid::Ulid::new());
+                                let _ = event_tx
+                                    .send(DriverEvent::ToolCallStarted {
+                                        call_id: call_id.clone(),
+                                        name: "bash".into(),
+                                        input: serde_json::json!({ "command": bash_cmd }),
+                                        raw: None,
+                                    })
+                                    .await;
+                                tokio::time::sleep(Duration::from_millis(220)).await;
+                                let _ = event_tx
+                                    .send(DriverEvent::ToolCallOutput {
+                                        call_id,
+                                        output: serde_json::json!({
+                                            "exit_code": 0,
+                                            "stdout": "Action completed cleanly.\n",
+                                        }),
+                                        is_error: false,
+                                        raw: None,
+                                    })
+                                    .await;
+                            }
+                        }
+
+                        // Check if any mid-turn steer notes arrived while we were working
+                        let steers: Vec<String> = {
+                            let mut s = steer_clone.lock().await;
+                            std::mem::take(&mut *s)
+                        };
+                        let steer_suffix = if steers.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "\n\nIncorporated mid-turn steer: {}",
+                                steers.join(" | ")
+                            )
+                        };
+
+                        let reply = if !approval_note.is_empty() {
+                            format!(
+                                "{approval_note}Completed turn #{turn_counter} for \"{}\".{steer_suffix}",
+                                truncate(&prompt, 72)
+                            )
+                        } else {
+                            format!(
+                                "Completed turn #{turn_counter} in `{}`.\n\nSummary for \"{}\":\n- Inspected workspace state via durable actor supervisor\n- All events persisted to SQLite WAL with monotonic `seq` cursor\n- Tip: include `deploy` or `bash` in a prompt to test live approval sync across TUI + Web UI, or send `wisp:send <session_id> <msg>` to wake another session.{steer_suffix}",
+                                ctx.workspace_path.display(),
+                                truncate(&prompt, 64)
+                            )
+                        };
+
+                        stream_assistant(&event_tx, &turn_id, &interrupted_clone, &reply).await;
+                        let stop = if *interrupted_clone.lock().await {
+                            "interrupted"
+                        } else {
+                            "end_turn"
+                        };
+                        let _ = event_tx
+                            .send(DriverEvent::TurnCompleted {
+                                turn_id,
+                                usage: Some(TokenUsage {
+                                    input_tokens: (prompt.len() as u64 / 4).max(16),
+                                    output_tokens: (reply.len() as u64 / 4).max(24),
+                                    cost_usd: Some(0.0),
+                                }),
+                                stop_reason: stop.into(),
+                                raw: None,
+                            })
+                            .await;
+                    }
+                }
+            }
+
+            let _ = event_tx
+                .send(DriverEvent::Exited {
+                    reason: "shutdown".into(),
+                })
+                .await;
+        });
+
+        Ok((
+            Box::new(MockHandle {
+                cmd_tx,
+                steer_notes,
+                pending_approvals,
+                interrupted,
+            }),
+            event_rx,
+        ))
+    }
+}
+
+async fn stream_assistant(
+    event_tx: &mpsc::Sender<DriverEvent>,
+    turn_id: &str,
+    interrupted: &Arc<Mutex<bool>>,
+    text: &str,
+) {
+    for chunk in chunk_words(text, 3) {
+        if *interrupted.lock().await {
+            break;
+        }
+        let _ = event_tx
+            .send(DriverEvent::MessageDelta {
+                turn_id: turn_id.to_string(),
+                channel: DeltaChannel::Assistant,
+                text: chunk,
+                raw: None,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(24)).await;
+    }
+}
+
+async fn finish_turn(event_tx: &mpsc::Sender<DriverEvent>, turn_id: String, prompt: &str) {
+    let _ = event_tx
+        .send(DriverEvent::TurnCompleted {
+            turn_id,
+            usage: Some(TokenUsage {
+                input_tokens: (prompt.len() as u64 / 4).max(12),
+                output_tokens: 32,
+                cost_usd: Some(0.0),
+            }),
+            stop_reason: "end_turn".into(),
+            raw: None,
+        })
+        .await;
+}
+
+fn chunk_words(text: &str, words_per_chunk: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+    for part in text.split_inclusive(|c: char| c.is_whitespace()) {
+        current.push_str(part);
+        count += 1;
+        if count >= words_per_chunk {
+            chunks.push(std::mem::take(&mut current));
+            count = 0;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}

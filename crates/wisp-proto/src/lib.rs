@@ -1,0 +1,480 @@
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// ALPN protocol identifier reserved for Phase 2 Iroh RPC transport.
+pub const WISP_RPC_ALPN: &[u8] = b"/wisp/rpc/1";
+
+pub type SessionId = String;
+pub type ThreadId = String;
+pub type MessageId = String;
+pub type ApprovalId = String;
+pub type EndpointId = String;
+
+pub fn new_session_id() -> SessionId {
+    format!("ses_{}", ulid::Ulid::new().to_string().to_lowercase())
+}
+
+pub fn new_thread_id() -> ThreadId {
+    format!("thr_{}", ulid::Ulid::new().to_string().to_lowercase())
+}
+
+pub fn new_approval_id() -> ApprovalId {
+    format!("apr_{}", ulid::Ulid::new().to_string().to_lowercase())
+}
+
+pub fn new_message_id() -> MessageId {
+    format!("msg_{}", uuid::Uuid::now_v7())
+}
+
+pub fn new_turn_id() -> String {
+    format!("trn_{}", ulid::Ulid::new().to_string().to_lowercase())
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Cold,
+    Idle,
+    Running,
+    WaitingApproval,
+    Migrating,
+    Moved,
+    Failed,
+}
+
+impl SessionState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::WaitingApproval => "waiting_approval",
+            Self::Migrating => "migrating",
+            Self::Moved => "moved",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "cold" => Self::Cold,
+            "idle" => Self::Idle,
+            "running" => Self::Running,
+            "waiting_approval" => Self::WaitingApproval,
+            "migrating" => Self::Migrating,
+            "moved" => Self::Moved,
+            "failed" => Self::Failed,
+            _ => Self::Cold,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptMode {
+    /// Queued and executed after the active turn completes.
+    #[default]
+    FollowUp,
+    /// Injected mid-turn when the driver supports steering.
+    Steer,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryPriority {
+    #[default]
+    Normal,
+    Interrupt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaChannel {
+    Assistant,
+    Reasoning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowSession,
+    Deny { reason: Option<String> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceSpec {
+    pub path: String,
+    #[serde(default)]
+    pub repo_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceDeltaRef {
+    pub repo_url: Option<String>,
+    pub base_commit: Option<String>,
+    pub blob_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlobAttachment {
+    pub name: String,
+    pub blob_hash: String,
+    pub mime: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionPolicy {
+    #[serde(default)]
+    pub auto_approve_safe_tools: bool,
+    #[serde(default = "default_max_thread_turns")]
+    pub max_thread_turns: u32,
+    #[serde(default = "default_max_hops")]
+    pub max_hops: u32,
+    #[serde(default = "default_can_spawn")]
+    pub can_spawn: bool,
+    #[serde(default = "default_idle_hibernate_secs")]
+    pub idle_hibernate_secs: u64,
+}
+
+fn default_max_thread_turns() -> u32 {
+    24
+}
+fn default_max_hops() -> u32 {
+    8
+}
+fn default_can_spawn() -> bool {
+    true
+}
+fn default_idle_hibernate_secs() -> u64 {
+    300
+}
+
+impl Default for SessionPolicy {
+    fn default() -> Self {
+        Self {
+            auto_approve_safe_tools: false,
+            max_thread_turns: default_max_thread_turns(),
+            max_hops: default_max_hops(),
+            can_spawn: default_can_spawn(),
+            idle_hibernate_secs: default_idle_hibernate_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActorRef {
+    pub node: EndpointId,
+    pub session_id: Option<SessionId>,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TargetRef {
+    Session {
+        session_id: SessionId,
+    },
+    Role {
+        node: Option<EndpointId>,
+        driver: String,
+        alias: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentEnvelope {
+    pub msg_id: MessageId,
+    pub thread_id: ThreadId,
+    #[serde(default)]
+    pub correlation_id: Option<MessageId>,
+    pub from: ActorRef,
+    pub to: TargetRef,
+    #[serde(default)]
+    pub priority: DeliveryPriority,
+    pub body: String,
+    #[serde(default)]
+    pub workspace_ref: Option<WorkspaceDeltaRef>,
+    #[serde(default)]
+    pub attachments: Vec<BlobAttachment>,
+    #[serde(default)]
+    pub hop_count: u32,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Command {
+    SpawnSession {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        thread_id: Option<ThreadId>,
+        driver: String,
+        workspace: WorkspaceSpec,
+        #[serde(default)]
+        initial_prompt: Option<String>,
+        #[serde(default)]
+        policy: SessionPolicy,
+    },
+    SendPrompt {
+        session_id: SessionId,
+        text: String,
+        #[serde(default)]
+        mode: PromptMode,
+        #[serde(default)]
+        attachments: Vec<BlobAttachment>,
+    },
+    DeliverEnvelope {
+        envelope: AgentEnvelope,
+    },
+    ResolveApproval {
+        session_id: SessionId,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+    },
+    ForkSession {
+        source_session_id: SessionId,
+        #[serde(default)]
+        at_seq: Option<u64>,
+        #[serde(default)]
+        override_driver: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    HibernateSession {
+        session_id: SessionId,
+    },
+    Interrupt {
+        session_id: SessionId,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventRecord {
+    pub session_id: SessionId,
+    pub thread_id: ThreadId,
+    pub generation: u64,
+    pub seq: u64,
+    pub timestamp_ms: i64,
+    pub kind: EventKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_payload: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventKind {
+    SessionCreated {
+        title: String,
+        driver: String,
+        workspace: WorkspaceSpec,
+        policy: SessionPolicy,
+        #[serde(default)]
+        forked_from: Option<SessionId>,
+    },
+    NativeSessionBound {
+        driver: String,
+        native_id: String,
+    },
+    SessionStateChanged {
+        state: SessionState,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    PromptAccepted {
+        source: ActorRef,
+        text: String,
+        mode: PromptMode,
+        #[serde(default)]
+        attachments: Vec<BlobAttachment>,
+    },
+    MessageDelta {
+        turn_id: String,
+        channel: DeltaChannel,
+        text: String,
+    },
+    TurnCompleted {
+        turn_id: String,
+        #[serde(default)]
+        usage: Option<TokenUsage>,
+        stop_reason: String,
+    },
+    ToolCallStarted {
+        call_id: String,
+        name: String,
+        input: serde_json::Value,
+    },
+    ToolCallOutput {
+        call_id: String,
+        output: serde_json::Value,
+        is_error: bool,
+    },
+    ApprovalRequested {
+        approval_id: ApprovalId,
+        vendor_request_id: String,
+        tool: String,
+        summary: String,
+        args: serde_json::Value,
+    },
+    ApprovalResolved {
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        resolved_by: EndpointId,
+    },
+    EnvelopeSent {
+        envelope: AgentEnvelope,
+    },
+    EnvelopeReceived {
+        envelope: AgentEnvelope,
+    },
+    RequestTimedOut {
+        correlation_id: MessageId,
+        target: ActorRef,
+    },
+    ThreadBudgetReached {
+        thread_id: ThreadId,
+        limit: String,
+    },
+    ArtifactPublished {
+        name: String,
+        blob_hash: String,
+        mime: String,
+        bytes: u64,
+    },
+    TerminalData {
+        stream: TerminalStream,
+        bytes_b64: String,
+    },
+    SessionMigrated {
+        from_node: EndpointId,
+        to_node: EndpointId,
+        new_generation: u64,
+    },
+    MigrationNote {
+        text: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+impl EventKind {
+    pub fn event_type(&self) -> &'static str {
+        match self {
+            Self::SessionCreated { .. } => "session_created",
+            Self::NativeSessionBound { .. } => "native_session_bound",
+            Self::SessionStateChanged { .. } => "session_state_changed",
+            Self::PromptAccepted { .. } => "prompt_accepted",
+            Self::MessageDelta { .. } => "message_delta",
+            Self::TurnCompleted { .. } => "turn_completed",
+            Self::ToolCallStarted { .. } => "tool_call_started",
+            Self::ToolCallOutput { .. } => "tool_call_output",
+            Self::ApprovalRequested { .. } => "approval_requested",
+            Self::ApprovalResolved { .. } => "approval_resolved",
+            Self::EnvelopeSent { .. } => "envelope_sent",
+            Self::EnvelopeReceived { .. } => "envelope_received",
+            Self::RequestTimedOut { .. } => "request_timed_out",
+            Self::ThreadBudgetReached { .. } => "thread_budget_reached",
+            Self::ArtifactPublished { .. } => "artifact_published",
+            Self::TerminalData { .. } => "terminal_data",
+            Self::SessionMigrated { .. } => "session_migrated",
+            Self::MigrationNote { .. } => "migration_note",
+            Self::Error { .. } => "error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingApproval {
+    pub approval_id: ApprovalId,
+    pub session_id: SessionId,
+    pub vendor_request_id: String,
+    pub tool: String,
+    pub summary: String,
+    pub args: serde_json::Value,
+    pub event_seq: u64,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: SessionId,
+    pub thread_id: ThreadId,
+    pub title: String,
+    pub generation: u64,
+    pub driver: String,
+    pub native_session_id: Option<String>,
+    pub workspace_path: String,
+    pub repo_url: Option<String>,
+    pub state: SessionState,
+    pub moved_to_endpoint: Option<EndpointId>,
+    pub last_seq: u64,
+    pub pending_approvals: usize,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriverDescriptor {
+    pub name: String,
+    pub description: String,
+    pub available: bool,
+    pub structured_events: bool,
+    pub approvals: bool,
+    pub mid_turn_steer: bool,
+    pub native_teleport: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeInfo {
+    pub node_id: EndpointId,
+    pub node_name: String,
+    pub version: String,
+    pub drivers: Vec<DriverDescriptor>,
+}
+
+/// Client -> Daemon WebSocket frames.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsClientMessage {
+    SubscribeAll,
+    SubscribeSession {
+        session_id: SessionId,
+        #[serde(default)]
+        after_seq: u64,
+    },
+    Ping,
+}
+
+/// Daemon -> Client WebSocket frames.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsServerMessage {
+    Event { event: EventRecord },
+    SessionUpdated { session: SessionSummary },
+    ReplayComplete { session_id: SessionId, last_seq: u64 },
+    Pong,
+}

@@ -1,0 +1,983 @@
+use anyhow::{Context, Result, anyhow, bail};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::path::Path;
+use std::sync::Mutex;
+use wisp_proto::{
+    AgentEnvelope, ApprovalDecision, ApprovalId, EndpointId, EventKind, EventRecord, MessageId,
+    PendingApproval, SessionId, SessionPolicy, SessionState, SessionSummary, ThreadId,
+    WorkspaceSpec, new_session_id, new_thread_id, now_ms,
+};
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id          TEXT PRIMARY KEY,
+    thread_id           TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    generation          INTEGER NOT NULL DEFAULT 1,
+    driver              TEXT NOT NULL,
+    native_session_id   TEXT,
+    workspace_path      TEXT NOT NULL,
+    repo_url            TEXT,
+    state               TEXT NOT NULL,
+    moved_to_endpoint   TEXT,
+    policy_json         TEXT NOT NULL,
+    last_seq            INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    session_id      TEXT NOT NULL,
+    seq             INTEGER NOT NULL,
+    generation      INTEGER NOT NULL,
+    thread_id       TEXT NOT NULL,
+    timestamp_ms    INTEGER NOT NULL,
+    event_type      TEXT NOT NULL,
+    payload_json    TEXT NOT NULL,
+    raw_json        TEXT,
+    PRIMARY KEY (session_id, seq)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_events_thread ON events (thread_id, timestamp_ms);
+
+CREATE TABLE IF NOT EXISTS inbox (
+    msg_id          TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL,
+    thread_id       TEXT NOT NULL,
+    envelope_json   TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    received_at_ms  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_pending ON inbox (session_id, status, received_at_ms);
+
+CREATE TABLE IF NOT EXISTS outbox (
+    msg_id          TEXT PRIMARY KEY,
+    target_endpoint TEXT NOT NULL,
+    target_session  TEXT,
+    envelope_json   TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_retry_ms   INTEGER NOT NULL,
+    expires_at_ms   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    approval_id       TEXT PRIMARY KEY,
+    session_id        TEXT NOT NULL,
+    vendor_request_id TEXT NOT NULL,
+    tool              TEXT NOT NULL,
+    summary           TEXT NOT NULL,
+    args_json         TEXT NOT NULL,
+    event_seq         INTEGER NOT NULL,
+    status            TEXT NOT NULL,
+    decision_json     TEXT,
+    resolved_by       TEXT,
+    created_at_ms     INTEGER NOT NULL,
+    resolved_at_ms    INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_session_status ON approvals (session_id, status);
+
+CREATE TABLE IF NOT EXISTS peers (
+    endpoint_id       TEXT PRIMARY KEY,
+    label             TEXT NOT NULL,
+    role              TEXT NOT NULL,
+    capabilities_json TEXT,
+    last_seen_ms      INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS session_directory (
+    session_id      TEXT PRIMARY KEY,
+    owner_endpoint  TEXT NOT NULL,
+    generation      INTEGER NOT NULL,
+    thread_id       TEXT NOT NULL,
+    driver          TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    updated_at_ms   INTEGER NOT NULL
+);
+"#;
+
+#[derive(Debug, Clone)]
+pub struct SessionRow {
+    pub summary: SessionSummary,
+    pub policy: SessionPolicy,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedApprovalResult {
+    pub approval_id: ApprovalId,
+    pub session_id: SessionId,
+    pub vendor_request_id: String,
+    pub event: EventRecord,
+    pub summary: SessionSummary,
+}
+
+#[derive(Debug)]
+pub enum ApprovalResolveOutcome {
+    Resolved(ResolvedApprovalResult),
+    AlreadyResolved,
+    NotFound,
+}
+
+/// Durable SQLite WAL store for a single wisp node.
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating store directory {}", parent.display()))?;
+            }
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("opening sqlite database at {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("opening in-memory sqlite database")?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )
+        .context("configuring sqlite pragmas")?;
+        conn.execute_batch(SCHEMA_SQL)
+            .context("applying wisp sqlite schema")?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn create_session(
+        &self,
+        title: String,
+        thread_id: Option<ThreadId>,
+        driver: String,
+        workspace: WorkspaceSpec,
+        policy: SessionPolicy,
+        forked_from: Option<SessionId>,
+    ) -> Result<(SessionSummary, EventRecord)> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let session_id = new_session_id();
+        let thread_id = thread_id.unwrap_or_else(new_thread_id);
+        let ts = now_ms();
+        let policy_json = serde_json::to_string(&policy)?;
+
+        tx.execute(
+            "INSERT INTO sessions (
+                session_id, thread_id, title, generation, driver, native_session_id,
+                workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms
+             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?6, 'cold', NULL, ?7, 1, ?8)",
+            params![
+                session_id,
+                thread_id,
+                title,
+                driver,
+                workspace.path,
+                workspace.repo_url,
+                policy_json,
+                ts,
+            ],
+        )?;
+
+        let kind = EventKind::SessionCreated {
+            title: title.clone(),
+            driver: driver.clone(),
+            workspace: workspace.clone(),
+            policy: policy.clone(),
+            forked_from,
+        };
+        let payload_json = serde_json::to_string(&kind)?;
+
+        tx.execute(
+            "INSERT INTO events (
+                session_id, seq, generation, thread_id, timestamp_ms, event_type, payload_json, raw_json
+             ) VALUES (?1, 1, 1, ?2, ?3, ?4, ?5, NULL)",
+            params![session_id, thread_id, ts, kind.event_type(), payload_json],
+        )?;
+
+        let summary = fetch_summary_tx(&tx, &session_id)?
+            .ok_or_else(|| anyhow!("newly created session missing"))?;
+        tx.commit()?;
+
+        let record = EventRecord {
+            session_id,
+            thread_id,
+            generation: 1,
+            seq: 1,
+            timestamp_ms: ts,
+            kind,
+            raw_payload: None,
+        };
+        Ok((summary, record))
+    }
+
+    pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRow>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        fetch_session_row(&conn, session_id)
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT
+                s.session_id, s.thread_id, s.title, s.generation, s.driver, s.native_session_id,
+                s.workspace_path, s.repo_url, s.state, s.moved_to_endpoint, s.last_seq, s.updated_at_ms,
+                (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending')
+             FROM sessions s
+             ORDER BY s.updated_at_ms DESC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_summary)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn append_event(
+        &self,
+        session_id: &str,
+        kind: EventKind,
+        raw_payload: Option<serde_json::Value>,
+    ) -> Result<(EventRecord, SessionSummary)> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (record, summary) = append_event_tx(&tx, session_id, kind, raw_payload)?;
+        tx.commit()?;
+        Ok((record, summary))
+    }
+
+    pub fn set_state(
+        &self,
+        session_id: &str,
+        state: SessionState,
+        reason: Option<String>,
+    ) -> Result<(EventRecord, SessionSummary)> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ts = now_ms();
+        let updated = tx.execute(
+            "UPDATE sessions SET state = ?1, updated_at_ms = ?2 WHERE session_id = ?3 AND state != 'moved'",
+            params![state.as_str(), ts, session_id],
+        )?;
+        if updated == 0 {
+            bail!("session {session_id} not found or already moved (tombstoned)");
+        }
+        let res = append_event_tx(
+            &tx,
+            session_id,
+            EventKind::SessionStateChanged { state, reason },
+            None,
+        )?;
+        tx.commit()?;
+        Ok(res)
+    }
+
+    pub fn bind_native_session(
+        &self,
+        session_id: &str,
+        driver: String,
+        native_id: String,
+    ) -> Result<(EventRecord, SessionSummary)> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ts = now_ms();
+        tx.execute(
+            "UPDATE sessions SET native_session_id = ?1, updated_at_ms = ?2 WHERE session_id = ?3",
+            params![native_id, ts, session_id],
+        )?;
+        let res = append_event_tx(
+            &tx,
+            session_id,
+            EventKind::NativeSessionBound { driver, native_id },
+            None,
+        )?;
+        tx.commit()?;
+        Ok(res)
+    }
+
+    pub fn list_events_after(&self, session_id: &str, after_seq: u64) -> Result<Vec<EventRecord>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT session_id, seq, generation, thread_id, timestamp_ms, payload_json, raw_json
+             FROM events
+             WHERE session_id = ?1 AND seq > ?2
+             ORDER BY seq ASC",
+        )?;
+        let mut out = Vec::new();
+        let mut rows = stmt.query(params![session_id, after_seq as i64])?;
+        while let Some(row) = rows.next()? {
+            let payload_str: String = row.get(5)?;
+            let raw_str: Option<String> = row.get(6)?;
+            let kind: EventKind = serde_json::from_str(&payload_str)?;
+            let raw_payload = raw_str.map(|s| serde_json::from_str(&s)).transpose()?;
+            out.push(EventRecord {
+                session_id: row.get(0)?,
+                seq: row.get::<_, i64>(1)? as u64,
+                generation: row.get::<_, i64>(2)? as u64,
+                thread_id: row.get(3)?,
+                timestamp_ms: row.get(4)?,
+                kind,
+                raw_payload,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn record_approval_request(
+        &self,
+        session_id: &str,
+        approval_id: ApprovalId,
+        vendor_request_id: String,
+        tool: String,
+        summary_text: String,
+        args: serde_json::Value,
+    ) -> Result<(PendingApproval, EventRecord, SessionSummary)> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ts = now_ms();
+
+        tx.execute(
+            "UPDATE sessions SET state = 'waiting_approval', updated_at_ms = ?1 WHERE session_id = ?2",
+            params![ts, session_id],
+        )?;
+
+        let (event, _) = append_event_tx(
+            &tx,
+            session_id,
+            EventKind::ApprovalRequested {
+                approval_id: approval_id.clone(),
+                vendor_request_id: vendor_request_id.clone(),
+                tool: tool.clone(),
+                summary: summary_text.clone(),
+                args: args.clone(),
+            },
+            None,
+        )?;
+
+        let args_json = serde_json::to_string(&args)?;
+        tx.execute(
+            "INSERT INTO approvals (
+                approval_id, session_id, vendor_request_id, tool, summary, args_json,
+                event_seq, status, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+            params![
+                approval_id,
+                session_id,
+                vendor_request_id,
+                tool,
+                summary_text,
+                args_json,
+                event.seq as i64,
+                ts,
+            ],
+        )?;
+
+        let summary = fetch_summary_tx(&tx, session_id)?
+            .ok_or_else(|| anyhow!("session missing during approval creation"))?;
+        tx.commit()?;
+
+        let pending = PendingApproval {
+            approval_id,
+            session_id: session_id.to_string(),
+            vendor_request_id,
+            tool,
+            summary: summary_text,
+            args,
+            event_seq: event.seq,
+            created_at_ms: ts,
+        };
+        Ok((pending, event, summary))
+    }
+
+    /// Atomic single-writer check-and-set for tool approval resolution.
+    pub fn resolve_approval_atomic(
+        &self,
+        session_id: &str,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        resolved_by: EndpointId,
+    ) -> Result<ApprovalResolveOutcome> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT status, vendor_request_id FROM approvals WHERE approval_id = ?1 AND session_id = ?2",
+                params![approval_id, session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let Some((status, vendor_request_id)) = existing else {
+            return Ok(ApprovalResolveOutcome::NotFound);
+        };
+        if status != "pending" {
+            return Ok(ApprovalResolveOutcome::AlreadyResolved);
+        }
+
+        let new_status = match &decision {
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => "allowed",
+            ApprovalDecision::Deny { .. } => "denied",
+        };
+        let ts = now_ms();
+        let decision_json = serde_json::to_string(&decision)?;
+
+        let changed = tx.execute(
+            "UPDATE approvals
+             SET status = ?1, decision_json = ?2, resolved_by = ?3, resolved_at_ms = ?4
+             WHERE approval_id = ?5 AND status = 'pending'",
+            params![new_status, decision_json, resolved_by, ts, approval_id],
+        )?;
+        if changed == 0 {
+            return Ok(ApprovalResolveOutcome::AlreadyResolved);
+        }
+
+        let (event, summary) = append_event_tx(
+            &tx,
+            session_id,
+            EventKind::ApprovalResolved {
+                approval_id: approval_id.to_string(),
+                decision,
+                resolved_by,
+            },
+            None,
+        )?;
+        tx.commit()?;
+
+        Ok(ApprovalResolveOutcome::Resolved(ResolvedApprovalResult {
+            approval_id: approval_id.to_string(),
+            session_id: session_id.to_string(),
+            vendor_request_id,
+            event,
+            summary,
+        }))
+    }
+
+    pub fn list_pending_approvals(&self, session_id: Option<&str>) -> Result<Vec<PendingApproval>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut out = Vec::new();
+        let sql = if session_id.is_some() {
+            "SELECT approval_id, session_id, vendor_request_id, tool, summary, args_json, event_seq, created_at_ms
+             FROM approvals WHERE status = 'pending' AND session_id = ?1 ORDER BY created_at_ms ASC"
+        } else {
+            "SELECT approval_id, session_id, vendor_request_id, tool, summary, args_json, event_seq, created_at_ms
+             FROM approvals WHERE status = 'pending' ORDER BY created_at_ms ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = if let Some(sid) = session_id {
+            stmt.query(params![sid])?
+        } else {
+            stmt.query([])?
+        };
+        while let Some(row) = rows.next()? {
+            let args_json: String = row.get(5)?;
+            out.push(PendingApproval {
+                approval_id: row.get(0)?,
+                session_id: row.get(1)?,
+                vendor_request_id: row.get(2)?,
+                tool: row.get(3)?,
+                summary: row.get(4)?,
+                args: serde_json::from_str(&args_json)?,
+                event_seq: row.get::<_, i64>(6)? as u64,
+                created_at_ms: row.get(7)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Persist an incoming inter-agent envelope into the target session's inbox.
+    /// Returns `Ok(true)` if newly inserted, `Ok(false)` if deduplicated by `msg_id`.
+    pub fn enqueue_inbox(&self, session_id: &str, envelope: &AgentEnvelope) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let envelope_json = serde_json::to_string(envelope)?;
+        let ts = now_ms();
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO inbox (msg_id, session_id, thread_id, envelope_json, status, received_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
+            params![envelope.msg_id, session_id, envelope.thread_id, envelope_json, ts],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    pub fn next_pending_inbox(&self, session_id: &str) -> Result<Option<AgentEnvelope>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT envelope_json FROM inbox
+                 WHERE session_id = ?1 AND status = 'pending'
+                 ORDER BY received_at_ms ASC
+                 LIMIT 1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        row.map(|s| serde_json::from_str(&s).map_err(anyhow::Error::from))
+            .transpose()
+    }
+
+    pub fn mark_inbox_status(&self, msg_id: &str, status: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE inbox SET status = ?1 WHERE msg_id = ?2",
+            params![status, msg_id],
+        )?;
+        Ok(())
+    }
+
+    /// Fork an existing session at `at_seq` (or latest seq), optionally switching drivers.
+    pub fn fork_session(
+        &self,
+        source_session_id: &str,
+        at_seq: Option<u64>,
+        override_driver: Option<String>,
+        title: Option<String>,
+    ) -> Result<(SessionSummary, Vec<EventRecord>)> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let source = fetch_session_row_tx(&tx, source_session_id)?
+            .ok_or_else(|| anyhow!("source session {source_session_id} not found"))?;
+        let cutoff = at_seq.unwrap_or(source.summary.last_seq);
+
+        let new_id = new_session_id();
+        let driver = override_driver.unwrap_or_else(|| source.summary.driver.clone());
+        let new_title = title.unwrap_or_else(|| format!("{} (fork)", source.summary.title));
+        let ts = now_ms();
+        let policy_json = serde_json::to_string(&source.policy)?;
+
+        // Gather source events up to cutoff
+        let mut stmt = tx.prepare(
+            "SELECT timestamp_ms, payload_json, raw_json
+             FROM events
+             WHERE session_id = ?1 AND seq <= ?2
+             ORDER BY seq ASC",
+        )?;
+        let copied_raw: Vec<(i64, String, Option<String>)> = stmt
+            .query_map(params![source_session_id, cutoff as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        tx.execute(
+            "INSERT INTO sessions (
+                session_id, thread_id, title, generation, driver, native_session_id,
+                workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms
+             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?6, 'cold', NULL, ?7, 0, ?8)",
+            params![
+                new_id,
+                source.summary.thread_id,
+                new_title,
+                driver,
+                source.summary.workspace_path,
+                source.summary.repo_url,
+                policy_json,
+                ts,
+            ],
+        )?;
+
+        let mut emitted = Vec::new();
+        let (created_ev, _) = append_event_tx(
+            &tx,
+            &new_id,
+            EventKind::SessionCreated {
+                title: new_title,
+                driver: driver.clone(),
+                workspace: WorkspaceSpec {
+                    path: source.summary.workspace_path.clone(),
+                    repo_url: source.summary.repo_url.clone(),
+                },
+                policy: source.policy.clone(),
+                forked_from: Some(source_session_id.to_string()),
+            },
+            None,
+        )?;
+        emitted.push(created_ev);
+
+        for (_orig_ts, payload_json, raw_json) in copied_raw {
+            let kind: EventKind = serde_json::from_str(&payload_json)?;
+            // Skip original SessionCreated and NativeSessionBound so the fork binds cleanly.
+            if matches!(
+                kind,
+                EventKind::SessionCreated { .. } | EventKind::NativeSessionBound { .. }
+            ) {
+                continue;
+            }
+            let raw = raw_json.map(|s| serde_json::from_str(&s)).transpose()?;
+            let (ev, _) = append_event_tx(&tx, &new_id, kind, raw)?;
+            emitted.push(ev);
+        }
+
+        let (note_ev, summary) = append_event_tx(
+            &tx,
+            &new_id,
+            EventKind::MigrationNote {
+                text: format!(
+                    "Forked from session {} at seq {} using driver '{}'.",
+                    source_session_id, cutoff, driver
+                ),
+            },
+            None,
+        )?;
+        emitted.push(note_ev);
+
+        tx.commit()?;
+        Ok((summary, emitted))
+    }
+
+    /// Reconcile sessions that were left `running` or `idle` when a previous daemon exited.
+    pub fn reconcile_after_restart(&self) -> Result<Vec<(EventRecord, SessionSummary)>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut stmt = tx.prepare(
+            "SELECT session_id, state FROM sessions WHERE state IN ('running', 'idle', 'migrating')",
+        )?;
+        let stale: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        let ts = now_ms();
+        let mut reconciled = Vec::new();
+        for (sid, prev_state) in stale {
+            tx.execute(
+                "UPDATE sessions SET state = 'cold', updated_at_ms = ?1 WHERE session_id = ?2",
+                params![ts, sid],
+            )?;
+            let reason = if prev_state == "running" {
+                "daemon_restarted_mid_turn"
+            } else {
+                "daemon_restarted"
+            };
+            let res = append_event_tx(
+                &tx,
+                &sid,
+                EventKind::SessionStateChanged {
+                    state: SessionState::Cold,
+                    reason: Some(reason.to_string()),
+                },
+                None,
+            )?;
+            reconciled.push(res);
+        }
+
+        tx.commit()?;
+        Ok(reconciled)
+    }
+
+    pub fn count_thread_envelopes(&self, thread_id: &str) -> Result<u32> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM inbox WHERE thread_id = ?1",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
+        Ok(count as u32)
+    }
+
+    pub fn record_outbox(&self, target_endpoint: &str, target_session: Option<&str>, envelope: &AgentEnvelope) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let envelope_json = serde_json::to_string(envelope)?;
+        let ts = now_ms();
+        conn.execute(
+            "INSERT OR IGNORE INTO outbox (
+                msg_id, target_endpoint, target_session, envelope_json, status, attempts, next_retry_ms, expires_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, 'queued', 0, ?5, ?6)",
+            params![
+                envelope.msg_id,
+                target_endpoint,
+                target_session,
+                envelope_json,
+                ts,
+                envelope.expires_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_outbox_acked(&self, msg_id: &MessageId) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE outbox SET status = 'acked' WHERE msg_id = ?1",
+            params![msg_id],
+        )?;
+        Ok(())
+    }
+}
+
+fn append_event_tx(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    kind: EventKind,
+    raw_payload: Option<serde_json::Value>,
+) -> Result<(EventRecord, SessionSummary)> {
+    let row: Option<(String, i64, i64, String)> = tx
+        .query_row(
+            "SELECT thread_id, generation, last_seq, state FROM sessions WHERE session_id = ?1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+
+    let Some((thread_id, generation, last_seq, state)) = row else {
+        bail!("session {session_id} not found");
+    };
+    if state == "moved" {
+        bail!("session {session_id} has moved to another node (read-only tombstone)");
+    }
+
+    let next_seq = (last_seq as u64) + 1;
+    let ts = now_ms();
+    let payload_json = serde_json::to_string(&kind)?;
+    let raw_json = raw_payload.as_ref().map(serde_json::to_string).transpose()?;
+
+    tx.execute(
+        "INSERT INTO events (
+            session_id, seq, generation, thread_id, timestamp_ms, event_type, payload_json, raw_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            session_id,
+            next_seq as i64,
+            generation,
+            thread_id,
+            ts,
+            kind.event_type(),
+            payload_json,
+            raw_json,
+        ],
+    )?;
+
+    tx.execute(
+        "UPDATE sessions SET last_seq = ?1, updated_at_ms = ?2 WHERE session_id = ?3",
+        params![next_seq as i64, ts, session_id],
+    )?;
+
+    let summary = fetch_summary_tx(tx, session_id)?
+        .ok_or_else(|| anyhow!("session missing after event insert"))?;
+
+    let record = EventRecord {
+        session_id: session_id.to_string(),
+        thread_id,
+        generation: generation as u64,
+        seq: next_seq,
+        timestamp_ms: ts,
+        kind,
+        raw_payload,
+    };
+    Ok((record, summary))
+}
+
+fn fetch_summary_tx(conn: &Connection, session_id: &str) -> Result<Option<SessionSummary>> {
+    conn.query_row(
+        "SELECT
+            s.session_id, s.thread_id, s.title, s.generation, s.driver, s.native_session_id,
+            s.workspace_path, s.repo_url, s.state, s.moved_to_endpoint, s.last_seq, s.updated_at_ms,
+            (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending')
+         FROM sessions s
+         WHERE s.session_id = ?1",
+        params![session_id],
+        row_to_summary,
+    )
+    .optional()
+    .map_err(anyhow::Error::from)
+}
+
+fn fetch_session_row(conn: &Connection, session_id: &str) -> Result<Option<SessionRow>> {
+    fetch_session_row_tx(conn, session_id)
+}
+
+fn fetch_session_row_tx(conn: &Connection, session_id: &str) -> Result<Option<SessionRow>> {
+    let row: Option<(SessionSummary, String)> = conn
+        .query_row(
+            "SELECT
+                s.session_id, s.thread_id, s.title, s.generation, s.driver, s.native_session_id,
+                s.workspace_path, s.repo_url, s.state, s.moved_to_endpoint, s.last_seq, s.updated_at_ms,
+                (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending'),
+                s.policy_json
+             FROM sessions s
+             WHERE s.session_id = ?1",
+            params![session_id],
+            |r| Ok((row_to_summary(r)?, r.get(13)?)),
+        )
+        .optional()?;
+
+    row.map(|(summary, policy_json)| {
+        let policy: SessionPolicy = serde_json::from_str(&policy_json)?;
+        Ok(SessionRow { summary, policy })
+    })
+    .transpose()
+}
+
+fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+    let state_str: String = r.get(8)?;
+    Ok(SessionSummary {
+        session_id: r.get(0)?,
+        thread_id: r.get(1)?,
+        title: r.get(2)?,
+        generation: r.get::<_, i64>(3)? as u64,
+        driver: r.get(4)?,
+        native_session_id: r.get(5)?,
+        workspace_path: r.get(6)?,
+        repo_url: r.get(7)?,
+        state: SessionState::from_db(&state_str),
+        moved_to_endpoint: r.get(9)?,
+        last_seq: r.get::<_, i64>(10)? as u64,
+        updated_at_ms: r.get(11)?,
+        pending_approvals: r.get::<_, i64>(12)? as usize,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wisp_proto::{ActorRef, DeliveryPriority, DeltaChannel, TargetRef, new_approval_id, new_message_id};
+
+    #[test]
+    fn monotonic_events_and_cursor_replay() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let (summary, first) = store.create_session(
+            "Refactor API".into(),
+            None,
+            "mock".into(),
+            WorkspaceSpec {
+                path: "/tmp/repo".into(),
+                repo_url: None,
+            },
+            SessionPolicy::default(),
+            None,
+        )?;
+        assert_eq!(first.seq, 1);
+        assert_eq!(summary.last_seq, 1);
+
+        let (e2, _) = store.append_event(
+            &summary.session_id,
+            EventKind::MessageDelta {
+                turn_id: "t1".into(),
+                channel: DeltaChannel::Assistant,
+                text: "Hello ".into(),
+            },
+            None,
+        )?;
+        let (e3, s3) = store.append_event(
+            &summary.session_id,
+            EventKind::MessageDelta {
+                turn_id: "t1".into(),
+                channel: DeltaChannel::Assistant,
+                text: "world".into(),
+            },
+            None,
+        )?;
+        assert_eq!(e2.seq, 2);
+        assert_eq!(e3.seq, 3);
+        assert_eq!(s3.last_seq, 3);
+
+        let replayed = store.list_events_after(&summary.session_id, 1)?;
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed[0].seq, 2);
+        assert_eq!(replayed[1].seq, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_approval_first_writer_wins() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let (summary, _) = store.create_session(
+            "Deploy check".into(),
+            None,
+            "mock".into(),
+            WorkspaceSpec {
+                path: "/tmp/repo".into(),
+                repo_url: None,
+            },
+            SessionPolicy::default(),
+            None,
+        )?;
+        let apr_id = new_approval_id();
+        let (_pending, _ev, s) = store.record_approval_request(
+            &summary.session_id,
+            apr_id.clone(),
+            "vendor_1".into(),
+            "bash".into(),
+            "Run deploy script".into(),
+            serde_json::json!({"cmd": "./deploy.sh"}),
+        )?;
+        assert_eq!(s.pending_approvals, 1);
+        assert_eq!(s.state, SessionState::WaitingApproval);
+
+        let first = store.resolve_approval_atomic(
+            &summary.session_id,
+            &apr_id,
+            ApprovalDecision::AllowOnce,
+            "phone-1".into(),
+        )?;
+        assert!(matches!(first, ApprovalResolveOutcome::Resolved(_)));
+
+        let second = store.resolve_approval_atomic(
+            &summary.session_id,
+            &apr_id,
+            ApprovalDecision::Deny { reason: Some("late".into()) },
+            "laptop-1".into(),
+        )?;
+        assert!(matches!(second, ApprovalResolveOutcome::AlreadyResolved));
+        Ok(())
+    }
+
+    #[test]
+    fn inbox_deduplication_and_crash_reconciliation() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let (summary, _) = store.create_session(
+            "Worker".into(),
+            None,
+            "mock".into(),
+            WorkspaceSpec {
+                path: "/tmp/repo".into(),
+                repo_url: None,
+            },
+            SessionPolicy::default(),
+            None,
+        )?;
+        store.set_state(&summary.session_id, SessionState::Running, None)?;
+
+        let env = AgentEnvelope {
+            msg_id: new_message_id(),
+            thread_id: summary.thread_id.clone(),
+            correlation_id: None,
+            from: ActorRef {
+                node: "node-a".into(),
+                session_id: Some("ses_sender".into()),
+                label: "claude".into(),
+            },
+            to: TargetRef::Session {
+                session_id: summary.session_id.clone(),
+            },
+            priority: DeliveryPriority::Normal,
+            body: "Please review diff".into(),
+            workspace_ref: None,
+            attachments: vec![],
+            hop_count: 1,
+            expires_at_ms: now_ms() + 60_000,
+        };
+        assert!(store.enqueue_inbox(&summary.session_id, &env)?);
+        assert!(!store.enqueue_inbox(&summary.session_id, &env)?);
+
+        let reconciled = store.reconcile_after_restart()?;
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(reconciled[0].1.state, SessionState::Cold);
+
+        let (forked, events) =
+            store.fork_session(&summary.session_id, None, Some("codex".into()), None)?;
+        assert_eq!(forked.driver, "codex");
+        assert_eq!(forked.thread_id, summary.thread_id);
+        assert!(events.len() >= 2);
+        Ok(())
+    }
+}

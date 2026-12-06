@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>wisp — Distributed Agent Harness</title>
+    <meta
+      name="description"
+      content="Event-sourced, peer-to-peer durable agent harness controlling Claude Code, Codex, Pi, and local actors."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="shell">
+      <aside class="sidebar" aria-label="Sessions">
+        <header class="sidebar-header">
+          <div class="brand-row">
+            <h1 class="brand-title">wisp</h1>
+            <span id="conn-badge" class="conn-badge" title="Daemon WebSocket status">
+              <span class="status-dot"></span>
+              <span id="conn-label">connecting</span>
+            </span>
+          </div>
+          <div class="node-meta">
+            <span id="node-name" class="mono-subtle">local node</span>
+            <button
+              id="theme-toggle"
+              class="icon-btn"
+              type="button"
+              title="Toggle light/dark theme"
+              aria-label="Toggle theme"
+            >
+              ◐
+            </button>
+          </div>
+        </header>
+
+        <div class="sidebar-actions">
+          <button id="btn-new-session" class="btn btn-primary full-width" type="button">
+            + New Session
+          </button>
+          <input
+            id="session-filter"
+            class="search-input"
+            type="search"
+            placeholder="Filter sessions..."
+            aria-label="Filter sessions"
+          />
+        </div>
+
+        <nav id="session-list" class="session-list" aria-label="Session list"></nav>
+
+        <footer class="sidebar-footer">
+          <div class="footer-heading">Drivers on node</div>
+          <div id="driver-pills" class="driver-pills"></div>
+        </footer>
+      </aside>
+
+      <main class="workspace" aria-live="polite">
+        <section id="empty-state" class="empty-state">
+          <div class="empty-card">
+            <p class="eyebrow">Durable Actor Control Deck</p>
+            <h2>Direct agents across nodes, streams, and harnesses.</h2>
+            <p class="empty-copy">
+              Every session is backed by a local SQLite event log with monotonic sequence replay,
+              atomic tool approvals, mid-turn steering, and cross-agent inbox wake-ups.
+            </p>
+            <div class="empty-actions">
+              <button id="btn-empty-demo" class="btn btn-primary" type="button">
+                Launch Demo Session (Mock)
+              </button>
+              <button id="btn-empty-new" class="btn btn-secondary" type="button">
+                Configure Driver &amp; Workspace
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section id="session-view" class="session-view hidden">
+          <header class="session-header">
+            <div class="session-heading">
+              <div class="title-line">
+                <h2 id="active-title" class="session-title">Session</h2>
+                <span id="active-state-pill" class="state-pill">cold</span>
+                <span id="active-driver-tag" class="meta-tag">mock</span>
+              </div>
+              <div class="meta-line">
+                <span id="active-id" class="mono-subtle">ses_...</span>
+                <span class="sep">·</span>
+                <span id="active-gen" class="mono-subtle">gen 1</span>
+                <span class="sep">·</span>
+                <span id="active-seq" class="mono-subtle">seq 0</span>
+                <span class="sep">·</span>
+                <span id="active-workspace" class="mono-subtle truncate"></span>
+              </div>
+            </div>
+
+            <div class="header-controls">
+              <button id="btn-msg-peer" class="btn btn-ghost" type="button" title="Send inter-agent envelope">
+                Message Peer
+              </button>
+              <button id="btn-fork" class="btn btn-ghost" type="button" title="Fork session at current seq">
+                Fork
+              </button>
+              <button id="btn-hibernate" class="btn btn-ghost" type="button" title="Hibernate warm process to cold">
+                Hibernate
+              </button>
+              <button id="btn-interrupt" class="btn btn-danger-ghost" type="button" title="Interrupt active turn">
+                Stop
+              </button>
+            </div>
+          </header>
+
+          <div id="timeline" class="timeline" role="log" aria-label="Session event timeline"></div>
+
+          <section id="approval-dock" class="approval-dock hidden" aria-label="Pending approvals"></section>
+
+          <form id="composer" class="composer">
+            <div id="quick-chips" class="quick-chips hidden">
+              <button type="button" class="chip" data-prompt="Inspect the repository layout and summarize architecture">
+                Inspect workspace
+              </button>
+              <button type="button" class="chip" data-prompt="Run bash deploy check on staging environment">
+                Trigger approval flow
+              </button>
+            </div>
+            <div class="composer-box">
+              <textarea
+                id="prompt-input"
+                rows="2"
+                placeholder="Send a prompt to this agent... (Ctrl+Enter to send)"
+                aria-label="Prompt input"
+              ></textarea>
+              <div class="composer-bar">
+                <div class="mode-switch" role="radiogroup" aria-label="Prompt delivery mode">
+                  <button
+                    id="mode-follow-up"
+                    type="button"
+                    class="mode-btn active"
+                    data-mode="follow_up"
+                  >
+                    Follow-Up
+                  </button>
+                  <button
+                    id="mode-steer"
+                    type="button"
+                    class="mode-btn"
+                    data-mode="steer"
+                    title="Inject mid-turn steering note"
+                  >
+                    Steer
+                  </button>
+                </div>
+                <button id="btn-send" class="btn btn-primary" type="submit">
+                  Send
+                </button>
+              </div>
+            </div>
+          </form>
+        </section>
+      </main>
+    </div>
+
+    <!-- New Session Modal -->
+    <dialog id="modal-new" class="modal">
+      <form id="form-new-session" method="dialog" class="modal-body">
+        <header class="modal-header">
+          <h3>New Agent Session</h3>
+          <button type="button" class="icon-btn" data-close-modal="modal-new" aria-label="Close">✕</button>
+        </header>
+        <label class="field">
+          <span>Title</span>
+          <input id="new-title" type="text" placeholder="e.g., Auth refactor, Staging migration" />
+        </label>
+        <label class="field">
+          <span>Driver</span>
+          <select id="new-driver"></select>
+        </label>
+        <label class="field">
+          <span>Workspace Path</span>
+          <input id="new-workspace" type="text" value="." required />
+        </label>
+        <label class="field">
+          <span>Initial Prompt (optional)</span>
+          <textarea id="new-prompt" rows="3" placeholder="What should this agent start working on?"></textarea>
+        </label>
+        <footer class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-new">Cancel</button>
+          <button type="submit" class="btn btn-primary">Spawn Session</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <!-- Fork Modal -->
+    <dialog id="modal-fork" class="modal">
+      <form id="form-fork" method="dialog" class="modal-body">
+        <header class="modal-header">
+          <h3>Fork Session</h3>
+          <button type="button" class="icon-btn" data-close-modal="modal-fork" aria-label="Close">✕</button>
+        </header>
+        <p class="modal-desc">
+          Branch this session's durable event log into a new actor—optionally handing off to a different harness driver.
+        </p>
+        <label class="field">
+          <span>New Title</span>
+          <input id="fork-title" type="text" placeholder="Optional fork title" />
+        </label>
+        <label class="field">
+          <span>Target Driver</span>
+          <select id="fork-driver"></select>
+        </label>
+        <footer class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-fork">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create Fork</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <!-- Inter-Agent Envelope Modal -->
+    <dialog id="modal-envelope" class="modal">
+      <form id="form-envelope" method="dialog" class="modal-body">
+        <header class="modal-header">
+          <h3>Send Inter-Agent Message</h3>
+          <button type="button" class="icon-btn" data-close-modal="modal-envelope" aria-label="Close">✕</button>
+        </header>
+        <p class="modal-desc">
+          Dispatches a durable <code>AgentEnvelope</code> into the recipient's inbox and wakes it automatically if hibernated.
+        </p>
+        <label class="field">
+          <span>Recipient Session</span>
+          <select id="env-target" required></select>
+        </label>
+        <label class="field">
+          <span>Message</span>
+          <textarea
+            id="env-body"
+            rows="3"
+            placeholder="e.g., Please review the auth diff and check for edge cases."
+            required
+          ></textarea>
+        </label>
+        <footer class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-envelope">Cancel</button>
+          <button type="submit" class="btn btn-primary">Dispatch Envelope</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
