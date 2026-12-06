@@ -15,6 +15,8 @@ use wisp_proto::{
 
 const MAX_SINGLE_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SNAPSHOT_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
+/// Hard ceiling on decompressed bytes unpacked from an incoming gzipped tar archive (prevents gzip bombs).
+pub const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 const SKIP_DIRS: &[&str] = &[
     ".git",
     "target",
@@ -376,19 +378,32 @@ pub fn materialize_workspace_delta(
     base_repo_hint: Option<&Path>,
 ) -> Result<MaterializedWorkspace> {
     let raw = store.read_bytes(&delta.blob_hash)?;
-    let mut archive = tar::Archive::new(GzDecoder::new(&raw[..]));
+    let bounded = GzDecoder::new(&raw[..]).take(MAX_DECOMPRESSED_ARCHIVE_BYTES + 1);
+    let mut archive = tar::Archive::new(bounded);
 
     let mut manifest: Option<WorkspaceManifest> = None;
     let mut patch_bytes: Option<Vec<u8>> = None;
     let mut bundle_bytes: Option<Vec<u8>> = None;
     let mut untracked: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut snapshot_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut total_unpacked: u64 = 0;
 
     for entry in archive.entries()? {
         let mut entry = entry?;
+        if total_unpacked.saturating_add(entry.size()) > MAX_DECOMPRESSED_ARCHIVE_BYTES {
+            bail!(
+                "workspace archive exceeds maximum decompressed size ({MAX_DECOMPRESSED_ARCHIVE_BYTES} bytes)"
+            );
+        }
         let path = entry.path()?.into_owned();
         let mut data = Vec::new();
         entry.read_to_end(&mut data)?;
+        total_unpacked = total_unpacked.saturating_add(data.len() as u64);
+        if total_unpacked > MAX_DECOMPRESSED_ARCHIVE_BYTES {
+            bail!(
+                "workspace archive exceeds maximum decompressed size ({MAX_DECOMPRESSED_ARCHIVE_BYTES} bytes)"
+            );
+        }
 
         if path == Path::new("manifest.json") {
             manifest = Some(serde_json::from_slice(&data)?);
@@ -586,15 +601,21 @@ fn collect_files(
         return Ok(());
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if path.is_dir() {
+        if ft.is_dir() {
             if SKIP_DIRS.iter().any(|&s| s == name_str) {
                 continue;
             }
             collect_files(root, &path, out, total)?;
-        } else if path.is_file() {
+        } else if ft.is_file() {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
@@ -905,7 +926,7 @@ pub fn commit_workspace_changes(
     } else {
         add.arg("--");
         for p in paths {
-            let _ = safe_relative_subpath(p)?;
+            let _ = sanitize_rel_path(Path::new(p))?;
             add.arg(p);
         }
     }
@@ -961,7 +982,7 @@ pub fn revert_workspace_changes(workspace: &Path, path: Option<&str>) -> Result<
         .ok_or_else(|| anyhow!("workspace '{}' is not a git repository", workspace.display()))?;
 
     if let Some(raw_rel) = path.map(str::trim).filter(|s| !s.is_empty()) {
-        let rel = safe_relative_subpath(raw_rel)?;
+        let rel = sanitize_rel_path(Path::new(raw_rel))?;
         let target = git_root.join(&rel);
         // Check if file is tracked in HEAD
         let tracked = Command::new("git")
@@ -1036,19 +1057,31 @@ pub fn apply_delta_to_workspace(
     fs::create_dir_all(&staging)?;
 
     let unpack_res = (|| -> Result<WorkspacePullResult> {
-        let dec = GzDecoder::new(archive_bytes);
+        let dec = GzDecoder::new(archive_bytes).take(MAX_DECOMPRESSED_ARCHIVE_BYTES + 1);
         let mut archive = tar::Archive::new(dec);
+        let mut total_unpacked: u64 = 0;
         for entry in archive.entries()? {
             let mut entry = entry?;
+            if total_unpacked.saturating_add(entry.size()) > MAX_DECOMPRESSED_ARCHIVE_BYTES {
+                bail!(
+                    "workspace archive exceeds maximum decompressed size ({MAX_DECOMPRESSED_ARCHIVE_BYTES} bytes)"
+                );
+            }
             let rel = entry.path()?.into_owned();
-            let safe = safe_relative_subpath(&rel.to_string_lossy())?;
+            let safe = sanitize_rel_path(&rel)?;
             let dst = staging.join(safe);
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
             if entry.header().entry_type().is_file() {
                 let mut out = File::create(&dst)?;
-                std::io::copy(&mut entry, &mut out)?;
+                let copied = std::io::copy(&mut entry, &mut out)?;
+                total_unpacked = total_unpacked.saturating_add(copied);
+                if total_unpacked > MAX_DECOMPRESSED_ARCHIVE_BYTES {
+                    bail!(
+                        "workspace archive exceeds maximum decompressed size ({MAX_DECOMPRESSED_ARCHIVE_BYTES} bytes)"
+                    );
+                }
             }
         }
 
@@ -1108,13 +1141,17 @@ fn copy_tree_overwrite(src_dir: &Path, dst_dir: &Path) -> Result<usize> {
     let mut copied = 0usize;
     for entry in fs::read_dir(src_dir)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let src_path = entry.path();
         let name = entry.file_name();
         let dst_path = dst_dir.join(&name);
-        if src_path.is_dir() {
+        if ft.is_dir() {
             fs::create_dir_all(&dst_path)?;
             copied += copy_tree_overwrite(&src_path, &dst_path)?;
-        } else if src_path.is_file() {
+        } else if ft.is_file() {
             if let Some(parent) = dst_path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -1123,21 +1160,6 @@ fn copy_tree_overwrite(src_dir: &Path, dst_dir: &Path) -> Result<usize> {
         }
     }
     Ok(copied)
-}
-
-fn safe_relative_subpath(raw: &str) -> Result<PathBuf> {
-    let mut clean = PathBuf::new();
-    for comp in Path::new(raw).components() {
-        match comp {
-            Component::Normal(seg) => clean.push(seg),
-            Component::CurDir => {}
-            _ => bail!("invalid path component in '{raw}'"),
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        bail!("empty relative path");
-    }
-    Ok(clean)
 }
 
 #[cfg(test)]
@@ -1279,6 +1301,69 @@ mod tests {
             .arg(&repo)
             .args(["worktree", "remove", "--force", &wt.to_string_lossy()])
             .status();
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_workspace_skips_symlinks_outside_workspace() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "wisp_ws_sym_{}",
+            ulid::Ulid::new().to_string().to_lowercase()
+        ));
+        let ws = root.join("ws");
+        let secret = root.join("outside_secret.txt");
+        let dest = root.join("dest");
+        fs::create_dir_all(&ws)?;
+        fs::write(&secret, "TOP_SECRET_DATA")?;
+        fs::write(ws.join("normal.txt"), "hello")?;
+        std::os::unix::fs::symlink(&secret, ws.join("escape_link.txt"))?;
+
+        let blobs = BlobStore::open(root.join("blobs"))?;
+        let delta = pack_workspace_delta(&ws, &blobs, "node-a")?;
+        let mat = materialize_workspace_delta(&blobs, &delta, &dest, None)?;
+        assert!(mat.path.join("normal.txt").is_file());
+        assert!(!mat.path.join("escape_link.txt").exists());
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_gzip_archive_is_rejected() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "wisp_ws_bomb_{}",
+            ulid::Ulid::new().to_string().to_lowercase()
+        ));
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo)?;
+
+        // Build a valid tar.gz containing a 130 MB entry (exceeding MAX_DECOMPRESSED_ARCHIVE_BYTES = 128 MB)
+        let gz = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut tar_builder = tar::Builder::new(gz);
+        let entry_size = (MAX_DECOMPRESSED_ARCHIVE_BYTES as usize) + 2 * 1024 * 1024;
+        let mut header = tar::Header::new_gnu();
+        header.set_size(entry_size as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar_builder.append_data(
+            &mut header,
+            "files/bomb.bin",
+            std::io::repeat(b'A').take(entry_size as u64),
+        )?;
+        let gz = tar_builder.into_inner()?;
+        let bomb_bytes = gz.finish()?;
+        assert!(bomb_bytes.len() < 1024 * 1024, "repeated data should compress tightly");
+
+        let res = apply_delta_to_workspace(&repo, &bomb_bytes);
+        assert!(res.is_err(), "oversized decompressed archive must be rejected");
+        let msg = res.unwrap_err().to_string();
+        assert!(
+            msg.contains("size limit") || msg.contains("128 MB") || msg.contains("exceeds"),
+            "unexpected error message: {msg}"
+        );
+
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }

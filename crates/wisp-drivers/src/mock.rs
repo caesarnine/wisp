@@ -387,9 +387,8 @@ impl AgentDriver for MockDriver {
                             )
                         } else {
                             format!(
-                                "Completed turn #{turn_counter} in `{}`.\n\nSummary for \"{}\":\n- Inspected workspace state via durable actor supervisor\n- All events persisted to SQLite WAL with monotonic `seq` cursor\n- Tip: include `deploy` or `bash` in a prompt to test live approval sync across TUI + Web UI, or send `wisp:send <session_id> <msg>` to wake another session.{steer_suffix}",
-                                ctx.workspace_path.display(),
-                                truncate(&prompt, 64)
+                                "Here's a quick look at what you can do in **wisp** (`{}`):\n\n- **Run real agents:** Switch to Claude Code, Codex, or Pi from **+ New Session** (or set them up in **Agents**).\n- **Review & ship code:** Open **Changes** to view live git diffs, revert files, or commit.\n- **Terminal & preview:** Open a shell in **Terminal**, or preview a local dev server in **Preview**.\n- **Try an approval prompt:** Ask me to run `bash` or `deploy` to see how tool approvals work across desktop and phone.{steer_suffix}",
+                                ctx.workspace_path.display()
                             )
                         };
 

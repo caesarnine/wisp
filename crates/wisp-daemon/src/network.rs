@@ -1,11 +1,45 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
+use tokio::sync::watch;
 use tracing::{debug, warn};
 use wisp_proto::{DiscoveredLanPeer, EndpointId, ReachableOrigin, now_ms};
+
+const ORIGINS_CACHE_TTL: Duration = Duration::from_secs(15);
+const TAILSCALE_PROBE_TIMEOUT_MS: u64 = 1500;
+
+type OriginsCacheKey = (u16, Option<String>);
+type OriginsCacheMap = HashMap<OriginsCacheKey, (Instant, Vec<ReachableOrigin>)>;
+static ORIGINS_CACHE: OnceLock<StdMutex<OriginsCacheMap>> = OnceLock::new();
+
+fn run_cmd_timeout(bin: &str, args: &[&str], timeout_ms: u64) -> Option<std::process::Output> {
+    let mut child = std::process::Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => return None,
+        }
+    }
+}
 
 pub const LAN_BEACON_MCAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 74, 20);
 pub const LAN_BEACON_PORT: u16 = 7421;
@@ -111,13 +145,7 @@ pub fn detect_tailscale(port: u16) -> Option<TailscaleInfo> {
                     .unwrap_or(false)
         })?;
 
-    let output = std::process::Command::new(ts_bin)
-        .args(["status", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let output = run_cmd_timeout(ts_bin, &["status", "--json"], TAILSCALE_PROBE_TIMEOUT_MS)?;
     if !output.status.success() {
         return None;
     }
@@ -139,13 +167,8 @@ pub fn detect_tailscale(port: u16) -> Option<TailscaleInfo> {
 
     // Check if `tailscale serve` is already proxying this port over HTTPS
     let https_serve_url = dns_name.as_ref().and_then(|dns| {
-        let serve = std::process::Command::new(ts_bin)
-            .args(["serve", "status", "--json"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
+        let serve =
+            run_cmd_timeout(ts_bin, &["serve", "status", "--json"], TAILSCALE_PROBE_TIMEOUT_MS)?;
         if !serve.status.success() {
             return None;
         }
@@ -168,7 +191,18 @@ pub fn detect_tailscale(port: u16) -> Option<TailscaleInfo> {
 }
 
 /// Detect all non-loopback HTTP/HTTPS origins reachable from a phone or other LAN/Tailscale device.
+/// Results are cached briefly (`ORIGINS_CACHE_TTL`) so repeated `/api/auth/status` polls do not fork `tailscale`.
 pub fn detect_reachable_origins(port: u16, public_url: Option<&str>) -> Vec<ReachableOrigin> {
+    let key = (port, public_url.map(|s| s.trim().to_string()));
+    let cache = ORIGINS_CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, cached)) = guard.get(&key) {
+            if at.elapsed() < ORIGINS_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
     let mut out: Vec<ReachableOrigin> = Vec::new();
     let mut seen_urls = std::collections::HashSet::new();
 
@@ -226,6 +260,10 @@ pub fn detect_reachable_origins(port: u16, public_url: Option<&str>) -> Vec<Reac
     if let Some(first) = out.first_mut() {
         first.recommended = true;
     }
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, (Instant::now(), out.clone()));
+    }
     out
 }
 
@@ -259,10 +297,11 @@ pub type LanBeaconCallback = Arc<dyn Fn(DiscoveredLanPeer) + Send + Sync>;
 pub type LocalBeaconSnapshot = Arc<dyn Fn() -> Option<(EndpointId, String, String, u16, Vec<String>)> + Send + Sync>;
 
 /// Spawn background UDP multicast (`239.255.74.20:7421`) discovery broadcaster & listener
-/// for zero-copy-paste LAN node pairing. Fails gracefully (non-fatal) in restricted sandboxes.
+/// for zero-copy-paste LAN node pairing. Exits cleanly when `shutdown` fires.
 pub fn spawn_lan_discovery(
     local_snapshot: LocalBeaconSnapshot,
     on_discovered: LanBeaconCallback,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
         let Some(recv_sock) = bind_lan_multicast_socket() else {
@@ -285,31 +324,42 @@ pub fn spawn_lan_discovery(
         // Listener task
         let listener_sock = Arc::clone(&recv_sock);
         let self_snap_rx = Arc::clone(&local_snapshot);
+        let mut rx_shutdown = shutdown.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
-            while let Ok((n, src)) = listener_sock.recv_from(&mut buf).await {
-                let Ok(beacon) = serde_json::from_slice::<LanBeaconPayload>(&buf[..n]) else {
-                    continue;
-                };
-                if beacon.magic != "wisp-lan-v1" {
-                    continue;
-                }
-                if let Some((my_id, _, _, _, _)) = self_snap_rx() {
-                    if beacon.endpoint_id == my_id {
-                        continue;
+            loop {
+                tokio::select! {
+                    _ = rx_shutdown.changed() => {
+                        if *rx_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    res = listener_sock.recv_from(&mut buf) => {
+                        let Ok((n, src)) = res else { break };
+                        let Ok(beacon) = serde_json::from_slice::<LanBeaconPayload>(&buf[..n]) else {
+                            continue;
+                        };
+                        if beacon.magic != "wisp-lan-v1" {
+                            continue;
+                        }
+                        if let Some((my_id, _, _, _, _)) = self_snap_rx() {
+                            if beacon.endpoint_id == my_id {
+                                continue;
+                            }
+                        }
+                        let peer = DiscoveredLanPeer {
+                            endpoint_id: beacon.endpoint_id,
+                            node_name: beacon.node_name,
+                            addr_json: beacon.addr_json,
+                            lan_ip: src.ip().to_string(),
+                            http_port: beacon.http_port,
+                            drivers_ready: beacon.drivers_ready,
+                            already_paired: false,
+                            last_seen_ms: now_ms(),
+                        };
+                        on_discovered(peer);
                     }
                 }
-                let peer = DiscoveredLanPeer {
-                    endpoint_id: beacon.endpoint_id,
-                    node_name: beacon.node_name,
-                    addr_json: beacon.addr_json,
-                    lan_ip: src.ip().to_string(),
-                    http_port: beacon.http_port,
-                    drivers_ready: beacon.drivers_ready,
-                    already_paired: false,
-                    last_seen_ms: now_ms(),
-                };
-                on_discovered(peer);
             }
         });
 
@@ -317,24 +367,32 @@ pub fn spawn_lan_discovery(
         let target = SocketAddr::V4(SocketAddrV4::new(LAN_BEACON_MCAST_ADDR, LAN_BEACON_PORT));
         let mut interval = tokio::time::interval(Duration::from_secs(3));
         loop {
-            interval.tick().await;
-            let Some((endpoint_id, node_name, addr_json, http_port, drivers_ready)) =
-                local_snapshot()
-            else {
-                continue;
-            };
-            let payload = LanBeaconPayload {
-                magic: "wisp-lan-v1".into(),
-                endpoint_id,
-                node_name,
-                addr_json,
-                http_port,
-                drivers_ready,
-            };
-            if let Ok(bytes) = serde_json::to_vec(&payload) {
-                if bytes.len() <= 3800 {
-                    if let Err(err) = send_sock.send_to(&bytes, target).await {
-                        debug!(?err, "LAN beacon send failed");
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let Some((endpoint_id, node_name, addr_json, http_port, drivers_ready)) =
+                        local_snapshot()
+                    else {
+                        continue;
+                    };
+                    let payload = LanBeaconPayload {
+                        magic: "wisp-lan-v1".into(),
+                        endpoint_id,
+                        node_name,
+                        addr_json,
+                        http_port,
+                        drivers_ready,
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&payload) {
+                        if bytes.len() <= 3800 {
+                            if let Err(err) = send_sock.send_to(&bytes, target).await {
+                                debug!(?err, "LAN beacon send failed");
+                            }
+                        }
                     }
                 }
             }

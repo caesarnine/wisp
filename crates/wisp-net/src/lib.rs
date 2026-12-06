@@ -486,7 +486,10 @@ impl ProtocolHandler for WispPtyProtocol {
                     }
                     let _ = send.finish();
                 };
-                tokio::join!(quic_to_pty, pty_to_quic);
+                tokio::select! {
+                    _ = quic_to_pty => {}
+                    _ = pty_to_quic => {}
+                }
             });
         }
 
@@ -498,10 +501,7 @@ impl ProtocolHandler for WispPtyProtocol {
 pub struct NetNode {
     endpoint: Endpoint,
     router: Router,
-    rpc_conns: Mutex<HashMap<EndpointId, Connection>>,
-    blob_conns: Mutex<HashMap<EndpointId, Connection>>,
-    tunnel_conns: Mutex<HashMap<EndpointId, Connection>>,
-    pty_conns: Mutex<HashMap<EndpointId, Connection>>,
+    conns: Mutex<HashMap<(EndpointId, &'static [u8]), Connection>>,
 }
 
 impl NetNode {
@@ -552,10 +552,7 @@ impl NetNode {
         Ok(Arc::new(Self {
             endpoint,
             router,
-            rpc_conns: Mutex::new(HashMap::new()),
-            blob_conns: Mutex::new(HashMap::new()),
-            tunnel_conns: Mutex::new(HashMap::new()),
-            pty_conns: Mutex::new(HashMap::new()),
+            conns: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -592,29 +589,33 @@ impl NetNode {
 
     async fn get_or_connect_alpn(
         &self,
-        pool: &Mutex<HashMap<EndpointId, Connection>>,
         addr: EndpointAddr,
-        alpn: &[u8],
+        alpn: &'static [u8],
     ) -> Result<Connection> {
-        let id = addr.id;
+        let key = (addr.id, alpn);
         {
-            let mut guard = pool.lock().await;
-            if let Some(existing) = guard.get(&id) {
+            let mut guard = self.conns.lock().await;
+            if let Some(existing) = guard.get(&key) {
                 if existing.close_reason().is_none() {
                     return Ok(existing.clone());
                 }
-                guard.remove(&id);
+                guard.remove(&key);
             }
         }
 
+        let id = addr.id;
         let conn = self
             .endpoint
             .connect(addr, alpn)
             .await
             .with_context(|| format!("dialing peer {id} over iroh"))?;
 
-        pool.lock().await.insert(id, conn.clone());
+        self.conns.lock().await.insert(key, conn.clone());
         Ok(conn)
+    }
+
+    async fn invalidate_conn(&self, id: EndpointId, alpn: &'static [u8]) {
+        self.conns.lock().await.remove(&(id, alpn));
     }
 
     pub async fn call_addr(&self, addr_json: &str, req: RpcRequest) -> Result<RpcResponse> {
@@ -635,15 +636,13 @@ impl NetNode {
 
     async fn call_endpoint_addr(&self, addr: EndpointAddr, req: RpcRequest) -> Result<RpcResponse> {
         let id = addr.id;
-        let conn = self
-            .get_or_connect_alpn(&self.rpc_conns, addr.clone(), WISP_RPC_ALPN)
-            .await?;
+        let conn = self.get_or_connect_alpn(addr.clone(), WISP_RPC_ALPN).await?;
         match self.send_rpc_on(&conn, &req).await {
             Ok(resp) => Ok(resp),
             Err(first_err) => {
-                self.rpc_conns.lock().await.remove(&id);
+                self.invalidate_conn(id, WISP_RPC_ALPN).await;
                 let fresh = self
-                    .get_or_connect_alpn(&self.rpc_conns, addr, WISP_RPC_ALPN)
+                    .get_or_connect_alpn(addr, WISP_RPC_ALPN)
                     .await
                     .map_err(|_| first_err)?;
                 self.send_rpc_on(&fresh, &req).await
@@ -677,9 +676,7 @@ impl NetNode {
         }
 
         let addr = self.resolve_target_addr(endpoint_id, addr_json)?;
-        let conn = self
-            .get_or_connect_alpn(&self.blob_conns, addr, WISP_BLOB_ALPN)
-            .await?;
+        let conn = self.get_or_connect_alpn(addr, WISP_BLOB_ALPN).await?;
         let (mut send, mut recv) = conn
             .open_bi()
             .await
@@ -748,9 +745,7 @@ impl NetNode {
     ) -> Result<(SendStream, RecvStream)> {
         let addr = self.resolve_target_addr(endpoint_id, addr_json)?;
         let id = addr.id;
-        let conn = self
-            .get_or_connect_alpn(&self.tunnel_conns, addr.clone(), WISP_TUNNEL_ALPN)
-            .await?;
+        let conn = self.get_or_connect_alpn(addr.clone(), WISP_TUNNEL_ALPN).await?;
         match self.open_tunnel_on_conn(&conn, remote_port).await {
             Ok(pair) => Ok(pair),
             Err(first_err) => {
@@ -758,9 +753,9 @@ impl NetNode {
                 if first_err.to_string().contains("remote tunnel rejected") {
                     return Err(first_err);
                 }
-                self.tunnel_conns.lock().await.remove(&id);
+                self.invalidate_conn(id, WISP_TUNNEL_ALPN).await;
                 let fresh = self
-                    .get_or_connect_alpn(&self.tunnel_conns, addr, WISP_TUNNEL_ALPN)
+                    .get_or_connect_alpn(addr, WISP_TUNNEL_ALPN)
                     .await
                     .map_err(|_| first_err)?;
                 self.open_tunnel_on_conn(&fresh, remote_port).await
@@ -798,9 +793,7 @@ impl NetNode {
     ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
         let addr = self.resolve_target_addr(endpoint_id, addr_json)?;
         let id = addr.id;
-        let conn = self
-            .get_or_connect_alpn(&self.pty_conns, addr.clone(), WISP_PTY_ALPN)
-            .await?;
+        let conn = self.get_or_connect_alpn(addr.clone(), WISP_PTY_ALPN).await?;
 
         let open_on = |c: Connection| {
             let sid = session_id.to_string();
@@ -834,9 +827,9 @@ impl NetNode {
                 if first_err.to_string().contains("remote PTY rejected") {
                     return Err(first_err);
                 }
-                self.pty_conns.lock().await.remove(&id);
+                self.invalidate_conn(id, WISP_PTY_ALPN).await;
                 let fresh = self
-                    .get_or_connect_alpn(&self.pty_conns, addr, WISP_PTY_ALPN)
+                    .get_or_connect_alpn(addr, WISP_PTY_ALPN)
                     .await
                     .map_err(|_| first_err)?;
                 open_on(fresh).await?
@@ -862,7 +855,10 @@ impl NetNode {
                     }
                 }
             };
-            tokio::join!(to_quic, from_quic);
+            tokio::select! {
+                _ = to_quic => {}
+                _ = from_quic => {}
+            }
         });
 
         Ok((in_tx, out_rx))
@@ -875,9 +871,7 @@ impl NetNode {
         tx: mpsc::Sender<WsServerMessage>,
     ) -> Result<()> {
         let addr = self.resolve_target_addr(endpoint_id, addr_json)?;
-        let conn = self
-            .get_or_connect_alpn(&self.rpc_conns, addr, WISP_RPC_ALPN)
-            .await?;
+        let conn = self.get_or_connect_alpn(addr, WISP_RPC_ALPN).await?;
         let (mut send, mut recv) = conn
             .open_bi()
             .await

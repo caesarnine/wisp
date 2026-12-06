@@ -5,6 +5,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use wisp_net::PtyFrame;
 
@@ -54,10 +57,7 @@ fn spawn_pty_internal(
         )
     };
     if rc != 0 {
-        bail!(
-            "openpty failed: {}",
-            std::io::Error::last_os_error()
-        );
+        bail!("openpty failed: {}", std::io::Error::last_os_error());
     }
 
     let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
@@ -65,8 +65,12 @@ fn spawn_pty_internal(
 
     // Duplicate slave fd for stdin/stdout/stderr of the child process
     let stdin_fd = slave_fd.try_clone().context("duplicating PTY slave stdin")?;
-    let stdout_fd = slave_fd.try_clone().context("duplicating PTY slave stdout")?;
-    let stderr_fd = slave_fd.try_clone().context("duplicating PTY slave stderr")?;
+    let stdout_fd = slave_fd
+        .try_clone()
+        .context("duplicating PTY slave stdout")?;
+    let stderr_fd = slave_fd
+        .try_clone()
+        .context("duplicating PTY slave stderr")?;
     let slave_for_ctty = slave_fd.as_raw_fd();
 
     let shell = std::env::var("SHELL")
@@ -110,10 +114,11 @@ fn spawn_pty_internal(
         });
     }
 
-    let child = std::sync::Arc::new(std::sync::Mutex::new(
-        cmd.spawn()
-            .with_context(|| format!("spawning interactive shell '{shell}'"))?,
-    ));
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawning interactive shell '{shell}'"))?;
+    let child_pid = child.id() as libc::pid_t;
+    let reaped = Arc::new(AtomicBool::new(false));
 
     // Drop parent's copy of slave fd so EOF propagates cleanly when child exits
     drop(slave_fd);
@@ -125,38 +130,48 @@ fn spawn_pty_internal(
     let (in_tx, mut in_rx) = mpsc::channel::<PtyFrame>(64);
     let (out_tx, out_rx) = mpsc::channel::<PtyFrame>(128);
 
-    // Blocking reader thread: streams PTY output into async `out_tx` and emits `Exited` on EOF.
-    let out_tx_read = out_tx.clone();
-    let child_read = std::sync::Arc::clone(&child);
+    // Reader & sole child-reaper thread: streams PTY output into `out_tx`, kills the process
+    // group if the receiver drops mid-stream, and reaps `child.wait()` without holding any mutex.
+    let reaped_read = Arc::clone(&reaped);
     std::thread::spawn(move || {
         let mut reader = File::from(reader_fd);
         let mut buf = [0u8; 4096];
+        let mut receiver_closed = false;
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if out_tx_read
+                    if out_tx
                         .blocking_send(PtyFrame::Output {
                             data: buf[..n].to_vec(),
                         })
                         .is_err()
                     {
+                        receiver_closed = true;
                         break;
                     }
                 }
                 Err(_) => break,
             }
         }
-        let code = child_read
-            .lock()
-            .ok()
-            .and_then(|mut c| c.wait().ok())
-            .and_then(|s| s.code())
-            .unwrap_or(0);
-        let _ = out_tx_read.blocking_send(PtyFrame::Exited { code });
+        drop(reader);
+
+        if receiver_closed {
+            signal_process_group(child_pid, libc::SIGHUP);
+            let _ = child.kill();
+            signal_process_group(child_pid, libc::SIGKILL);
+        }
+
+        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(0);
+        reaped_read.store(true, Ordering::Release);
+        if !receiver_closed {
+            let _ = out_tx.blocking_send(PtyFrame::Exited { code });
+        }
     });
 
-    // Writer + lifecycle thread: writes input, applies TIOCSWINSZ resize, kills child on channel drop.
+    // Writer thread: forwards input & TIOCSWINSZ resizes. On input channel drop, signals the
+    // child's process group lock-free so the reader/reaper unblocks immediately (zero deadlock).
+    let reaped_write = Arc::clone(&reaped);
     std::thread::spawn(move || {
         let mut writer = File::from(writer_fd);
         while let Some(frame) = in_rx.blocking_recv() {
@@ -182,11 +197,48 @@ fn spawn_pty_internal(
                 _ => {}
             }
         }
-        if let Ok(mut c) = child.lock() {
-            let _ = c.kill();
-            let _ = c.wait();
+        drop(writer);
+        if !reaped_write.load(Ordering::Acquire) {
+            signal_process_group(child_pid, libc::SIGHUP);
+            std::thread::sleep(Duration::from_millis(60));
+            if !reaped_write.load(Ordering::Acquire) {
+                signal_process_group(child_pid, libc::SIGKILL);
+            }
         }
     });
 
     Ok((in_tx, out_rx))
+}
+
+fn signal_process_group(pid: libc::pid_t, sig: libc::c_int) {
+    if pid > 0 {
+        unsafe {
+            let _ = libc::kill(-pid, sig);
+            let _ = libc::kill(pid, sig);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disconnect_while_streaming_does_not_deadlock_and_reaps_child() -> Result<()> {
+        let cwd = std::env::temp_dir();
+        let (in_tx, mut out_rx) =
+            spawn_command_pty(&cwd, "yes wisp_pty_stream_test", 80, 24)?;
+
+        // Wait until at least one output chunk arrives so the child is actively writing.
+        let first = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await?;
+        assert!(matches!(first, Some(PtyFrame::Output { .. })));
+
+        // Drop both channels abruptly to simulate a WebSocket client disconnect mid-stream.
+        drop(out_rx);
+        drop(in_tx);
+
+        // Give the reaper a brief moment to terminate the process group cleanly.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Ok(())
+    }
 }

@@ -14,6 +14,7 @@ use tokio::net::TcpListener;
 use tracing::info;
 use wisp_drivers::DriverRegistry;
 use wisp_net::{NetMode, NetNode, load_or_generate_secret_key};
+use wisp_proto::DriverHealth;
 use wisp_store::Store;
 use wisp_workspace::BlobStore;
 
@@ -76,88 +77,20 @@ impl DaemonConfig {
     }
 }
 
-pub async fn start_daemon(config: DaemonConfig) -> Result<(SocketAddr, Arc<Supervisor>)> {
-    start_daemon_with_drivers(config, Arc::new(DriverRegistry::default())).await
+struct BootedDaemon {
+    local_addr: SocketAddr,
+    listener: TcpListener,
+    supervisor: Arc<Supervisor>,
+    remote_auth: Arc<RemoteAuth>,
+    app: axum::Router,
 }
 
-pub async fn start_daemon_with_drivers(
-    config: DaemonConfig,
-    drivers: Arc<DriverRegistry>,
-) -> Result<(SocketAddr, Arc<Supervisor>)> {
+async fn boot_daemon(config: &DaemonConfig, drivers: Arc<DriverRegistry>) -> Result<BootedDaemon> {
     let secret_key = load_or_generate_secret_key(&config.key_path)?;
     let endpoint_id = secret_key.public().to_string();
 
     let store = Arc::new(Store::open(&config.db_path)?);
     let blobs = Arc::new(BlobStore::open(config.data_dir.join("blobs"))?);
-    let supervisor = Supervisor::new_with_data_dir(
-        endpoint_id,
-        config.node_name.clone(),
-        store,
-        drivers,
-        blobs.clone(),
-        config.data_dir.clone(),
-    )?;
-
-    let net = NetNode::start(
-        secret_key,
-        config.net_mode,
-        Arc::new(supervisor::SupervisorRpc(supervisor.clone())),
-        blobs,
-    )
-    .await?;
-    if config.net_mode == NetMode::N0 {
-        net.wait_online(Duration::from_secs(3)).await;
-    }
-    supervisor.attach_net(net).await;
-
-    let listener = TcpListener::bind(config.bind_addr).await?;
-    let local_addr = listener.local_addr()?;
-    let remote_auth = Arc::new(RemoteAuth::load_or_create(
-        &config.data_dir,
-        local_addr,
-        config.auth_token.clone(),
-        config.public_url.clone(),
-        config.require_auth_always,
-    )?);
-    supervisor.set_remote_auth(remote_auth).await;
-    supervisor
-        .set_local_http_url(format!("http://{local_addr}"))
-        .await;
-    supervisor.set_http_port(local_addr.port()).await;
-    if config.net_mode == NetMode::N0 {
-        supervisor.start_lan_discovery();
-    }
-
-    let app = http::build_router(supervisor.clone());
-
-    info!(
-        addr = %local_addr,
-        endpoint_id = %supervisor.node_id,
-        db = %config.db_path.display(),
-        "wisp daemon listening"
-    );
-
-    tokio::spawn(async move {
-        if let Err(err) = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        {
-            tracing::error!(?err, "axum server terminated with error");
-        }
-    });
-
-    Ok((local_addr, supervisor))
-}
-
-pub async fn run_daemon_blocking(config: DaemonConfig) -> Result<()> {
-    let secret_key = load_or_generate_secret_key(&config.key_path)?;
-    let endpoint_id = secret_key.public().to_string();
-
-    let store = Arc::new(Store::open(&config.db_path)?);
-    let blobs = Arc::new(BlobStore::open(config.data_dir.join("blobs"))?);
-    let drivers = Arc::new(DriverRegistry::default());
     let supervisor = Supervisor::new_with_data_dir(
         endpoint_id,
         config.node_name.clone(),
@@ -189,10 +122,8 @@ pub async fn run_daemon_blocking(config: DaemonConfig) -> Result<()> {
         config.require_auth_always,
     )?);
     supervisor.set_remote_auth(remote_auth.clone()).await;
-    supervisor
-        .set_local_http_url(format!("http://{local_addr}"))
-        .await;
-    supervisor.set_http_port(local_addr.port()).await;
+    supervisor.set_local_http_url(format!("http://{local_addr}"));
+    supervisor.set_http_port(local_addr.port());
     if config.net_mode == NetMode::N0 {
         supervisor.start_lan_discovery();
     }
@@ -205,21 +136,114 @@ pub async fn run_daemon_blocking(config: DaemonConfig) -> Result<()> {
         db = %config.db_path.display(),
         "wisp daemon listening"
     );
-    println!("wisp node '{}' online", supervisor.node_name);
-    println!("  Iroh EndpointId : {}", supervisor.node_id);
-    println!("  HTTP / Web UI   : http://{local_addr}/");
-    if remote_auth.is_non_loopback_bind() || remote_auth.public_url.is_some() || remote_auth.require_auth_always {
+
+    Ok(BootedDaemon {
+        local_addr,
+        listener,
+        supervisor,
+        remote_auth,
+        app,
+    })
+}
+
+pub async fn start_daemon(config: DaemonConfig) -> Result<(SocketAddr, Arc<Supervisor>)> {
+    start_daemon_with_drivers(config, Arc::new(DriverRegistry::default())).await
+}
+
+pub async fn start_daemon_with_drivers(
+    config: DaemonConfig,
+    drivers: Arc<DriverRegistry>,
+) -> Result<(SocketAddr, Arc<Supervisor>)> {
+    let booted = boot_daemon(&config, drivers).await?;
+    let local_addr = booted.local_addr;
+    let supervisor = booted.supervisor;
+    let mut shutdown_rx = supervisor.subscribe_shutdown();
+
+    tokio::spawn(async move {
+        let server = axum::serve(
+            booted.listener,
+            booted.app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.wait_for(|&v| v).await;
+        });
+        if let Err(err) = server.await {
+            tracing::error!(?err, "axum server terminated with error");
+        }
+    });
+
+    Ok((local_addr, supervisor))
+}
+
+pub async fn run_daemon_blocking(config: DaemonConfig) -> Result<()> {
+    let drivers = Arc::new(DriverRegistry::default());
+    let booted = boot_daemon(&config, drivers).await?;
+    let local_addr = booted.local_addr;
+    let ui_url = if local_addr.ip().is_unspecified() {
+        format!("http://127.0.0.1:{}/", local_addr.port())
+    } else {
+        format!("http://{local_addr}/")
+    };
+
+    let ready_agents: Vec<String> = booted
+        .supervisor
+        .drivers
+        .descriptors()
+        .into_iter()
+        .filter(|d| d.name != "mock" && d.health == DriverHealth::Ready)
+        .map(|d| d.name)
+        .collect();
+
+    println!("wisp is running (@{})", booted.supervisor.node_name);
+    println!("  Web UI : {ui_url}");
+    if ready_agents.is_empty() {
+        println!("  Agents : none ready yet (run `wisp setup` or open Agents in the web UI)");
+    } else {
+        println!("  Agents : {} ready", ready_agents.join(", "));
+    }
+    if booted.remote_auth.is_non_loopback_bind()
+        || booted.remote_auth.public_url.is_some()
+        || booted.remote_auth.require_auth_always
+    {
         println!(
-            "  Remote Auth     : enabled (secret in {}/remote_auth.secret)",
+            "  Remote : enabled (token in {}/remote_auth.secret)",
             config.data_dir.display()
         );
     }
-    println!("  Blobs / Data    : {}", config.data_dir.display());
+    println!("  Tip    : run `wisp service install` to keep sessions alive in the background.");
 
+    let sup_shutdown = booted.supervisor.clone();
     axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        booted.listener,
+        booted.app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        wait_for_shutdown_signal().await;
+        sup_shutdown.shutdown().await;
+    })
     .await?;
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }

@@ -229,13 +229,13 @@ main() {
         sleep 0.5
       done
     fi
-    say "Joining peer over Iroh..."
+    say "Pairing with machine..."
     "$WISP_BIN" --daemon "http://127.0.0.1:${PORT}" join "$JOIN_TICKET"
   else
     printf '\nNext steps:\n'
-    printf '  wisp           # start daemon & open Web UI\n'
+    printf '  wisp           # start wisp & open Web UI\n'
     printf '  wisp doctor    # check Claude, Codex, Pi & LAN/Tailscale setup\n'
-    printf '  wisp setup     # guided install / sign-in for agent harnesses\n'
+    printf '  wisp setup     # guided install / sign-in for coding agents\n'
   fi
 }
 

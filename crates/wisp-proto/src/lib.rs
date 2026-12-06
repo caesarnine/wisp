@@ -43,6 +43,15 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Validates that an identifier (`session_id`, `msg_id`, `native_id`, etc.) is safe for
+/// path interpolation and storage keys: ASCII alphanumeric, `_`, or `-`, 1..=128 bytes.
+pub fn is_safe_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionState {
@@ -105,13 +114,6 @@ pub enum DeliveryPriority {
 pub enum DeltaChannel {
     Assistant,
     Reasoning,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TerminalStream {
-    Stdout,
-    Stderr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,54 +240,6 @@ pub struct AgentEnvelope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Command {
-    SpawnSession {
-        #[serde(default)]
-        title: Option<String>,
-        #[serde(default)]
-        thread_id: Option<ThreadId>,
-        driver: String,
-        workspace: WorkspaceSpec,
-        #[serde(default)]
-        initial_prompt: Option<String>,
-        #[serde(default)]
-        policy: SessionPolicy,
-    },
-    SendPrompt {
-        session_id: SessionId,
-        text: String,
-        #[serde(default)]
-        mode: PromptMode,
-        #[serde(default)]
-        attachments: Vec<BlobAttachment>,
-    },
-    DeliverEnvelope {
-        envelope: AgentEnvelope,
-    },
-    ResolveApproval {
-        session_id: SessionId,
-        approval_id: ApprovalId,
-        decision: ApprovalDecision,
-    },
-    ForkSession {
-        source_session_id: SessionId,
-        #[serde(default)]
-        at_seq: Option<u64>,
-        #[serde(default)]
-        override_driver: Option<String>,
-        #[serde(default)]
-        title: Option<String>,
-    },
-    HibernateSession {
-        session_id: SessionId,
-    },
-    Interrupt {
-        session_id: SessionId,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventRecord {
     pub session_id: SessionId,
     pub thread_id: ThreadId,
@@ -363,10 +317,6 @@ pub enum EventKind {
     EnvelopeReceived {
         envelope: AgentEnvelope,
     },
-    RequestTimedOut {
-        correlation_id: MessageId,
-        target: ActorRef,
-    },
     ThreadBudgetReached {
         thread_id: ThreadId,
         limit: String,
@@ -383,10 +333,6 @@ pub enum EventKind {
         label: Option<String>,
         #[serde(default = "default_http_protocol")]
         protocol: String,
-    },
-    TerminalData {
-        stream: TerminalStream,
-        bytes_b64: String,
     },
     SessionMigrated {
         from_node: EndpointId,
@@ -420,11 +366,9 @@ impl EventKind {
             Self::ApprovalResolved { .. } => "approval_resolved",
             Self::EnvelopeSent { .. } => "envelope_sent",
             Self::EnvelopeReceived { .. } => "envelope_received",
-            Self::RequestTimedOut { .. } => "request_timed_out",
             Self::ThreadBudgetReached { .. } => "thread_budget_reached",
             Self::ArtifactPublished { .. } => "artifact_published",
             Self::PortExposed { .. } => "port_exposed",
-            Self::TerminalData { .. } => "terminal_data",
             Self::SessionMigrated { .. } => "session_migrated",
             Self::MigrationNote { .. } => "migration_note",
             Self::Error { .. } => "error",
@@ -515,6 +459,10 @@ pub struct NodeInfo {
     pub node_name: String,
     pub version: String,
     pub drivers: Vec<DriverDescriptor>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub home_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -626,8 +574,6 @@ pub struct MigrationBundle {
     pub pending_inbox: Vec<AgentEnvelope>,
     #[serde(default)]
     pub target_workspace_hint: Option<String>,
-    #[serde(default)]
-    pub workspace_patch: Option<String>,
     #[serde(default)]
     pub workspace_delta: Option<WorkspaceDeltaRef>,
     #[serde(default)]
@@ -883,6 +829,13 @@ pub enum RpcRequest {
     Hibernate {
         session_id: SessionId,
     },
+    RenameSession {
+        session_id: SessionId,
+        title: String,
+    },
+    DeleteSession {
+        session_id: SessionId,
+    },
     ForkSession {
         source_session_id: SessionId,
         #[serde(default)]
@@ -994,6 +947,7 @@ pub enum WsClientMessage {
 pub enum WsServerMessage {
     Event { event: EventRecord },
     SessionUpdated { session: SessionSummary },
+    SessionDeleted { session_id: SessionId },
     PeerUpdated { peer: PeerInfo },
     ReplayComplete { session_id: SessionId, last_seq: u64 },
     ClientPaired { client: PairedClientInfo },

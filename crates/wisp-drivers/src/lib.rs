@@ -3,6 +3,7 @@ pub mod claude;
 pub mod codex;
 pub mod mock;
 pub mod pi;
+pub mod process;
 pub mod teleport;
 
 use anyhow::{Result, anyhow};

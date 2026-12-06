@@ -1,0 +1,323 @@
+use super::*;
+
+impl Supervisor {
+    // ── Peers & Pairing ──────────────────────────────────────────────────────
+
+    pub async fn list_peers(&self) -> Result<Vec<PeerInfo>> {
+        let addr_json = match self.net.read().await.as_ref() {
+            Some(n) => n.addr_json().ok(),
+            None => None,
+        };
+        let mut out = vec![PeerInfo {
+            endpoint_id: self.node_id.clone(),
+            label: self.node_name.clone(),
+            role: PeerRole::Owner,
+            is_local: true,
+            online: true,
+            addr_json,
+            drivers: self.drivers.descriptors(),
+            last_seen_ms: Some(now_ms()),
+        }];
+
+        let online: HashSet<EndpointId> = self.online_peers.read().await.clone();
+        for mut p in self.store.list_peers()? {
+            p.online = online.contains(&p.endpoint_id);
+            out.push(p);
+        }
+        Ok(out)
+    }
+
+    pub async fn create_pairing_ticket(
+        &self,
+        role: PeerRole,
+        ttl_secs: u64,
+    ) -> Result<(String, PairingTicket)> {
+        let net = self
+            .net
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("iroh networking is not enabled on this supervisor"))?;
+        let token = format!("tok_{}", ulid::Ulid::new().to_string().to_lowercase());
+        let expires_at_ms = now_ms() + (ttl_secs as i64) * 1000;
+        self.pairing_tokens
+            .lock()
+            .await
+            .insert(token.clone(), (role, expires_at_ms));
+
+        let ticket = PairingTicket {
+            endpoint_id: self.node_id.clone(),
+            node_name: self.node_name.clone(),
+            addr_json: net.addr_json()?,
+            token,
+            role,
+            expires_at_ms,
+        };
+        let encoded = ticket.encode()?;
+        Ok((encoded, ticket))
+    }
+
+    pub async fn join_pairing_ticket(self: &Arc<Self>, raw_ticket: &str) -> Result<PeerInfo> {
+        let ticket = PairingTicket::decode(raw_ticket).map_err(|e| anyhow!(e))?;
+        if ticket.endpoint_id == self.node_id {
+            bail!("cannot pair a node with itself");
+        }
+        if now_ms() > ticket.expires_at_ms {
+            bail!("pairing ticket has expired");
+        }
+        let net = self
+            .net
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("iroh networking is not enabled on this supervisor"))?;
+
+        let resp = net
+            .call_addr(
+                &ticket.addr_json,
+                RpcRequest::Pair {
+                    token: ticket.token,
+                    node_name: self.node_name.clone(),
+                    addr_json: net.addr_json()?,
+                    drivers: self.drivers.descriptors(),
+                },
+            )
+            .await?;
+
+        match resp {
+            RpcResponse::Paired {
+                node_id,
+                node_name,
+                role,
+                addr_json,
+                drivers,
+            } => {
+                let peer = PeerInfo {
+                    endpoint_id: node_id.clone(),
+                    label: node_name,
+                    role,
+                    is_local: false,
+                    online: true,
+                    addr_json: Some(addr_json),
+                    drivers,
+                    last_seen_ms: Some(now_ms()),
+                };
+                self.store.upsert_peer(&peer)?;
+                self.online_peers.write().await.insert(node_id.clone());
+                let _ = self.bus.send(WsServerMessage::PeerUpdated {
+                    peer: peer.clone(),
+                });
+                self.ensure_peer_watcher(node_id).await;
+                Ok(peer)
+            }
+            RpcResponse::Error { message } => bail!("pairing rejected: {message}"),
+            other => bail!("unexpected pair response: {other:?}"),
+        }
+    }
+
+    pub(super) async fn resolve_peer_query(&self, query: &str) -> Result<Option<PeerInfo>> {
+        if query.eq_ignore_ascii_case("local")
+            || query.eq_ignore_ascii_case(&self.node_name)
+            || query == self.node_id
+            || self.node_id.starts_with(query)
+        {
+            return Ok(None);
+        }
+        let peer = self
+            .store
+            .find_peer_by_name_or_id(query)?
+            .ok_or_else(|| anyhow!("unknown node/peer '{query}'"))?;
+        Ok(Some(peer))
+    }
+
+    pub(super) async fn call_remote(&self, peer_id: &str, req: RpcRequest) -> Result<RpcResponse> {
+        let net = self
+            .net
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("iroh networking not enabled"))?;
+        let peer = self
+            .store
+            .get_peer(peer_id)?
+            .ok_or_else(|| anyhow!("peer {peer_id} not paired"))?;
+        let resp = net
+            .call_peer(&peer.endpoint_id, peer.addr_json.as_deref(), req)
+            .await?;
+        if let RpcResponse::Error { message } = resp {
+            bail!("remote peer {} error: {message}", peer.label);
+        }
+        Ok(resp)
+    }
+
+    pub(super) fn route_owner(&self, session_id: &str) -> Result<SessionOwner> {
+        if let Some(local) = self.store.get_session(session_id)? {
+            if local.summary.state != SessionState::Moved {
+                return Ok(SessionOwner::Local);
+            }
+            if let Some((dir_owner, dir_gen)) = self.store.get_directory_owner(session_id)? {
+                if dir_gen >= local.summary.generation && dir_owner != self.node_id {
+                    return Ok(SessionOwner::Remote(dir_owner));
+                }
+            }
+            if let Some(moved_to) = local.summary.moved_to_endpoint {
+                if moved_to != self.node_id {
+                    return Ok(SessionOwner::Remote(moved_to));
+                }
+            }
+        }
+        if let Some((owner, _gen)) = self.store.get_directory_owner(session_id)? {
+            if owner == self.node_id {
+                return Ok(SessionOwner::Local);
+            }
+            return Ok(SessionOwner::Remote(owner));
+        }
+        bail!("session {session_id} not found locally or in fleet directory")
+    }
+
+    // ── Background Peer Watcher & Outbox Retries ─────────────────────────────
+
+    pub(super) async fn ensure_peer_watcher(self: &Arc<Self>, peer_id: EndpointId) {
+        {
+            let mut watched = self.watched_peers.lock().await;
+            if !watched.insert(peer_id.clone()) {
+                return;
+            }
+        }
+        let sup = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut shutdown = sup.subscribe_shutdown();
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                let Some(net) = sup.net.read().await.clone() else {
+                    break;
+                };
+                let Ok(Some(mut peer)) = sup.store.get_peer(&peer_id) else {
+                    sup.watched_peers.lock().await.remove(&peer_id);
+                    break;
+                };
+
+                match net
+                    .call_peer(&peer.endpoint_id, peer.addr_json.as_deref(), RpcRequest::NodeStatus)
+                    .await
+                {
+                    Ok(RpcResponse::NodeStatus { info, sessions }) => {
+                        peer.label = info.node_name;
+                        peer.drivers = info.drivers;
+                        peer.last_seen_ms = Some(now_ms());
+                        peer.online = true;
+                        let _ = sup.store.upsert_peer(&peer);
+                        sup.online_peers.write().await.insert(peer_id.clone());
+                        let _ = sup.bus.send(WsServerMessage::PeerUpdated { peer: peer.clone() });
+                        for s in sessions {
+                            if s.state != SessionState::Moved {
+                                let _ = sup.store.upsert_directory_summary(&s);
+                                let _ = sup.bus.send(WsServerMessage::SessionUpdated { session: s });
+                            }
+                        }
+
+                        let (tx, mut rx) = mpsc::channel::<WsServerMessage>(256);
+                        let sup_fwd = Arc::clone(&sup);
+                        let fwd_task = tokio::spawn(async move {
+                            while let Some(msg) = rx.recv().await {
+                                match &msg {
+                                    WsServerMessage::SessionUpdated { session } => {
+                                        if session.state != SessionState::Moved {
+                                            let _ = sup_fwd.store.upsert_directory_summary(session);
+                                        }
+                                        let _ = sup_fwd.bus.send(msg);
+                                    }
+                                    WsServerMessage::SessionDeleted { session_id } => {
+                                        let _ = sup_fwd.store.delete_session(session_id);
+                                        let _ = sup_fwd.bus.send(msg);
+                                    }
+                                    WsServerMessage::Event { .. } => {
+                                        let _ = sup_fwd.bus.send(msg);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+
+                        tokio::select! {
+                            _ = shutdown.changed() => {
+                                fwd_task.abort();
+                                break;
+                            }
+                            _ = net.subscribe_peer(&peer.endpoint_id, peer.addr_json.as_deref(), tx) => {
+                                fwd_task.abort();
+                            }
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        debug!(peer = %peer_id, "peer currently unreachable; will retry");
+                    }
+                }
+
+                sup.online_peers.write().await.remove(&peer_id);
+                peer.online = false;
+                let _ = sup.bus.send(WsServerMessage::PeerUpdated { peer });
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
+            }
+            sup.watched_peers.lock().await.remove(&peer_id);
+        });
+    }
+
+    pub(super) fn spawn_outbox_retry_loop(self: &Arc<Self>) {
+        let sup = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            let mut shutdown = sup.subscribe_shutdown();
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = interval.tick() => {}
+                }
+                let now = now_ms();
+                let Ok(due) = sup.store.list_due_outbox(now) else {
+                    continue;
+                };
+                for item in due {
+                    if now > item.expires_at_ms {
+                        let _ = sup.store.mark_outbox_expired(&item.msg_id);
+                        continue;
+                    }
+                    if item.target_endpoint == sup.node_id {
+                        if sup.deliver_envelope(item.envelope).await.is_ok() {
+                            let _ = sup.store.mark_outbox_acked(&item.msg_id);
+                        }
+                        continue;
+                    }
+                    match sup
+                        .call_remote(
+                            &item.target_endpoint,
+                            RpcRequest::DeliverEnvelope {
+                                envelope: item.envelope,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(RpcResponse::Ok) => {
+                            let _ = sup.store.mark_outbox_acked(&item.msg_id);
+                        }
+                        _ => {
+                            let next_attempts = item.attempts + 1;
+                            let backoff_ms = (2000i64 * (1i64 << next_attempts.min(5))).min(60_000);
+                            let _ = sup.store.schedule_outbox_retry(
+                                &item.msg_id,
+                                next_attempts,
+                                now + backoff_ms,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+}

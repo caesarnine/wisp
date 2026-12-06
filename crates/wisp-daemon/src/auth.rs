@@ -202,18 +202,10 @@ impl RemoteAuth {
         constant_time_eq(candidate.trim().as_bytes(), self.bearer_token.as_bytes())
     }
 
-    /// Issue a signed `wisp_session` cookie value valid for 30 days.
-    pub fn issue_cookie_header(&self, secure: bool) -> String {
-        self.issue_client_cookie_header(None, secure)
-    }
-
     /// Issue a signed per-client `wisp_session` cookie (`v2.<client_id>.<exp>.<sig>`) that can be revoked individually.
-    pub fn issue_client_cookie_header(&self, client_id: Option<&str>, secure: bool) -> String {
+    pub fn issue_client_cookie_header(&self, client_id: &str, secure: bool) -> String {
         let exp = now_ms() + 30 * 24 * 60 * 60 * 1000;
-        let payload = match client_id {
-            Some(cid) => format!("v2.{cid}.{exp}"),
-            None => format!("v1.{exp}"),
-        };
+        let payload = format!("v2.{client_id}.{exp}");
         let sig = blake3::keyed_hash(&self.mac_key, payload.as_bytes());
         let val = format!("{payload}.{}", URL_SAFE_NO_PAD.encode(sig.as_bytes()));
         let sec = if secure { "; Secure" } else { "" };
@@ -226,44 +218,58 @@ impl RemoteAuth {
         format!("{AUTH_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
     }
 
-    fn verify_cookie_value(&self, val: &str) -> bool {
-        let parts: Vec<&str> = val.split('.').collect();
-        match parts.as_slice() {
-            ["v1", exp_str, sig_b64] => {
-                let Ok(exp) = exp_str.parse::<i64>() else {
-                    return false;
-                };
-                if now_ms() > exp {
-                    return false;
+    /// Extract the authenticated `client_id` from a valid `v2` session cookie in `headers`.
+    pub fn extract_cookie_client_id(&self, headers: &HeaderMap) -> Option<String> {
+        let cookie_hdr = headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok())?;
+        for part in cookie_hdr.split(';') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix(&format!("{AUTH_COOKIE_NAME}=")) {
+                if let Some(cid) = self.verified_cookie_client_id(val) {
+                    return Some(cid.to_string());
                 }
-                let expected = blake3::keyed_hash(&self.mac_key, format!("v1.{exp_str}").as_bytes());
-                let expected_b64 = URL_SAFE_NO_PAD.encode(expected.as_bytes());
-                constant_time_eq(sig_b64.as_bytes(), expected_b64.as_bytes())
             }
-            ["v2", client_id, exp_str, sig_b64] => {
-                let Ok(exp) = exp_str.parse::<i64>() else {
-                    return false;
-                };
-                if now_ms() > exp {
-                    return false;
-                }
-                let is_active = self
-                    .paired_clients
-                    .lock()
-                    .map(|m| m.contains_key(*client_id))
-                    .unwrap_or(false);
-                if !is_active {
-                    return false;
-                }
-                let expected = blake3::keyed_hash(
-                    &self.mac_key,
-                    format!("v2.{client_id}.{exp_str}").as_bytes(),
-                );
-                let expected_b64 = URL_SAFE_NO_PAD.encode(expected.as_bytes());
-                constant_time_eq(sig_b64.as_bytes(), expected_b64.as_bytes())
-            }
-            _ => false,
         }
+        None
+    }
+
+    /// Revoke the client session carried in the request's `wisp_session` cookie (used by `/api/auth/logout`).
+    pub fn revoke_cookie_client(&self, headers: &HeaderMap) -> bool {
+        if let Some(cid) = self.extract_cookie_client_id(headers) {
+            return self.revoke_paired_client(&cid);
+        }
+        false
+    }
+
+    fn verified_cookie_client_id<'a>(&self, val: &'a str) -> Option<&'a str> {
+        let parts: Vec<&str> = val.split('.').collect();
+        let ["v2", client_id, exp_str, sig_b64] = parts.as_slice() else {
+            return None;
+        };
+        let exp = exp_str.parse::<i64>().ok()?;
+        if now_ms() > exp {
+            return None;
+        }
+        // Verify HMAC before touching the paired_clients mutex.
+        let expected = blake3::keyed_hash(
+            &self.mac_key,
+            format!("v2.{client_id}.{exp_str}").as_bytes(),
+        );
+        let expected_b64 = URL_SAFE_NO_PAD.encode(expected.as_bytes());
+        if !constant_time_eq(sig_b64.as_bytes(), expected_b64.as_bytes()) {
+            return None;
+        }
+        let is_active = self
+            .paired_clients
+            .lock()
+            .map(|m| m.contains_key(*client_id))
+            .unwrap_or(false);
+        if is_active { Some(*client_id) } else { None }
+    }
+
+    fn verify_cookie_value(&self, val: &str) -> bool {
+        self.verified_cookie_client_id(val).is_some()
     }
 
     pub fn status(&self, authenticated: bool) -> RemoteAuthStatus {
@@ -703,13 +709,6 @@ mod tests {
         assert!(auth.consume_mobile_code(code));
         assert!(!auth.consume_mobile_code(code), "pairing code must be single-use");
 
-        // Signed session cookie authorizes remote
-        let set_cookie = auth.issue_cookie_header(false);
-        let cookie_pair = set_cookie.split(';').next().unwrap();
-        let mut cookie_hdrs = HeaderMap::new();
-        cookie_hdrs.insert(axum::http::header::COOKIE, cookie_pair.parse().unwrap());
-        assert!(auth.is_authorized(remote, &cookie_hdrs));
-
         // Signed v2 per-client session cookie authorizes remote and can be individually revoked
         let client = auth.register_paired_client(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
@@ -718,13 +717,13 @@ mod tests {
         assert_eq!(client.label, "iPhone · Safari");
         assert_eq!(auth.list_paired_clients().len(), 1);
 
-        let set_v2 = auth.issue_client_cookie_header(Some(&client.client_id), false);
+        let set_v2 = auth.issue_client_cookie_header(&client.client_id, false);
         let v2_pair = set_v2.split(';').next().unwrap();
         let mut v2_hdrs = HeaderMap::new();
         v2_hdrs.insert(axum::http::header::COOKIE, v2_pair.parse().unwrap());
         assert!(auth.is_authorized(remote, &v2_hdrs));
 
-        assert!(auth.revoke_paired_client(&client.client_id));
+        assert!(auth.revoke_cookie_client(&v2_hdrs));
         assert!(
             !auth.is_authorized(remote, &v2_hdrs),
             "revoked client cookie must be immediately rejected"

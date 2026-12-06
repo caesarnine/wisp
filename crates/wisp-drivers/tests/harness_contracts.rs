@@ -818,3 +818,104 @@ rl.on("line", (line) => {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn import_native_state_rejects_path_traversal() -> Result<()> {
+    let tmp = TempGuard::new("traversal")?;
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws)?;
+
+    let bad_env = serde_json::json!({
+        "format": "claude_jsonl_v1",
+        "native_id": "../../evil_id",
+        "filename": "../../evil.jsonl",
+        "old_workspace": "/old",
+        "content": "{}\n"
+    });
+    let bytes = serde_json::to_vec(&bad_env)?;
+
+    let claude = ClaudeCodeDriver {
+        binary: "claude".into(),
+        config_dir: Some(tmp.path().join("claude_cfg")),
+    };
+    assert!(claude.import_native_state(&bytes, Path::new("/old"), &ws).await.is_err());
+
+    let codex = CodexDriver {
+        binary: "codex".into(),
+        config_dir: Some(tmp.path().join("codex_cfg")),
+    };
+    assert!(codex.import_native_state(&bytes, Path::new("/old"), &ws).await.is_err());
+
+    let pi = PiDriver {
+        binary: "pi".into(),
+        config_dir: Some(tmp.path().join("pi_cfg")),
+    };
+    assert!(pi.import_native_state(&bytes, Path::new("/old"), &ws).await.is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_driver_drains_large_stderr_without_deadlocking() -> Result<()> {
+    let tmp = TempGuard::new("pi_stderr")?;
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws)?;
+
+    // Write >128KB to stderr (exceeding OS 64KB pipe buffer) before responding to stdin prompt
+    let shim = write_executable_script(
+        tmp.path(),
+        "noisy-pi",
+        r#"#!/bin/sh
+python3 -c '
+import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    # Flood >128KB onto stderr to verify bounded drain prevents pipe deadlock
+    sys.stderr.write(("x" * 1023 + "\n") * 140)
+    sys.stderr.flush()
+    print(json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "stderr-drained-ok"}}), flush=True)
+    print(json.dumps({"type": "agent_end"}), flush=True)
+    break
+'
+"#,
+    )?;
+
+    let driver = PiDriver {
+        binary: shim.display().to_string(),
+        config_dir: Some(tmp.path().join("pi_cfg")),
+    };
+    let (handle, mut rx) = driver
+        .start(DriverStartContext {
+            session_id: "ses_pi_stderr".into(),
+            workspace_path: ws,
+            native_session_id: None,
+            handoff_context: None,
+            mcp: None,
+        })
+        .await?;
+
+    handle.send_turn("hello", PromptMode::FollowUp, &[]).await?;
+
+    let mut got_text = String::new();
+    let mut completed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let Some(ev) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await? else {
+            break;
+        };
+        match ev {
+            DriverEvent::MessageDelta { text, .. } => got_text.push_str(&text),
+            DriverEvent::TurnCompleted { .. } => {
+                completed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(completed, "PiDriver deadlocked on large stderr output");
+    assert!(got_text.contains("stderr-drained-ok"), "got: {got_text}");
+    handle.shutdown().await?;
+    Ok(())
+}

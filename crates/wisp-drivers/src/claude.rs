@@ -561,16 +561,17 @@ impl AgentDriver for ClaudeCodeDriver {
         if env.driver != "claude" {
             bail!("expected claude Tier-1 state envelope, got '{}'", env.driver);
         }
+        let safe_id = crate::process::validate_safe_filename(&env.native_id)?;
         let remapped = remap_workspace_in_jsonl(&env.jsonl, old_workspace, new_workspace);
         let target_dir = self
             .effective_config_dir()
             .join("projects")
             .join(encode_claude_project_dir(new_workspace));
         std::fs::create_dir_all(&target_dir)?;
-        let target_file = target_dir.join(format!("{}.jsonl", env.native_id));
+        let target_file = target_dir.join(format!("{safe_id}.jsonl"));
         std::fs::write(&target_file, remapped)
             .with_context(|| format!("writing remapped Claude session {}", target_file.display()))?;
-        Ok(env.native_id)
+        Ok(safe_id.to_string())
     }
 }
 

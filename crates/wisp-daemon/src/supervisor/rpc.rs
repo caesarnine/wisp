@@ -1,0 +1,331 @@
+use super::*;
+use crate::supervisor::lan::{MAX_PENDING_LAN_PAIRS, addr_json_matches_endpoint};
+
+pub struct SupervisorRpc(pub Arc<Supervisor>);
+
+#[async_trait]
+impl RpcHandler for SupervisorRpc {
+    async fn authorize_subscriber(&self, remote_id: &str) -> bool {
+        self.0.store.is_peer_authorized(remote_id).unwrap_or(false)
+    }
+
+    fn subscribe_local_bus(&self) -> broadcast::Receiver<WsServerMessage> {
+        self.0.local_origin_bus.subscribe()
+    }
+
+    async fn open_local_pty(
+        &self,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+        self.0.open_local_pty(session_id, cols, rows).await
+    }
+
+    async fn handle_rpc(&self, remote_id: String, req: RpcRequest) -> RpcResponse {
+        match self.dispatch_rpc(remote_id, req).await {
+            Ok(resp) => resp,
+            Err(err) => RpcResponse::Error {
+                message: err.to_string(),
+            },
+        }
+    }
+}
+
+impl SupervisorRpc {
+    async fn dispatch_rpc(&self, remote_id: String, req: RpcRequest) -> Result<RpcResponse> {
+        let sup = &self.0;
+
+        // Pre-pairing endpoints (allowed before the remote EndpointId is in `peers`)
+        match req {
+            RpcRequest::Pair {
+                token,
+                node_name,
+                addr_json,
+                drivers,
+            } => {
+                let Some((role, expires_at)) = sup.pairing_tokens.lock().await.remove(&token)
+                else {
+                    bail!("invalid or already used pairing token");
+                };
+                if now_ms() > expires_at {
+                    bail!("pairing token expired");
+                }
+                let peer = PeerInfo {
+                    endpoint_id: remote_id.clone(),
+                    label: node_name,
+                    role,
+                    is_local: false,
+                    online: true,
+                    addr_json: Some(addr_json),
+                    drivers,
+                    last_seen_ms: Some(now_ms()),
+                };
+                sup.store.upsert_peer(&peer)?;
+                sup.online_peers.write().await.insert(remote_id.clone());
+                let _ = sup.bus.send(WsServerMessage::PeerUpdated { peer });
+                sup.ensure_peer_watcher(remote_id).await;
+
+                let our_addr = sup
+                    .net
+                    .read()
+                    .await
+                    .as_ref()
+                    .and_then(|n| n.addr_json().ok())
+                    .unwrap_or_default();
+                return Ok(RpcResponse::Paired {
+                    node_id: sup.node_id.clone(),
+                    node_name: sup.node_name.clone(),
+                    role: PeerRole::Owner,
+                    addr_json: our_addr,
+                    drivers: sup.drivers.descriptors(),
+                });
+            }
+            RpcRequest::LanPairPropose {
+                request_id,
+                nonce,
+                node_name,
+                addr_json,
+                drivers,
+            } => {
+                if !is_safe_id(&request_id) || nonce.is_empty() || nonce.len() > 128 {
+                    bail!("invalid LAN pairing request parameters");
+                }
+                if !addr_json_matches_endpoint(&addr_json, &remote_id) {
+                    bail!("LAN pair address does not match sender EndpointId");
+                }
+                let sas_code = derive_sas_code(&sup.node_id, &remote_id, &nonce);
+                let now = now_ms();
+                let pending_req = PendingLanPairRequest {
+                    request_id: request_id.clone(),
+                    remote_endpoint_id: remote_id.clone(),
+                    remote_name: node_name.clone(),
+                    sas_code: sas_code.clone(),
+                    direction: "incoming".into(),
+                    created_at_ms: now,
+                    expires_at_ms: now + 5 * 60 * 1000,
+                };
+                let map_key = format!("in:{remote_id}:{request_id}");
+                {
+                    let mut map = sup.pending_lan_pairs.lock().await;
+                    map.retain(|_, v| v.request.expires_at_ms > now);
+                    if !map.contains_key(&map_key) && map.len() >= MAX_PENDING_LAN_PAIRS {
+                        bail!("too many pending LAN pairing requests");
+                    }
+                    map.insert(
+                        map_key,
+                        StoredLanPair {
+                            request: pending_req.clone(),
+                            nonce,
+                            remote_addr_json: addr_json,
+                            remote_drivers: drivers,
+                        },
+                    );
+                }
+                info!(
+                    from = %node_name,
+                    sas_code = %sas_code,
+                    "incoming LAN pairing request — approve in Web UI or run `wisp pair --approve {}`",
+                    sas_code.replace(' ', "")
+                );
+                let _ = sup.bus.send(WsServerMessage::LanPairRequested {
+                    request: pending_req,
+                });
+                return Ok(RpcResponse::Ok);
+            }
+            RpcRequest::LanPairApprove {
+                request_id,
+                nonce,
+                node_name,
+                addr_json,
+                drivers,
+            } => {
+                let map_key = format!("out:{request_id}");
+                let matched = {
+                    let mut map = sup.pending_lan_pairs.lock().await;
+                    let now = now_ms();
+                    map.retain(|_, v| v.request.expires_at_ms > now);
+                    let ok = map
+                        .get(&map_key)
+                        .map(|s| {
+                            s.request.direction == "outgoing"
+                                && s.request.remote_endpoint_id == remote_id
+                                && s.nonce == nonce
+                        })
+                        .unwrap_or(false);
+                    if ok { map.remove(&map_key) } else { None }
+                };
+                if matched.is_none() {
+                    bail!("no matching outgoing LAN pairing request (expired or invalid nonce)");
+                }
+                let peer = PeerInfo {
+                    endpoint_id: remote_id.clone(),
+                    label: node_name.clone(),
+                    role: PeerRole::Owner,
+                    is_local: false,
+                    online: true,
+                    addr_json: Some(addr_json),
+                    drivers,
+                    last_seen_ms: Some(now_ms()),
+                };
+                sup.store.upsert_peer(&peer)?;
+                sup.online_peers.write().await.insert(remote_id.clone());
+                let _ = sup.bus.send(WsServerMessage::PeerUpdated { peer });
+                let _ = sup.bus.send(WsServerMessage::LanPairResolved {
+                    request_id,
+                    approved: true,
+                    peer_label: Some(node_name),
+                });
+                sup.ensure_peer_watcher(remote_id).await;
+
+                let our_addr = sup
+                    .net
+                    .read()
+                    .await
+                    .as_ref()
+                    .and_then(|n| n.addr_json().ok())
+                    .unwrap_or_default();
+                return Ok(RpcResponse::Paired {
+                    node_id: sup.node_id.clone(),
+                    node_name: sup.node_name.clone(),
+                    role: PeerRole::Owner,
+                    addr_json: our_addr,
+                    drivers: sup.drivers.descriptors(),
+                });
+            }
+            other => {
+                // All remaining RPCs require the remote peer to be in our authorized peer table.
+                let authorized = sup.store.is_peer_authorized(&remote_id).unwrap_or(false);
+                if !authorized {
+                    bail!("unauthorized peer '{remote_id}' (pair first via `wisp pair` / `wisp join`)");
+                }
+                sup.online_peers.write().await.insert(remote_id.clone());
+
+                match other {
+                    RpcRequest::NodeStatus => Ok(RpcResponse::NodeStatus {
+                        info: sup.node_info(),
+                        sessions: sup.list_local_sessions()?,
+                    }),
+                    RpcRequest::ListSessions => Ok(RpcResponse::Sessions {
+                        sessions: sup.list_local_sessions()?,
+                    }),
+                    RpcRequest::ListEvents {
+                        session_id,
+                        after_seq,
+                    } => Ok(RpcResponse::Events {
+                        events: sup.list_events_after(&session_id, after_seq)?,
+                    }),
+                    RpcRequest::ListApprovals { session_id } => Ok(RpcResponse::Approvals {
+                        approvals: sup.list_pending_approvals(Some(&session_id))?,
+                    }),
+                    RpcRequest::SpawnSession {
+                        title,
+                        thread_id,
+                        driver,
+                        workspace,
+                        initial_prompt,
+                        policy,
+                        workspace_delta,
+                        isolate_worktree,
+                        branch,
+                    } => Ok(RpcResponse::Session {
+                        session: sup
+                            .spawn_session_with_opts(
+                                title,
+                                thread_id,
+                                driver,
+                                workspace,
+                                initial_prompt,
+                                policy,
+                                workspace_delta,
+                                isolate_worktree,
+                                branch,
+                            )
+                            .await?,
+                    }),
+                    RpcRequest::SendPrompt {
+                        session_id,
+                        text,
+                        mode,
+                        source,
+                    } => Ok(RpcResponse::Event {
+                        event: sup.send_prompt(&session_id, text, mode, source).await?,
+                    }),
+                    RpcRequest::ResolveApproval {
+                        session_id,
+                        approval_id,
+                        decision,
+                        resolved_by,
+                    } => Ok(RpcResponse::Event {
+                        event: sup
+                            .resolve_approval(&session_id, &approval_id, decision, resolved_by)
+                            .await?,
+                    }),
+                    RpcRequest::Interrupt { session_id } => {
+                        sup.interrupt(&session_id).await?;
+                        Ok(RpcResponse::Ok)
+                    }
+                    RpcRequest::Hibernate { session_id } => Ok(RpcResponse::Session {
+                        session: sup.hibernate(&session_id).await?,
+                    }),
+                    RpcRequest::RenameSession { session_id, title } => Ok(RpcResponse::Session {
+                        session: sup.rename_session(&session_id, &title)?,
+                    }),
+                    RpcRequest::DeleteSession { session_id } => {
+                        sup.delete_session(&session_id).await?;
+                        Ok(RpcResponse::Ok)
+                    }
+                    RpcRequest::ForkSession {
+                        source_session_id,
+                        at_seq,
+                        override_driver,
+                        title,
+                    } => Ok(RpcResponse::Session {
+                        session: sup
+                            .fork_session(&source_session_id, at_seq, override_driver, title)
+                            .await?,
+                    }),
+                    RpcRequest::DeliverEnvelope { envelope } => {
+                        sup.deliver_envelope(envelope).await?;
+                        Ok(RpcResponse::Ok)
+                    }
+                    RpcRequest::MigrateSession { bundle } => Ok(RpcResponse::Migrated {
+                        ack: sup.accept_migrated_session(bundle).await?,
+                    }),
+                    RpcRequest::RequestMove {
+                        session_id,
+                        target_node,
+                        target_workspace_hint,
+                    } => Ok(RpcResponse::Migrated {
+                        ack: sup
+                            .move_session(&session_id, &target_node, target_workspace_hint)
+                            .await?,
+                    }),
+                    RpcRequest::WorkspaceDiff { session_id } => Ok(RpcResponse::WorkspaceDiff {
+                        status: sup.workspace_diff_local(&session_id).await?,
+                    }),
+                    RpcRequest::WorkspaceCommit {
+                        session_id,
+                        message,
+                        paths,
+                    } => Ok(RpcResponse::WorkspaceCommit {
+                        result: sup.workspace_commit_local(&session_id, message, paths).await?,
+                    }),
+                    RpcRequest::WorkspaceRevert { session_id, path } => {
+                        sup.workspace_revert_local(&session_id, path).await?;
+                        Ok(RpcResponse::Ok)
+                    }
+                    RpcRequest::ExportWorkspaceDelta { session_id } => {
+                        Ok(RpcResponse::WorkspaceDelta {
+                            delta: sup.export_session_workspace_delta(&session_id).await?,
+                        })
+                    }
+                    RpcRequest::Subscribe
+                    | RpcRequest::Pair { .. }
+                    | RpcRequest::LanPairPropose { .. }
+                    | RpcRequest::LanPairApprove { .. } => Ok(RpcResponse::Ok),
+                }
+            }
+        }
+    }
+}

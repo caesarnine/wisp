@@ -197,7 +197,8 @@ impl AgentDriver for PiDriver {
             .args(["--mode", "rpc"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         if let Some(ref cfg_dir) = self.config_dir {
             cmd.env("PI_CODING_AGENT_DIR", cfg_dir);
@@ -227,10 +228,16 @@ impl AgentDriver for PiDriver {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("failed to open pi stdout"))?;
+        let stderr = child.stderr.take();
 
+        let stderr_tail = stderr
+            .map(|s| crate::process::spawn_stderr_tail(s, 16))
+            .unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
+
+        let child_arc = Arc::new(Mutex::new(child));
         let handle = PiHandle {
             stdin: Arc::new(Mutex::new(stdin)),
-            child: Arc::new(Mutex::new(child)),
+            child: Arc::clone(&child_arc),
         };
 
         // Query initial state immediately so Pi reports its `sessionFile` / `sessionId`
@@ -378,11 +385,12 @@ impl AgentDriver for PiDriver {
                 }
             }
 
-            let _ = tx_out
-                .send(DriverEvent::Exited {
-                    reason: "stdout_closed".into(),
-                })
-                .await;
+            let (err_opt, reason) =
+                crate::process::reap_child_exit(&child_arc, &stderr_tail, "pi").await;
+            if let Some(message) = err_opt {
+                let _ = tx_out.send(DriverEvent::Error { message }).await;
+            }
+            let _ = tx_out.send(DriverEvent::Exited { reason }).await;
         });
 
         Ok((Box::new(handle), event_rx))
@@ -437,13 +445,14 @@ impl AgentDriver for PiDriver {
         if env.driver != "pi" {
             bail!("expected pi Tier-1 state envelope, got '{}'", env.driver);
         }
+        let safe_name = crate::process::validate_safe_filename(&env.filename)?;
         let remapped = remap_workspace_in_jsonl(&env.jsonl, old_workspace, new_workspace);
         let target_dir = self
             .effective_agent_dir()
             .join("sessions")
             .join(encode_pi_session_dir(new_workspace));
         std::fs::create_dir_all(&target_dir)?;
-        let target_file = target_dir.join(&env.filename);
+        let target_file = target_dir.join(safe_name);
         std::fs::write(&target_file, remapped)
             .with_context(|| format!("writing remapped Pi session {}", target_file.display()))?;
         Ok(target_file.display().to_string())

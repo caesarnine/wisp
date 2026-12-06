@@ -16,10 +16,12 @@ use std::io::stdout;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
 use wisp_proto::{
-    ApprovalDecision, DeltaChannel, DrainReport, EventKind, EventRecord, MigrationAck, NodeInfo,
-    PeerInfo, PendingApproval, PortTunnelInfo, PromptMode, SessionId, SessionState,
-    SessionSummary, WsClientMessage, WsServerMessage,
+    ApprovalDecision, DeltaChannel, DrainReport, DriverHealth, EventKind, EventRecord,
+    MigrationAck, NodeInfo, PeerInfo, PendingApproval, PortTunnelInfo, PromptMode, SessionId,
+    SessionState, SessionSummary, WsClientMessage, WsServerMessage,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +46,7 @@ struct MovePicker {
 struct App {
     base_url: String,
     http: reqwest::Client,
+    auth_token: Option<String>,
     info: Option<NodeInfo>,
     peers: Vec<PeerInfo>,
     sessions: Vec<SessionSummary>,
@@ -66,9 +69,14 @@ struct App {
 
 impl App {
     fn new(base_url: String) -> Self {
+        let auth_token = std::env::var("WISP_AUTH_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             http: reqwest::Client::new(),
+            auth_token,
             info: None,
             peers: Vec::new(),
             sessions: Vec::new(),
@@ -82,11 +90,91 @@ impl App {
             scroll_offset: 0,
             auto_follow: true,
             connected: false,
-            status_msg: "Connecting to wisp daemon…".into(),
+            status_msg: "Connecting to wisp…".into(),
             spawn_driver_idx: 0,
             spawn_peer_idx: 0,
             show_help: false,
             move_picker: None,
+        }
+    }
+
+    fn req_get(&self, path: &str) -> reqwest::RequestBuilder {
+        let req = self.http.get(format!("{}{}", self.base_url, path));
+        if let Some(ref tok) = self.auth_token {
+            req.bearer_auth(tok)
+        } else {
+            req
+        }
+    }
+
+    fn req_post(&self, path: &str) -> reqwest::RequestBuilder {
+        let req = self.http.post(format!("{}{}", self.base_url, path));
+        if let Some(ref tok) = self.auth_token {
+            req.bearer_auth(tok)
+        } else {
+            req
+        }
+    }
+
+    fn pick_default_driver_idx(&self) -> usize {
+        let Some(ref info) = self.info else {
+            return 0;
+        };
+        for preferred in ["claude", "codex", "pi", "acp"] {
+            if let Some(idx) = info
+                .drivers
+                .iter()
+                .position(|d| d.name == preferred && d.health == DriverHealth::Ready)
+            {
+                return idx;
+            }
+        }
+        info.drivers
+            .iter()
+            .position(|d| d.name != "mock" && d.health == DriverHealth::Ready)
+            .or_else(|| info.drivers.iter().position(|d| d.name == "mock"))
+            .unwrap_or(0)
+    }
+
+    fn cycle_driver(&mut self) {
+        let Some(ref info) = self.info else {
+            return;
+        };
+        if info.drivers.is_empty() {
+            return;
+        }
+        let eligible: Vec<usize> = info
+            .drivers
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.health == DriverHealth::Ready || d.name == "mock")
+            .map(|(i, _)| i)
+            .collect();
+        if eligible.is_empty() {
+            self.spawn_driver_idx = (self.spawn_driver_idx + 1) % info.drivers.len();
+        } else {
+            let pos = eligible
+                .iter()
+                .position(|&i| i == self.spawn_driver_idx)
+                .map(|p| (p + 1) % eligible.len())
+                .unwrap_or(0);
+            self.spawn_driver_idx = eligible[pos];
+        }
+        let drv = &info.drivers[self.spawn_driver_idx];
+        let tag = if drv.name == "mock" {
+            "demo"
+        } else {
+            "ready"
+        };
+        self.status_msg = format!("Next agent: {} ({tag})", drv.name);
+    }
+
+    fn remove_session(&mut self, session_id: &str) {
+        self.sessions.retain(|s| s.session_id != session_id);
+        self.events.remove(session_id);
+        self.approvals.remove(session_id);
+        if self.selected >= self.sessions.len() && !self.sessions.is_empty() {
+            self.selected = self.sessions.len() - 1;
         }
     }
 
@@ -191,21 +279,18 @@ impl App {
 
     async fn fetch_initial(&mut self) -> Result<()> {
         let info: NodeInfo = self
-            .http
-            .get(format!("{}/api/info", self.base_url))
+            .req_get("/api/info")
             .send()
             .await
-            .context("could not reach wisp daemon — start it with `wisp daemon`")?
+            .context("could not reach wisp — start it with `wisp`")?
+            .error_for_status()
+            .context("wisp returned an error (if auth is enabled, set WISP_AUTH_TOKEN)")?
             .json()
             .await?;
         self.info = Some(info);
+        self.spawn_driver_idx = self.pick_default_driver_idx();
 
-        if let Ok(resp) = self
-            .http
-            .get(format!("{}/api/peers", self.base_url))
-            .send()
-            .await
-        {
+        if let Ok(resp) = self.req_get("/api/peers").send().await {
             if let Ok(peers) = resp.json::<Vec<PeerInfo>>().await {
                 self.peers.clear();
                 for p in peers {
@@ -215,10 +300,10 @@ impl App {
         }
 
         let sessions: Vec<SessionSummary> = self
-            .http
-            .get(format!("{}/api/sessions", self.base_url))
+            .req_get("/api/sessions")
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await?;
         self.sessions = sessions;
@@ -227,7 +312,7 @@ impl App {
             self.load_session_details(&sid).await?;
         }
         self.status_msg =
-            "Ready · [i] prompt · [!] approval · [m] hand off · [D] drain laptop · [o] preview tunnel · [g] group · [?] help"
+            "Ready · [i] prompt · [!] approval · [m] move · [D] drain laptop · [o] preview · [g] group · [?] help"
                 .into();
         Ok(())
     }
@@ -240,10 +325,8 @@ impl App {
             .map(|e| e.seq)
             .unwrap_or(0);
         let events: Vec<EventRecord> = self
-            .http
-            .get(format!(
-                "{}/api/sessions/{}/events?after_seq={}",
-                self.base_url, session_id, after_seq
+            .req_get(&format!(
+                "/api/sessions/{session_id}/events?after_seq={after_seq}"
             ))
             .send()
             .await?
@@ -252,11 +335,7 @@ impl App {
         self.merge_events(session_id, events);
 
         let approvals: Vec<PendingApproval> = self
-            .http
-            .get(format!(
-                "{}/api/sessions/{}/approvals",
-                self.base_url, session_id
-            ))
+            .req_get(&format!("/api/sessions/{session_id}/approvals"))
             .send()
             .await?
             .json()
@@ -310,24 +389,26 @@ impl App {
             .map(|p| p.label.clone())
             .unwrap_or_else(|| "local".into());
 
+        let is_local = target_peer.as_ref().map(|p| p.is_local).unwrap_or(true);
+        let ws_path = if is_local {
+            std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| ".".into())
+        } else {
+            ".".into()
+        };
         let body = serde_json::json!({
             "node_id": node_id,
             "title": format!("{driver} on {node_label}"),
             "driver": driver,
-            "workspace": { "path": "." },
+            "workspace": { "path": ws_path },
             "initial_prompt": if driver == "mock" {
                 Some("Inspect the workspace and summarize current status")
             } else {
                 None::<&str>
             }
         });
-        match self
-            .http
-            .post(format!("{}/api/sessions", self.base_url))
-            .json(&body)
-            .send()
-            .await
-        {
+        match self.req_post("/api/sessions").json(&body).send().await {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(sum) = resp.json::<SessionSummary>().await {
                     let sid = sum.session_id.clone();
@@ -337,11 +418,11 @@ impl App {
                         self.selected = idx;
                     }
                     let _ = self.load_session_details(&sid).await;
-                    self.status_msg = format!("Spawned {sid} on @{owner} ({driver})");
+                    self.status_msg = format!("Started {sid} on @{owner} ({driver})");
                 }
             }
             Ok(resp) => {
-                self.status_msg = format!("Spawn failed: HTTP {}", resp.status());
+                self.status_msg = format!("Spawn failed: {}", extract_http_err(resp).await);
             }
             Err(e) => {
                 self.status_msg = format!("Spawn error: {e}");
@@ -434,8 +515,7 @@ impl App {
             "source": "tui",
         });
         match self
-            .http
-            .post(format!("{}/api/sessions/{}/prompt", self.base_url, target_sid))
+            .req_post(&format!("/api/sessions/{target_sid}/prompt"))
             .json(&body)
             .send()
             .await
@@ -449,7 +529,7 @@ impl App {
                 }
             }
             Ok(r) => {
-                self.status_msg = format!("Send failed: HTTP {}", r.status());
+                self.status_msg = format!("Send failed: {}", extract_http_err(r).await);
             }
             Err(e) => {
                 self.status_msg = format!("Send error: {e}");
@@ -470,10 +550,9 @@ impl App {
             "resolved_by": "wisp-tui",
         });
         match self
-            .http
-            .post(format!(
-                "{}/api/sessions/{}/approvals/{}",
-                self.base_url, sid, apr.approval_id
+            .req_post(&format!(
+                "/api/sessions/{sid}/approvals/{}",
+                apr.approval_id
             ))
             .json(&body)
             .send()
@@ -485,7 +564,7 @@ impl App {
             }
             Ok(r) => {
                 let _ = self.load_session_details(&sid).await;
-                self.status_msg = format!("Approval conflict/error: HTTP {}", r.status());
+                self.status_msg = format!("Approval error: {}", extract_http_err(r).await);
             }
             Err(e) => {
                 self.status_msg = format!("Approval error: {e}");
@@ -515,7 +594,7 @@ impl App {
             .collect();
 
         if candidates.is_empty() {
-            self.status_msg = "No other online Iroh peer available for hand off".into();
+            self.status_msg = "No other online paired machine available".into();
             return;
         }
         self.move_picker = Some(MovePicker {
@@ -534,33 +613,31 @@ impl App {
         };
 
         if picker.is_drain {
-            self.status_msg = format!("Handing off all local sessions → @{}…", dest.label);
+            self.status_msg = format!("Moving all local sessions → @{}…", dest.label);
             match self
-                .http
-                .post(format!("{}/api/drain", self.base_url))
+                .req_post("/api/drain")
                 .json(&serde_json::json!({ "target_node": dest.endpoint_id }))
                 .send()
                 .await
             {
                 Ok(r) if r.status().is_success() => {
                     if let Ok(report) = r.json::<DrainReport>().await {
-                        let t1 = report.moved.iter().filter(|a| a.tier1_teleported).count();
                         if report.failed.is_empty() {
                             self.status_msg = format!(
-                                "Handed off {} session(s) → @{} ({t1} Tier-1). Safe to close your laptop.",
+                                "Moved {} session(s) → @{}. Safe to close your laptop.",
                                 report.moved.len(),
                                 report.target_node_name
                             );
                         } else {
                             self.status_msg = format!(
-                                "Handed off {} session(s), {} failed.",
+                                "Moved {} session(s), {} failed.",
                                 report.moved.len(),
                                 report.failed.len()
                             );
                         }
                     }
                 }
-                Ok(r) => self.status_msg = format!("Drain failed: HTTP {}", r.status()),
+                Ok(r) => self.status_msg = format!("Drain failed: {}", extract_http_err(r).await),
                 Err(e) => self.status_msg = format!("Drain error: {e}"),
             }
             return;
@@ -569,13 +646,9 @@ impl App {
         let Some(active) = self.active_session().cloned() else {
             return;
         };
-        self.status_msg = format!("Handing off {} → @{}…", active.title, dest.label);
+        self.status_msg = format!("Moving {} → @{}…", active.title, dest.label);
         match self
-            .http
-            .post(format!(
-                "{}/api/sessions/{}/move",
-                self.base_url, active.session_id
-            ))
+            .req_post(&format!("/api/sessions/{}/move", active.session_id))
             .json(&serde_json::json!({ "target_node": dest.endpoint_id }))
             .send()
             .await
@@ -583,19 +656,19 @@ impl App {
             Ok(r) if r.status().is_success() => {
                 if let Ok(ack) = r.json::<MigrationAck>().await {
                     let _ = self.load_session_details(&ack.session_id).await;
-                    let tier = if ack.tier1_teleported {
-                        "Tier-1 lossless"
+                    let mode = if ack.tier1_teleported {
+                        "full context"
                     } else {
-                        "Tier-2 replay"
+                        "transcript"
                     };
                     self.status_msg = format!(
-                        "Handed off {} → @{} (g{}, #{}, {tier})",
-                        active.title, ack.target_node_name, ack.new_generation, ack.last_seq
+                        "Moved {} → @{} ({mode})",
+                        active.title, ack.target_node_name
                     );
                 }
             }
-            Ok(r) => self.status_msg = format!("Hand off failed: HTTP {}", r.status()),
-            Err(e) => self.status_msg = format!("Hand off error: {e}"),
+            Ok(r) => self.status_msg = format!("Move failed: {}", extract_http_err(r).await),
+            Err(e) => self.status_msg = format!("Move error: {e}"),
         }
     }
 
@@ -618,8 +691,7 @@ impl App {
             return;
         };
         match self
-            .http
-            .post(format!("{}/api/tunnels", self.base_url))
+            .req_post("/api/tunnels")
             .json(&serde_json::json!({
                 "node": active.owner_node,
                 "remote_port": remote_port,
@@ -631,7 +703,7 @@ impl App {
             Ok(r) if r.status().is_success() => {
                 if let Ok(info) = r.json::<PortTunnelInfo>().await {
                     self.status_msg = format!(
-                        "Tunnel active: {} -> @{}:{} (preview: {}{})",
+                        "Preview active: {} -> @{}:{} ({}{})",
                         info.local_url,
                         info.node_name,
                         info.remote_port,
@@ -640,8 +712,8 @@ impl App {
                     );
                 }
             }
-            Ok(r) => self.status_msg = format!("Tunnel failed: HTTP {}", r.status()),
-            Err(e) => self.status_msg = format!("Tunnel error: {e}"),
+            Ok(r) => self.status_msg = format!("Preview failed: {}", extract_http_err(r).await),
+            Err(e) => self.status_msg = format!("Preview error: {e}"),
         }
     }
 
@@ -650,16 +722,15 @@ impl App {
             return;
         };
         match self
-            .http
-            .post(format!("{}/api/sessions/{}/hibernate", self.base_url, sid))
+            .req_post(&format!("/api/sessions/{sid}/hibernate"))
             .send()
             .await
         {
             Ok(r) if r.status().is_success() => {
-                self.status_msg = format!("Hibernated {sid} (cold)");
+                self.status_msg = format!("Paused {sid}");
             }
-            Ok(r) => self.status_msg = format!("Hibernate failed: HTTP {}", r.status()),
-            Err(e) => self.status_msg = format!("Hibernate error: {e}"),
+            Ok(r) => self.status_msg = format!("Pause failed: {}", extract_http_err(r).await),
+            Err(e) => self.status_msg = format!("Pause error: {e}"),
         }
     }
 
@@ -668,11 +739,10 @@ impl App {
             return;
         };
         let _ = self
-            .http
-            .post(format!("{}/api/sessions/{}/interrupt", self.base_url, sid))
+            .req_post(&format!("/api/sessions/{sid}/interrupt"))
             .send()
             .await;
-        self.status_msg = format!("Interrupted {sid}");
+        self.status_msg = format!("Stopping response on {sid}…");
     }
 
     async fn fork_active(&mut self) {
@@ -680,8 +750,7 @@ impl App {
             return;
         };
         match self
-            .http
-            .post(format!("{}/api/sessions/{}/fork", self.base_url, sid))
+            .req_post(&format!("/api/sessions/{sid}/fork"))
             .json(&serde_json::json!({}))
             .send()
             .await
@@ -697,10 +766,23 @@ impl App {
                     self.status_msg = format!("Forked into {new_id}");
                 }
             }
-            Ok(r) => self.status_msg = format!("Fork failed: HTTP {}", r.status()),
+            Ok(r) => self.status_msg = format!("Fork failed: {}", extract_http_err(r).await),
             Err(e) => self.status_msg = format!("Fork error: {e}"),
         }
     }
+}
+
+async fn extract_http_err(resp: reqwest::Response) -> String {
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+        if let Some(msg) = val.get("error").and_then(|v| v.as_str()) {
+            if !msg.trim().is_empty() {
+                return msg.trim().to_string();
+            }
+        }
+    }
+    format!("HTTP {status}")
 }
 
 pub async fn run_tui(daemon_url: String) -> Result<()> {
@@ -708,7 +790,7 @@ pub async fn run_tui(daemon_url: String) -> Result<()> {
     app.fetch_initial().await?;
 
     let (ws_tx, mut ws_rx) = mpsc::channel::<Option<WsServerMessage>>(512);
-    spawn_ws_listener(daemon_url, ws_tx);
+    spawn_ws_listener(daemon_url, app.auth_token.clone(), ws_tx);
 
     enable_raw_mode()?;
     let mut out = stdout();
@@ -724,7 +806,11 @@ pub async fn run_tui(daemon_url: String) -> Result<()> {
     res
 }
 
-fn spawn_ws_listener(base_url: String, tx: mpsc::Sender<Option<WsServerMessage>>) {
+fn spawn_ws_listener(
+    base_url: String,
+    auth_token: Option<String>,
+    tx: mpsc::Sender<Option<WsServerMessage>>,
+) {
     let ws_url = base_url
         .trim_end_matches('/')
         .replacen("http://", "ws://", 1)
@@ -733,7 +819,19 @@ fn spawn_ws_listener(base_url: String, tx: mpsc::Sender<Option<WsServerMessage>>
 
     tokio::spawn(async move {
         loop {
-            match tokio_tungstenite::connect_async(&ws_url).await {
+            let req = ws_url.as_str().into_client_request().map(|mut r| {
+                if let Some(ref tok) = auth_token {
+                    if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                        r.headers_mut().insert(AUTHORIZATION, hv);
+                    }
+                }
+                r
+            });
+            let conn = match req {
+                Ok(r) => tokio_tungstenite::connect_async(r).await,
+                Err(_) => break,
+            };
+            match conn {
                 Ok((stream, _)) => {
                     let (mut write, mut read) = stream.split();
                     let sub = serde_json::to_string(&WsClientMessage::SubscribeAll).unwrap();
@@ -789,6 +887,10 @@ async fn run_event_loop(
                     Some(Some(WsServerMessage::SessionUpdated { session })) => {
                         app.connected = true;
                         app.upsert_session(session);
+                    }
+                    Some(Some(WsServerMessage::SessionDeleted { session_id })) => {
+                        app.connected = true;
+                        app.remove_session(&session_id);
                     }
                     Some(Some(WsServerMessage::Event { event })) => {
                         app.connected = true;
@@ -906,15 +1008,7 @@ async fn run_event_loop(
                                 };
                             }
                             KeyCode::Char('n') => app.spawn_session().await,
-                            KeyCode::Char('N') => {
-                                if let Some(ref info) = app.info {
-                                    if !info.drivers.is_empty() {
-                                        app.spawn_driver_idx = (app.spawn_driver_idx + 1) % info.drivers.len();
-                                        let name = &info.drivers[app.spawn_driver_idx].name;
-                                        app.status_msg = format!("Next spawn driver: {name}");
-                                    }
-                                }
-                            }
+                            KeyCode::Char('N') => app.cycle_driver(),
                             KeyCode::Char('m') => app.open_move_picker(false),
                             KeyCode::Char('D') => app.open_move_picker(true),
                             KeyCode::Char('o') => app.open_active_port_tunnel().await,
@@ -1285,9 +1379,9 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut App) {
             Line::from("  a / A / d          Allow Once / Allow Session / Deny approval"),
             Line::from("  m                  Hand off active session (opens target picker)"),
             Line::from("  D                  Hand off ALL local sessions (shut laptop)"),
-            Line::from("  o                  Open Iroh /wisp/tunnel/1 for exposed port"),
-            Line::from("  p / N / n          Cycle node / driver / spawn session"),
-            Line::from("  f / h / x          Fork / Hibernate / Stop active turn"),
+            Line::from("  o                  Open preview for exposed port"),
+            Line::from("  p / N / n          Cycle machine / agent / start session"),
+            Line::from("  f / h / x          Fork / Pause / Stop active turn"),
             Line::from("  ? / Esc / q        Toggle help / close modal / quit"),
         ];
         let help = Paragraph::new(help_lines)
@@ -1479,7 +1573,7 @@ fn build_timeline_lines(events: &[EventRecord], out: &mut Vec<Line<'static>>) {
                             .map(|l| format!(" ({l})"))
                             .unwrap_or_default();
                         out.push(Line::from(Span::styled(
-                            format!("  🌐 exposed local port :{port}{lbl} — press [o] to open Iroh tunnel"),
+                            format!("  🌐 exposed local port :{port}{lbl} — press [o] to open preview"),
                             Style::default().fg(Color::Green),
                         )));
                     }

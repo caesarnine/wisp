@@ -2,26 +2,29 @@
 <html lang="en" data-theme="light">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>wisp</title>
     <meta
       name="description"
       content="Run Claude Code, Codex, and Pi across your laptop, remote servers, and phone."
     />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
-      rel="stylesheet"
-    />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-    <meta name="theme-color" content="#121418" />
+    <meta id="meta-theme-color" name="theme-color" content="#f5f6f8" />
+    <script>
+      (function () {
+        var saved = localStorage.getItem("wisp-theme");
+        var dark = saved ? saved === "dark" : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+        var m = document.getElementById("meta-theme-color");
+        if (m) m.setAttribute("content", dark ? "#121418" : "#f5f6f8");
+      })();
+    </script>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <div id="app" class="shell">
-      <!-- Mobile / Narrow Top Navigation Bar (< 820px) -->
+      <!-- Mobile / Narrow Top Navigation Bar (<= 820px) -->
       <header class="mobile-topbar" aria-label="Mobile navigation">
         <button
           id="btn-mobile-menu"
@@ -71,14 +74,14 @@
 
       <div id="sidebar-backdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
 
-      <aside id="sidebar" class="sidebar" aria-label="Fleet & Sessions">
+      <aside id="sidebar" class="sidebar" aria-label="Sessions and machines">
         <header class="sidebar-header">
           <div class="brand-left">
             <h1 class="brand-title">wisp</h1>
             <span
               id="conn-badge"
               class="conn-indicator"
-              title="Daemon live stream status"
+              title="Live connection status"
               aria-label="Connection status"
             >
               <span class="status-dot"></span>
@@ -93,6 +96,15 @@
               title="Quick Switcher (⌘K / Ctrl+K)"
             >
               <kbd>⌘K</kbd>
+            </button>
+            <button
+              id="btn-notif-toggle"
+              class="icon-btn"
+              type="button"
+              title="Desktop notifications"
+              aria-label="Toggle desktop notifications"
+            >
+              🔔
             </button>
             <button
               id="theme-toggle"
@@ -161,7 +173,7 @@
         <section
           id="attention-inbox"
           class="attention-inbox hidden"
-          aria-label="Needs attention across fleet"
+          aria-label="Needs attention across machines"
         >
           <div class="attention-header">
             <button
@@ -193,7 +205,7 @@
             id="btn-peers"
             class="footer-status-btn"
             type="button"
-            title="Connected machines"
+            title="Connected machines & pairing"
           >
             <span id="fleet-health-dot" class="status-dot"></span>
             <span id="peer-count-label" class="truncate">local</span>
@@ -202,34 +214,43 @@
           <div class="footer-right-actions">
             <button
               id="btn-harnesses"
-              class="text-btn"
+              class="text-btn footer-agents-btn"
               type="button"
               title="Check, install, or sign in to coding agents"
             >
-              Agents
+              <span>Agents</span>
+              <span id="agents-attention-dot" class="footer-warn-dot hidden" aria-hidden="true"></span>
             </button>
             <button
               id="btn-remote-access"
               class="text-btn"
               type="button"
-              title="Phone access & notifications"
+              title="Phone QR pairing & notifications"
             >
               Phone
             </button>
-            <button id="btn-footer-pair" class="text-btn" type="button">+ Connect</button>
           </div>
         </footer>
       </aside>
 
-      <main class="workspace" aria-live="polite">
+      <main class="workspace">
+        <div id="offline-banner" class="offline-banner hidden" role="status">
+          <span id="offline-banner-text">Connection lost — reconnecting…</span>
+          <button id="btn-retry-ws" type="button" class="btn btn-secondary btn-xs">
+            Retry now
+          </button>
+        </div>
         <div id="lan-pair-banner" class="lan-pair-banner hidden" role="status"></div>
-        <section id="empty-state" class="empty-state">
+
+        <!-- Hidden initially until sessions load (zero-flash) -->
+        <section id="empty-state" class="empty-state hidden">
           <div class="empty-card">
-            <h2>Start a coding session</h2>
+            <h2 id="empty-heading">Start a coding session</h2>
             <p class="empty-copy">
               Run Claude Code, Codex, or Pi on this machine or any paired server. Review diffs,
               open a terminal, preview local servers, or approve tool calls from your phone.
             </p>
+            <div id="empty-agent-pills" class="empty-agent-pills"></div>
             <div class="empty-actions">
               <button id="btn-empty-new" class="btn btn-primary" type="button">
                 + New Session
@@ -299,7 +320,7 @@
                 </button>
                 <button
                   id="btn-move"
-                  class="btn btn-ghost btn-sm"
+                  class="btn btn-ghost btn-sm hidden"
                   type="button"
                   title="Move this session to another machine"
                 >
@@ -322,6 +343,9 @@
                     ···
                   </summary>
                   <div class="overflow-popover" role="menu">
+                    <button id="btn-rename-session" type="button" class="menu-item" role="menuitem">
+                      <span>Rename…</span>
+                    </button>
                     <button id="btn-msg-peer" type="button" class="menu-item" role="menuitem">
                       <span>Message Session…</span>
                     </button>
@@ -339,17 +363,36 @@
                       <span>Copy Session ID</span>
                       <span id="menu-session-id" class="menu-hint mono-subtle">ses_…</span>
                     </button>
+                    <div class="menu-divider"></div>
+                    <button
+                      id="btn-delete-session"
+                      type="button"
+                      class="menu-item menu-item-danger"
+                      role="menuitem"
+                    >
+                      <span>Delete Session</span>
+                    </button>
                   </div>
                 </details>
               </div>
             </header>
 
-            <div
-              id="timeline"
-              class="timeline"
-              role="log"
-              aria-label="Session event timeline"
-            ></div>
+            <div class="timeline-stage">
+              <div
+                id="timeline"
+                class="timeline"
+                role="log"
+                aria-label="Session conversation timeline"
+              ></div>
+              <button
+                id="btn-scroll-latest"
+                type="button"
+                class="scroll-latest-btn hidden"
+                title="Jump to latest message"
+              >
+                ↓ Jump to latest
+              </button>
+            </div>
 
             <section
               id="approval-dock"
@@ -376,12 +419,12 @@
               </div>
 
               <div class="composer-wrap">
-                <!-- Inline @node/agent autocomplete popover -->
+                <!-- Inline @machine/session autocomplete popover -->
                 <div
                   id="mention-popover"
                   class="mention-popover hidden"
                   role="listbox"
-                  aria-label="Address agent or node"
+                  aria-label="Address another session or machine"
                 >
                   <div class="mention-popover-head">
                     <span>Send to another session or machine</span>
@@ -391,7 +434,7 @@
                 </div>
 
                 <div class="composer-box">
-                  <!-- Active Route Banner when targeting another node/session via @ -->
+                  <!-- Active Route Banner when targeting another machine/session via @ -->
                   <div id="composer-route" class="composer-route hidden">
                     <div class="route-left">
                       <span class="route-badge" id="route-badge-text">↪ @server-1 / Session</span>
@@ -408,9 +451,9 @@
                           type="button"
                           class="mini-btn"
                           data-route-kind="envelope"
-                          title="Hand off a message from the current session"
+                          title="Send an inter-session message from the current session"
                         >
-                          Handoff
+                          Message
                         </button>
                       </div>
                       <label id="route-ws-label" class="route-ws-toggle hidden">
@@ -428,16 +471,25 @@
                     </button>
                   </div>
 
+                  <div id="composer-moved-notice" class="composer-moved-notice hidden">
+                    This session was moved to another machine.
+                  </div>
+
                   <textarea
                     id="prompt-input"
                     rows="1"
-                    placeholder="Ask anything, or type @ to message another session… (⌘↵)"
+                    placeholder="Ask anything, or type @ to message another session… (Enter to send)"
                     aria-label="Prompt input"
                   ></textarea>
 
                   <div class="composer-bar">
                     <div class="composer-bar-left">
-                      <div class="mode-switch" role="radiogroup" aria-label="Prompt delivery mode">
+                      <div
+                        id="mode-switch"
+                        class="mode-switch hidden"
+                        role="radiogroup"
+                        aria-label="Prompt delivery mode"
+                      >
                         <button
                           id="mode-follow-up"
                           type="button"
@@ -451,7 +503,7 @@
                           type="button"
                           class="mode-btn"
                           data-mode="steer"
-                          title="Send a course-correction while the agent is still working"
+                          title="Send a course-correction while running"
                         >
                           Steer
                         </button>
@@ -464,16 +516,11 @@
                       >
                         @ Send to
                       </button>
-                      <button
-                        id="btn-share-file"
-                        type="button"
-                        class="btn btn-ghost btn-xs"
-                        title="Share a file from this workspace"
-                      >
-                        Share File
-                      </button>
                     </div>
-                    <button id="btn-send" class="btn btn-primary btn-sm" type="submit">Send</button>
+                    <div class="composer-bar-right">
+                      <span id="composer-hint" class="composer-hint mono-subtle">Shift+↵ newline</span>
+                      <button id="btn-send" class="btn btn-primary btn-sm" type="submit">Send</button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -486,18 +533,18 @@
             class="split-resizer hidden"
             role="separator"
             aria-orientation="vertical"
-            aria-label="Resize studio workbench pane"
+            aria-label="Resize tools pane"
             tabindex="0"
           ></div>
 
-          <!-- Unified Studio Workbench Split-Pane: Changes | Terminal | Preview -->
+          <!-- Unified Workbench Split-Pane: Changes | Terminal | Preview -->
           <aside
             id="preview-pane"
             class="preview-pane hidden"
-            aria-label="Studio workbench drawer"
+            aria-label="Workspace tools drawer"
           >
             <header class="preview-toolbar workbench-header">
-              <div class="workbench-tabs" role="tablist" aria-label="Workbench tools">
+              <div class="workbench-tabs" role="tablist" aria-label="Workspace tools">
                 <button
                   type="button"
                   id="tab-wb-changes"
@@ -530,8 +577,8 @@
                 id="btn-preview-close"
                 type="button"
                 class="icon-btn"
-                title="Close workbench drawer"
-                aria-label="Close workbench"
+                title="Close tools drawer"
+                aria-label="Close tools"
               >
                 ✕
               </button>
@@ -549,7 +596,7 @@
                     id="btn-changes-pull"
                     type="button"
                     class="btn btn-ghost btn-xs hidden"
-                    title="Pull this session's uncommitted changes into your local repo"
+                    title="Pull this session's uncommitted changes into a local repo"
                   >
                     ↓ Pull Local
                   </button>
@@ -564,6 +611,21 @@
                   </button>
                 </div>
               </div>
+              <form id="form-pull-confirm" class="pull-confirm-bar hidden">
+                <span class="mono-subtle nowrap">Pull into:</span>
+                <input
+                  id="pull-target-input"
+                  type="text"
+                  placeholder="/path/to/local/repo"
+                  aria-label="Target local directory"
+                />
+                <button id="btn-pull-apply" type="submit" class="btn btn-primary btn-xs">
+                  Apply
+                </button>
+                <button id="btn-pull-cancel" type="button" class="btn btn-ghost btn-xs">
+                  Cancel
+                </button>
+              </form>
               <div id="changes-files" class="changes-files"></div>
               <div id="changes-diff-stage" class="changes-diff-stage">
                 <pre id="changes-diff-pre" class="changes-diff-pre"></pre>
@@ -572,16 +634,24 @@
                 <input
                   id="commit-message-input"
                   type="text"
-                  placeholder="Commit message for workspace changes…"
+                  placeholder="Commit message…"
                   aria-label="Commit message"
                 />
+                <button
+                  id="btn-commit-scope"
+                  type="button"
+                  class="btn btn-ghost btn-xs hidden"
+                  title="Toggle between committing only the selected file or all changed files"
+                >
+                  All
+                </button>
                 <button id="btn-commit-submit" type="submit" class="btn btn-primary btn-xs">
                   Commit
                 </button>
               </form>
             </section>
 
-            <!-- Tab 2: Live Interactive Shell / PTY (Local or Remote over /wisp/pty/1) -->
+            <!-- Tab 2: Live Interactive Shell / PTY -->
             <section id="panel-terminal" class="wb-panel hidden" aria-label="Interactive terminal">
               <div class="wb-subbar">
                 <div class="wb-subbar-left">
@@ -609,8 +679,8 @@
                     id="btn-term-reconnect"
                     type="button"
                     class="icon-btn"
-                    title="Restart interactive shell"
-                    aria-label="Reconnect terminal"
+                    title="Restart shell"
+                    aria-label="Restart terminal"
                   >
                     ↻
                   </button>
@@ -637,11 +707,11 @@
               </form>
             </section>
 
-            <!-- Tab 3: Remote Port Preview (HTTP + WebSocket/HMR Proxy | Direct TCP) -->
-            <section id="panel-preview" class="wb-panel" aria-label="Remote web preview">
+            <!-- Tab 3: Remote Port Preview -->
+            <section id="panel-preview" class="wb-panel" aria-label="Web preview">
               <div class="wb-subbar">
                 <form id="form-preview-port" class="preview-port-form">
-                  <span id="preview-node-badge" class="meta-chip nowrap">@node</span>
+                  <span id="preview-node-badge" class="meta-chip nowrap">@local</span>
                   <span class="mono-subtle">:</span>
                   <input
                     id="preview-port-input"
@@ -649,7 +719,7 @@
                     min="1"
                     max="65535"
                     placeholder="3000"
-                    aria-label="Remote loopback port"
+                    aria-label="Server port"
                   />
                   <button type="submit" class="btn btn-primary btn-xs">Open</button>
                 </form>
@@ -678,7 +748,7 @@
                   </button>
                   <a
                     id="link-preview-tab"
-                    class="btn btn-ghost btn-xs"
+                    class="btn btn-ghost btn-xs hidden"
                     href="#"
                     target="_blank"
                     rel="noopener"
@@ -707,7 +777,7 @@
                       id="btn-stop-tunnel"
                       type="button"
                       class="btn btn-danger-ghost btn-xs"
-                      title="Stop preview tunnel"
+                      title="Stop preview"
                     >
                       Stop
                     </button>
@@ -722,14 +792,18 @@
                     Web Preview
                   </p>
                   <p id="preview-placeholder-copy" class="preview-placeholder-copy">
-                    Enter a port running on this machine (e.g. 3000, 5173, 8080) or click a
-                    detected port above. Supports live reload and WebSockets.
+                    Enter a port running on this machine or pick a common dev port below.
                   </p>
+                  <div id="preview-common-ports" class="preview-common-ports">
+                    <button type="button" class="chip" data-quick-port="3000">:3000</button>
+                    <button type="button" class="chip" data-quick-port="5173">:5173</button>
+                    <button type="button" class="chip" data-quick-port="8080">:8080</button>
+                  </div>
                 </div>
                 <iframe
                   id="preview-iframe"
                   class="preview-iframe hidden"
-                  title="Remote node web preview"
+                  title="Web server preview"
                   src="about:blank"
                 ></iframe>
               </div>
@@ -739,7 +813,7 @@
       </main>
     </div>
 
-    <!-- ⌘K Fleet Command Palette -->
+    <!-- ⌘K Command Palette -->
     <dialog id="modal-palette" class="modal modal-palette">
       <div class="palette-shell">
         <div class="palette-input-row">
@@ -763,6 +837,28 @@
           <span><kbd>⌘\</kbd> sidebar</span>
         </div>
       </div>
+    </dialog>
+
+    <!-- Rename Session Modal -->
+    <dialog id="modal-rename" class="modal">
+      <form id="form-rename" method="dialog" class="modal-body">
+        <header class="modal-header">
+          <h3>Rename Session</h3>
+          <button type="button" class="icon-btn" data-close-modal="modal-rename" aria-label="Close">
+            ✕
+          </button>
+        </header>
+        <label class="field">
+          <span>Title</span>
+          <input id="rename-title-input" type="text" required placeholder="Session title" />
+        </label>
+        <footer class="modal-footer">
+          <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-rename">
+            Cancel
+          </button>
+          <button type="submit" class="btn btn-primary btn-sm">Save</button>
+        </footer>
+      </form>
     </dialog>
 
     <!-- Share File Modal -->
@@ -815,16 +911,24 @@
         </label>
         <label class="field">
           <span>Title</span>
-          <input id="new-title" type="text" placeholder="e.g., Auth refactor, Staging migration" />
+          <input id="new-title" type="text" placeholder="e.g., Auth refactor, Fix checkout bug" />
         </label>
-        <label class="field">
-          <span>Agent</span>
+        <div class="field">
+          <div class="field-label-row">
+            <label for="new-driver">Agent</label>
+            <button id="btn-new-manage-agents" type="button" class="text-btn">
+              Manage / sign in →
+            </button>
+          </div>
           <select id="new-driver"></select>
-        </label>
-        <label class="field">
-          <span>Folder</span>
+          <div id="new-driver-warning" class="inline-warn-box hidden"></div>
+        </div>
+        <div class="field">
+          <label for="new-workspace">Folder</label>
           <input id="new-workspace" type="text" value="." required />
-        </label>
+          <div id="new-workspace-hint" class="mono-subtle truncate"></div>
+          <div id="new-recent-folders" class="recent-folders hidden"></div>
+        </div>
         <label class="field field-checkbox">
           <input id="new-worktree" type="checkbox" />
           <span>Run in a separate git worktree (own branch, leaves main checkout untouched)</span>
@@ -1261,7 +1365,7 @@
         <p class="eyebrow">wisp</p>
         <h2>Sign in</h2>
         <p class="modal-desc">
-          Scan the QR code from Wisp on your computer, or paste your access token below.
+          Scan the QR code from wisp on your computer, or paste your access token below.
         </p>
         <label class="field">
           <span>Access Token</span>

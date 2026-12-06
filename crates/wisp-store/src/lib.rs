@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use wisp_proto::{
     AgentEnvelope, ApprovalDecision, ApprovalId, DriverDescriptor, EndpointId, EventKind,
     EventRecord, MessageId, MigrationAck, MigrationBundle, PeerInfo, PeerRole, PendingApproval,
@@ -155,7 +155,7 @@ impl Store {
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
+             PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )
@@ -173,6 +173,46 @@ impl Store {
         })
     }
 
+    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn rename_session(&self, session_id: &str, new_title: &str) -> Result<SessionSummary> {
+        let title = new_title.trim();
+        if title.is_empty() {
+            bail!("session title cannot be empty");
+        }
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ts = now_ms();
+        let changed = tx.execute(
+            "UPDATE sessions SET title = ?1, updated_at_ms = ?2 WHERE session_id = ?3",
+            params![title, ts, session_id],
+        )?;
+        if changed == 0 {
+            bail!("session '{session_id}' not found");
+        }
+        let row = fetch_session_row_tx(&tx, session_id)?
+            .ok_or_else(|| anyhow!("session '{session_id}' not found"))?;
+        tx.commit()?;
+        Ok(row.summary)
+    }
+
+    pub fn delete_session(&self, session_id: &str) -> Result<bool> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
+            "DELETE FROM sessions WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        let dir_deleted = tx.execute(
+            "DELETE FROM session_directory WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.commit()?;
+        Ok(deleted > 0 || dir_deleted > 0)
+    }
+
     pub fn create_session(
         &self,
         title: String,
@@ -182,7 +222,7 @@ impl Store {
         policy: SessionPolicy,
         forked_from: Option<SessionId>,
     ) -> Result<(SessionSummary, EventRecord)> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let session_id = new_session_id();
@@ -240,12 +280,12 @@ impl Store {
     }
 
     pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRow>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         fetch_session_row(&conn, session_id)
     }
 
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT
                 s.session_id, s.thread_id, s.title, s.generation, s.driver, s.native_session_id,
@@ -266,7 +306,7 @@ impl Store {
         kind: EventKind,
         raw_payload: Option<serde_json::Value>,
     ) -> Result<(EventRecord, SessionSummary)> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (record, summary) = append_event_tx(&tx, session_id, kind, raw_payload)?;
         tx.commit()?;
@@ -279,7 +319,7 @@ impl Store {
         state: SessionState,
         reason: Option<String>,
     ) -> Result<(EventRecord, SessionSummary)> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ts = now_ms();
         let updated = tx.execute(
@@ -305,7 +345,7 @@ impl Store {
         driver: String,
         native_id: String,
     ) -> Result<(EventRecord, SessionSummary)> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ts = now_ms();
         tx.execute(
@@ -323,7 +363,7 @@ impl Store {
     }
 
     pub fn list_events_after(&self, session_id: &str, after_seq: u64) -> Result<Vec<EventRecord>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT session_id, seq, generation, thread_id, timestamp_ms, payload_json, raw_json
              FROM events
@@ -359,7 +399,7 @@ impl Store {
         summary_text: String,
         args: serde_json::Value,
     ) -> Result<(PendingApproval, EventRecord, SessionSummary)> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ts = now_ms();
 
@@ -424,7 +464,7 @@ impl Store {
         decision: ApprovalDecision,
         resolved_by: EndpointId,
     ) -> Result<ApprovalResolveOutcome> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let existing: Option<(String, String)> = tx
@@ -481,7 +521,7 @@ impl Store {
     }
 
     pub fn list_pending_approvals(&self, session_id: Option<&str>) -> Result<Vec<PendingApproval>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         let mut out = Vec::new();
         let sql = if session_id.is_some() {
             "SELECT approval_id, session_id, vendor_request_id, tool, summary, args_json, event_seq, created_at_ms
@@ -515,7 +555,7 @@ impl Store {
     /// Persist an incoming inter-agent envelope into the target session's inbox.
     /// Returns `Ok(true)` if newly inserted, `Ok(false)` if deduplicated by `msg_id`.
     pub fn enqueue_inbox(&self, session_id: &str, envelope: &AgentEnvelope) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         let envelope_json = serde_json::to_string(envelope)?;
         let ts = now_ms();
         let inserted = conn.execute(
@@ -526,8 +566,35 @@ impl Store {
         Ok(inserted > 0)
     }
 
+    /// Atomically claim the oldest pending inbox envelope for `session_id`, transitioning its status
+    /// from `'pending'` to `'delivering'` so concurrent callers cannot double-deliver the same message.
+    pub fn claim_next_pending_inbox(&self, session_id: &str) -> Result<Option<AgentEnvelope>> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found: Option<(String, String)> = tx
+            .query_row(
+                "SELECT msg_id, envelope_json FROM inbox
+                 WHERE session_id = ?1 AND status = 'pending'
+                 ORDER BY received_at_ms ASC
+                 LIMIT 1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((msg_id, env_json)) = found else {
+            return Ok(None);
+        };
+        tx.execute(
+            "UPDATE inbox SET status = 'delivering' WHERE msg_id = ?1",
+            params![msg_id],
+        )?;
+        tx.commit()?;
+        let env: AgentEnvelope = serde_json::from_str(&env_json)?;
+        Ok(Some(env))
+    }
+
     pub fn next_pending_inbox(&self, session_id: &str) -> Result<Option<AgentEnvelope>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         let row: Option<String> = conn
             .query_row(
                 "SELECT envelope_json FROM inbox
@@ -543,7 +610,7 @@ impl Store {
     }
 
     pub fn mark_inbox_status(&self, msg_id: &str, status: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE inbox SET status = ?1 WHERE msg_id = ?2",
             params![status, msg_id],
@@ -559,7 +626,7 @@ impl Store {
         override_driver: Option<String>,
         title: Option<String>,
     ) -> Result<(SessionSummary, Vec<EventRecord>)> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let source = fetch_session_row_tx(&tx, source_session_id)?
@@ -652,13 +719,13 @@ impl Store {
         Ok((summary, emitted))
     }
 
-    /// Reconcile sessions that were left `running` or `idle` when a previous daemon exited.
+    /// Reconcile sessions that were left active when a previous daemon exited.
     pub fn reconcile_after_restart(&self) -> Result<Vec<(EventRecord, SessionSummary)>> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let mut stmt = tx.prepare(
-            "SELECT session_id, state FROM sessions WHERE state IN ('running', 'idle', 'migrating')",
+            "SELECT session_id, state FROM sessions WHERE state IN ('running', 'idle', 'waiting_approval', 'migrating')",
         )?;
         let stale: Vec<(String, String)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -669,10 +736,15 @@ impl Store {
         let mut reconciled = Vec::new();
         for (sid, prev_state) in stale {
             tx.execute(
+                "UPDATE approvals SET status = 'expired', resolved_at_ms = ?1
+                 WHERE session_id = ?2 AND status = 'pending'",
+                params![ts, sid],
+            )?;
+            tx.execute(
                 "UPDATE sessions SET state = 'cold', updated_at_ms = ?1 WHERE session_id = ?2",
                 params![ts, sid],
             )?;
-            let reason = if prev_state == "running" {
+            let reason = if prev_state == "running" || prev_state == "waiting_approval" {
                 "daemon_restarted_mid_turn"
             } else {
                 "daemon_restarted"
@@ -689,12 +761,18 @@ impl Store {
             reconciled.push(res);
         }
 
+        // Reset any envelopes stuck in 'delivering' from a crash back to 'pending'
+        tx.execute(
+            "UPDATE inbox SET status = 'pending' WHERE status = 'delivering'",
+            [],
+        )?;
+
         tx.commit()?;
         Ok(reconciled)
     }
 
     pub fn count_thread_envelopes(&self, thread_id: &str) -> Result<u32> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM inbox WHERE thread_id = ?1",
             params![thread_id],
@@ -704,7 +782,7 @@ impl Store {
     }
 
     pub fn record_outbox(&self, target_endpoint: &str, target_session: Option<&str>, envelope: &AgentEnvelope) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         let envelope_json = serde_json::to_string(envelope)?;
         let ts = now_ms();
         conn.execute(
@@ -724,7 +802,7 @@ impl Store {
     }
 
     pub fn mark_outbox_acked(&self, msg_id: &MessageId) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE outbox SET status = 'acked' WHERE msg_id = ?1",
             params![msg_id],
@@ -733,7 +811,7 @@ impl Store {
     }
 
     pub fn list_due_outbox(&self, now: i64) -> Result<Vec<OutboxEntry>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT msg_id, target_endpoint, target_session, envelope_json, attempts, expires_at_ms
              FROM outbox
@@ -758,7 +836,7 @@ impl Store {
     }
 
     pub fn schedule_outbox_retry(&self, msg_id: &str, attempts: u32, next_retry_ms: i64) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE outbox SET attempts = ?1, next_retry_ms = ?2 WHERE msg_id = ?3",
             params![attempts as i64, next_retry_ms, msg_id],
@@ -767,7 +845,7 @@ impl Store {
     }
 
     pub fn mark_outbox_expired(&self, msg_id: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE outbox SET status = 'expired' WHERE msg_id = ?1",
             params![msg_id],
@@ -778,7 +856,7 @@ impl Store {
     // ── Peers (Zero-Account Authorized Mesh) ─────────────────────────────────
 
     pub fn upsert_peer(&self, peer: &PeerInfo) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         let caps_json = serde_json::to_string(&peer.drivers)?;
         let ts = peer.last_seen_ms.unwrap_or_else(now_ms);
         conn.execute(
@@ -803,7 +881,7 @@ impl Store {
     }
 
     pub fn is_peer_authorized(&self, endpoint_id: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         let found: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM peers WHERE endpoint_id = ?1",
@@ -815,7 +893,7 @@ impl Store {
     }
 
     pub fn get_peer(&self, endpoint_id: &str) -> Result<Option<PeerInfo>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT endpoint_id, label, role, addr_json, capabilities_json, last_seen_ms
              FROM peers WHERE endpoint_id = ?1",
@@ -827,13 +905,22 @@ impl Store {
     }
 
     pub fn find_peer_by_name_or_id(&self, query: &str) -> Result<Option<PeerInfo>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(None);
+        }
+        let escaped = q
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let prefix = format!("{escaped}%");
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT endpoint_id, label, role, addr_json, capabilities_json, last_seen_ms
              FROM peers
-             WHERE endpoint_id = ?1 OR LOWER(label) = LOWER(?1) OR endpoint_id LIKE (?1 || '%')
+             WHERE endpoint_id = ?1 OR LOWER(label) = LOWER(?1) OR endpoint_id LIKE ?2 ESCAPE '\\'
              LIMIT 1",
-            params![query],
+            params![q, prefix],
             row_to_peer,
         )
         .optional()
@@ -841,7 +928,7 @@ impl Store {
     }
 
     pub fn list_peers(&self) -> Result<Vec<PeerInfo>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT endpoint_id, label, role, addr_json, capabilities_json, last_seen_ms
              FROM peers ORDER BY label ASC",
@@ -859,7 +946,7 @@ impl Store {
         if summary.owner_node.is_empty() || summary.state == SessionState::Moved {
             return Ok(());
         }
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         let existing_gen: Option<i64> = conn
             .query_row(
                 "SELECT generation FROM session_directory WHERE session_id = ?1",
@@ -900,7 +987,7 @@ impl Store {
     }
 
     pub fn get_directory_owner(&self, session_id: &str) -> Result<Option<(EndpointId, u64)>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT owner_endpoint, generation FROM session_directory WHERE session_id = ?1",
             params![session_id],
@@ -911,7 +998,7 @@ impl Store {
     }
 
     pub fn list_remote_directory_summaries(&self, local_node_id: &str) -> Result<Vec<SessionSummary>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT summary_json FROM session_directory
              WHERE owner_endpoint != ?1 AND summary_json IS NOT NULL
@@ -934,7 +1021,7 @@ impl Store {
         &self,
         session_id: &str,
     ) -> Result<(SessionRow, Vec<EventRecord>, Vec<AgentEnvelope>)> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.lock_conn();
         let row = fetch_session_row(&conn, session_id)?
             .ok_or_else(|| anyhow!("session {session_id} not found"))?;
         if row.summary.state == SessionState::Moved {
@@ -983,7 +1070,7 @@ impl Store {
         target_node: &str,
         new_generation: u64,
     ) -> Result<SessionSummary> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ts = now_ms();
         tx.execute(
@@ -1007,7 +1094,7 @@ impl Store {
         imported_native_id: Option<&str>,
         extra_note: Option<&str>,
     ) -> Result<(MigrationAck, SessionSummary, Vec<EventRecord>)> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let new_generation = bundle.session.generation + 1;
@@ -1104,8 +1191,8 @@ impl Store {
         )?;
         emitted.push(mig_ev);
 
-        let patch_note = if bundle.workspace_delta.is_some() || bundle.workspace_patch.is_some() {
-            " Workspace delta was transferred over Iroh."
+        let patch_note = if bundle.workspace_delta.is_some() {
+            " Uncommitted workspace changes were transferred."
         } else {
             ""
         };
@@ -1426,6 +1513,105 @@ mod tests {
         assert_eq!(forked.driver, "codex");
         assert_eq!(forked.thread_id, summary.thread_id);
         assert!(events.len() >= 2);
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_resets_waiting_approval_and_delivering_inbox() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let (summary, _) = store.create_session(
+            "Approval Worker".into(),
+            None,
+            "mock".into(),
+            WorkspaceSpec {
+                path: "/tmp/repo".into(),
+                repo_url: None,
+            },
+            SessionPolicy::default(),
+            None,
+        )?;
+        store.record_approval_request(
+            &summary.session_id,
+            new_approval_id(),
+            "v1".into(),
+            "bash".into(),
+            "Run script".into(),
+            serde_json::json!({"command": "echo hi"}),
+        )?;
+        let env = AgentEnvelope {
+            msg_id: new_message_id(),
+            thread_id: summary.thread_id.clone(),
+            correlation_id: None,
+            from: ActorRef {
+                node: "node-a".into(),
+                session_id: None,
+                label: "sender".into(),
+            },
+            to: TargetRef::Session {
+                session_id: summary.session_id.clone(),
+            },
+            priority: DeliveryPriority::Normal,
+            body: "hello".into(),
+            workspace_ref: None,
+            attachments: vec![],
+            hop_count: 1,
+            expires_at_ms: now_ms() + 60_000,
+        };
+        assert!(store.enqueue_inbox(&summary.session_id, &env)?);
+        let claimed = store.claim_next_pending_inbox(&summary.session_id)?;
+        assert!(claimed.is_some());
+        // Second concurrent claim must return None while status is 'delivering'
+        assert!(store.claim_next_pending_inbox(&summary.session_id)?.is_none());
+
+        let reconciled = store.reconcile_after_restart()?;
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(reconciled[0].1.state, SessionState::Cold);
+        assert!(store.list_pending_approvals(Some(&summary.session_id))?.is_empty());
+        // 'delivering' inbox entry is reset back to 'pending' and reclaimable after restart
+        assert!(store.claim_next_pending_inbox(&summary.session_id)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn find_peer_escapes_sql_like_wildcards() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        store.upsert_peer(&PeerInfo {
+            endpoint_id: "abcdef1234567890".into(),
+            label: "gpu-box".into(),
+            role: PeerRole::Server,
+            is_local: false,
+            online: true,
+            addr_json: None,
+            drivers: vec![],
+            last_seen_ms: Some(now_ms()),
+        })?;
+        assert!(store.find_peer_by_name_or_id("%")?.is_none());
+        assert!(store.find_peer_by_name_or_id("______")?.is_none());
+        assert!(store.find_peer_by_name_or_id("gpu-box")?.is_some());
+        assert!(store.find_peer_by_name_or_id("abcdef")?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn rename_and_delete_session_updates_store() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let (summary, _) = store.create_session(
+            "Initial".into(),
+            None,
+            "mock".into(),
+            WorkspaceSpec {
+                path: "/tmp/repo".into(),
+                repo_url: None,
+            },
+            SessionPolicy::default(),
+            None,
+        )?;
+        assert!(store.rename_session(&summary.session_id, "   ").is_err());
+        let renamed = store.rename_session(&summary.session_id, "Renamed Session")?;
+        assert_eq!(renamed.title, "Renamed Session");
+        assert!(store.delete_session(&summary.session_id)?);
+        assert!(store.get_session(&summary.session_id)?.is_none());
+        assert!(!store.delete_session(&summary.session_id)?);
         Ok(())
     }
 }

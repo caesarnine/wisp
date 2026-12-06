@@ -1,10 +1,10 @@
 {
-  "name": "wisp — Distributed Agent Harness",
+  "name": "wisp",
   "short_name": "wisp",
-  "description": "Peer-to-peer durable AI coding agent harness over Iroh",
+  "description": "Run Claude Code, Codex, and Pi across your laptop, servers, and phone",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0d0e11",
+  "background_color": "#121418",
   "theme_color": "#121418",
   "icons": [
     {

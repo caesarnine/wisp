@@ -32,7 +32,7 @@ pub struct CodexDriver {
 impl Default for CodexDriver {
     fn default() -> Self {
         Self {
-            binary: resolve_default_codex_binary(),
+            binary: "codex".into(),
             config_dir: None,
         }
     }
@@ -69,13 +69,8 @@ fn resolve_default_codex_binary() -> String {
 }
 
 fn probe_binary_runs(bin: &str) -> bool {
-    std::process::Command::new(bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
+    crate::run_probe_cmd(bin, &["--version"], 2500)
+        .map(|out| out.status.success())
         .unwrap_or(false)
 }
 
@@ -1133,13 +1128,14 @@ impl AgentDriver for CodexDriver {
         if env.driver != "codex" {
             bail!("expected codex Tier-1 state envelope, got '{}'", env.driver);
         }
+        let safe_name = crate::process::validate_safe_filename(&env.filename)?;
         let remapped = remap_workspace_in_jsonl(&env.jsonl, old_workspace, new_workspace);
         let target_dir = self
             .effective_codex_home()
             .join("sessions")
             .join("teleported");
         std::fs::create_dir_all(&target_dir)?;
-        let target_file = target_dir.join(&env.filename);
+        let target_file = target_dir.join(safe_name);
         std::fs::write(&target_file, remapped)
             .with_context(|| format!("writing remapped Codex rollout {}", target_file.display()))?;
         Ok(env.native_id)
