@@ -105,6 +105,7 @@ export function connectWs() {
       hooks.renderPeers();
       hooks.renderLanPeers();
       hooks.renderHarnessesPanel();
+      hooks.updateComposerState();
     } else if (frame.type === "client_paired") {
       hooks.flashClientPairedBanner(frame.client);
       showToast(`Device paired: ${frame.client.label}`);

@@ -161,11 +161,13 @@ fn parse_codex_models_cache(
         .or_else(|| val.get("data"))
         .and_then(Value::as_array)?;
 
-    let mut models = Vec::new();
+    let mut ranked: Vec<(i64, usize, ModelOption)> = Vec::new();
     let mut all_efforts: Vec<String> = Vec::new();
-    for item in arr {
+    for (idx, item) in arr.iter().enumerate() {
         let hidden = item.get("hidden").and_then(Value::as_bool).unwrap_or(false)
-            || item.get("visibility").and_then(Value::as_str) == Some("hide");
+            || item.get("visibility").and_then(Value::as_str) == Some("hide")
+            || item.get("supported_in_api").and_then(Value::as_bool) == Some(false)
+            || item.get("upgrade").map(|u| !u.is_null()).unwrap_or(false);
         if hidden {
             continue;
         }
@@ -231,15 +233,26 @@ fn parse_codex_models_cache(
                 .unwrap_or(false)
         });
 
-        models.push(ModelOption {
-            id: id.to_string(),
-            label,
-            description,
-            effort_levels,
-            default_effort,
-            is_default,
-        });
+        let priority = item
+            .get("priority")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX);
+        ranked.push((
+            priority,
+            idx,
+            ModelOption {
+                id: id.to_string(),
+                label,
+                description,
+                effort_levels,
+                default_effort,
+                is_default,
+            },
+        ));
     }
+
+    ranked.sort_by_key(|(prio, idx, _)| (*prio, *idx));
+    let models: Vec<ModelOption> = ranked.into_iter().map(|(_, _, m)| m).collect();
 
     if models.is_empty() {
         return None;
@@ -591,6 +604,10 @@ impl AgentDriver for CodexDriver {
 
     fn is_available(&self) -> bool {
         binary_in_path(&self.resolved_binary())
+    }
+
+    fn refresh_catalog(&self) -> Option<DriverModelCatalog> {
+        Some(self.build_catalog())
     }
 
     fn diagnose(&self) -> DriverDiagnostic {

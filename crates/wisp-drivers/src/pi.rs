@@ -369,6 +369,10 @@ impl AgentDriver for PiDriver {
         binary_in_path(&self.resolved_binary())
     }
 
+    fn refresh_catalog(&self) -> Option<DriverModelCatalog> {
+        Some(self.build_catalog())
+    }
+
     fn diagnose(&self) -> DriverDiagnostic {
         let install_cmd = Some(
             "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@latest".to_string(),

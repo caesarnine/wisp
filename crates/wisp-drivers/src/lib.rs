@@ -19,7 +19,7 @@ use wisp_proto::{
     SessionId, TokenUsage,
 };
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DriverModelCatalog {
     pub models: Vec<ModelOption>,
     pub effort_levels: Vec<String>,
@@ -154,6 +154,12 @@ pub trait AgentDriver: Send + Sync {
     fn capabilities(&self) -> DriverCapabilities;
     fn is_available(&self) -> bool;
 
+    /// Lightweight sub-millisecond re-read of on-disk model/effort catalogs (no subprocesses).
+    /// Returns `Some(catalog)` when the driver supports live disk catalog refresh.
+    fn refresh_catalog(&self) -> Option<DriverModelCatalog> {
+        None
+    }
+
     /// Probe installation health, version, resolved binary path, and authentication status.
     fn diagnose(&self) -> DriverDiagnostic {
         let avail = self.is_available();
@@ -250,6 +256,38 @@ impl DriverRegistry {
             *cache = fresh;
         }
         self.descriptors()
+    }
+
+    /// Sub-millisecond check of on-disk model/effort catalogs across all drivers (no subprocesses).
+    /// Updates the in-memory diagnostic cache and returns `Some(descriptors)` only if any catalog changed.
+    pub fn refresh_catalogs_if_changed(&self) -> Option<Vec<DriverDescriptor>> {
+        let mut updates: Vec<(String, DriverModelCatalog)> = Vec::new();
+        for name in &self.order {
+            if let Some(d) = self.drivers.get(name) {
+                if let Some(cat) = d.refresh_catalog() {
+                    updates.push((name.clone(), cat));
+                }
+            }
+        }
+        if updates.is_empty() {
+            return None;
+        }
+        let mut changed = false;
+        if let Ok(mut cache) = self.diagnostics.write() {
+            for (name, cat) in updates {
+                if let Some(diag) = cache.get_mut(&name) {
+                    if diag.catalog != cat {
+                        diag.catalog = cat;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            Some(self.descriptors())
+        } else {
+            None
+        }
     }
 
     pub fn descriptors(&self) -> Vec<DriverDescriptor> {
@@ -382,33 +420,33 @@ pub fn setup_command_for(driver: &str, action: &str) -> Option<(&'static str, &'
 
     const ALL_UPGRADE: &str = concat!(
         "export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:$PATH\"; ",
-        "status=0; found=0; ",
-        "if command -v claude >/dev/null 2>&1; then found=1; echo '==> Upgrading Claude Code...'; ",
+        "wisp_rc=0; wisp_found=0; ",
+        "if command -v claude >/dev/null 2>&1; then wisp_found=1; echo '==> Upgrading Claude Code...'; ",
         "(bin=\"$(command -v claude)\"; real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
         "case \"$bin:$real\" in ",
         "*Caskroom/claude-code*|*homebrew*claude*) brew upgrade --cask claude-code ;; ",
         "*node_modules/@anthropic-ai/claude-code*) npm install -g --no-fund --no-audit --progress=false @anthropic-ai/claude-code@latest ;; ",
-        "*) claude update || curl -fsSL https://claude.ai/install.sh | bash ;; esac) || status=1; fi; ",
-        "if command -v codex >/dev/null 2>&1; then found=1; echo '==> Upgrading Codex CLI...'; ",
+        "*) claude update || curl -fsSL https://claude.ai/install.sh | bash ;; esac) || wisp_rc=1; fi; ",
+        "if command -v codex >/dev/null 2>&1; then wisp_found=1; echo '==> Upgrading Codex CLI...'; ",
         "(bin=\"$(command -v codex)\"; real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
         "codex update || case \"$bin:$real\" in ",
         "*Caskroom/codex*) brew upgrade --cask codex ;; ",
         "*node_modules/@openai/codex*) npm install -g --no-fund --no-audit --progress=false @openai/codex@latest ;; ",
-        "*) curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=true sh ;; esac) || status=1; fi; ",
-        "if command -v pi >/dev/null 2>&1; then found=1; echo '==> Upgrading Pi Coding Agent...'; ",
+        "*) curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=true sh ;; esac) || wisp_rc=1; fi; ",
+        "if command -v pi >/dev/null 2>&1; then wisp_found=1; echo '==> Upgrading Pi Coding Agent...'; ",
         "(bin=\"$(command -v pi)\"; real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
         "case \"$bin:$real\" in ",
         "*node_modules/@mariozechner/pi-coding-agent*) npm uninstall -g @mariozechner/pi-coding-agent || true; npm install -g --ignore-scripts --no-fund --no-audit --progress=false @earendil-works/pi-coding-agent@latest ;; ",
-        "*) pi update self || npm install -g --ignore-scripts --no-fund --no-audit --progress=false @earendil-works/pi-coding-agent@latest ;; esac) || status=1; fi; ",
-        "if command -v opencode >/dev/null 2>&1; then found=1; echo '==> Upgrading OpenCode (ACP)...'; ",
+        "*) pi update self || npm install -g --ignore-scripts --no-fund --no-audit --progress=false @earendil-works/pi-coding-agent@latest ;; esac) || wisp_rc=1; fi; ",
+        "if command -v opencode >/dev/null 2>&1; then wisp_found=1; echo '==> Upgrading OpenCode (ACP)...'; ",
         "(bin=\"$(command -v opencode)\"; real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
         "case \"$bin:$real\" in ",
         "*Cellar/opencode*|*homebrew*opencode*) brew upgrade opencode || brew upgrade anomalyco/tap/opencode-v2 ;; ",
         "*node_modules/@opencode/cli*) npm install -g --no-fund --no-audit --progress=false @opencode/cli@latest ;; ",
         "*node_modules/opencode-ai*) npm install -g --no-fund --no-audit --progress=false opencode-ai@latest ;; ",
-        "*) opencode upgrade || curl -fsSL https://opencode.ai/v2/install | bash ;; esac) || status=1; fi; ",
-        "if [ \"$found\" -eq 0 ]; then echo 'No upgradable coding agents found on PATH.'; fi; ",
-        "exit \"$status\""
+        "*) opencode upgrade || curl -fsSL https://opencode.ai/v2/install | bash ;; esac) || wisp_rc=1; fi; ",
+        "if [ \"$wisp_found\" -eq 0 ]; then echo 'No upgradable coding agents found on PATH.'; fi; ",
+        "exit \"$wisp_rc\""
     );
 
     match (driver, action) {
@@ -661,6 +699,25 @@ mod tests {
         assert!(setup_command_for("bash", "install").is_none());
         assert!(setup_command_for("mock", "install").is_none());
         assert!(setup_command_for("mock", "upgrade").is_none());
+
+        // Guard against zsh read-only `$status` variable assignment across all setup scripts.
+        for (drv, act) in [
+            ("claude", "install"),
+            ("claude", "upgrade"),
+            ("codex", "install"),
+            ("codex", "upgrade"),
+            ("pi", "install"),
+            ("pi", "upgrade"),
+            ("acp", "install"),
+            ("acp", "upgrade"),
+            ("all", "upgrade"),
+        ] {
+            let (_, script) = setup_command_for(drv, act).expect("valid setup action");
+            assert!(
+                !script.contains("status="),
+                "{drv}/{act} script must not assign to zsh read-only variable `status`"
+            );
+        }
     }
 
     #[test]

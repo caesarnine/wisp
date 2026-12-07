@@ -515,6 +515,7 @@ export function renderPeers() {
       newNodeSel.value = prev;
     }
     populateDriverSelect(el("new-driver"), getPeerDrivers(newNodeSel.value));
+    syncNewModelAndEffort();
   }
 
   const peersList = el("peers-list");

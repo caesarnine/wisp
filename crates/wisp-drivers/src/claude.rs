@@ -391,6 +391,10 @@ impl AgentDriver for ClaudeCodeDriver {
         binary_in_path(&self.resolved_binary())
     }
 
+    fn refresh_catalog(&self) -> Option<DriverModelCatalog> {
+        Some(self.build_catalog())
+    }
+
     fn diagnose(&self) -> DriverDiagnostic {
         let install_cmd = Some("curl -fsSL https://claude.ai/install.sh | bash".to_string());
         let upgrade_cmd = Some("claude update || curl -fsSL https://claude.ai/install.sh | bash".to_string());

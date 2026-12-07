@@ -440,6 +440,7 @@ impl Supervisor {
                         {
                             sup.emit_local(rec, sum);
                         }
+                        sup.sync_driver_catalogs_if_changed().await;
                     }
                     DriverEvent::MessageDelta {
                         turn_id,
@@ -538,6 +539,7 @@ impl Supervisor {
                         let sup_drain = Arc::clone(&sup);
                         let sid_drain = session_id.clone();
                         tokio::spawn(async move {
+                            sup_drain.sync_driver_catalogs_if_changed().await;
                             if let Err(err) = sup_drain.drain_inbox(&sid_drain).await {
                                 warn!(session_id = %sid_drain, ?err, "inbox drain failed");
                             }

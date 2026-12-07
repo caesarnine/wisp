@@ -34,6 +34,24 @@ impl Supervisor {
         refreshed
     }
 
+    /// Lightweight (<1ms, zero subprocesses) check of on-disk driver model/effort caches
+    /// (e.g. `~/.codex/models_cache.json`). Broadcasts `DriversUpdated` across the mesh if changed.
+    pub async fn sync_driver_catalogs_if_changed(&self) {
+        let Some(refreshed) = self.drivers.refresh_catalogs_if_changed() else {
+            return;
+        };
+        let msg = WsServerMessage::DriversUpdated {
+            drivers: refreshed,
+        };
+        let _ = self.bus.send(msg.clone());
+        let _ = self.local_origin_bus.send(msg);
+        if let Ok(peers) = self.list_peers().await {
+            if let Some(local) = peers.into_iter().find(|p| p.is_local) {
+                let _ = self.bus.send(WsServerMessage::PeerUpdated { peer: local });
+            }
+        }
+    }
+
     /// Re-run live driver diagnostics either on this node or on a paired remote peer.
     pub async fn refresh_drivers_on(&self, node: Option<&str>) -> Result<Vec<DriverDescriptor>> {
         let target = node.map(str::trim).filter(|s| !s.is_empty());
