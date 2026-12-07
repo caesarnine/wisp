@@ -31,8 +31,7 @@ use wisp_proto::{EventKind, SessionState, WsServerMessage};
 struct TerminalGuard;
 
 impl TerminalGuard {
-    fn enter() -> Result<Self> {
-        enable_raw_mode()?;
+    fn enter_after_raw() -> Result<Self> {
         let mut out = stdout();
         out.execute(EnterAlternateScreen)?;
         out.execute(EnableMouseCapture)?;
@@ -65,10 +64,16 @@ fn install_panic_restore_hook() {
 
 pub async fn run_tui(daemon_url: String) -> Result<()> {
     install_panic_restore_hook();
-    let _guard = TerminalGuard::enter()?;
+    // Enter raw mode first, probe OSC 11 terminal background color (45ms max)
+    // before enabling alternate screen/mouse capture so Ghostty/iTerm2 light/dark
+    // themes match automatically on launch.
+    enable_raw_mode()?;
+    let detected_theme = theme::ThemeMode::probe_terminal_background();
+    let _guard = TerminalGuard::enter_after_raw()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
 
     let mut app = App::new(daemon_url);
+    app.theme_mode = detected_theme;
     let client = ApiClient::new(app.base_url.clone(), app.auth_token.clone());
 
     let (action_tx, mut action_rx) = mpsc::unbounded_channel::<ActionResult>();
@@ -1316,5 +1321,21 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
         assert!(!input::handle_key(&mut app, enter, &ctx));
         assert_eq!(app.theme_mode, theme::ThemeMode::StudioDark);
         assert_eq!(app.input_mode, InputMode::Normal);
+    }
+
+    #[test]
+    fn parses_osc11_terminal_background_replies() {
+        // Light macOS / Ghostty background
+        assert_eq!(
+            theme::ThemeMode::from_osc11_reply("\x1b]11;rgb:ffff/ffff/ffff\x07"),
+            Some(theme::ThemeMode::StudioLight)
+        );
+        // Dark Ghostty default (#282c34) with ST terminator
+        assert_eq!(
+            theme::ThemeMode::from_osc11_reply("\x1b]11;rgb:2828/2c2c/3434\x1b\\"),
+            Some(theme::ThemeMode::StudioDark)
+        );
+        // Invalid reply returns None
+        assert_eq!(theme::ThemeMode::from_osc11_reply("garbage"), None);
     }
 }

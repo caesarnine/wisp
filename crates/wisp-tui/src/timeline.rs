@@ -1014,7 +1014,14 @@ fn render_tool_block(
         ("✓", th.ok)
     };
 
-    let header_max = card_w.saturating_sub(name.chars().count() + 8).max(12);
+    // Compact 1-line summary for collapsed JSON / MCP tool outputs so real sessions
+    // never dump multi-line `{ "peers": ...` blobs unless `[e]` is expanded (or error).
+    let collapsed_json_badge = if !expand_tools && !is_error {
+        output.and_then(compact_json_tool_summary)
+    } else {
+        None
+    };
+
     let mut header_spans = vec![
         Span::styled(
             format!("{status_sym} "),
@@ -1025,12 +1032,24 @@ fn render_tool_block(
         ),
         Span::styled(name.to_string(), th.bold_on(th.card)),
     ];
+    let badge_w = collapsed_json_badge
+        .as_ref()
+        .map(|b| b.chars().count() + 8)
+        .unwrap_or(0);
+    let header_max = card_w
+        .saturating_sub(name.chars().count() + 8 + badge_w)
+        .max(10);
     if !summary.is_empty() {
         header_spans.push(Span::styled("  ", Style::default().bg(th.card)));
         header_spans.push(Span::styled(
             theme::truncate_chars(&summary, header_max),
             th.secondary_on(th.card),
         ));
+    }
+    if let Some(ref badge) = collapsed_json_badge {
+        header_spans.push(Span::styled(" · ", th.muted_on(th.card)));
+        header_spans.push(Span::styled(badge.clone(), th.muted_on(th.card)));
+        header_spans.push(Span::styled("  [e]", th.italic_muted_on(th.card)));
     }
     out.push(card_line(th, th.card, rail_col, header_spans, card_w));
 
@@ -1056,6 +1075,10 @@ fn render_tool_block(
                 card_w,
             ));
         }
+    }
+
+    if collapsed_json_badge.is_some() {
+        return;
     }
 
     if let Some(val) = output {
@@ -1105,6 +1128,74 @@ fn render_tool_block(
             }
         }
     }
+}
+
+fn compact_json_tool_summary(val: &Value) -> Option<String> {
+    // Unwrap MCP structured text or direct JSON objects/arrays
+    let parsed: Option<Value> = if let Some(s) = val.as_str() {
+        let t = s.trim();
+        if t.starts_with('{') || t.starts_with('[') {
+            serde_json::from_str::<Value>(t).ok()
+        } else {
+            None
+        }
+    } else if val.is_object() || val.is_array() {
+        // Don't hijack stdout/stderr wrappers from Bash/Edit that have clean short text
+        if val.get("stdout").is_some() || val.get("stderr").is_some() || val.get("text").is_some() {
+            let txt = extract_tool_output_text(val);
+            let t = txt.trim();
+            if t.starts_with('{') || t.starts_with('[') {
+                serde_json::from_str::<Value>(t).ok()
+            } else {
+                None
+            }
+        } else {
+            Some(val.clone())
+        }
+    } else {
+        None
+    };
+
+    let obj = parsed?;
+    if let Some(map) = obj.as_object() {
+        // Friendly summaries for wisp_* MCP tools
+        if let Some(peers) = map.get("peers").and_then(Value::as_array) {
+            let sess = map
+                .get("sessions")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if sess > 0 {
+                return Some(format!("{} peers, {sess} sessions", peers.len()));
+            }
+            return Some(format!("{} peers", peers.len()));
+        }
+        if let Some(st) = map.get("status").and_then(Value::as_str) {
+            return Some(st.to_string());
+        }
+        if map.get("delivered").and_then(Value::as_bool) == Some(true) {
+            return Some("delivered".to_string());
+        }
+        if let Some(sid) = map.get("session_id").and_then(Value::as_str) {
+            return Some(format!("spawned {sid}"));
+        }
+        if let Some(hash) = map.get("blob_hash").and_then(Value::as_str) {
+            let short = &hash[..hash.len().min(10)];
+            return Some(format!("artifact {short}"));
+        }
+        if let Some(port) = map.get("port").and_then(Value::as_u64) {
+            return Some(format!("port :{port}"));
+        }
+        let pretty_lines = serde_json::to_string_pretty(&obj)
+            .map(|s| s.lines().count())
+            .unwrap_or(0);
+        if pretty_lines > 2 {
+            return Some(format!("{pretty_lines}L JSON"));
+        }
+    } else if let Some(arr) = obj.as_array() {
+        return Some(format!("{} items", arr.len()));
+    }
+    None
 }
 
 pub fn summarize_tool_input(name: &str, input: &Value) -> String {

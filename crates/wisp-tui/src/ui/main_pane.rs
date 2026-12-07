@@ -39,8 +39,21 @@ pub fn draw_main_pane(f: &mut Frame, app: &mut App, area: Rect) {
     let thread_peers_len = app.thread_peers(&session).len();
     let thread_h: u16 = if thread_peers_len >= 2 { 1 } else { 0 };
 
+    // Cap & center the editorial chat/approval/composer column on very wide terminals
+    // (mirrors Web UI's max-width: 760px so short prompts don't stretch across 140 cols).
+    let chat_col = |r: Rect| -> Rect {
+        const MAX_CHAT_COL: u16 = 104;
+        if r.width > MAX_CHAT_COL {
+            let x = r.x + (r.width - MAX_CHAT_COL) / 2;
+            Rect::new(x, r.y, MAX_CHAT_COL, r.height)
+        } else {
+            r
+        }
+    };
+
     // Auto-growing borderless OpenCode-style composer card (1..=5 text rows + integrated footer)
-    let composer_inner_w = area.width.saturating_sub(10).max(12) as usize;
+    let composer_col_w = area.width.min(104);
+    let composer_inner_w = composer_col_w.saturating_sub(10).max(12) as usize;
     let comp_visual_rows = app.composer.visual_lines(composer_inner_w).len().clamp(1, 5) as u16;
     let composer_h = comp_visual_rows.max(2) + 1;
 
@@ -61,22 +74,23 @@ pub fn draw_main_pane(f: &mut Frame, app: &mut App, area: Rect) {
     }
 
     match app.main_view {
-        MainView::Chat => draw_timeline(f, app, &session, chunks[2]),
+        MainView::Chat => draw_timeline(f, app, &session, chat_col(chunks[2])),
         MainView::Diff => draw_diff_view(f, app, &session, chunks[2]),
     }
 
     if let Some(first) = approvals.first() {
-        draw_approval_banner(f, app, first, approvals.len(), chunks[3]);
+        draw_approval_banner(f, app, first, approvals.len(), chat_col(chunks[3]));
     }
 
-    draw_composer(f, app, &session, chunks[4]);
+    let composer_rect = chat_col(chunks[4]);
+    draw_composer(f, app, &session, composer_rect);
 
     // Live /slash, @session, and @file autocomplete popover anchored directly above composer
     if app.input_mode == InputMode::Insert
         && app.completion.open
         && !app.completion.items.is_empty()
     {
-        draw_completion_popover(f, app, chunks[4], area);
+        draw_completion_popover(f, app, composer_rect, area);
     }
 }
 
@@ -225,7 +239,11 @@ fn draw_session_header(f: &mut Frame, app: &mut App, s: &SessionSummary, area: R
             line2.push(Span::styled(format!(" +{adds}"), th.chip(th.ok)));
             line2.push(Span::styled(format!(" -{dels}"), th.chip(th.danger)));
             line2.push(Span::styled(
-                format!(" · {} files ", d.files.len()),
+                format!(
+                    " · {} file{} ",
+                    d.files.len(),
+                    if d.files.len() == 1 { "" } else { "s" }
+                ),
                 th.chip(th.ink_2),
             ));
             line2.push(Span::styled(" v", th.muted_on(bg)));

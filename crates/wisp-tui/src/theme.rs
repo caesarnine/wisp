@@ -16,20 +16,29 @@ pub enum ThemeMode {
 
 impl ThemeMode {
     pub fn detect() -> Self {
+        if let Some(m) = Self::detect_explicit() {
+            return m;
+        }
+        Self::StudioDark
+    }
+
+    /// Returns an explicitly configured theme from environment variables, or `None`
+    /// if the terminal should be probed dynamically (e.g. OSC 11 background query).
+    pub fn detect_explicit() -> Option<Self> {
         if let Ok(v) = std::env::var("WISP_TUI_THEME") {
             if let Some(m) = Self::from_arg(&v) {
-                return m;
+                return Some(m);
             }
         }
         if std::env::var_os("NO_COLOR")
             .map(|v| !v.is_empty())
             .unwrap_or(false)
         {
-            return Self::Ansi;
+            return Some(Self::Ansi);
         }
         if let Ok(term) = std::env::var("TERM") {
             if term.eq_ignore_ascii_case("dumb") {
-                return Self::Ansi;
+                return Some(Self::Ansi);
             }
         }
         if let Ok(fgbg) = std::env::var("COLORFGBG") {
@@ -38,13 +47,105 @@ impl ThemeMode {
                 .next()
                 .and_then(|s| s.trim().parse::<u8>().ok())
             {
-                // Standard light terminal background indices (7 = white, 15 = bright white)
                 if bg_num == 7 || bg_num >= 15 {
-                    return Self::StudioLight;
+                    return Some(Self::StudioLight);
                 }
+                return Some(Self::StudioDark);
+            }
+        }
+        None
+    }
+
+    /// Parse an OSC 11 reply (`\x1b]11;rgb:RRRR/GGGG/BBBB\x07` or `ST`) into Light/Dark.
+    pub fn from_osc11_reply(reply: &str) -> Option<Self> {
+        let idx = reply.find("rgb:")?;
+        let rest = &reply[idx + 4..];
+        let end = rest
+            .find(|c: char| c == '\x07' || c == '\x1b' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let parts: Vec<&str> = rest[..end].split('/').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let parse_chan = |s: &str| -> Option<f64> {
+            if s.is_empty() || s.len() > 4 {
+                return None;
+            }
+            let val = u32::from_str_radix(s, 16).ok()? as f64;
+            let max = ((1u32 << (s.len() * 4)) - 1) as f64;
+            Some(val / max)
+        };
+        let r = parse_chan(parts[0])?;
+        let g = parse_chan(parts[1])?;
+        let b = parse_chan(parts[2])?;
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        if luma >= 0.52 {
+            Some(Self::StudioLight)
+        } else {
+            Some(Self::StudioDark)
+        }
+    }
+
+    /// Query the terminal's actual background color via OSC 11 (works in Ghostty, iTerm2,
+    /// Kitty, WezTerm, Alacritty, etc.) with a bounded 45ms timeout while raw mode is active.
+    #[cfg(unix)]
+    pub fn probe_terminal_background() -> Self {
+        use std::io::Write;
+        if let Some(explicit) = Self::detect_explicit() {
+            return explicit;
+        }
+        // Only query when stdin & stdout are a TTY
+        let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
+        if !is_tty {
+            return Self::StudioDark;
+        }
+        let mut out = std::io::stdout();
+        if out.write_all(b"\x1b]11;?\x07").is_err() || out.flush().is_err() {
+            return Self::StudioDark;
+        }
+        let mut buf = Vec::with_capacity(64);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(45);
+        while std::time::Instant::now() < deadline && buf.len() < 128 {
+            let rem_ms = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .min(45) as i32;
+            let mut pfd = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+            if rc <= 0 {
+                break;
+            }
+            let mut byte = [0u8; 32];
+            let n = unsafe {
+                libc::read(
+                    libc::STDIN_FILENO,
+                    byte.as_mut_ptr() as *mut libc::c_void,
+                    byte.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+            buf.extend_from_slice(&byte[..n as usize]);
+            if buf.contains(&0x07) || buf.windows(2).any(|w| w == b"\x1b\\") {
+                break;
+            }
+        }
+        if let Ok(text) = std::str::from_utf8(&buf) {
+            if let Some(detected) = Self::from_osc11_reply(text) {
+                return detected;
             }
         }
         Self::StudioDark
+    }
+
+    #[cfg(not(unix))]
+    pub fn probe_terminal_background() -> Self {
+        Self::detect()
     }
 
     pub fn from_arg(arg: &str) -> Option<Self> {
@@ -122,26 +223,26 @@ impl Theme {
             ThemeMode::StudioDark => Self {
                 mode,
                 canvas: Color::Rgb(13, 15, 20),
-                sidebar: Color::Rgb(18, 21, 29),
-                card: Color::Rgb(23, 27, 38),
-                modal_bg: Color::Rgb(23, 27, 38),
-                user_bubble: Color::Rgb(23, 27, 38),
-                selected: Color::Rgb(31, 38, 54),
-                code_bg: Color::Rgb(19, 23, 33),
-                approval_bg: Color::Rgb(37, 30, 18),
-                envelope_bg: Color::Rgb(19, 29, 46),
-                diff_add_bg: Color::Rgb(18, 36, 26),
-                diff_del_bg: Color::Rgb(44, 21, 26),
-                chip_bg: Color::Rgb(27, 32, 46),
-                pill_accent_bg: Color::Rgb(24, 42, 70),
-                pill_ok_bg: Color::Rgb(18, 44, 30),
-                pill_warn_bg: Color::Rgb(54, 41, 18),
-                pill_danger_bg: Color::Rgb(58, 23, 29),
-                hairline: Color::Rgb(37, 43, 59),
-                hairline_focus: Color::Rgb(68, 96, 148),
-                ink: Color::Rgb(232, 236, 244),
-                ink_2: Color::Rgb(148, 157, 178),
-                muted: Color::Rgb(92, 100, 120),
+                sidebar: Color::Rgb(19, 23, 32),
+                card: Color::Rgb(26, 31, 44),
+                modal_bg: Color::Rgb(26, 31, 44),
+                user_bubble: Color::Rgb(28, 34, 49),
+                selected: Color::Rgb(37, 46, 68),
+                code_bg: Color::Rgb(20, 24, 35),
+                approval_bg: Color::Rgb(42, 34, 19),
+                envelope_bg: Color::Rgb(21, 33, 53),
+                diff_add_bg: Color::Rgb(18, 38, 27),
+                diff_del_bg: Color::Rgb(46, 22, 27),
+                chip_bg: Color::Rgb(31, 37, 53),
+                pill_accent_bg: Color::Rgb(26, 47, 79),
+                pill_ok_bg: Color::Rgb(19, 48, 33),
+                pill_warn_bg: Color::Rgb(60, 45, 19),
+                pill_danger_bg: Color::Rgb(64, 25, 32),
+                hairline: Color::Rgb(49, 57, 78),
+                hairline_focus: Color::Rgb(84, 118, 180),
+                ink: Color::Rgb(234, 238, 246),
+                ink_2: Color::Rgb(163, 173, 194),
+                muted: Color::Rgb(110, 120, 144),
                 accent: Color::Rgb(96, 165, 250),
                 ok: Color::Rgb(74, 222, 128),
                 warn: Color::Rgb(251, 191, 36),
@@ -151,27 +252,27 @@ impl Theme {
             },
             ThemeMode::StudioLight => Self {
                 mode,
-                canvas: Color::Rgb(252, 252, 251),
-                sidebar: Color::Rgb(242, 244, 247),
-                card: Color::Rgb(243, 245, 249),
+                canvas: Color::Rgb(255, 255, 255),
+                sidebar: Color::Rgb(243, 245, 248),
+                card: Color::Rgb(244, 246, 250),
                 modal_bg: Color::Rgb(255, 255, 255),
-                user_bubble: Color::Rgb(238, 242, 248),
-                selected: Color::Rgb(229, 238, 253),
-                code_bg: Color::Rgb(234, 238, 245),
-                approval_bg: Color::Rgb(254, 247, 232),
-                envelope_bg: Color::Rgb(236, 244, 255),
-                diff_add_bg: Color::Rgb(232, 248, 238),
-                diff_del_bg: Color::Rgb(254, 238, 240),
-                chip_bg: Color::Rgb(236, 240, 247),
-                pill_accent_bg: Color::Rgb(224, 236, 254),
-                pill_ok_bg: Color::Rgb(220, 247, 230),
-                pill_warn_bg: Color::Rgb(254, 238, 198),
-                pill_danger_bg: Color::Rgb(254, 226, 228),
-                hairline: Color::Rgb(223, 227, 235),
-                hairline_focus: Color::Rgb(147, 180, 246),
-                ink: Color::Rgb(20, 23, 31),
-                ink_2: Color::Rgb(86, 94, 112),
-                muted: Color::Rgb(134, 142, 160),
+                user_bubble: Color::Rgb(237, 242, 251),
+                selected: Color::Rgb(223, 235, 254),
+                code_bg: Color::Rgb(234, 238, 246),
+                approval_bg: Color::Rgb(254, 246, 228),
+                envelope_bg: Color::Rgb(234, 243, 255),
+                diff_add_bg: Color::Rgb(228, 247, 235),
+                diff_del_bg: Color::Rgb(254, 234, 237),
+                chip_bg: Color::Rgb(235, 239, 247),
+                pill_accent_bg: Color::Rgb(219, 234, 254),
+                pill_ok_bg: Color::Rgb(215, 245, 226),
+                pill_warn_bg: Color::Rgb(253, 235, 192),
+                pill_danger_bg: Color::Rgb(253, 222, 225),
+                hairline: Color::Rgb(203, 210, 222),
+                hairline_focus: Color::Rgb(125, 165, 242),
+                ink: Color::Rgb(17, 20, 28),
+                ink_2: Color::Rgb(71, 80, 99),
+                muted: Color::Rgb(107, 117, 138),
                 accent: Color::Rgb(37, 99, 235),
                 ok: Color::Rgb(21, 128, 61),
                 warn: Color::Rgb(180, 83, 9),
