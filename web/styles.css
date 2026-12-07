@@ -2936,9 +2936,32 @@ a {
 
   .session-header {
     height: auto;
-    min-height: 44px;
-    padding: 6px 12px;
-    gap: 8px;
+    min-height: 0;
+    flex-direction: column;
+    align-items: stretch;
+    padding: 8px 12px 6px;
+    gap: 5px;
+  }
+
+  .session-header-left {
+    width: 100%;
+    overflow: hidden;
+  }
+
+  .header-controls {
+    width: 100%;
+    justify-content: flex-start;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 4px;
+  }
+
+  .header-controls::-webkit-scrollbar {
+    display: none;
+  }
+
+  .header-controls .overflow-menu {
+    margin-left: auto;
   }
 
   /* Deduplicate title already shown in .mobile-topbar on <= 820px */
@@ -2957,10 +2980,19 @@ a {
   }
 
   .mobile-topbar .icon-btn,
-  .approval-buttons .btn,
+  .approval-buttons .btn {
+    min-height: 40px;
+  }
+
   .header-controls .btn-sm,
   .header-controls .icon-btn {
-    min-height: 40px;
+    min-height: 32px;
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
+
+  .keycap {
+    display: none;
   }
 
   .mobile-topbar .icon-btn {
@@ -3724,7 +3756,7 @@ a {
 }
 
 /* Keep session header clean on narrow desktop splits */
-@media (max-width: 1060px) {
+@media (min-width: 821px) and (max-width: 1060px) {
   .session-header {
     padding: 0 10px;
     gap: 8px;

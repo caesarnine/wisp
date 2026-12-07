@@ -2,15 +2,17 @@
 
 > Run Claude Code, Codex, Pi, and OpenCode across your laptop, remote servers, and phone from one browser tab or terminal.
 
-Wisp is a single Rust binary backed by a local SQLite WAL event store and direct peer-to-peer encrypted Iroh QUIC connections. No accounts, no cloud relay to sign up for, and no port forwarding.
+Wisp is a single Rust binary backed by a local SQLite WAL event log and direct peer-to-peer Iroh QUIC connections authenticated with mutual Ed25519 keys (relay fallback for NAT traversal, or `--local-only` to stay strictly on LAN). No account to sign up for, no port forwarding, and Wisp never proxies your API keys or model traffic.
 
 ## Install
+
+Prebuilt macOS / Linux (`arm64`, `x86_64`) binary with SHA-256 verification, installed to `~/.local/bin/wisp`:
 
 ```sh
 curl -fsSL https://wisp.binal.pub/install.sh | sh
 ```
 
-Or install from source (Rust 1.85+):
+Or build from source (Rust 1.85+):
 
 ```sh
 cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
@@ -18,45 +20,48 @@ cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
 
 ## Quick Start
 
-1. Start the local daemon and open the web UI:
+1. Start the local daemon on `127.0.0.1:7420` and open the Web UI (use `wisp up --no-open` on headless machines):
    ```sh
    wisp
    ```
-2. Check installed coding agents and auth status:
+2. Inspect installed coding agents and auth status:
    ```sh
    wisp doctor
    wisp setup
    ```
-3. Pair a remote Linux/GPU server over SSH (installs, starts, and pairs automatically):
+3. Pair a remote Linux/GPU server over SSH (installs `wisp` if missing, starts the daemon, and pairs):
    ```sh
    wisp add-node ubuntu@gpu-box
    ```
-4. Pair a nearby machine on Wi-Fi:
+4. Pair a nearby machine on the same Wi-Fi:
    - Run `wisp` on both machines, open `+ Connect -> Machines`, click `Pair`, and confirm the 6-digit SAS code (`wisp pair --approve <code>`).
-5. Turn on phone access:
-   - Click `Phone` in the web UI (or start with `wisp up --remote`) and scan the QR code over Wi-Fi or Tailscale.
+5. Enable phone access:
+   - Click `Phone` in the Web UI (or start with `wisp up --remote`) and scan the QR code over Wi-Fi or Tailscale.
+   - `127.0.0.1` stays passwordless by default (pass `--require-auth` to require a token locally too); remote browsers authenticate via an `HttpOnly` signed cookie or `0600` bearer token.
 
 ## Core Commands
 
-- `wisp` — start (or attach to) the daemon and open the Web UI
-- `wisp tui` — terminal UI client
-- `wisp agents [--check-updates] [--refresh]` — inspect agent health & versions across all paired machines
-- `wisp upgrade [claude|codex|pi|acp|all] [--node <machine|all>]` — run native agent upgrades across the fleet over P2P
-- `wisp setup [claude|codex|pi|acp] [--node <machine>]` — install, upgrade, or sign in to an agent locally or remotely
-- `wisp spawn [--node <machine>] [--driver claude|codex|pi|acp] [--model <id>] [--effort <level>] [--mode ask|accept_edits|auto|bypass|plan] [--worktree]`
-- `wisp config <session_id> [--model <id|default>] [--effort <level|default>] [--mode <mode|default>]`
-- `wisp diff <session_id>` / `wisp commit <session_id> -m "..."` / `wisp pull <session_id>`
-- `wisp move <session_id> --to <machine>` — teleport one session (native Claude/Codex/Pi state + uncommitted git diff)
-- `wisp drain <machine>` — move all local sessions to a remote server before closing your laptop
-- `wisp forward <machine> <port>` — preview a remote dev server locally or in the Web UI
-- `wisp service install` — run wisp as a background LaunchAgent / systemd user service
+- `wisp`: start (or attach to) the daemon and open the Web UI
+- `wisp tui`: interactive terminal client
+- `wisp up [--no-open] [--remote] [--local-only] [--require-auth]`: run daemon directly with network/auth flags
+- `wisp doctor`: inspect agent installs, auth status, and reachable phone URLs
+- `wisp agents [--check-updates] [--refresh]`: inspect agent health and versions across paired machines
+- `wisp upgrade [claude|codex|pi|acp|all] [--node <machine|all>]`: run native agent upgrades across paired machines over P2P
+- `wisp setup [claude|codex|pi|acp] [--node <machine>]`: install, upgrade, or sign in to an agent locally or remotely
+- `wisp spawn [--node <machine>] [--driver claude|codex|pi|acp] [--model <id>] [--effort <level>] [--mode ask|accept_edits|auto|bypass|plan] [--worktree]`: start a session
+- `wisp config <session_id> [--model <id|default>] [--effort <level|default>] [--mode <mode|default>]`: update model, effort, or review mode live
+- `wisp diff <session_id>` / `wisp commit <session_id> -m "..."` / `wisp pull <session_id>`: inspect, commit, or pull uncommitted workspace changes
+- `wisp move <session_id> --to <machine>`: transfer a session (native Claude/Codex/Pi state + uncommitted git diff)
+- `wisp drain <machine>`: move all local sessions to a paired server before closing your laptop
+- `wisp forward <machine> <port>`: preview a remote dev server locally or in the Web UI
+- `wisp service install`: install wisp as a LaunchAgent (macOS) or systemd user unit (Linux)
 
 ## Agent-to-Agent MCP Tools
 
-Every managed Claude, Codex, Pi, or ACP session automatically receives a scoped stdio MCP bridge (`wisp mcp-bridge`) exposing:
+Every managed Claude, Codex, Pi, or ACP session receives a scoped stdio MCP bridge (`wisp mcp-bridge`) exposing:
 - `wisp_list_peers` (read-only)
 - `wisp_thread_status` (read-only)
-- `wisp_spawn` (spawn peer session on any paired machine, with optional `model`, `effort`, `permission_mode`, and workspace diff)
+- `wisp_spawn` (start a session on any paired machine, with optional `model`, `effort`, `permission_mode`, and workspace diff)
 - `wisp_send` / `wisp_reply` (inter-session messaging with optional uncommitted git diff attachment)
 - `wisp_share_artifact` (publish workspace files across sessions)
 - `wisp_expose_port` (publish a dev server preview)
@@ -66,3 +71,4 @@ Every managed Claude, Codex, Pi, or ACP session automatically receives a scoped 
 - Website: https://wisp.binal.pub
 - GitHub: https://github.com/caesarnine/wisp
 - Installer: https://wisp.binal.pub/install.sh
+- License: MIT OR Apache-2.0
