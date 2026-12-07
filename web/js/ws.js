@@ -1,5 +1,13 @@
 // Live WebSocket stream with exponential backoff, offline banner, and full resync on reconnect.
-import { api, el, hooks, showToast, state } from "./state.js";
+import {
+  api,
+  el,
+  hooks,
+  markSessionSeen,
+  seedLastSeenIfAbsent,
+  showToast,
+  state,
+} from "./state.js";
 import { fireApprovalNotification } from "./approvals.js";
 import { handleSessionDeleted } from "./sessions.js";
 
@@ -26,6 +34,7 @@ async function resyncAfterReconnect() {
     const validIds = new Set();
     for (const s of sessions) {
       validIds.add(s.session_id);
+      seedLastSeenIfAbsent(s);
       state.sessions.set(s.session_id, s);
     }
     for (const sid of Array.from(state.sessions.keys())) {
@@ -91,10 +100,33 @@ export function connectWs() {
       return;
     }
     if (frame.type === "session_updated") {
-      state.sessions.set(frame.session.session_id, frame.session);
+      const next = frame.session;
+      const prev = state.sessions.get(next.session_id);
+      const activelyViewing =
+        next.session_id === state.activeSessionId && document.visibilityState === "visible";
+
+      if (activelyViewing) {
+        markSessionSeen(next.session_id, next.last_seq);
+      } else if (
+        prev &&
+        (prev.state === "running" || prev.state === "waiting_approval") &&
+        next.state === "idle" &&
+        next.pending_approvals === 0
+      ) {
+        state.unreadDoneIds.add(next.session_id);
+      } else if (prev && prev.state !== "failed" && next.state === "failed") {
+        fireApprovalNotification({
+          title: `Session failed · ${next.title}`,
+          body: `@${next.owner_name || "local"} (${next.driver}) needs attention`,
+          sessionId: next.session_id,
+        });
+      }
+
+      state.sessions.set(next.session_id, next);
       hooks.renderSessionList();
+      hooks.renderThreadStrip();
       hooks.renderAttentionInbox();
-      if (frame.session.session_id === state.activeSessionId) {
+      if (next.session_id === state.activeSessionId) {
         hooks.renderActiveHeader();
         hooks.scheduleTimelineRender();
       }
@@ -165,6 +197,11 @@ export function connectWs() {
     } else if (frame.type === "event") {
       const ev = frame.event;
       hooks.mergeEvents(ev.session_id, [ev]);
+      const activelyViewing =
+        ev.session_id === state.activeSessionId && document.visibilityState === "visible";
+      if (activelyViewing) {
+        markSessionSeen(ev.session_id, ev.seq);
+      }
       if (ev.session_id === state.activeSessionId) {
         hooks.scheduleTimelineRender();
       }
@@ -185,10 +222,26 @@ export function connectWs() {
         }
       } else if (ev.kind.type === "approval_resolved") {
         hooks.refreshApprovals(ev.session_id);
-      } else if (ev.kind.type === "turn_completed" && ev.session_id === state.activeSessionId) {
-        hooks.refreshSessionChanges(ev.session_id, {
-          silent: !(state.preview.open && state.workbenchTab === "changes"),
-        });
+      } else if (ev.kind.type === "turn_completed") {
+        if (!activelyViewing) {
+          state.unreadDoneIds.add(ev.session_id);
+          hooks.renderSessionList();
+          hooks.renderThreadStrip();
+          hooks.renderAttentionInbox();
+          const sess = state.sessions.get(ev.session_id);
+          if (sess && ev.kind.stop_reason !== "interrupted") {
+            fireApprovalNotification({
+              title: `Finished · ${sess.title}`,
+              body: `@${sess.owner_name || "local"} (${sess.driver}) is ready for review`,
+              sessionId: ev.session_id,
+            });
+          }
+        }
+        if (ev.session_id === state.activeSessionId) {
+          hooks.refreshSessionChanges(ev.session_id, {
+            silent: !(state.preview.open && state.workbenchTab === "changes"),
+          });
+        }
       }
     }
   };

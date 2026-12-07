@@ -8,6 +8,9 @@ import {
   isEditableFocused,
   isMobileViewport,
   isNarrowDesktop,
+  markSessionSeen,
+  persistLastSeenMap,
+  seedLastSeenIfAbsent,
   setMobileDrawer,
   setSidebarCollapsed,
   showToast,
@@ -15,7 +18,14 @@ import {
   syncThemeColor,
   wireSplitResizer,
 } from "./js/state.js";
-import { renderTimeline, scheduleTimelineRender, wireTimelineEvents } from "./js/timeline.js";
+import {
+  closeThreadSearch,
+  openThreadSearch,
+  renderThreadStrip,
+  renderTimeline,
+  scheduleTimelineRender,
+  wireTimelineEvents,
+} from "./js/timeline.js";
 import {
   jumpNextAttention,
   refreshApprovals,
@@ -27,10 +37,15 @@ import {
 } from "./js/approvals.js";
 import {
   disconnectWorkbenchTerminal,
+  openFileInChanges,
+  openPrModal,
   openRemotePreview,
   openWorkbenchDrawer,
+  pushActiveBranch,
   refreshSessionChanges,
   refreshTunnels,
+  reviewDiffWithAgent,
+  toggleWorkbenchTab,
   updatePreviewButtonBadge,
   wireWorkbenchEvents,
 } from "./js/workbench.js";
@@ -49,6 +64,10 @@ import {
 } from "./js/connect.js";
 import {
   clearComposerRoute,
+  closeComposerPicker,
+  openComposerPicker,
+  openMobileConfigSheet,
+  renderComposerChips,
   updateComposerState,
   wireComposerEvents,
 } from "./js/composer.js";
@@ -73,6 +92,11 @@ import {
 } from "./js/sessions.js";
 import { openPalette, wirePaletteEvents } from "./js/palette.js";
 import { connectWs, wireWsEvents } from "./js/ws.js";
+
+function openShortcutsModal() {
+  const dlg = el("modal-shortcuts");
+  if (dlg && !dlg.open) dlg.showModal();
+}
 
 // Register cross-module hooks cleanly
 Object.assign(hooks, {
@@ -104,10 +128,23 @@ Object.assign(hooks, {
   refreshApprovals,
   renderTimeline,
   scheduleTimelineRender,
+  renderThreadStrip,
   updatePreviewButtonBadge,
   updateComposerState,
+  renderComposerChips,
+  openComposerPicker,
+  closeComposerPicker,
+  openMobileConfigSheet,
   updateAgentsBadgeDot,
   openWorkbenchDrawer,
+  toggleWorkbenchTab,
+  openFileInChanges,
+  openPrModal,
+  pushActiveBranch,
+  reviewDiffWithAgent,
+  openThreadSearch,
+  closeThreadSearch,
+  openShortcutsModal,
   disconnectWorkbenchTerminal,
   clearComposerRoute,
   mergeEvents,
@@ -157,6 +194,7 @@ function wireGlobalShell() {
       state.sidebarCollapsed = true;
     }
     applyLayoutClasses();
+    updateComposerState();
   });
 
   // Close header overflow menu on outside click
@@ -220,22 +258,64 @@ function wireGlobalShell() {
     }
   };
 
-  // Global keyboard shortcuts
+  // Global keyboard shortcuts & direct modifier chords
   document.addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+    const mod = e.metaKey || e.ctrlKey;
+    const keyL = e.key.toLowerCase();
+
+    if (mod && !e.shiftKey && keyL === "k") {
       e.preventDefault();
       const dlg = el("modal-palette");
       if (dlg.open) dlg.close();
       else openPalette();
       return;
     }
-    if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
+    if (mod && !e.shiftKey && e.key === "\\") {
       e.preventDefault();
       if (isMobileViewport()) setMobileDrawer(!state.mobileDrawerOpen);
       else setSidebarCollapsed(!state.sidebarCollapsed);
       return;
     }
-    if (e.altKey && e.key.toLowerCase() === "a") {
+    if (mod && !e.shiftKey && (e.key === "/" || e.key === "?")) {
+      e.preventDefault();
+      const dlg = el("modal-shortcuts");
+      if (dlg?.open) dlg.close();
+      else openShortcutsModal();
+      return;
+    }
+    if (mod && !e.shiftKey && keyL === "j" && state.activeSessionId && !anyModalOpen()) {
+      e.preventDefault();
+      toggleWorkbenchTab("terminal");
+      return;
+    }
+    if (mod && !e.shiftKey && keyL === "f" && state.activeSessionId && !anyModalOpen()) {
+      e.preventDefault();
+      openThreadSearch();
+      return;
+    }
+    if (mod && e.shiftKey && state.activeSessionId && !anyModalOpen()) {
+      if (keyL === "m") {
+        e.preventDefault();
+        openComposerPicker("model");
+        return;
+      }
+      if (keyL === "e") {
+        e.preventDefault();
+        openComposerPicker("effort");
+        return;
+      }
+      if (keyL === "a") {
+        e.preventDefault();
+        openComposerPicker("permission");
+        return;
+      }
+      if (keyL === "d") {
+        e.preventDefault();
+        toggleWorkbenchTab("changes");
+        return;
+      }
+    }
+    if (e.altKey && keyL === "a") {
       e.preventDefault();
       jumpNextAttention();
       return;
@@ -246,6 +326,14 @@ function wireGlobalShell() {
       return;
     }
     if (e.key === "Escape" && !anyModalOpen()) {
+      if (state.threadSearch.open) {
+        closeThreadSearch();
+        return;
+      }
+      if (state.composerPicker.open) {
+        closeComposerPicker();
+        return;
+      }
       if (state.mobileDrawerOpen) {
         setMobileDrawer(false);
         return;
@@ -256,8 +344,13 @@ function wireGlobalShell() {
       }
     }
 
-    // Single-key Approval Dock triage (`a` = Allow Once, `A` = Allow Session, `d` = Deny)
+    // Single-key shortcuts when not editing
     if (!e.metaKey && !e.ctrlKey && !e.altKey && !isEditableFocused() && !anyModalOpen()) {
+      if (e.key === "?") {
+        e.preventDefault();
+        openShortcutsModal();
+        return;
+      }
       const pending = state.approvalsBySession.get(state.activeSessionId) || [];
       if (pending.length > 0) {
         const first = pending[0];
@@ -274,6 +367,23 @@ function wireGlobalShell() {
       }
     }
   });
+
+  // Mark active session seen when returning to a backgrounded tab
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && state.activeSessionId) {
+      markSessionSeen(state.activeSessionId);
+      renderSessionList();
+      renderThreadStrip();
+      renderAttentionInbox();
+    }
+  });
+
+  // Keep relative timestamps on sidebar cards fresh
+  setInterval(() => {
+    if (state.sessionsLoaded && state.sessions.size > 0 && document.visibilityState === "visible") {
+      renderSessionList();
+    }
+  }, 60_000);
 
   wireSplitResizer();
   wireTimelineEvents();
@@ -299,8 +409,10 @@ async function loadControlPlane() {
     const sessions = await api("/api/sessions");
     state.sessions.clear();
     for (const s of sessions) {
+      seedLastSeenIfAbsent(s);
       state.sessions.set(s.session_id, s);
     }
+    persistLastSeenMap();
     state.sessionsLoaded = true;
     renderSessionList();
     renderAttentionInbox();

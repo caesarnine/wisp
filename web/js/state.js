@@ -29,16 +29,57 @@ export const hooks = {
   refreshApprovals: async () => {},
   renderTimeline: () => {},
   scheduleTimelineRender: () => {},
+  renderThreadStrip: () => {},
   updatePreviewButtonBadge: () => {},
   updateComposerState: () => {},
+  renderComposerChips: () => {},
+  openComposerPicker: () => {},
+  closeComposerPicker: () => {},
+  openMobileConfigSheet: () => {},
   updateAgentsBadgeDot: () => {},
   openWorkbenchDrawer: () => {},
+  toggleWorkbenchTab: () => {},
+  openFileInChanges: () => {},
+  openPrModal: () => {},
+  pushActiveBranch: async () => {},
+  reviewDiffWithAgent: () => {},
+  openThreadSearch: () => {},
+  closeThreadSearch: () => {},
+  openShortcutsModal: () => {},
   disconnectWorkbenchTerminal: () => {},
   clearComposerRoute: () => {},
   mergeEvents: () => {},
   spawnSession: async () => {},
   loadControlPlane: async () => {},
 };
+
+function loadLastSeenMap() {
+  const m = new Map();
+  try {
+    const raw = JSON.parse(localStorage.getItem("wisp-last-seen-seq") || "{}");
+    if (raw && typeof raw === "object") {
+      for (const [k, v] of Object.entries(raw)) {
+        const n = Number(v);
+        if (Number.isFinite(n)) m.set(k, n);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return m;
+}
+
+export function persistLastSeenMap() {
+  try {
+    const obj = {};
+    for (const [k, v] of state.lastSeenSeq.entries()) {
+      obj[k] = v;
+    }
+    localStorage.setItem("wisp-last-seen-seq", JSON.stringify(obj));
+  } catch {
+    // ignore
+  }
+}
 
 export const state = {
   info: null,
@@ -72,14 +113,39 @@ export const state = {
   timelineRaf: null,
   diffCache: new Map(),
 
-  // Inline @machine/session composer routing
+  // 4-State Attention & Unread-Done Tracking + Sidebar Diff Badges
+  lastSeenSeq: loadLastSeenMap(),
+  unreadDoneIds: new Set(),
+  diffSummaryBySession: new Map(), // sessionId -> { branch, insertions, deletions, fileCount }
+
+  // Inline @session / @file / /slash composer routing & pickers
   routeTarget: null,
   routeKind: "direct", // "direct" | "envelope"
   sendingPrompt: false,
   mention: {
     open: false,
+    mode: "mention", // "mention" | "file" | "slash"
+    tokenStart: 0,
+    tokenEnd: 0,
     items: [],
     selectedIdx: 0,
+  },
+  composerPicker: {
+    open: false,
+    kind: null, // "model" | "effort" | "permission"
+    items: [],
+    selectedIdx: 0,
+  },
+  composerComments: [], // [{ id, file, line, side, snippet, note }]
+  composerImages: [], // [{ id, name, dataUrl, width, height, bytes }]
+  workspaceFilesCache: new Map(), // sessionId -> { ts, files }
+
+  // Scoped In-Thread / Diff Search (⌘F)
+  threadSearch: {
+    open: false,
+    query: "",
+    matches: [],
+    activeIdx: 0,
   },
 
   // ⌘K Command Palette
@@ -101,9 +167,14 @@ export const state = {
     tunnel: null,
   },
 
-  // Live Git Changes
+  // Live Git Changes (Studio Diff v2)
   changes: {
     sessionId: null,
+    scope: "working", // "working" | "branch"
+    viewMode: localStorage.getItem("wisp-diff-mode") || "unified", // "unified" | "split"
+    wrap: localStorage.getItem("wisp-diff-wrap") !== "0",
+    collapsedFiles: new Set(),
+    activeCommentKey: null,
     data: null,
     selectedFile: null,
     commitScope: "all", // "all" | "selected"
@@ -204,6 +275,82 @@ export function formatTime(ms) {
   if (!ms) return "";
   const d = new Date(ms);
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+export function formatRelativeTime(ms) {
+  if (!ms) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - Number(ms)) / 1000));
+  if (diffSec < 45) return "now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  if (days < 14) return `${days}d`;
+  return `${Math.floor(days / 7)}w`;
+}
+
+export function formatTokensCompact(n) {
+  const v = Number(n || 0);
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+  return String(v);
+}
+
+export function computeSessionUsage(sessionId) {
+  const events = state.eventsBySession.get(sessionId) || [];
+  let input = 0;
+  let output = 0;
+  let cost = 0;
+  let hasUsage = false;
+  for (const ev of events) {
+    if (ev.kind && ev.kind.type === "turn_completed" && ev.kind.usage) {
+      hasUsage = true;
+      input += Number(ev.kind.usage.input_tokens || 0);
+      output += Number(ev.kind.usage.output_tokens || 0);
+      if (typeof ev.kind.usage.cost_usd === "number" && Number.isFinite(ev.kind.usage.cost_usd)) {
+        cost += ev.kind.usage.cost_usd;
+      }
+    }
+  }
+  return { input, output, total: input + output, cost, hasUsage };
+}
+
+/** Multi-token fuzzy matcher returning a numeric score (lower = better) or null if unmatched. */
+export function fuzzyScore(haystack, rawQuery) {
+  const q = String(rawQuery || "").trim().toLowerCase();
+  if (!q) return 0;
+  const hay = String(haystack || "").toLowerCase();
+  const tokens = q.split(/\s+/).filter(Boolean);
+  let score = 0;
+  for (const tok of tokens) {
+    const idx = hay.indexOf(tok);
+    if (idx !== -1) {
+      const boundary = idx === 0 || /[\s/._@-]/.test(hay[idx - 1]);
+      score += boundary ? idx * 0.5 : 12 + idx * 0.5;
+      continue;
+    }
+    // Ordered subsequence fallback
+    let hi = 0;
+    let first = -1;
+    let prev = -1;
+    let gaps = 0;
+    let matched = true;
+    for (let ti = 0; ti < tok.length; ti++) {
+      const found = hay.indexOf(tok[ti], hi);
+      if (found === -1) {
+        matched = false;
+        break;
+      }
+      if (first === -1) first = found;
+      if (prev !== -1) gaps += found - prev - 1;
+      prev = found;
+      hi = found + 1;
+    }
+    if (!matched) return null;
+    score += 45 + gaps * 2 + first * 0.25;
+  }
+  return score;
 }
 
 export function formatBytes(n) {
@@ -589,15 +736,70 @@ export function getOnlineRemotePeers() {
   return getSortedPeers().filter((p) => !p.is_local && p.online);
 }
 
+export function seedLastSeenIfAbsent(session) {
+  if (!session || !session.session_id) return;
+  if (!state.lastSeenSeq.has(session.session_id)) {
+    state.lastSeenSeq.set(session.session_id, Number(session.last_seq || 0));
+  }
+}
+
+export function markSessionSeen(sessionId, seqOverride = null) {
+  if (!sessionId) return;
+  const s = state.sessions.get(sessionId);
+  const events = state.eventsBySession.get(sessionId) || [];
+  const latestEvSeq = events.length ? events[events.length - 1].seq : 0;
+  const nextSeq = Math.max(
+    Number(state.lastSeenSeq.get(sessionId) || 0),
+    Number(s ? s.last_seq : 0),
+    Number(latestEvSeq || 0),
+    Number(seqOverride || 0)
+  );
+  const changed =
+    state.lastSeenSeq.get(sessionId) !== nextSeq || state.unreadDoneIds.has(sessionId);
+  state.lastSeenSeq.set(sessionId, nextSeq);
+  state.unreadDoneIds.delete(sessionId);
+  if (changed) {
+    persistLastSeenMap();
+  }
+}
+
+export function isSessionUnreadDone(s) {
+  if (!s || s.state !== "idle" || s.pending_approvals > 0) return false;
+  if (s.session_id === state.activeSessionId && document.visibilityState === "visible") {
+    return false;
+  }
+  if (state.unreadDoneIds.has(s.session_id)) return true;
+  if (state.lastSeenSeq.has(s.session_id)) {
+    return Number(s.last_seq || 0) > Number(state.lastSeenSeq.get(s.session_id) || 0);
+  }
+  return false;
+}
+
+export function getAttentionTier(s) {
+  if (!s || s.state === "moved") return null;
+  if (s.pending_approvals > 0 || s.state === "waiting_approval") return 0; // approval
+  if (s.state === "failed") return 1; // failed
+  if (isSessionUnreadDone(s)) return 2; // done (unread)
+  return null;
+}
+
 export function getAttentionSessions() {
   return Array.from(state.sessions.values())
-    .filter((s) => s.pending_approvals > 0 || s.state === "waiting_approval")
-    .sort((a, b) => b.updated_at_ms - a.updated_at_ms);
+    .filter((s) => getAttentionTier(s) !== null)
+    .sort((a, b) => {
+      const ta = getAttentionTier(a);
+      const tb = getAttentionTier(b);
+      if (ta !== tb) return ta - tb;
+      return b.updated_at_ms - a.updated_at_ms;
+    });
 }
 
 export function updateDocumentTitleBadge() {
-  const urgentCount = getAttentionSessions().length;
-  document.title = urgentCount > 0 ? `(${urgentCount}) wisp` : "wisp";
+  const attention = getAttentionSessions();
+  const urgentCount = attention.filter((s) => getAttentionTier(s) <= 1).length;
+  const unreadCount = attention.length;
+  document.title =
+    urgentCount > 0 ? `(${urgentCount}) wisp` : unreadCount > 0 ? `• wisp` : "wisp";
 }
 
 export function getRecentFolders() {

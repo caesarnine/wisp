@@ -11,7 +11,8 @@ use wisp_proto::{
     ApprovalDecision, DiscoveredLanPeer, DrainReport, DriverDescriptor, DriverUpdateInfo,
     EventRecord, MigrationAck, NodeInfo, PeerInfo, PendingApproval, PendingLanPairRequest,
     PortTunnelInfo, PromptMode, SessionId, SessionSummary, WorkspaceCommitResult,
-    WorkspaceDiffStatus, WorkspacePullResult, WsClientMessage, WsServerMessage,
+    WorkspaceDiffStatus, WorkspaceFilesResult, WorkspacePullResult, WorkspacePushResult,
+    WsClientMessage, WsServerMessage,
 };
 
 #[derive(Clone)]
@@ -145,6 +146,14 @@ pub enum ActionResult {
         session_id: SessionId,
         status: WorkspaceDiffStatus,
     },
+    FilesLoaded {
+        session_id: SessionId,
+        files: Vec<String>,
+    },
+    Pushed {
+        session_id: SessionId,
+        result: WorkspacePushResult,
+    },
     SessionUpserted {
         session: SessionSummary,
         select: bool,
@@ -258,22 +267,69 @@ pub fn spawn_load_session_details(
     });
 }
 
-pub fn spawn_load_diff(
+pub fn spawn_load_diff_scoped(
+    api: ApiClient,
+    tx: mpsc::UnboundedSender<ActionResult>,
+    session_id: SessionId,
+    scope: &str,
+    silent: bool,
+) {
+    let scope_owned = scope.to_string();
+    tokio::spawn(async move {
+        let path = format!("/api/sessions/{session_id}/diff?scope={scope_owned}");
+        match api.get_json::<WorkspaceDiffStatus>(&path).await {
+            Ok(status) => {
+                let _ = tx.send(ActionResult::DiffLoaded { session_id, status });
+            }
+            Err(e) => {
+                if !silent {
+                    let _ = tx.send(ActionResult::Toast {
+                        message: format!("Diff failed: {e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        }
+    });
+}
+
+pub fn spawn_load_files(
+    api: ApiClient,
+    tx: mpsc::UnboundedSender<ActionResult>,
+    session_id: SessionId,
+) {
+    tokio::spawn(async move {
+        if let Ok(res) = api
+            .get_json::<WorkspaceFilesResult>(&format!("/api/sessions/{session_id}/files"))
+            .await
+        {
+            let _ = tx.send(ActionResult::FilesLoaded {
+                session_id,
+                files: res.files,
+            });
+        }
+    });
+}
+
+pub fn spawn_push(
     api: ApiClient,
     tx: mpsc::UnboundedSender<ActionResult>,
     session_id: SessionId,
 ) {
     tokio::spawn(async move {
         match api
-            .get_json::<WorkspaceDiffStatus>(&format!("/api/sessions/{session_id}/diff"))
+            .post_json::<WorkspacePushResult>(
+                &format!("/api/sessions/{session_id}/push"),
+                &json!({}),
+            )
             .await
         {
-            Ok(status) => {
-                let _ = tx.send(ActionResult::DiffLoaded { session_id, status });
+            Ok(result) => {
+                let _ = tx.send(ActionResult::Pushed { session_id, result });
             }
             Err(e) => {
                 let _ = tx.send(ActionResult::Toast {
-                    message: format!("Diff failed: {e}"),
+                    message: format!("Push failed: {e}"),
                     is_error: true,
                 });
             }

@@ -83,10 +83,13 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
         .route("/api/sessions/{id}/fork", post(api::fork_session))
         .route("/api/sessions/{id}/move", post(api::move_session))
         .route("/api/sessions/{id}/diff", get(api::session_workspace_diff))
+        .route("/api/sessions/{id}/files", get(api::session_workspace_files))
         .route(
             "/api/sessions/{id}/commit",
             post(api::session_workspace_commit),
         )
+        .route("/api/sessions/{id}/push", post(api::session_workspace_push))
+        .route("/api/sessions/{id}/pr", post(api::session_workspace_pr))
         .route(
             "/api/sessions/{id}/revert",
             post(api::session_workspace_revert),

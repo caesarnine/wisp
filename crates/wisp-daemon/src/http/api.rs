@@ -413,12 +413,69 @@ pub(super) async fn drain_local_sessions(
     }
 }
 
+#[derive(Deserialize, Default)]
+pub(super) struct DiffQuery {
+    #[serde(default)]
+    scope: Option<String>,
+}
+
 pub(super) async fn session_workspace_diff(
     State(sup): State<Arc<Supervisor>>,
     Path(id): Path<SessionId>,
+    Query(q): Query<DiffQuery>,
 ) -> Response {
-    match sup.workspace_diff_routed(&id).await {
+    match sup.workspace_diff_routed(&id, q.scope).await {
         Ok(status) => Json(status).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn session_workspace_push(
+    State(sup): State<Arc<Supervisor>>,
+    Path(id): Path<SessionId>,
+) -> Response {
+    match sup.workspace_push_routed(&id).await {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct CreatePrRequest {
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    draft: bool,
+}
+
+pub(super) async fn session_workspace_pr(
+    State(sup): State<Arc<Supervisor>>,
+    Path(id): Path<SessionId>,
+    Json(req): Json<CreatePrRequest>,
+) -> Response {
+    match sup
+        .workspace_pr_routed(&id, req.title, req.body, req.draft)
+        .await
+    {
+        Ok(result) => (StatusCode::CREATED, Json(result)).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct FilesQuery {
+    #[serde(default)]
+    q: Option<String>,
+}
+
+pub(super) async fn session_workspace_files(
+    State(sup): State<Arc<Supervisor>>,
+    Path(id): Path<SessionId>,
+    Query(query): Query<FilesQuery>,
+) -> Response {
+    match sup.workspace_files_routed(&id, query.q).await {
+        Ok(result) => Json(result).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
 }

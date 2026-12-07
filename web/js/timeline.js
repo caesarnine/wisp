@@ -1,5 +1,6 @@
-// Keyed incremental timeline renderer, thinking indicator, scroll-to-latest, and port detection.
+// Keyed incremental timeline renderer, exploration folding, inline Edit diffs, thread strip & ⌘F search.
 import {
+  computeSessionUsage,
   copyText,
   el,
   escapeHtml,
@@ -7,12 +8,20 @@ import {
   formatPermissionModeLabel,
   formatStateLabel,
   formatTime,
+  formatTokensCompact,
   formatWorkspaceTail,
   hooks,
+  isSessionUnreadDone,
   showToast,
   state,
 } from "./state.js";
-import { inspectWorkspaceBlob, renderDiffLinesHtml, renderMarkdown } from "./markdown.js";
+import {
+  buildEditDiffText,
+  inspectWorkspaceBlob,
+  renderCompactDiffHtml,
+  renderDiffLinesHtml,
+  renderMarkdown,
+} from "./markdown.js";
 
 export function extractLoopbackPorts(text) {
   if (!text) return [];
@@ -136,6 +145,87 @@ function formatToolPayload(val) {
   return JSON.stringify(val, null, 2);
 }
 
+function isReadOnlyExploreTool(name) {
+  const n = String(name || "").trim().toLowerCase();
+  if (!n || n.startsWith("wisp_") || n.includes("mcp")) return false;
+  return (
+    n === "read" ||
+    n === "read_file" ||
+    n === "view" ||
+    n === "view_file" ||
+    n === "grep" ||
+    n === "ripgrep" ||
+    n === "search" ||
+    n === "grep_search" ||
+    n === "glob" ||
+    n === "find" ||
+    n === "find_by_name" ||
+    n === "ls" ||
+    n === "list" ||
+    n === "list_dir" ||
+    n === "websearch" ||
+    n === "web_search" ||
+    n === "webfetch" ||
+    n === "fetch"
+  );
+}
+
+function isSearchToolName(name) {
+  const n = String(name || "").toLowerCase();
+  return n.includes("grep") || n.includes("glob") || n.includes("search") || n.includes("find");
+}
+
+function summarizeExploreCluster(tools) {
+  let reads = 0;
+  let searches = 0;
+  let lists = 0;
+  let running = 0;
+  for (const t of tools) {
+    if (t.output === null) running++;
+    const n = String(t.name || "").toLowerCase();
+    if (isSearchToolName(n)) searches++;
+    else if (n === "ls" || n.startsWith("list")) lists++;
+    else reads++;
+  }
+  const bits = [];
+  if (reads > 0) bits.push(`${reads} file${reads === 1 ? "" : "s"}`);
+  if (searches > 0) bits.push(`${searches} search${searches === 1 ? "" : "es"}`);
+  if (lists > 0) bits.push(`${lists} dir${lists === 1 ? "" : "s"}`);
+  const verb = running > 0 ? "Exploring" : "Explored";
+  return `${verb} ${bits.join(" · ") || `${tools.length} items`}`;
+}
+
+function foldExploreToolClusters(rawBlocks) {
+  const out = [];
+  let i = 0;
+  while (i < rawBlocks.length) {
+    const b = rawBlocks[i];
+    if (b.kind === "tool" && !b.is_error && isReadOnlyExploreTool(b.name)) {
+      let j = i + 1;
+      while (
+        j < rawBlocks.length &&
+        rawBlocks[j].kind === "tool" &&
+        !rawBlocks[j].is_error &&
+        isReadOnlyExploreTool(rawBlocks[j].name)
+      ) {
+        j++;
+      }
+      if (j - i >= 2) {
+        const group = rawBlocks.slice(i, j);
+        out.push({
+          key: `explore:${group[0].seq}`,
+          kind: "explore_cluster",
+          tools: group,
+        });
+        i = j;
+        continue;
+      }
+    }
+    out.push(b);
+    i++;
+  }
+  return out;
+}
 function isLifecycleNoiseEvent(kind) {
   return (
     kind.type === "session_state_changed" ||
@@ -281,15 +371,20 @@ function buildTimelineBlocks(events, activeSession) {
     });
   }
 
-  return blocks;
+  return foldExploreToolClusters(blocks);
 }
 
 function blockFingerprint(b, driverLabel) {
   if (b.kind === "assistant") {
-    return `${driverLabel}:${b.assistant.length}:${b.reasoning.length}:${b.stop_reason || ""}:${b.usage ? b.usage.output_tokens : ""}`;
+    const costKey = b.usage && typeof b.usage.cost_usd === "number" ? b.usage.cost_usd.toFixed(4) : "";
+    return `${driverLabel}:${b.assistant.length}:${b.reasoning.length}:${b.stop_reason || ""}:${b.usage ? b.usage.output_tokens : ""}:${costKey}`;
   }
   if (b.kind === "tool") {
     return `${b.output === null ? "run" : b.is_error ? "err" : "ok"}:${b.output ? JSON.stringify(b.output).length : 0}`;
+  }
+  if (b.kind === "explore_cluster") {
+    const done = b.tools.filter((t) => t.output !== null).length;
+    return `${b.tools.length}:${done}`;
   }
   if (b.kind === "lifecycle") {
     return String(b.events.length);
@@ -315,7 +410,13 @@ function flashCopyFeedback(btn, text, toastLabel) {
 }
 
 function patchAssistantEntry(wrap, b, driverLabel) {
-  const usageStr = b.usage ? `${b.usage.input_tokens}↑ ${b.usage.output_tokens}↓` : null;
+  const costStr =
+    b.usage && typeof b.usage.cost_usd === "number" && b.usage.cost_usd > 0
+      ? ` · $${b.usage.cost_usd.toFixed(3)}`
+      : "";
+  const usageStr = b.usage
+    ? `${formatTokensCompact(b.usage.input_tokens)}↑ ${formatTokensCompact(b.usage.output_tokens)}↓${costStr}`
+    : null;
   const statusStr = b.stop_reason ? null : "working…";
   const footerParts = [formatTime(b.ts), usageStr, statusStr].filter(Boolean);
 
@@ -393,29 +494,97 @@ function patchToolEntry(wrap, b) {
   const statusText = b.output === null ? "running…" : b.is_error ? "error" : "ok";
   const statusCls = b.output === null ? "" : b.is_error ? "error" : "ok";
   const argPreview = summarizeToolCall(b.name, b.input);
+  const editDiff = buildEditDiffText(b.name, b.input);
   const inputFmt = formatToolPayload(b.input);
   const outputFmt = b.output !== null ? formatToolPayload(b.output) : null;
 
+  const statBadge =
+    editDiff && (editDiff.insertions || editDiff.deletions)
+      ? `<span class="change-stats">${editDiff.insertions ? `<span class="stat-ins">+${editDiff.insertions}</span>` : ""}${editDiff.deletions ? `<span class="stat-del">-${editDiff.deletions}</span>` : ""}</span>`
+      : "";
+
+  const bodySection = editDiff
+    ? `
+      <div class="tool-diff-box">
+        <div class="tool-diff-bar">
+          <span class="tool-section-label">Patch preview</span>
+          <button type="button" class="text-btn btn-open-in-changes" data-diff-path="${escapeHtml(editDiff.path)}">Open in Changes →</button>
+        </div>
+        ${renderCompactDiffHtml(editDiff.diff, { maxLines: 26 })}
+      </div>
+      ${
+        outputFmt !== null
+          ? `<div><div class="tool-section-label">Output</div><pre class="tool-pre">${escapeHtml(outputFmt)}</pre></div>`
+          : ""
+      }
+    `
+    : `
+      <div>
+        <div class="tool-section-label">Input</div>
+        <pre class="tool-pre">${escapeHtml(inputFmt)}</pre>
+      </div>
+      ${
+        outputFmt !== null
+          ? `<div><div class="tool-section-label">Output</div><pre class="tool-pre">${escapeHtml(outputFmt)}</pre></div>`
+          : ""
+      }
+    `;
+
   wrap.innerHTML = `
-    <details class="entry-tool" ${wasOpen ? "open" : ""}>
+    <details class="entry-tool ${editDiff ? "entry-tool-edit" : ""}" ${wasOpen ? "open" : ""}>
       <summary>
         <span class="tool-summary-left">
           <span class="tool-name-tag">${escapeHtml(b.name)}</span>
           <span class="tool-arg-preview">${escapeHtml(argPreview)}</span>
         </span>
-        <span class="tool-status ${statusCls}">${statusText}</span>
+        <span class="tool-summary-right">
+          ${statBadge}
+          <span class="tool-status ${statusCls}">${statusText}</span>
+        </span>
       </summary>
       <div class="tool-body">
-        <div>
-          <div class="tool-section-label">Input</div>
-          <pre class="tool-pre">${escapeHtml(inputFmt)}</pre>
-        </div>
-        ${
-          outputFmt !== null
-            ? `<div><div class="tool-section-label">Output</div><pre class="tool-pre">${escapeHtml(outputFmt)}</pre></div>`
-            : ""
-        }
+        ${bodySection}
       </div>
+    </details>
+  `;
+
+  const openBtn = wrap.querySelector(".btn-open-in-changes");
+  if (openBtn) {
+    openBtn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      hooks.openFileInChanges(openBtn.dataset.diffPath || null);
+    };
+  }
+}
+
+function patchExploreClusterEntry(wrap, b) {
+  const wasOpen = wrap.querySelector("details") ? wrap.querySelector("details").open : false;
+  const label = summarizeExploreCluster(b.tools);
+  const stillRunning = b.tools.some((t) => t.output === null);
+  const rowsHtml = b.tools
+    .map((t) => {
+      const arg = summarizeToolCall(t.name, t.input);
+      const st = t.output === null ? "running…" : "ok";
+      return `
+        <div class="explore-item">
+          <span class="explore-item-name">${escapeHtml(t.name)}</span>
+          <span class="explore-item-arg truncate" title="${escapeHtml(arg)}">${escapeHtml(arg)}</span>
+          <span class="tool-status ${t.output === null ? "" : "ok"}">${st}</span>
+        </div>
+      `;
+    })
+    .join("");
+
+  wrap.innerHTML = `
+    <details class="entry-tool-cluster" ${wasOpen ? "open" : ""}>
+      <summary>
+        <span class="tool-summary-left">
+          <span class="explore-label">${escapeHtml(label)}</span>
+        </span>
+        <span class="tool-status ${stillRunning ? "" : "ok"}">${stillRunning ? "running…" : `${b.tools.length} calls`}</span>
+      </summary>
+      <div class="explore-list">${rowsHtml}</div>
     </details>
   `;
 }
@@ -708,6 +877,7 @@ export function renderTimeline() {
       node.dataset.fp = fp;
       if (b.kind === "assistant") patchAssistantEntry(node, b, driverLabel);
       else if (b.kind === "tool") patchToolEntry(node, b);
+      else if (b.kind === "explore_cluster") patchExploreClusterEntry(node, b);
       else if (b.kind === "lifecycle") patchLifecycleEntry(node, b);
       else if (b.kind === "thinking") patchThinkingEntry(node, b);
       else renderEventEntry(node, b.ev);
@@ -726,12 +896,185 @@ export function renderTimeline() {
   }
 
   if (activeSession) updateQuickChipsVisibility(activeSession);
+  updateSessionUsageHeader(sid);
+  renderThreadStrip();
   hooks.updatePreviewButtonBadge();
+
+  if (state.threadSearch.open && state.threadSearch.query) {
+    applyThreadSearch(state.threadSearch.query, { preserveIndex: true });
+  }
 
   if (wasNearBottom) {
     container.scrollTop = container.scrollHeight;
   }
   updateScrollToLatestBtn();
+}
+
+export function updateSessionUsageHeader(sessionId) {
+  const tag = el("active-usage-tag");
+  const sep = el("active-usage-sep");
+  if (!tag || !sep) return;
+  if (!sessionId) {
+    tag.classList.add("hidden");
+    sep.classList.add("hidden");
+    return;
+  }
+  const u = computeSessionUsage(sessionId);
+  if (!u.hasUsage) {
+    tag.classList.add("hidden");
+    sep.classList.add("hidden");
+    return;
+  }
+  const tokStr = `${formatTokensCompact(u.total)} tok`;
+  const costStr = u.cost > 0 ? ` · $${u.cost.toFixed(3)}` : "";
+  tag.textContent = `${tokStr}${costStr}`;
+  tag.title = `Session total: ${u.input.toLocaleString()} input + ${u.output.toLocaleString()} output tokens${u.cost > 0 ? ` ($${u.cost.toFixed(4)})` : ""}`;
+  tag.classList.remove("hidden");
+  sep.classList.remove("hidden");
+}
+
+export function renderThreadStrip() {
+  const strip = el("thread-strip");
+  if (!strip) return;
+  const active = state.sessions.get(state.activeSessionId);
+  if (!active || !active.thread_id) {
+    strip.classList.add("hidden");
+    strip.innerHTML = "";
+    return;
+  }
+  const peers = Array.from(state.sessions.values())
+    .filter((s) => s.thread_id === active.thread_id && s.state !== "moved")
+    .sort((a, b) => a.session_id.localeCompare(b.session_id));
+
+  if (peers.length < 2) {
+    strip.classList.add("hidden");
+    strip.innerHTML = "";
+    return;
+  }
+
+  strip.classList.remove("hidden");
+  strip.innerHTML = `<span class="thread-strip-label">Thread</span>`;
+  const pillsWrap = document.createElement("div");
+  pillsWrap.className = "thread-strip-peers";
+
+  peers.forEach((p, idx) => {
+    if (idx > 0) {
+      const arrow = document.createElement("span");
+      arrow.className = "thread-strip-link";
+      arrow.textContent = "↔";
+      pillsWrap.appendChild(arrow);
+    }
+    const isAct = p.session_id === active.session_id;
+    const unread = isSessionUnreadDone(p);
+    const dotCls = unread ? "dot-unread" : `dot-${p.state}`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `thread-peer-pill ${isAct ? "active" : ""}`;
+    btn.title = `Switch to @${p.owner_name || "local"} / ${p.title} (${p.driver} · ${formatStateLabel(p.state)})`;
+    btn.innerHTML = `
+      <span class="dot-state ${dotCls}"></span>
+      <span class="thread-peer-name">@${escapeHtml(p.owner_name || "local")}/${escapeHtml(p.title)}</span>
+      <span class="thread-peer-drv">${escapeHtml(p.driver)}</span>
+    `;
+    btn.onclick = () => {
+      if (!isAct) hooks.selectSession(p.session_id);
+    };
+    pillsWrap.appendChild(btn);
+  });
+
+  strip.appendChild(pillsWrap);
+}
+
+// ── Scoped In-Thread / Diff Search (⌘F) ─────────────────────────────────────
+
+function clearSearchHighlights() {
+  document.querySelectorAll(".search-hit-node").forEach((n) => {
+    n.classList.remove("search-hit-node", "search-hit-active");
+  });
+}
+
+function focusSearchMatch(idx) {
+  const matches = state.threadSearch.matches;
+  const countEl = el("thread-search-count");
+  if (!matches.length) {
+    if (countEl) countEl.textContent = "0/0";
+    return;
+  }
+  const wrapped = ((idx % matches.length) + matches.length) % matches.length;
+  state.threadSearch.activeIdx = wrapped;
+  matches.forEach((n, i) => n.classList.toggle("search-hit-active", i === wrapped));
+  const target = matches[wrapped];
+  // Auto-open collapsed <details> containing the match
+  let cur = target.parentElement;
+  while (cur) {
+    if (cur.tagName === "DETAILS" && !cur.open) cur.open = true;
+    cur = cur.parentElement;
+  }
+  target.scrollIntoView({ block: "center", behavior: "smooth" });
+  if (countEl) countEl.textContent = `${wrapped + 1}/${matches.length}`;
+}
+
+export function applyThreadSearch(rawQuery, { preserveIndex = false } = {}) {
+  clearSearchHighlights();
+  const q = String(rawQuery || "").trim().toLowerCase();
+  state.threadSearch.query = q;
+  state.threadSearch.matches = [];
+  if (!q) {
+    if (el("thread-search-count")) el("thread-search-count").textContent = "0/0";
+    return;
+  }
+
+  const hits = [];
+  const timeline = el("timeline");
+  if (timeline) {
+    timeline.querySelectorAll(".entry").forEach((entry) => {
+      if ((entry.textContent || "").toLowerCase().includes(q)) {
+        entry.classList.add("search-hit-node");
+        hits.push(entry);
+      }
+    });
+  }
+  if (state.preview.open && state.workbenchTab === "changes") {
+    const diffView = el("changes-diff-view");
+    if (diffView) {
+      diffView.querySelectorAll(".sdiff-row, .sdiff-split-row").forEach((row) => {
+        if ((row.textContent || "").toLowerCase().includes(q)) {
+          row.classList.add("search-hit-node");
+          hits.push(row);
+        }
+      });
+    }
+  }
+
+  state.threadSearch.matches = hits;
+  if (hits.length === 0) {
+    if (el("thread-search-count")) el("thread-search-count").textContent = "0/0";
+    return;
+  }
+  const nextIdx = preserveIndex
+    ? Math.min(state.threadSearch.activeIdx, hits.length - 1)
+    : 0;
+  focusSearchMatch(nextIdx);
+}
+
+export function openThreadSearch() {
+  const bar = el("thread-search-bar");
+  const inp = el("thread-search-input");
+  if (!bar || !inp) return;
+  state.threadSearch.open = true;
+  bar.classList.remove("hidden");
+  inp.focus();
+  inp.select();
+  if (inp.value.trim()) applyThreadSearch(inp.value);
+}
+
+export function closeThreadSearch() {
+  const bar = el("thread-search-bar");
+  state.threadSearch.open = false;
+  state.threadSearch.query = "";
+  state.threadSearch.matches = [];
+  clearSearchHighlights();
+  if (bar) bar.classList.add("hidden");
 }
 
 export function wireTimelineEvents() {
@@ -743,4 +1086,24 @@ export function wireTimelineEvents() {
   if (btn) {
     btn.onclick = () => scrollTimelineToBottom();
   }
+
+  const searchInp = el("thread-search-input");
+  if (searchInp) {
+    searchInp.oninput = (e) => applyThreadSearch(e.target.value);
+    searchInp.onkeydown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeThreadSearch();
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        focusSearchMatch(state.threadSearch.activeIdx + (e.shiftKey ? -1 : 1));
+      }
+    };
+  }
+  const prevBtn = el("btn-search-prev");
+  if (prevBtn) prevBtn.onclick = () => focusSearchMatch(state.threadSearch.activeIdx - 1);
+  const nextBtn = el("btn-search-next");
+  if (nextBtn) nextBtn.onclick = () => focusSearchMatch(state.threadSearch.activeIdx + 1);
+  const closeBtn = el("btn-search-close");
+  if (closeBtn) closeBtn.onclick = () => closeThreadSearch();
 }

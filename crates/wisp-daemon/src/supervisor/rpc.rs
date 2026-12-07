@@ -341,9 +341,11 @@ impl SupervisorRpc {
                             .move_session(&session_id, &target_node, target_workspace_hint)
                             .await?,
                     }),
-                    RpcRequest::WorkspaceDiff { session_id } => Ok(RpcResponse::WorkspaceDiff {
-                        status: sup.workspace_diff_local(&session_id).await?,
-                    }),
+                    RpcRequest::WorkspaceDiff { session_id, scope } => {
+                        Ok(RpcResponse::WorkspaceDiff {
+                            status: sup.workspace_diff_local(&session_id, scope).await?,
+                        })
+                    }
                     RpcRequest::WorkspaceCommit {
                         session_id,
                         message,
@@ -354,6 +356,24 @@ impl SupervisorRpc {
                     RpcRequest::WorkspaceRevert { session_id, path } => {
                         sup.workspace_revert_local(&session_id, path).await?;
                         Ok(RpcResponse::Ok)
+                    }
+                    RpcRequest::WorkspacePush { session_id } => Ok(RpcResponse::WorkspacePush {
+                        result: sup.workspace_push_local(&session_id).await?,
+                    }),
+                    RpcRequest::WorkspacePr {
+                        session_id,
+                        title,
+                        body,
+                        draft,
+                    } => Ok(RpcResponse::WorkspacePr {
+                        result: sup
+                            .workspace_pr_local(&session_id, title, body, draft)
+                            .await?,
+                    }),
+                    RpcRequest::WorkspaceFiles { session_id, query } => {
+                        Ok(RpcResponse::WorkspaceFiles {
+                            result: sup.workspace_files_local(&session_id, query).await?,
+                        })
                     }
                     RpcRequest::ExportWorkspaceDelta { session_id } => {
                         Ok(RpcResponse::WorkspaceDelta {

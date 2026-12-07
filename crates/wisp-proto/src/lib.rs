@@ -719,6 +719,31 @@ pub struct WorkspaceDiffStatus {
     pub files: Vec<WorkspaceFileChange>,
     #[serde(default)]
     pub diff: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspacePushResult {
+    #[serde(default)]
+    pub branch: Option<String>,
+    pub remote: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspacePrResult {
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceFilesResult {
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -969,6 +994,8 @@ pub enum RpcRequest {
     /// Live workspace diff & git review operations routed to the session owner node.
     WorkspaceDiff {
         session_id: SessionId,
+        #[serde(default)]
+        scope: Option<String>,
     },
     WorkspaceCommit {
         session_id: SessionId,
@@ -980,6 +1007,22 @@ pub enum RpcRequest {
         session_id: SessionId,
         #[serde(default)]
         path: Option<String>,
+    },
+    WorkspacePush {
+        session_id: SessionId,
+    },
+    WorkspacePr {
+        session_id: SessionId,
+        title: String,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        draft: bool,
+    },
+    WorkspaceFiles {
+        session_id: SessionId,
+        #[serde(default)]
+        query: Option<String>,
     },
     /// Pack the session's current uncommitted diff into a BLAKE3 delta so a peer can pull changes back.
     ExportWorkspaceDelta {
@@ -1033,6 +1076,15 @@ pub enum RpcResponse {
     },
     WorkspaceCommit {
         result: WorkspaceCommitResult,
+    },
+    WorkspacePush {
+        result: WorkspacePushResult,
+    },
+    WorkspacePr {
+        result: WorkspacePrResult,
+    },
+    WorkspaceFiles {
+        result: WorkspaceFilesResult,
     },
     WorkspaceDelta {
         delta: WorkspaceDeltaRef,

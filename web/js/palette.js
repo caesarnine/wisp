@@ -1,16 +1,19 @@
-// ⌘K Command Palette with keyboard navigation and scrollIntoView.
+// ⌘K Command Palette with multi-token fuzzy search, keyboard navigation, and live config pickers.
 import {
   el,
   escapeHtml,
   formatEffortLabel,
   formatPermissionModeLabel,
   formatStateLabel,
+  fuzzyScore,
   getAttentionSessions,
+  getAttentionTier,
   getDriverDescriptor,
   getEffortOptionsFor,
   getPermissionModesFor,
   getSortedPeers,
   hooks,
+  isSessionUnreadDone,
   setSidebarCollapsed,
   showToast,
   state,
@@ -19,8 +22,14 @@ import { dispatchToTarget, resolveInlineAtAddress } from "./composer.js";
 
 export function buildPaletteItems(rawQuery) {
   const q = rawQuery.trim();
-  const ql = q.toLowerCase();
+  const hasQ = q.length > 0;
   const items = [];
+
+  const pushScored = (item, haystack, groupOrder) => {
+    const score = fuzzyScore(haystack, q);
+    if (score === null) return;
+    items.push({ ...item, _score: score, _groupOrder: groupOrder });
+  };
 
   const inline = resolveInlineAtAddress(q);
   if (inline) {
@@ -35,19 +44,32 @@ export function buildPaletteItems(rawQuery) {
       sub: t.type === "session" ? "direct prompt" : "new session",
       dotClass: "dot-running",
       run: () => dispatchToTarget(t, inline.body, { kind: "direct" }),
+      _score: -100,
+      _groupOrder: 0,
     });
   }
 
   const urgent = getAttentionSessions();
-  if (urgent.length > 0 && (!ql || "next approval attention".includes(ql))) {
+  if (urgent.length > 0) {
     const first = urgent[0];
-    items.push({
-      group: "Needs Attention",
-      title: `Review pending approval · @${first.owner_name || "local"} / ${first.title}`,
-      sub: `${urgent.length} waiting · Alt+A`,
-      dotClass: "dot-waiting_approval",
-      run: () => hooks.selectSession(first.session_id),
-    });
+    const tier = getAttentionTier(first);
+    const label =
+      tier === 0
+        ? `Review pending approval · @${first.owner_name || "local"} / ${first.title}`
+        : tier === 1
+          ? `Inspect failed session · @${first.owner_name || "local"} / ${first.title}`
+          : `Open finished session · @${first.owner_name || "local"} / ${first.title}`;
+    pushScored(
+      {
+        group: "Needs Attention",
+        title: label,
+        sub: `${urgent.length} waiting · Alt+A`,
+        dotClass: tier === 0 ? "dot-waiting_approval" : tier === 1 ? "dot-failed" : "dot-unread",
+        run: () => hooks.selectSession(first.session_id),
+      },
+      `next approval attention failed done unread ${first.title} ${first.owner_name || "local"}`,
+      1
+    );
   }
 
   const sessions = Array.from(state.sessions.values()).sort(
@@ -55,32 +77,43 @@ export function buildPaletteItems(rawQuery) {
   );
   for (const s of sessions) {
     const owner = s.owner_name || "local";
-    const hay = `@${owner} ${owner}/${s.title} ${s.title} ${s.driver} ${s.session_id}`.toLowerCase();
-    if (!ql || hay.includes(ql)) {
-      items.push({
+    const unread = isSessionUnreadDone(s);
+    const hay = `@${owner} ${owner}/${s.title} ${s.title} ${s.driver} ${s.model || ""} ${s.session_id}`;
+    pushScored(
+      {
         group: "Sessions",
         title: `@${owner} / ${s.title}`,
-        sub: `${s.driver} · ${formatStateLabel(s.state)}${s.pending_approvals > 0 ? ` · ${s.pending_approvals} pending` : ""}`,
-        dotClass: `dot-${s.state}`,
+        sub: `${s.driver} · ${unread ? "done (unread)" : formatStateLabel(s.state)}${s.pending_approvals > 0 ? ` · ${s.pending_approvals} pending` : ""}`,
+        dotClass: unread ? "dot-unread" : `dot-${s.state}`,
         run: () => hooks.selectSession(s.session_id),
-      });
-    }
+      },
+      hay,
+      2
+    );
   }
 
   for (const p of getSortedPeers()) {
-    const hay = `new session start @${p.label} ${p.label}`.toLowerCase();
-    if (!ql || hay.includes(ql)) {
-      items.push({
+    const hay = `new session start @${p.label} ${p.label}`;
+    pushScored(
+      {
         group: "Machines",
         title: `New session on @${p.label}`,
         sub: p.is_local ? "this computer" : p.online ? "online" : "offline",
         dotClass: p.is_local || p.online ? "dot-running" : "dot-cold",
         run: () => hooks.openNewSessionForNode(p.endpoint_id),
-      });
-    }
+      },
+      hay,
+      3
+    );
   }
 
   const actions = [
+    {
+      title: "Keyboard shortcuts reference",
+      sub: "⌘/",
+      keywords: "shortcuts hotkeys keys help cheatsheet",
+      run: () => hooks.openShortcutsModal(),
+    },
     {
       title: "Connect your phone (QR code & notifications)",
       sub: "phone",
@@ -131,14 +164,14 @@ export function buildPaletteItems(rawQuery) {
   if (state.activeSessionId) {
     actions.unshift(
       {
-        title: "Open Changes (git diff, commit, pull)",
-        sub: "git",
-        keywords: "changes git diff commit revert pull back worktree",
+        title: "Open Changes (git diff, commit, push, PR)",
+        sub: "⌘⇧D",
+        keywords: "changes git diff commit revert pull back worktree split unified",
         run: () => hooks.openWorkbenchDrawer("changes"),
       },
       {
         title: "Open Terminal",
-        sub: "shell",
+        sub: "⌘J",
         keywords: "terminal shell pty bash zsh interactive remote",
         run: () => hooks.openWorkbenchDrawer("terminal"),
       },
@@ -149,28 +182,52 @@ export function buildPaletteItems(rawQuery) {
         run: () => hooks.openWorkbenchDrawer("preview"),
       },
       {
+        title: "Find in thread or diff",
+        sub: "⌘F",
+        keywords: "search find grep filter timeline diff",
+        run: () => hooks.openThreadSearch(),
+      },
+      {
+        title: "Switch model…",
+        sub: "⌘⇧M",
+        keywords: "model llm opus sonnet haiku gpt codex custom",
+        run: () => setTimeout(() => hooks.openComposerPicker("model"), 10),
+      },
+      {
+        title: "Switch reasoning effort…",
+        sub: "⌘⇧E",
+        keywords: "effort thinking reasoning low medium high max",
+        run: () => setTimeout(() => hooks.openComposerPicker("effort"), 10),
+      },
+      {
+        title: "Switch review mode…",
+        sub: "⌘⇧A",
+        keywords: "review mode permission approval auto bypass no restrictions ask plan",
+        run: () => setTimeout(() => hooks.openComposerPicker("permission"), 10),
+      },
+      {
+        title: "Push branch to remote",
+        sub: "git push",
+        keywords: "push git origin remote branch upstream",
+        run: () => hooks.pushActiveBranch(),
+      },
+      {
+        title: "Create GitHub Pull Request…",
+        sub: "gh pr",
+        keywords: "pr pull request github gh ship",
+        run: () => hooks.openPrModal(),
+      },
+      {
+        title: "Review diff with agent",
+        sub: "review",
+        keywords: "review diff audit code quality bugs agent",
+        run: () => hooks.reviewDiffWithAgent(),
+      },
+      {
         title: "Rename this session",
         sub: "rename",
         keywords: "rename title edit session",
         run: () => hooks.openRenameModal(),
-      },
-      {
-        title: "Switch model…",
-        sub: "model",
-        keywords: "model llm opus sonnet haiku gpt codex custom",
-        run: () => {
-          const sel = el("composer-model");
-          if (sel && !sel.classList.contains("hidden")) sel.focus();
-        },
-      },
-      {
-        title: "Switch review mode…",
-        sub: "review",
-        keywords: "review mode permission approval auto bypass no restrictions ask plan",
-        run: () => {
-          const sel = el("composer-permission");
-          if (sel && !sel.classList.contains("hidden")) sel.focus();
-        },
       },
       {
         title: "Set custom model ID…",
@@ -223,47 +280,53 @@ export function buildPaletteItems(rawQuery) {
     );
   }
   for (const act of actions) {
-    if (!ql || act.title.toLowerCase().includes(ql) || act.keywords.includes(ql)) {
-      items.push({
+    pushScored(
+      {
         group: "Actions",
         title: act.title,
         sub: act.sub,
         dotClass: null,
         run: act.run,
-      });
-    }
+      },
+      `${act.title} ${act.keywords}`,
+      4
+    );
   }
 
-  // Dynamic quick Model & Effort switches when filtering in ⌘K
+  // Dynamic quick Model, Effort & Review Mode switches when filtering in ⌘K
   const activeSess = state.activeSessionId ? state.sessions.get(state.activeSessionId) : null;
-  if (activeSess && ql) {
+  if (activeSess && hasQ) {
     const desc = getDriverDescriptor(activeSess.owner_node, activeSess.driver);
     const models = (desc && Array.isArray(desc.models) && desc.models) || [];
     for (const m of models) {
-      const hay = `model ${m.id} ${m.label} ${m.description || ""}`.toLowerCase();
-      if (hay.includes(ql)) {
-        items.push({
+      const hay = `model ${activeSess.driver} ${m.id} ${m.label} ${m.description || ""}`;
+      pushScored(
+        {
           group: "Model",
           title: `Use ${m.label}`,
           sub: activeSess.model === m.id ? "active" : m.id,
           dotClass: activeSess.model === m.id ? "dot-running" : null,
           run: () => hooks.updateActiveSessionConfig({ model: m.id }),
-        });
-      }
+        },
+        hay,
+        5
+      );
     }
     const { levels } = getEffortOptionsFor(desc, activeSess.model || "");
     for (const lv of levels) {
       const lbl = formatEffortLabel(lv);
-      const hay = `effort thinking reasoning ${lv} ${lbl}`.toLowerCase();
-      if (hay.includes(ql)) {
-        items.push({
+      const hay = `effort thinking reasoning ${lv} ${lbl}`;
+      pushScored(
+        {
           group: "Effort",
           title: `Set effort: ${lbl}`,
           sub: activeSess.effort === lv ? "active" : lv,
           dotClass: activeSess.effort === lv ? "dot-running" : null,
           run: () => hooks.updateActiveSessionConfig({ effort: lv }),
-        });
-      }
+        },
+        hay,
+        6
+      );
     }
     const permModes = getPermissionModesFor(desc);
     if (permModes.length > 0) {
@@ -276,21 +339,26 @@ export function buildPaletteItems(rawQuery) {
         })),
       ];
       for (const me of modeEntries) {
-        const hay = `review mode permission approval ${me.id} ${me.label} ${me.extra}`.toLowerCase();
-        if (hay.includes(ql)) {
-          const isAct = (activeSess.permission_mode || "") === me.id;
-          items.push({
+        const hay = `review mode permission approval ${me.id} ${me.label} ${me.extra}`;
+        const isAct = (activeSess.permission_mode || "") === me.id;
+        pushScored(
+          {
             group: "Review Mode",
             title: `Set review mode: ${me.label}`,
             sub: isAct ? "active" : me.id || "default",
             dotClass: isAct ? "dot-running" : me.id === "bypass" ? "dot-failed" : null,
             run: () => hooks.updateActiveSessionConfig({ permission_mode: me.id || null }),
-          });
-        }
+          },
+          hay,
+          7
+        );
       }
     }
   }
 
+  if (hasQ) {
+    items.sort((a, b) => a._groupOrder - b._groupOrder || a._score - b._score);
+  }
   return items;
 }
 

@@ -211,14 +211,81 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+pub fn italic() -> Style {
+    Style::default()
+        .fg(Color::Reset)
+        .add_modifier(Modifier::ITALIC)
+}
+
+pub fn unread_dot() -> Style {
+    Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD)
+}
+
 pub fn format_time_hm(ms: i64) -> String {
     if ms <= 0 {
         return String::new();
     }
-    let total_secs = (ms / 1000).rem_euclid(86_400);
+    let secs = ms / 1000;
+    #[cfg(unix)]
+    {
+        let t = secs as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let res = unsafe { libc::localtime_r(&t, &mut tm) };
+        if !res.is_null() {
+            return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+        }
+    }
+    let total_secs = secs.rem_euclid(86_400);
     let h = total_secs / 3600;
     let m = (total_secs % 3600) / 60;
     format!("{h:02}:{m:02}")
+}
+
+/// Multi-token fuzzy matcher returning a lower-is-better score, or `None` if unmatched.
+pub fn fuzzy_score(haystack: &str, query: &str) -> Option<u32> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let hay = haystack.to_ascii_lowercase();
+    let mut score = 0u32;
+    for tok in q.split_whitespace() {
+        if let Some(idx) = hay.find(tok) {
+            let boundary = idx == 0
+                || hay[..idx]
+                    .chars()
+                    .next_back()
+                    .map(|c| matches!(c, ' ' | '/' | '.' | '_' | '@' | '-'))
+                    .unwrap_or(false);
+            score += if boundary { idx as u32 } else { 14 + idx as u32 };
+            continue;
+        }
+        let mut it = hay.chars().enumerate();
+        let mut first = None;
+        let mut prev = None;
+        let mut gaps = 0u32;
+        for tc in tok.chars() {
+            let mut found = None;
+            for (i, hc) in it.by_ref() {
+                if hc == tc {
+                    found = Some(i);
+                    break;
+                }
+            }
+            let pos = found?;
+            if first.is_none() {
+                first = Some(pos);
+            }
+            if let Some(p) = prev {
+                gaps = gaps.saturating_add((pos.saturating_sub(p).saturating_sub(1)) as u32);
+            }
+            prev = Some(pos);
+        }
+        score += 50 + gaps.saturating_mul(2) + (first.unwrap_or(0) as u32) / 2;
+    }
+    Some(score)
 }
 
 pub fn format_tokens(n: u64) -> String {

@@ -2,7 +2,7 @@
 
 > Run Claude Code, Codex, Pi, and OpenCode across your laptop, remote servers, and phone from one browser tab or terminal.
 
-Wisp is a single Rust binary backed by a local SQLite WAL event log and direct peer-to-peer Iroh QUIC connections authenticated with mutual Ed25519 keys (relay fallback for NAT traversal, or `--local-only` to stay strictly on LAN). No account to sign up for, no port forwarding, and Wisp never proxies your API keys or model traffic.
+Wisp is a single Rust binary backed by a local SQLite WAL event log and direct peer-to-peer Iroh QUIC connections authenticated with mutual Ed25519 keys (relay fallback for NAT traversal, or `--local-only` to stay strictly on LAN). Bring your own subscriptions and local CLIs (Claude Pro/Max, ChatGPT Plus/Pro, or provider API keys): there is no account to sign up for, no port forwarding, and Wisp never proxies your API keys or model traffic.
 
 ## Install
 
@@ -12,7 +12,7 @@ Prebuilt macOS / Linux (`arm64`, `x86_64`) binary with SHA-256 verification, ins
 curl -fsSL https://wisp.binal.pub/install.sh | sh
 ```
 
-Or build from source (Rust 1.85+):
+Or build from source (Rust 1.85+, edition 2024):
 
 ```sh
 cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
@@ -39,10 +39,16 @@ cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
    - Click `Phone` in the Web UI (or start with `wisp up --remote`) and scan the QR code over Wi-Fi or Tailscale.
    - `127.0.0.1` stays passwordless by default (pass `--require-auth` to require a token locally too); remote browsers authenticate via an `HttpOnly` signed cookie or `0600` bearer token.
 
+## Interfaces and Review Loop
+
+- Embedded Web UI (`127.0.0.1:7420`): sidebar grouped by machine or inter-agent thread (with live participants strip), 4-state attention inbox (needs approval, failed, done unread, idle; `Alt+A` jumps to next item), unified and split git diff viewer with uncommitted and branch diff scopes, clickable inline diff comments attached as composer chips, commit/push/PR actions, remote terminal, and dev-server previews.
+- Terminal UI (`wisp tui`): adaptive ANSI palette, `Ctrl+K` fuzzy session switcher, live `/` slash and `@file` autocomplete, inline git diffs (`v`), single-keystroke approvals (`a`/`s`/`d`), and `!` next-attention jump.
+- Mobile companion: QR-paired PWA over Wi-Fi or Tailscale for reviewing diffs, approving or denying tool calls, switching model/effort/review settings, and sending follow-ups away from your desk.
+
 ## Core Commands
 
 - `wisp`: start (or attach to) the daemon and open the Web UI
-- `wisp tui`: interactive terminal client
+- `wisp tui`: interactive terminal client (`Ctrl+K` switcher, `/` and `@file` autocomplete)
 - `wisp up [--no-open] [--remote] [--local-only] [--require-auth]`: run daemon directly with network/auth flags
 - `wisp doctor`: inspect agent installs, auth status, and reachable phone URLs
 - `wisp agents [--check-updates] [--refresh]`: inspect agent health and versions across paired machines

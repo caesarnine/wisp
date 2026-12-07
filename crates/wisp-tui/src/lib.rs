@@ -7,6 +7,7 @@ mod ui;
 
 use anyhow::Result;
 use api::{ActionResult, ApiClient, WsNotice};
+use base64::Engine;
 use crossterm::ExecutableCommand;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
@@ -19,11 +20,11 @@ use futures_util::StreamExt;
 use input::InputCtx;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use state::{App, Modal};
-use std::io::stdout;
+use state::{App, InputMode, Modal};
+use std::io::{Write, stdout};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use wisp_proto::{EventKind, WsServerMessage};
+use wisp_proto::{EventKind, SessionState, WsServerMessage};
 
 /// RAII guard that always restores raw mode, alternate screen, mouse capture,
 /// and bracketed paste on drop (normal exit or error).
@@ -108,6 +109,20 @@ async fn run_event_loop(
 
     loop {
         app.clear_expired_toast();
+        if let Some(enable) = app.pending_mouse_toggle.take() {
+            let mut out = stdout();
+            if enable {
+                let _ = out.execute(EnableMouseCapture);
+            } else {
+                let _ = out.execute(DisableMouseCapture);
+            }
+        }
+        if let Some(text) = app.pending_osc52.take() {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+            let mut out = stdout();
+            let _ = write!(out, "\x1b]52;c;{encoded}\x07");
+            let _ = out.flush();
+        }
         terminal.draw(|f| ui::draw(f, app))?;
 
         let ctx = InputCtx {
@@ -158,9 +173,11 @@ fn handle_action_result(app: &mut App, act: ActionResult, ctx: &InputCtx<'_>) {
             app.sort_peers();
             app.lan_pending = lan_pending;
             for s in sessions {
+                app.seed_last_seen_if_absent(&s);
                 app.upsert_session(s);
             }
             if let Some(sid) = app.active_session_id.clone() {
+                app.mark_session_seen(&sid, None);
                 input::load_if_needed(app, &sid, ctx);
             }
         }
@@ -177,10 +194,40 @@ fn handle_action_result(app: &mut App, act: ActionResult, ctx: &InputCtx<'_>) {
                 }
             }
             entry.sort_by_key(|e| e.seq);
-            app.approvals.insert(session_id, approvals);
+            app.approvals.insert(session_id.clone(), approvals);
+            if app.active_session_id.as_deref() == Some(session_id.as_str()) {
+                app.mark_session_seen(&session_id, None);
+            }
+            if !app.diffs.contains_key(&session_id) {
+                api::spawn_load_diff_scoped(
+                    ctx.api.clone(),
+                    ctx.tx.clone(),
+                    session_id,
+                    app.diff_scope.as_str(),
+                    true,
+                );
+            }
         }
         ActionResult::DiffLoaded { session_id, status } => {
             app.diffs.insert(session_id, status);
+        }
+        ActionResult::FilesLoaded { session_id, files } => {
+            app.workspace_files.insert(session_id.clone(), files);
+            if app.input_mode == InputMode::Insert
+                && app.active_session_id.as_deref() == Some(session_id.as_str())
+            {
+                input::update_completion(app, ctx);
+            }
+        }
+        ActionResult::Pushed { session_id, result } => {
+            app.set_toast(result.summary, false);
+            api::spawn_load_diff_scoped(
+                ctx.api.clone(),
+                ctx.tx.clone(),
+                session_id,
+                app.diff_scope.as_str(),
+                true,
+            );
         }
         ActionResult::SessionUpserted {
             session,
@@ -226,7 +273,13 @@ fn handle_action_result(app: &mut App, act: ActionResult, ctx: &InputCtx<'_>) {
         }
         ActionResult::Committed { session_id, result } => {
             app.set_toast(format!("Committed {}", result.commit_hash), false);
-            api::spawn_load_diff(ctx.api.clone(), ctx.tx.clone(), session_id);
+            api::spawn_load_diff_scoped(
+                ctx.api.clone(),
+                ctx.tx.clone(),
+                session_id,
+                app.diff_scope.as_str(),
+                false,
+            );
         }
         ActionResult::Pulled { result } => {
             app.set_toast(
@@ -240,7 +293,13 @@ fn handle_action_result(app: &mut App, act: ActionResult, ctx: &InputCtx<'_>) {
         }
         ActionResult::Reverted { session_id, toast } => {
             app.set_toast(toast, false);
-            api::spawn_load_diff(ctx.api.clone(), ctx.tx.clone(), session_id);
+            api::spawn_load_diff_scoped(
+                ctx.api.clone(),
+                ctx.tx.clone(),
+                session_id,
+                app.diff_scope.as_str(),
+                false,
+            );
         }
         ActionResult::TunnelOpened { info } => {
             app.set_toast(
@@ -312,17 +371,35 @@ fn handle_ws_notice(app: &mut App, notice: WsNotice, ctx: &InputCtx<'_>) {
         WsNotice::Message(msg) => match msg {
             WsServerMessage::Event { event } => {
                 let sid = event.session_id.clone();
+                let ev_seq = event.seq;
                 let is_apr = matches!(
                     event.kind,
                     EventKind::ApprovalRequested { .. } | EventKind::ApprovalResolved { .. }
                 );
+                let is_turn_done = matches!(event.kind, EventKind::TurnCompleted { .. });
                 let is_active = app.active_session_id.as_deref() == Some(sid.as_str());
                 let entry = app.events.entry(sid.clone()).or_default();
-                if !entry.iter().any(|e| e.seq == event.seq) {
+                if !entry.iter().any(|e| e.seq == ev_seq) {
                     entry.push(event);
                     entry.sort_by_key(|e| e.seq);
                     if is_active && !app.auto_follow {
                         app.unseen_below = true;
+                    }
+                }
+                if is_active {
+                    app.mark_session_seen(&sid, Some(ev_seq));
+                }
+                if is_turn_done {
+                    if !is_active {
+                        app.unread_done.insert(sid.clone());
+                    } else {
+                        api::spawn_load_diff_scoped(
+                            ctx.api.clone(),
+                            ctx.tx.clone(),
+                            sid.clone(),
+                            app.diff_scope.as_str(),
+                            true,
+                        );
                     }
                 }
                 if is_apr {
@@ -336,7 +413,28 @@ fn handle_ws_notice(app: &mut App, notice: WsNotice, ctx: &InputCtx<'_>) {
                 }
             }
             WsServerMessage::SessionUpdated { session } => {
+                let sid = session.session_id.clone();
+                let is_active = app.active_session_id.as_deref() == Some(sid.as_str());
+                let prev_state = app
+                    .sessions
+                    .iter()
+                    .find(|s| s.session_id == sid)
+                    .map(|s| s.state);
+                if !is_active
+                    && matches!(
+                        prev_state,
+                        Some(SessionState::Running | SessionState::WaitingApproval)
+                    )
+                    && session.state == SessionState::Idle
+                    && session.pending_approvals == 0
+                {
+                    app.unread_done.insert(sid.clone());
+                }
+                let last_seq = session.last_seq;
                 app.upsert_session(session);
+                if is_active {
+                    app.mark_session_seen(&sid, Some(last_seq));
+                }
             }
             WsServerMessage::SessionDeleted { session_id } => {
                 app.remove_session(&session_id);
@@ -708,7 +806,7 @@ mod tests {
         });
         app.upsert_session(SessionSummary {
             session_id: "ses_gpu_2".into(),
-            thread_id: "thr_4".into(),
+            thread_id: "thr_1".into(),
             title: "Bench Iroh blob sync".into(),
             owner_node: "node_gpu".into(),
             owner_name: "gpu-box".into(),
@@ -726,6 +824,8 @@ mod tests {
             pending_approvals: 0,
             updated_at_ms: 1_765_099_500_000,
         });
+        app.last_seen_seq.insert("ses_gpu_2".into(), 2);
+        app.unread_done.insert("ses_gpu_2".into());
         app.select_session_id("ses_mac_1".into());
         app.diffs.insert(
             "ses_mac_1".into(),
@@ -736,6 +836,8 @@ mod tests {
                 head_commit: Some("7b20583".into()),
                 ahead: 1,
                 behind: 0,
+                scope: Some("working".into()),
+                base_ref: None,
                 files: vec![
                     WorkspaceFileChange {
                         path: "crates/wisp-net/src/framing.rs".into(),
@@ -951,5 +1053,149 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
         let _ = std::fs::create_dir_all(out_dir);
         std::fs::write(format!("{out_dir}/tui-dark.html"), render_html(true)).unwrap();
         std::fs::write(format!("{out_dir}/tui-light.html"), render_html(false)).unwrap();
+    }
+
+    #[test]
+    fn contextual_ctrl_c_closes_modal_clears_draft_and_double_tap_quits() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::new("http://127.0.0.1:7420".into());
+        let client = ApiClient::new(app.base_url.clone(), None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = InputCtx { api: &client, tx: &tx };
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+        // 1. Closes open modal without quitting
+        app.modal = Some(Modal::Help { scroll: 0 });
+        assert!(!input::handle_key(&mut app, ctrl_c, &ctx));
+        assert!(app.modal.is_none());
+
+        // 2. Clears non-empty draft without quitting
+        app.input_mode = InputMode::Insert;
+        app.composer = state::TextInput::new("in-progress prompt");
+        assert!(!input::handle_key(&mut app, ctrl_c, &ctx));
+        assert!(app.composer.is_empty());
+
+        // 3. First empty Ctrl+C warns, second within window quits
+        assert!(!input::handle_key(&mut app, ctrl_c, &ctx));
+        assert!(app.last_ctrl_c.is_some());
+        assert!(input::handle_key(&mut app, ctrl_c, &ctx));
+    }
+
+    #[test]
+    fn text_input_multiline_vertical_nav_and_single_line_scroll() {
+        let mut ti = state::TextInput::new("first line\nsecond line\nthird");
+        assert_eq!(ti.cursor, ti.text.len());
+        // Move up from line 3 ("third", col 5) -> line 2 col 5
+        assert!(ti.move_up());
+        assert_eq!(ti.cursor, "first line\n".len() + 5);
+        // Move up -> line 1 col 5
+        assert!(ti.move_up());
+        assert_eq!(ti.cursor, 5);
+        // Already on first line -> returns false (so history recall can trigger)
+        assert!(!ti.move_up());
+        // Move down -> line 2 col 5
+        assert!(ti.move_down());
+        assert_eq!(ti.cursor, "first line\n".len() + 5);
+
+        let long = state::TextInput::new("abcdefghijklmnopqrstuvwxyz0123456789");
+        let (slice, col) = long.visible_slice_single_line(10);
+        assert!(slice.chars().count() <= 10);
+        assert!(col < 10);
+        assert!(slice.ends_with("123456789"));
+    }
+
+    #[test]
+    fn diff_header_matching_is_anchored_and_avoids_substring_collision() {
+        let hdr = "diff --git a/crates/wisp-net/src/lib.rs b/crates/wisp-net/src/lib.rs";
+        assert!(ui::main_pane::diff_header_matches_path(
+            hdr,
+            "crates/wisp-net/src/lib.rs"
+        ));
+        assert!(!ui::main_pane::diff_header_matches_path(hdr, "lib.rs"));
+        assert!(!ui::main_pane::diff_header_matches_path(hdr, "src/lib.rs"));
+        assert!(!ui::main_pane::diff_header_matches_path(
+            hdr,
+            "crates/wisp-net/src/lib.rs.bak"
+        ));
+    }
+
+    #[test]
+    fn attention_jump_prioritizes_approval_then_failed_then_unread_done() {
+        let make = |id: &str, state: SessionState, pending: usize, seq: u64| SessionSummary {
+            session_id: id.into(),
+            thread_id: format!("thr_{id}"),
+            title: id.into(),
+            owner_node: "node_mac".into(),
+            owner_name: "macbook".into(),
+            generation: 1,
+            driver: "claude".into(),
+            native_session_id: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            workspace_path: "/tmp/wisp".into(),
+            repo_url: None,
+            state,
+            moved_to_endpoint: None,
+            last_seq: seq,
+            pending_approvals: pending,
+            updated_at_ms: 1_700_000_000_000,
+        };
+
+        let mut app = App::new("http://127.0.0.1:7420".into());
+        app.upsert_session(make("ses_done", SessionState::Idle, 0, 5));
+        app.upsert_session(make("ses_fail", SessionState::Failed, 0, 3));
+        app.upsert_session(make("ses_apr", SessionState::WaitingApproval, 1, 4));
+        app.unread_done.insert("ses_done".into());
+        app.active_session_id = None;
+
+        // First jump hits WaitingApproval
+        assert_eq!(app.jump_next_attention().as_deref(), Some("ses_apr"));
+        // Next jump hits Failed
+        assert_eq!(app.jump_next_attention().as_deref(), Some("ses_fail"));
+        // Next jump hits Unread Done
+        assert_eq!(app.jump_next_attention().as_deref(), Some("ses_done"));
+    }
+
+    #[test]
+    fn renders_narrow_terminal_drawer_and_quick_switcher_without_panic() {
+        let mut app = App::new("http://127.0.0.1:7420".into());
+        app.connected = true;
+        app.upsert_session(SessionSummary {
+            session_id: "ses_1".into(),
+            thread_id: "thr_1".into(),
+            title: "Narrow layout smoke test".into(),
+            owner_node: "node_mac".into(),
+            owner_name: "macbook".into(),
+            generation: 1,
+            driver: "claude".into(),
+            native_session_id: None,
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            permission_mode: Some("ask".into()),
+            workspace_path: "/Users/dev/code/wisp".into(),
+            repo_url: None,
+            state: SessionState::Idle,
+            moved_to_endpoint: None,
+            last_seq: 1,
+            pending_approvals: 0,
+            updated_at_ms: 1_700_000_000_000,
+        });
+
+        let backend = TestBackend::new(72, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Narrow layout with overlay sidebar drawer
+        app.sidebar_overlay = true;
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+
+        // Quick Switcher (Ctrl+K) modal on narrow layout
+        app.sidebar_overlay = false;
+        app.modal = Some(Modal::QuickSwitcher(state::QuickSwitcherModal {
+            query: state::TextInput::default(),
+            selected: 0,
+        }));
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
     }
 }

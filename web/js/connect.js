@@ -1053,6 +1053,7 @@ export function wireConnectEvents() {
       title: "wisp · Test Alert",
       body: "Approval alerts are active on this device.",
       sessionId: state.activeSessionId,
+      force: true,
     });
     showToast("Test notification sent");
   };

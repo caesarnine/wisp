@@ -6,7 +6,7 @@
     <title>wisp | Claude Code, Codex, Pi, and OpenCode across your machines</title>
     <meta
       name="description"
-      content="Run Claude Code, Codex, Pi, and OpenCode across your laptop, servers, and phone from one browser tab or terminal. One Rust binary over encrypted Iroh QUIC."
+      content="Run Claude Code, Codex, Pi, and OpenCode across your laptop, servers, and phone using your own subscriptions. One Rust binary over encrypted Iroh QUIC with Web UI, TUI, and mobile approvals."
     />
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#f7f8fa" media="(prefers-color-scheme: light)" />
@@ -14,11 +14,11 @@
     <meta property="og:title" content="wisp" />
     <meta
       property="og:description"
-      content="Run Claude Code, Codex, Pi, and OpenCode across your laptop, servers, and phone."
+      content="Run Claude Code, Codex, Pi, and OpenCode across your laptop, servers, and phone using your own subscriptions and local CLIs."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://wisp.binal.pub/" />
-    <meta property="og:image" content="https://wisp.binal.pub/img/desktop-light.png" />
+    <meta property="og:image" content="https://wisp.binal.pub/img/desktop-light.png?v=2" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="canonical" href="https://wisp.binal.pub/" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
@@ -42,8 +42,8 @@
             Run Claude Code, Codex, Pi, and OpenCode across your laptop, servers, and phone.
           </p>
           <p class="sublead">
-            One Rust binary. Uses the CLIs already on each machine, synced over encrypted Iroh QUIC,
-            with a built-in MCP bridge so agents can message and hand off work across machines.
+            Bring your own subscriptions and local CLIs. One Rust binary links your machines over
+            encrypted Iroh QUIC with an embedded Web UI, terminal client, and mobile approvals.
           </p>
 
           <div class="install-box">
@@ -97,6 +97,38 @@
           </nav>
         </div>
 
+        <dl class="fact-strip" aria-label="Core engineering facts">
+          <div class="fact-cell">
+            <dt class="fact-title">Bring your own sub</dt>
+            <dd class="fact-desc">
+              Uses your existing Claude Pro/Max, ChatGPT Plus/Pro, or API logins across
+              <code>claude</code>, <code>codex</code>, <code>pi</code>, and <code>opencode</code>.
+              Zero proxy.
+            </dd>
+          </div>
+          <div class="fact-cell">
+            <dt class="fact-title">Zero accounts</dt>
+            <dd class="fact-desc">
+              Single Rust binary. Peers connect directly with mutual Ed25519 keys over Iroh QUIC,
+              no port forwarding (<code>--local-only</code> for LAN).
+            </dd>
+          </div>
+          <div class="fact-cell">
+            <dt class="fact-title">Agents talk across machines</dt>
+            <dd class="fact-desc">
+              Every session gets a scoped stdio MCP bridge to spawn peers, pass uncommitted git
+              diffs, and share BLAKE3 artifacts.
+            </dd>
+          </div>
+          <div class="fact-cell">
+            <dt class="fact-title">Web UI, TUI, and Phone</dt>
+            <dd class="fact-desc">
+              Embedded browser studio, native <code>wisp tui</code>, and QR-paired mobile approvals
+              over Wi-Fi or Tailscale.
+            </dd>
+          </div>
+        </dl>
+
         <figure class="showcase">
           <div class="showcase-bar">
             <div class="segmented" role="tablist" aria-label="Interface view">
@@ -121,16 +153,20 @@
                 Terminal UI
               </button>
             </div>
-            <span class="showcase-meta">Same daemon on <code>127.0.0.1:7420</code></span>
+            <span class="showcase-meta">
+              Same daemon on <code>127.0.0.1:7420</code>
+              <span class="dot" aria-hidden="true">·</span>
+              <a class="showcase-link" href="#sec-phone">Phone UI</a>
+            </span>
           </div>
 
           <div class="shot-stage">
             <div id="shot-web" class="shot-panel is-active" role="tabpanel">
               <picture>
-                <source srcset="/img/desktop-dark.png" media="(prefers-color-scheme: dark)" />
+                <source srcset="/img/desktop-dark.png?v=2" media="(prefers-color-scheme: dark)" />
                 <img
-                  src="/img/desktop-light.png"
-                  alt="Wisp Web UI showing paired machines @macbook and @gpu-box, a Claude Code session awaiting approval, and a live git diff pane."
+                  src="/img/desktop-light.png?v=2"
+                  alt="Wisp Web UI showing paired machines @macbook and @gpu-box, a Claude Code session awaiting approval, and a git diff review pane."
                   width="1440"
                   height="900"
                   decoding="async"
@@ -140,9 +176,9 @@
 
             <div id="shot-tui" class="shot-panel" role="tabpanel" hidden>
               <picture>
-                <source srcset="/img/tui-dark.png" media="(prefers-color-scheme: dark)" />
+                <source srcset="/img/tui-dark.png?v=2" media="(prefers-color-scheme: dark)" />
                 <img
-                  src="/img/tui-light.png"
+                  src="/img/tui-light.png?v=2"
                   alt="Wisp Terminal UI (wisp tui) showing paired machines, structured tool calls, model and review mode pills, and an approval prompt."
                   width="1024"
                   height="640"
@@ -153,8 +189,8 @@
           </div>
 
           <figcaption id="showcase-caption" class="showcase-caption">
-            Browser UI embedded in the binary: sidebar grouped by machine, structured tool output,
-            inline approvals, live model and review controls, and a split git diff viewer.
+            Embedded browser studio: machines and unread completions in the sidebar, unified and
+            split git diffs with inline comments, live model and review controls, and inline tool approvals.
           </figcaption>
         </figure>
       </header>
@@ -167,17 +203,52 @@
             (<code>wisp mcp-bridge</code>). A Claude session on your laptop can spawn or message a
             Codex session on a Linux or GPU server, attach its uncommitted git diff and untracked
             files (<code>attach_workspace: true</code>), share build outputs via the BLAKE3 blob
-            store, or receive a correlated reply when the run finishes.
+            store, and receive a correlated reply when the run finishes.
           </p>
           <p class="section-prose">
             Messages travel over mutual-Ed25519 Iroh QUIC into a durable SQLite inbox and wake
-            hibernated sessions automatically. Per-thread hop budgets prevent runaway loops, and
-            you can watch, approve, or steer any thread yourself with <code>@machine/session</code>.
+            hibernated sessions automatically. Per-thread hop budgets prevent runaway loops, a live
+            participants strip tracks every peer in the thread, and you can approve or steer any
+            session directly with <code>@machine/session</code>.
           </p>
+
+          <div class="mesh-flow" role="group" aria-label="Cross-machine agent handoff diagram">
+            <div class="mesh-node">
+              <span class="mesh-dot is-local" aria-hidden="true"></span>
+              <span class="mesh-host">@macbook</span>
+              <span class="mesh-sep" aria-hidden="true">·</span>
+              <span class="mesh-agent">claude</span>
+            </div>
+
+            <div class="mesh-lanes" aria-hidden="true">
+              <div class="mesh-lane is-forward">
+                <span class="mesh-edge-label">Iroh QUIC + uncommitted git diff</span>
+                <span class="mesh-edge-track">
+                  <span class="mesh-edge-line"></span>
+                  <span class="mesh-arrow-right"></span>
+                </span>
+              </div>
+              <div class="mesh-lane is-return">
+                <span class="mesh-edge-track">
+                  <span class="mesh-arrow-left"></span>
+                  <span class="mesh-edge-line"></span>
+                </span>
+                <span class="mesh-edge-label">BLAKE3 artifact + correlated reply</span>
+              </div>
+            </div>
+
+            <div class="mesh-node">
+              <span class="mesh-dot is-remote" aria-hidden="true"></span>
+              <span class="mesh-host">@gpu-box</span>
+              <span class="mesh-sep" aria-hidden="true">·</span>
+              <span class="mesh-agent">codex</span>
+            </div>
+          </div>
+
           <pre class="cli-block"><code><span class="t-dim">// Claude on @macbook hands uncommitted changes to Codex on @gpu-box</span>
 <span class="t-prompt">wisp_send</span>({
   <span class="t-key">"target_session"</span>: <span class="t-str">"ses_gpu_codex"</span>,
-  <span class="t-key">"message"</span>: <span class="t-str">"Run the benchmark suite against this patch and send back the latency diff."</span>,
+  <span class="t-key">"message"</span>: <span class="t-str">"Run the test suite against this patch and send back results.json."</span>,
   <span class="t-key">"attach_workspace"</span>: true
 })
 
@@ -186,7 +257,7 @@
 <span class="t-prompt">wisp_reply</span>({
   <span class="t-key">"target_session"</span>: <span class="t-str">"ses_mac_claude"</span>,
   <span class="t-key">"correlation_id"</span>: <span class="t-str">"msg_01jq8f"</span>,
-  <span class="t-key">"message"</span>: <span class="t-str">"p99 dropped 18% (41.2ms -&gt; 33.8ms). Attached bench/results.json."</span>
+  <span class="t-key">"message"</span>: <span class="t-str">"Suite passed on @gpu-box. Attached bench/results.json."</span>
 })</code></pre>
           <p class="tool-line">
             Scoped MCP tools per session:
@@ -199,9 +270,10 @@
         <section class="section" aria-labelledby="sec-drain">
           <h2 id="sec-drain">Move live sessions before closing your laptop</h2>
           <p class="section-prose">
-            Pair a remote Linux or GPU box over SSH with <code>wisp add-node</code>. When you need
-            to shut your laptop, <code>wisp drain</code> moves running sessions over to the server
-            with native Claude, Codex, or Pi session state and any uncommitted git diff intact.
+            Pair a remote Linux or GPU box over SSH with <code>wisp add-node</code> (or pair nearby
+            computers on the same Wi-Fi with a 6-digit SAS code). When you need to shut your laptop,
+            <code>wisp drain</code> moves running sessions over to the server with native Claude,
+            Codex, or Pi session state and any uncommitted git diff intact.
           </p>
           <pre class="cli-block"><code><span class="t-prompt">$</span> wisp add-node ubuntu@gpu-box
 <span class="t-dim">Connecting to ubuntu@gpu-box over SSH…</span>
@@ -215,6 +287,45 @@
 Moved 2 session(s) from @macbook -&gt; @gpu-box. Safe to close your laptop.</code></pre>
         </section>
 
+        <section class="section" aria-labelledby="sec-workspace">
+          <h2 id="sec-workspace">Review diffs, worktrees, and ship from one place</h2>
+          <dl class="detail-grid">
+            <div class="detail-cell">
+              <dt>Inline diff review and branch scopes</dt>
+              <dd>
+                Inspect uncommitted edits or full branch diffs in unified or split view with
+                line-number gutters. Click any line to attach a comment chip straight to the
+                composer, revert single files, commit, push, or open a PR.
+              </dd>
+            </div>
+            <div class="detail-cell">
+              <dt>Isolated git worktrees and local pull</dt>
+              <dd>
+                Pass <code>--worktree</code> to run parallel sessions on separate branches without
+                stepping on your main checkout, or run <code>wisp pull &lt;session&gt;</code> to
+                apply a remote session's diff directly to your local repo.
+              </dd>
+            </div>
+            <div class="detail-cell">
+              <dt>Attention inbox across machines</dt>
+              <dd>
+                Track sessions awaiting approval, failed runs, and finished unread completions in
+                one prioritized queue. Jump straight to the next item with <code>Alt+A</code> in the
+                Web UI or <code>!</code> in <code>wisp tui</code>.
+              </dd>
+            </div>
+            <div class="detail-cell">
+              <dt>Remote terminals and port previews</dt>
+              <dd>
+                Open an interactive shell in any session's workspace or run
+                <code>wisp forward gpu-box 5173</code> to preview a remote dev server on localhost
+                or in the Web UI. Agents can also publish loopback ports via
+                <code>wisp_expose_port</code>.
+              </dd>
+            </div>
+          </dl>
+        </section>
+
         <section class="section phone-section" aria-labelledby="sec-phone">
           <div class="phone-copy">
             <h2 id="sec-phone">Approve tool calls from your phone</h2>
@@ -222,18 +333,19 @@ Moved 2 session(s) from @macbook -&gt; @gpu-box. Safe to close your laptop.</cod
               Click <strong>Phone</strong> in the Web UI (or run <code>wisp up --remote</code>) and
               scan the QR code over Wi-Fi or Tailscale. Wisp keeps <code>127.0.0.1</code>
               passwordless on your machine while requiring an authenticated <code>HttpOnly</code>
-              session cookie from remote browsers.
+              session cookie or <code>0600</code> bearer token from remote browsers.
             </p>
             <p class="section-prose">
-              Add it to your home screen to review diffs, approve or deny shell commands, switch
-              review modes, and send follow-up prompts while away from your desk.
+              Add it to your home screen for a compact mobile view: review colored diffs, approve or
+              deny shell commands, change model or review settings, and send follow-up prompts while
+              away from your desk.
             </p>
           </div>
           <div class="phone-shot">
             <picture>
-              <source srcset="/img/mobile-dark.png" media="(prefers-color-scheme: dark)" />
+              <source srcset="/img/mobile-dark.png?v=2" media="(prefers-color-scheme: dark)" />
               <img
-                src="/img/mobile-light.png"
+                src="/img/mobile-light.png?v=2"
                 alt="Wisp mobile Web UI showing a pending Bash approval for cargo test --workspace with Allow Once, Allow Session, and Deny buttons."
                 width="390"
                 height="844"
@@ -243,36 +355,15 @@ Moved 2 session(s) from @macbook -&gt; @gpu-box. Safe to close your laptop.</cod
           </div>
         </section>
 
-        <section class="section" aria-labelledby="sec-workspace">
-          <h2 id="sec-workspace">Worktrees, diffs, shells, and remote previews</h2>
-          <dl class="detail-list">
-            <div class="detail-item">
-              <dt>Isolated git worktrees</dt>
-              <dd>
-                Pass <code>--worktree</code> to run parallel sessions on separate branches without
-                stepping on your main checkout. Inspect diffs, revert single files, commit, or run
-                <code>wisp pull &lt;session&gt;</code> to apply a remote session's diff locally.
-              </dd>
-            </div>
-            <div class="detail-item">
-              <dt>Interactive terminals and port previews</dt>
-              <dd>
-                Open a shell in any session's workspace or run <code>wisp forward gpu-box 5173</code>
-                to preview a remote dev server in your local browser over the peer connection.
-                Agents can also publish loopback dev servers directly via
-                <code>wisp_expose_port</code>.
-              </dd>
-            </div>
-          </dl>
-        </section>
-
         <section class="section" aria-labelledby="sec-agents">
-          <h2 id="sec-agents">Supported agents</h2>
+          <h2 id="sec-agents">Supported agents and your own subscriptions</h2>
           <p class="section-prose">
-            Wisp drives each agent's official CLI directly. Switch models, reasoning effort, and
-            review modes (<code>ask</code>, <code>accept_edits</code>, <code>auto</code>,
-            <code>bypass</code>, <code>plan</code>) live in any session, and run native upgrades
-            across paired machines with <code>wisp upgrade all --node all</code>.
+            Wisp drives each agent's official CLI directly on the machine where the session runs,
+            using your existing subscriptions (Claude Pro/Max, ChatGPT Plus/Pro) or provider API
+            keys. Switch models, reasoning effort, and review modes (<code>ask</code>,
+            <code>accept_edits</code>, <code>auto</code>, <code>bypass</code>, <code>plan</code>)
+            live in any session, and run native upgrades across paired machines with
+            <code>wisp upgrade all --node all</code>.
           </p>
           <div class="table-wrap">
             <table class="data-table">
@@ -280,6 +371,7 @@ Moved 2 session(s) from @macbook -&gt; @gpu-box. Safe to close your laptop.</cod
                 <tr>
                   <th>Agent</th>
                   <th>CLI</th>
+                  <th>Auth</th>
                   <th>Protocol</th>
                   <th>Session transfer</th>
                 </tr>
@@ -288,24 +380,28 @@ Moved 2 session(s) from @macbook -&gt; @gpu-box. Safe to close your laptop.</cod
                 <tr>
                   <td>Claude Code</td>
                   <td><code>claude</code></td>
+                  <td>Claude sub / API</td>
                   <td><code>stream-json</code></td>
                   <td>Native session + git diff</td>
                 </tr>
                 <tr>
                   <td>OpenAI Codex</td>
                   <td><code>codex</code></td>
+                  <td>ChatGPT sub / API</td>
                   <td><code>app-server</code> JSON-RPC</td>
                   <td>Native session + git diff</td>
                 </tr>
                 <tr>
                   <td>Pi</td>
                   <td><code>pi</code></td>
+                  <td>Local provider config</td>
                   <td><code>--mode rpc</code></td>
                   <td>Native session + git diff</td>
                 </tr>
                 <tr>
                   <td>OpenCode / ACP</td>
                   <td><code>opencode acp</code></td>
+                  <td>Local provider config</td>
                   <td>ACP JSON-RPC</td>
                   <td>Transcript + git diff</td>
                 </tr>
@@ -327,7 +423,7 @@ Moved 2 session(s) from @macbook -&gt; @gpu-box. Safe to close your laptop.</cod
             </button>
             <button type="button" class="cmd-row" role="listitem" data-copy="wisp tui">
               <code class="cmd-code">wisp tui</code>
-              <span class="cmd-desc">Open the interactive terminal client</span>
+              <span class="cmd-desc">Open the terminal client (Ctrl+K switcher, / and @file autocomplete)</span>
               <span class="cmd-state" aria-hidden="true">Copy</span>
             </button>
             <button type="button" class="cmd-row" role="listitem" data-copy="wisp doctor">
@@ -393,13 +489,41 @@ Moved 2 session(s) from @macbook -&gt; @gpu-box. Safe to close your laptop.</cod
           </div>
         </section>
 
-        <section class="arch-note" aria-label="Architecture and licensing">
-          <p>
-            Single Rust binary with a local SQLite WAL event log and direct peer-to-peer Iroh QUIC
-            connections authenticated by mutual Ed25519 keys (relay fallback for NAT traversal, or
-            <code>--local-only</code> to stay on LAN). Wisp never proxies your API keys or model
-            traffic. Dual-licensed under MIT and Apache-2.0.
-          </p>
+        <section class="section" aria-labelledby="sec-arch">
+          <h2 id="sec-arch">Architecture and security</h2>
+          <dl class="detail-grid is-compact">
+            <div class="detail-cell">
+              <dt>No API proxy</dt>
+              <dd>
+                Wisp never handles model keys or proxies LLM traffic. Each machine executes its own
+                local <code>claude</code>, <code>codex</code>, <code>pi</code>, or
+                <code>opencode</code> binary directly.
+              </dd>
+            </div>
+            <div class="detail-cell">
+              <dt>Encrypted peer transport</dt>
+              <dd>
+                Machines connect over Iroh QUIC with mutual Ed25519 keys. Relay fallback handles NAT
+                traversal when direct UDP is blocked; pass <code>--local-only</code> to stay strictly
+                on LAN.
+              </dd>
+            </div>
+            <div class="detail-cell">
+              <dt>Loopback and remote auth</dt>
+              <dd>
+                Binds <code>127.0.0.1:7420</code> by default (pass <code>--require-auth</code> to
+                require a token locally). <code>--remote</code> enforces a <code>0600</code> bearer
+                token or BLAKE3-signed <code>HttpOnly</code> QR cookie.
+              </dd>
+            </div>
+            <div class="detail-cell">
+              <dt>Local SQLite WAL and open license</dt>
+              <dd>
+                Session logs, approvals, inter-agent inboxes, and peer metadata live in a local
+                SQLite WAL file per machine. Dual-licensed under MIT and Apache-2.0.
+              </dd>
+            </div>
+          </dl>
         </section>
 
         <footer class="footer">

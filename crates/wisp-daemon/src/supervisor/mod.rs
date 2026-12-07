@@ -41,14 +41,16 @@ use wisp_proto::{
     PeerInfo, PeerRole, PendingApproval, PendingLanPairRequest, PortTunnelInfo, PromptMode,
     ReachableOrigin, RemoteAuthStatus, RpcRequest, RpcResponse, SessionId, SessionPolicy,
     SessionState, SessionSummary, TargetRef, ThreadId, ThreadStatus, WorkspaceCommitResult,
-    WorkspaceDeltaRef, WorkspaceDiffStatus, WorkspacePullResult, WorkspaceSpec, WsServerMessage,
+    WorkspaceDeltaRef, WorkspaceDiffStatus, WorkspaceFilesResult, WorkspacePrResult,
+    WorkspacePullResult, WorkspacePushResult, WorkspaceSpec, WsServerMessage,
     is_safe_id, new_approval_id, new_message_id, now_ms,
 };
 use wisp_store::{ApprovalResolveOutcome, Store};
 use wisp_workspace::{
     BlobStore, MaterializedWorkspace, apply_delta_to_workspace, commit_workspace_changes,
-    create_session_worktree, inspect_workspace_diff, materialize_workspace_delta,
-    pack_workspace_delta, revert_workspace_changes,
+    create_session_worktree, create_workspace_pr, inspect_workspace_diff_scoped,
+    list_workspace_files, materialize_workspace_delta, pack_workspace_delta, push_workspace_branch,
+    revert_workspace_changes,
 };
 
 

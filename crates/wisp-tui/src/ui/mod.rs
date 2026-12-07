@@ -8,11 +8,12 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Clear, Paragraph};
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.regions = UiRegions::default();
     let area = f.area();
+    app.last_terminal_width = area.width;
 
     let outer = Layout::default()
         .direction(Direction::Vertical)
@@ -25,9 +26,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     draw_top_bar(f, app, outer[0]);
 
-    let show_sidebar = app.sidebar_visible && area.width >= 88;
+    let wide = area.width >= 88;
+    let show_sidebar = app.sidebar_visible && wide;
     if show_sidebar {
-        let sidebar_w = if area.width >= 130 { 32 } else { 28 };
+        app.sidebar_overlay = false;
+        let sidebar_w = if area.width >= 130 { 32 } else { 29 };
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(sidebar_w), Constraint::Min(40)])
@@ -36,6 +39,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         main_pane::draw_main_pane(f, app, body[1]);
     } else {
         main_pane::draw_main_pane(f, app, outer[1]);
+        if !wide && app.sidebar_overlay {
+            let drawer_w = area.width.saturating_sub(4).clamp(24, 34);
+            let drawer_rect = Rect::new(outer[1].x, outer[1].y, drawer_w, outer[1].height);
+            f.render_widget(Clear, drawer_rect);
+            sidebar::draw_sidebar(f, app, drawer_rect);
+        }
     }
 
     draw_bottom_bar(f, app, outer[2]);
@@ -79,23 +88,32 @@ fn draw_top_bar(f: &mut Frame, app: &App, area: Rect) {
     if total_aprs > 0 {
         left.push(Span::raw("  "));
         left.push(Span::styled(
-            format!(" !{total_aprs} approval{} · ! ", if total_aprs == 1 { "" } else { "s" }),
+            format!(" ▲ {total_aprs} approval{} [!] ", if total_aprs == 1 { "" } else { "s" }),
             theme::pill_warn(),
+        ));
+    }
+
+    let unread_done = app.total_unread_done();
+    if unread_done > 0 {
+        left.push(Span::raw("  "));
+        left.push(Span::styled(
+            format!(" ● {unread_done} done "),
+            theme::pill_subtle(),
         ));
     }
 
     if !app.lan_pending.is_empty() {
         left.push(Span::raw("  "));
         left.push(Span::styled(
-            format!(" LAN pair request · F "),
+            " LAN pair · F ".to_string(),
             theme::pill_subtle(),
         ));
     }
 
     let right_hint = if !app.sidebar_visible || area.width < 88 {
-        "[b] sidebar  [?] help "
+        "[^K] switch  [b] drawer  [?] help "
     } else {
-        "[F] fleet  [?] help "
+        "[^K] switch  [F] fleet  [?] help "
     };
 
     let cols = Layout::default()
@@ -127,10 +145,12 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(" INSERT ", theme::pill_ok()),
             Span::styled(" [Enter]", theme::key_hint()),
             Span::styled(" send  ", theme::dim()),
-            Span::styled("[Alt+Enter]", theme::key_hint()),
+            Span::styled("[^J]", theme::key_hint()),
             Span::styled(" newline  ", theme::dim()),
-            Span::styled("[Tab]", theme::key_hint()),
-            Span::styled(" steer  ", theme::dim()),
+            Span::styled("[↑↓]", theme::key_hint()),
+            Span::styled(" nav/hist  ", theme::dim()),
+            Span::styled("[S-Tab]", theme::key_hint()),
+            Span::styled(" mode  ", theme::dim()),
             Span::styled("[Esc]", theme::key_hint()),
             Span::styled(" normal", theme::dim()),
         ],
@@ -143,34 +163,34 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(" clear", theme::dim()),
         ],
         (None, InputMode::Normal, MainView::Diff) => vec![
-            Span::styled(" [v]", theme::key_hint()),
-            Span::styled(" chat  ", theme::dim()),
-            Span::styled("[j/k]", theme::key_hint()),
-            Span::styled(" file  ", theme::dim()),
-            Span::styled("[PgUp/Dn]", theme::key_hint()),
+            Span::styled(" [j/k]", theme::key_hint()),
             Span::styled(" scroll  ", theme::dim()),
+            Span::styled("[Tab/[]]", theme::key_hint()),
+            Span::styled(" file  ", theme::dim()),
+            Span::styled("[n/N]", theme::key_hint()),
+            Span::styled(" hunk  ", theme::dim()),
+            Span::styled("[w]", theme::key_hint()),
+            Span::styled(" wrap  ", theme::dim()),
+            Span::styled("[s]", theme::key_hint()),
+            Span::styled(" scope  ", theme::dim()),
             Span::styled("[C]", theme::key_hint()),
             Span::styled(" commit  ", theme::dim()),
-            Span::styled("[P]", theme::key_hint()),
-            Span::styled(" pull  ", theme::dim()),
-            Span::styled("[u]", theme::key_hint()),
-            Span::styled(" revert  ", theme::dim()),
-            Span::styled("[r]", theme::key_hint()),
-            Span::styled(" refresh", theme::dim()),
+            Span::styled("[v]", theme::key_hint()),
+            Span::styled(" chat", theme::dim()),
         ],
         (None, InputMode::Normal, MainView::Chat) => {
             if !app.active_approvals().is_empty() {
                 vec![
                     Span::styled(" [a]", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-                    Span::styled(" allow once  ", theme::dim()),
+                    Span::styled(" allow  ", theme::dim()),
                     Span::styled("[s]", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                    Span::styled(" allow session  ", theme::dim()),
+                    Span::styled(" session  ", theme::dim()),
                     Span::styled("[d]", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
                     Span::styled(" deny  ", theme::dim()),
-                    Span::styled("[i]", theme::key_hint()),
-                    Span::styled(" prompt  ", theme::dim()),
-                    Span::styled("[c]", theme::key_hint()),
-                    Span::styled(" config  ", theme::dim()),
+                    Span::styled("[D]", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+                    Span::styled(" deny+note  ", theme::dim()),
+                    Span::styled("[I]", theme::key_hint()),
+                    Span::styled(" inspect  ", theme::dim()),
                     Span::styled("[?]", theme::key_hint()),
                     Span::styled(" help", theme::dim()),
                 ]
@@ -185,16 +205,14 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect) {
                     Span::styled(format!(" {nav_hint}  "), theme::dim()),
                     Span::styled("[i]", theme::key_hint()),
                     Span::styled(" prompt  ", theme::dim()),
+                    Span::styled("[^K]", theme::key_hint()),
+                    Span::styled(" switch  ", theme::dim()),
                     Span::styled("[c]", theme::key_hint()),
                     Span::styled(" config  ", theme::dim()),
                     Span::styled("[v]", theme::key_hint()),
                     Span::styled(" diff  ", theme::dim()),
-                    Span::styled("[n]", theme::key_hint()),
-                    Span::styled(" new  ", theme::dim()),
-                    Span::styled("[m]", theme::key_hint()),
-                    Span::styled(" move  ", theme::dim()),
-                    Span::styled("[F]", theme::key_hint()),
-                    Span::styled(" fleet  ", theme::dim()),
+                    Span::styled("[y]", theme::key_hint()),
+                    Span::styled(" yank  ", theme::dim()),
                     Span::styled("[?]", theme::key_hint()),
                     Span::styled(" help", theme::dim()),
                 ]

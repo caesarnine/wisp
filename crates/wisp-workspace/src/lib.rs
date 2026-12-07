@@ -10,7 +10,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use wisp_proto::{
     BlobAttachment, WorkspaceCommitResult, WorkspaceDeltaRef, WorkspaceDiffStatus,
-    WorkspaceFileChange, WorkspacePullResult,
+    WorkspaceFileChange, WorkspaceFilesResult, WorkspacePrResult, WorkspacePullResult,
+    WorkspacePushResult,
 };
 
 const MAX_SINGLE_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -741,6 +742,33 @@ pub fn create_session_worktree(
 
 /// Inspect live uncommitted changes, file stats, branch status, and unified diff for a session workspace.
 pub fn inspect_workspace_diff(workspace: &Path) -> Result<WorkspaceDiffStatus> {
+    inspect_workspace_diff_scoped(workspace, "working")
+}
+
+fn detect_branch_base_ref(git_root: &Path) -> Option<String> {
+    if let Some(sym) = git_stdout(git_root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]) {
+        if git_stdout(git_root, &["rev-parse", "--verify", "--quiet", &sym]).is_some() {
+            return Some(sym);
+        }
+    }
+    for candidate in ["origin/main", "origin/master", "main", "master"] {
+        if git_stdout(git_root, &["rev-parse", "--verify", "--quiet", candidate]).is_some() {
+            return Some(candidate.to_string());
+        }
+    }
+    if git_stdout(git_root, &["rev-parse", "--verify", "--quiet", "HEAD~1"]).is_some() {
+        return Some("HEAD~1".to_string());
+    }
+    None
+}
+
+/// Inspect workspace diff for either `"working"` (uncommitted vs HEAD) or `"branch"` (branch + working tree vs merge-base).
+pub fn inspect_workspace_diff_scoped(workspace: &Path, scope: &str) -> Result<WorkspaceDiffStatus> {
+    let normalized_scope = if scope.eq_ignore_ascii_case("branch") {
+        "branch"
+    } else {
+        "working"
+    };
     let ws_str = workspace.display().to_string();
     let Some(git_root) = detect_git_root(workspace) else {
         return Ok(WorkspaceDiffStatus {
@@ -752,6 +780,8 @@ pub fn inspect_workspace_diff(workspace: &Path) -> Result<WorkspaceDiffStatus> {
             behind: 0,
             files: Vec::new(),
             diff: String::new(),
+            scope: Some(normalized_scope.to_string()),
+            base_ref: None,
         });
     };
 
@@ -769,12 +799,24 @@ pub fn inspect_workspace_diff(workspace: &Path) -> Result<WorkspaceDiffStatus> {
         (0, 0)
     };
 
-    // Per-file numstat for tracked changes vs HEAD
+    let (diff_target, base_ref) = if normalized_scope == "branch" {
+        if let Some(base) = detect_branch_base_ref(&git_root) {
+            let mb = git_stdout(&git_root, &["merge-base", &base, "HEAD"])
+                .unwrap_or_else(|| base.clone());
+            (mb, Some(base))
+        } else {
+            ("HEAD".to_string(), None)
+        }
+    } else {
+        ("HEAD".to_string(), None)
+    };
+
+    // Per-file numstat for tracked changes vs target
     let mut numstats: HashMap<String, (u32, u32)> = HashMap::new();
     if let Ok(out) = Command::new("git")
         .arg("-C")
         .arg(&git_root)
-        .args(["diff", "HEAD", "--numstat"])
+        .args(["diff", &diff_target, "--numstat"])
         .output()
     {
         if out.status.success() {
@@ -783,7 +825,10 @@ pub fn inspect_workspace_diff(workspace: &Path) -> Result<WorkspaceDiffStatus> {
                 let ins = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
                 let del = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
                 if let Some(p) = parts.next() {
-                    numstats.insert(p.trim().to_string(), (ins, del));
+                    let clean = p.trim();
+                    let final_path = clean.split(" => ").last().unwrap_or(clean).trim();
+                    numstats.insert(final_path.to_string(), (ins, del));
+                    numstats.insert(clean.to_string(), (ins, del));
                 }
             }
         }
@@ -791,7 +836,78 @@ pub fn inspect_workspace_diff(workspace: &Path) -> Result<WorkspaceDiffStatus> {
 
     let mut files = Vec::new();
     let mut untracked_paths = Vec::new();
-    if let Ok(out) = Command::new("git")
+
+    if normalized_scope == "branch" {
+        let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Ok(out) = Command::new("git")
+            .arg("-C")
+            .arg(&git_root)
+            .args(["diff", &diff_target, "--name-status"])
+            .output()
+        {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let mut parts = line.split('\t');
+                    let Some(code) = parts.next() else {
+                        continue;
+                    };
+                    let first_char = code.chars().next().unwrap_or('M');
+                    let path = match first_char {
+                        'R' | 'C' => parts.nth(1).or(parts.next()).unwrap_or("").trim().to_string(),
+                        _ => parts.next().unwrap_or("").trim().to_string(),
+                    };
+                    if path.is_empty() || !seen_paths.insert(path.clone()) {
+                        continue;
+                    }
+                    let status = match first_char {
+                        'A' => "added",
+                        'D' => "deleted",
+                        'R' => "renamed",
+                        _ => "modified",
+                    }
+                    .to_string();
+                    let (ins, del) = numstats.get(&path).copied().unwrap_or((0, 0));
+                    files.push(WorkspaceFileChange {
+                        path,
+                        status,
+                        staged: true,
+                        insertions: ins,
+                        deletions: del,
+                    });
+                }
+            }
+        }
+        // Include untracked working tree files as well so nothing is missed in branch view
+        if let Ok(out) = Command::new("git")
+            .arg("-C")
+            .arg(&git_root)
+            .args(["ls-files", "--others", "--exclude-standard", "-z"])
+            .output()
+        {
+            if out.status.success() {
+                for raw in out.stdout.split(|&b| b == 0) {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let path = String::from_utf8_lossy(raw).to_string();
+                    if !seen_paths.insert(path.clone()) {
+                        continue;
+                    }
+                    let ins = fs::read_to_string(git_root.join(&path))
+                        .map(|t| t.lines().count() as u32)
+                        .unwrap_or(0);
+                    untracked_paths.push(path.clone());
+                    files.push(WorkspaceFileChange {
+                        path,
+                        status: "untracked".into(),
+                        staged: false,
+                        insertions: ins,
+                        deletions: 0,
+                    });
+                }
+            }
+        }
+    } else if let Ok(out) = Command::new("git")
         .arg("-C")
         .arg(&git_root)
         .args(["status", "--porcelain=v1", "-uall"])
@@ -841,19 +957,23 @@ pub fn inspect_workspace_diff(workspace: &Path) -> Result<WorkspaceDiffStatus> {
         }
     }
 
-    // Unified diff vs HEAD (capped cleanly at 512 KB for snappy UI streaming)
+    // Unified diff vs target (capped cleanly at 512 KB for snappy UI streaming)
     const MAX_DIFF_BYTES: usize = 512 * 1024;
     let mut diff = String::new();
     if let Ok(out) = Command::new("git")
         .arg("-C")
         .arg(&git_root)
-        .args(["diff", "HEAD"])
+        .args(["diff", &diff_target])
         .output()
     {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             if text.len() > MAX_DIFF_BYTES {
-                diff.push_str(&text[..MAX_DIFF_BYTES]);
+                let mut end = MAX_DIFF_BYTES;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                diff.push_str(&text[..end]);
                 diff.push_str("\n... [diff truncated at 512 KB] ...\n");
             } else {
                 diff.push_str(&text);
@@ -903,7 +1023,255 @@ pub fn inspect_workspace_diff(workspace: &Path) -> Result<WorkspaceDiffStatus> {
         behind,
         files,
         diff,
+        scope: Some(normalized_scope.to_string()),
+        base_ref,
     })
+}
+
+/// Push the current git branch upstream (`git push -u <remote> HEAD`).
+pub fn push_workspace_branch(workspace: &Path) -> Result<WorkspacePushResult> {
+    let git_root = detect_git_root(workspace)
+        .ok_or_else(|| anyhow!("workspace '{}' is not a git repository", workspace.display()))?;
+    let branch = git_stdout(&git_root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    if branch.as_deref() == Some("HEAD") {
+        bail!("cannot push detached HEAD — create or checkout a branch first");
+    }
+    let remotes = git_stdout(&git_root, &["remote"]).unwrap_or_default();
+    let remote = if remotes.lines().any(|r| r.trim() == "origin") {
+        "origin".to_string()
+    } else if let Some(first) = remotes.lines().map(str::trim).find(|r| !r.is_empty()) {
+        first.to_string()
+    } else {
+        bail!("no git remote configured — add an 'origin' remote before pushing");
+    };
+
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&git_root)
+        .args(["push", "-u", &remote, "HEAD"])
+        .output()
+        .context("running git push")?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        bail!(
+            "git push failed: {}",
+            if stderr.is_empty() { stdout } else { stderr }
+        );
+    }
+
+    let summary = if !stderr.is_empty() {
+        stderr
+            .lines()
+            .last()
+            .unwrap_or("Pushed successfully")
+            .trim()
+            .to_string()
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!(
+            "Pushed {} → {}",
+            branch.as_deref().unwrap_or("HEAD"),
+            remote
+        )
+    };
+
+    Ok(WorkspacePushResult {
+        branch,
+        remote,
+        summary,
+    })
+}
+
+/// Create a GitHub Pull Request via the `gh` CLI in the session workspace.
+pub fn create_workspace_pr(
+    workspace: &Path,
+    title: &str,
+    body: Option<&str>,
+    draft: bool,
+) -> Result<WorkspacePrResult> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        bail!("pull request title cannot be empty");
+    }
+    let git_root = detect_git_root(workspace)
+        .ok_or_else(|| anyhow!("workspace '{}' is not a git repository", workspace.display()))?;
+
+    match Command::new("gh").arg("--version").output() {
+        Ok(o) if o.status.success() => {}
+        _ => {
+            bail!(
+                "GitHub CLI (gh) is not installed on this machine. Install it from https://cli.github.com and run `gh auth login`."
+            );
+        }
+    }
+
+    let mut cmd = Command::new("gh");
+    cmd.current_dir(&git_root)
+        .args(["pr", "create", "--title", clean_title, "--body", body.unwrap_or("").trim()]);
+    if draft {
+        cmd.arg("--draft");
+    }
+    let out = cmd.output().context("running gh pr create")?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("not logged into") || lower.contains("auth login") || lower.contains("gh_token") {
+            bail!("GitHub CLI is not authenticated — run `gh auth login` on this machine first.");
+        }
+        bail!(
+            "gh pr create failed: {}",
+            if stderr.is_empty() { stdout } else { stderr }
+        );
+    }
+
+    let url = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("http://") || l.starts_with("https://"))
+        .unwrap_or(stdout.as_str())
+        .to_string();
+
+    Ok(WorkspacePrResult {
+        url,
+        title: clean_title.to_string(),
+    })
+}
+
+/// List tracked + non-ignored untracked workspace paths (capped at 200) with optional fuzzy filtering.
+pub fn list_workspace_files(workspace: &Path, query: Option<&str>) -> Result<WorkspaceFilesResult> {
+    const MAX_FILES: usize = 200;
+    let mut all_paths: Vec<String> = Vec::new();
+
+    if let Some(git_root) = detect_git_root(workspace) {
+        if let Ok(out) = Command::new("git")
+            .arg("-C")
+            .arg(&git_root)
+            .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+            .output()
+        {
+            if out.status.success() {
+                for raw in out.stdout.split(|&b| b == 0) {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    all_paths.push(String::from_utf8_lossy(raw).to_string());
+                }
+            }
+        }
+    } else if workspace.is_dir() {
+        collect_rel_paths(workspace, workspace, &mut all_paths, 4000);
+    }
+
+    all_paths.sort();
+    all_paths.dedup();
+
+    let q = query.map(str::trim).unwrap_or("");
+    if q.is_empty() {
+        let truncated = all_paths.len() > MAX_FILES;
+        all_paths.truncate(MAX_FILES);
+        return Ok(WorkspaceFilesResult {
+            files: all_paths,
+            truncated,
+        });
+    }
+
+    let tokens: Vec<String> = q
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    let mut scored: Vec<(u32, String)> = all_paths
+        .into_iter()
+        .filter_map(|p| {
+            let score = fuzzy_path_score(&p, &tokens)?;
+            Some((score, p))
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.len().cmp(&b.1.len())).then_with(|| a.1.cmp(&b.1)));
+    let truncated = scored.len() > MAX_FILES;
+    let files = scored.into_iter().take(MAX_FILES).map(|(_, p)| p).collect();
+    Ok(WorkspaceFilesResult { files, truncated })
+}
+
+fn fuzzy_path_score(path: &str, tokens: &[String]) -> Option<u32> {
+    let lower = path.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    let mut total = 0u32;
+    for tok in tokens {
+        if base == tok {
+            total += 0;
+        } else if base.starts_with(tok) {
+            total += 5;
+        } else if base.contains(tok) {
+            total += 15;
+        } else if lower.contains(tok) {
+            total += 30;
+        } else if let Some(gap) = subsequence_gap(&lower, tok) {
+            total += 60 + gap.min(200);
+        } else {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+fn subsequence_gap(hay: &str, needle: &str) -> Option<u32> {
+    let mut it = hay.chars().enumerate();
+    let mut first = None;
+    let mut last = 0usize;
+    for nc in needle.chars() {
+        let mut found = None;
+        for (idx, hc) in it.by_ref() {
+            if hc == nc {
+                found = Some(idx);
+                break;
+            }
+        }
+        let pos = found?;
+        if first.is_none() {
+            first = Some(pos);
+        }
+        last = pos;
+    }
+    Some((last.saturating_sub(first.unwrap_or(0))) as u32)
+}
+
+fn collect_rel_paths(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if ft.is_dir() {
+            if SKIP_DIRS.iter().any(|&s| s == name_str) {
+                continue;
+            }
+            collect_rel_paths(root, &path, out, limit);
+        } else if ft.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
 }
 
 /// Stage and commit changes in a session's git workspace (either specified paths or all changes).
@@ -1295,6 +1663,20 @@ mod tests {
         assert!(!committed.commit_hash.is_empty());
         let after = inspect_workspace_diff(&wt)?;
         assert!(after.files.is_empty(), "worktree should be clean after commit");
+
+        // 7. Branch scope still shows committed branch diff against base branch!
+        let branch_diff = inspect_workspace_diff_scoped(&wt, "branch")?;
+        assert_eq!(branch_diff.scope.as_deref(), Some("branch"));
+        assert!(
+            branch_diff.files.iter().any(|f| f.path == "lib.rs"),
+            "branch diff should include committed lib.rs change"
+        );
+        assert!(branch_diff.diff.contains("+pub fn ver() -> u32 { 2 }"));
+
+        // 8. List workspace files with fuzzy query
+        let listing = list_workspace_files(&wt, Some("feat"))?;
+        assert!(listing.files.iter().any(|p| p == "feature.rs"));
+        assert!(!listing.files.iter().any(|p| p == "lib.rs"));
 
         let _ = Command::new("git")
             .arg("-C")

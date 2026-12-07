@@ -2,7 +2,7 @@
   const INSTALL_METHODS = {
     curl: {
       cmd: "curl -fsSL https://wisp.binal.pub/install.sh | sh",
-      note: 'macOS & Linux (arm64, x86_64) · verifies SHA-256 · installs to <code>~/.local/bin/wisp</code>',
+      note: 'macOS &amp; Linux (arm64, x86_64) · verifies SHA-256 · installs to <code>~/.local/bin/wisp</code>',
     },
     cargo: {
       cmd: "cargo install --git https://github.com/caesarnine/wisp.git wisp-cli",
@@ -11,8 +11,8 @@
   };
 
   const SHOT_CAPTIONS = {
-    web: "Browser UI embedded in the binary: sidebar grouped by machine, structured tool output, inline approvals, live model and review controls, and a split git diff viewer.",
-    tui: "Terminal UI (wisp tui): adaptive ANSI palette, mouse and keyboard navigation, collapsed reasoning blocks, inline git diffs, and single-keystroke approvals.",
+    web: "Embedded browser studio: machines and unread completions in the sidebar, unified and split git diffs with inline comments, live model and review controls, and inline tool approvals.",
+    tui: "Native terminal UI (wisp tui): adaptive ANSI palette, Ctrl+K fuzzy session switcher, live / and @file autocomplete, inline git diffs, and single-keystroke approvals.",
   };
 
   const AGENT_PROMPT = [
@@ -57,26 +57,44 @@
     }
   }
 
+  function bindTabArrows(tabs, activate) {
+    tabs.forEach((tab, idx) => {
+      tab.addEventListener("keydown", (ev) => {
+        if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+        ev.preventDefault();
+        const delta = ev.key === "ArrowRight" ? 1 : -1;
+        const next = tabs[(idx + delta + tabs.length) % tabs.length];
+        if (!next) return;
+        next.focus();
+        activate(next);
+      });
+    });
+  }
+
   // Install method toggle (curl | cargo)
   const installCmdEl = document.getElementById("install-cmd");
   const installNoteEl = document.getElementById("install-note");
   const copyInstallBtn = document.getElementById("btn-copy-install");
+  const installTabs = Array.from(document.querySelectorAll("[data-install]"));
   let activeMethod = "curl";
 
-  document.querySelectorAll("[data-install]").forEach((tab) => {
-    tab.addEventListener("click", () => {
-      const key = tab.getAttribute("data-install");
-      if (!key || !INSTALL_METHODS[key]) return;
-      activeMethod = key;
-      document.querySelectorAll("[data-install]").forEach((el) => {
-        const active = el === tab;
-        el.classList.toggle("is-active", active);
-        el.setAttribute("aria-selected", String(active));
-      });
-      if (installCmdEl) installCmdEl.textContent = INSTALL_METHODS[key].cmd;
-      if (installNoteEl) installNoteEl.innerHTML = INSTALL_METHODS[key].note;
+  function activateInstall(tab) {
+    const key = tab.getAttribute("data-install");
+    if (!key || !INSTALL_METHODS[key]) return;
+    activeMethod = key;
+    installTabs.forEach((el) => {
+      const active = el === tab;
+      el.classList.toggle("is-active", active);
+      el.setAttribute("aria-selected", String(active));
     });
+    if (installCmdEl) installCmdEl.textContent = INSTALL_METHODS[key].cmd;
+    if (installNoteEl) installNoteEl.innerHTML = INSTALL_METHODS[key].note;
+  }
+
+  installTabs.forEach((tab) => {
+    tab.addEventListener("click", () => activateInstall(tab));
   });
+  bindTabArrows(installTabs, activateInstall);
 
   if (copyInstallBtn) {
     copyInstallBtn.addEventListener("click", async () => {
@@ -108,27 +126,31 @@
     web: document.getElementById("shot-web"),
     tui: document.getElementById("shot-tui"),
   };
+  const shotTabs = Array.from(document.querySelectorAll("[data-shot]"));
 
-  document.querySelectorAll("[data-shot]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const key = btn.getAttribute("data-shot");
-      if (!key || !shotPanels[key]) return;
-      document.querySelectorAll("[data-shot]").forEach((el) => {
-        const active = el === btn;
-        el.classList.toggle("is-active", active);
-        el.setAttribute("aria-selected", String(active));
-      });
-      Object.entries(shotPanels).forEach(([name, panel]) => {
-        if (!panel) return;
-        const show = name === key;
-        panel.hidden = !show;
-        panel.classList.toggle("is-active", show);
-      });
-      if (captionEl && SHOT_CAPTIONS[key]) {
-        captionEl.textContent = SHOT_CAPTIONS[key];
-      }
+  function activateShot(btn) {
+    const key = btn.getAttribute("data-shot");
+    if (!key || !shotPanels[key]) return;
+    shotTabs.forEach((el) => {
+      const active = el === btn;
+      el.classList.toggle("is-active", active);
+      el.setAttribute("aria-selected", String(active));
     });
+    Object.entries(shotPanels).forEach(([name, panel]) => {
+      if (!panel) return;
+      const show = name === key;
+      panel.hidden = !show;
+      panel.classList.toggle("is-active", show);
+    });
+    if (captionEl && SHOT_CAPTIONS[key]) {
+      captionEl.textContent = SHOT_CAPTIONS[key];
+    }
+  }
+
+  shotTabs.forEach((btn) => {
+    btn.addEventListener("click", () => activateShot(btn));
   });
+  bindTabArrows(shotTabs, activateShot);
 
   // Click-to-copy command rows
   document.querySelectorAll(".cmd-row[data-copy]").forEach((row) => {

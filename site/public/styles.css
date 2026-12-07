@@ -57,6 +57,12 @@ a {
   color: inherit;
 }
 
+a:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 code,
 pre {
   font-family: var(--font-mono);
@@ -66,28 +72,29 @@ p code,
 dd code,
 .install-note code,
 .showcase-meta code {
-  font-size: 0.87em;
+  font-size: 0.86em;
   padding: 1px 5px;
   border-radius: 4px;
   background: var(--subtle);
   border: 1px solid var(--hair);
+  white-space: nowrap;
 }
 
 .page {
   width: 100%;
-  padding: 56px 20px 64px;
+  padding: 44px 20px 64px;
 }
 
 /* ── Hero ─────────────────────────────────────────────────────────────────── */
 
 .hero {
   max-width: 1040px;
-  margin: 0 auto 64px;
+  margin: 0 auto 60px;
 }
 
 .hero-copy {
   max-width: 680px;
-  margin: 0 auto 36px;
+  margin: 0 auto 28px;
   text-align: center;
 }
 
@@ -95,7 +102,7 @@ dd code,
   display: inline-flex;
   align-items: center;
   gap: 11px;
-  margin-bottom: 16px;
+  margin-bottom: 14px;
 }
 
 .mark-img {
@@ -113,18 +120,21 @@ dd code,
 
 .lead {
   margin: 0 auto 10px;
-  max-width: 600px;
-  font-size: 19px;
-  font-weight: 500;
-  line-height: 1.4;
-  letter-spacing: -0.015em;
+  max-width: 620px;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
   color: var(--ink);
 }
 
 .sublead {
-  margin: 0 auto 24px;
-  max-width: 560px;
+  margin: 0 auto 22px;
+  max-width: 640px;
   font-size: 14.5px;
+  line-height: 1.55;
+  text-wrap: balance;
   color: var(--ink-2);
 }
 
@@ -235,7 +245,8 @@ dd code,
 }
 
 .text-link,
-.link-btn {
+.link-btn,
+.showcase-link {
   color: var(--ink-2);
   text-decoration: underline;
   text-decoration-color: var(--hair-strong);
@@ -252,13 +263,52 @@ dd code,
 }
 
 .text-link:hover,
-.link-btn:hover {
+.link-btn:hover,
+.showcase-link:hover {
   color: var(--ink);
   text-decoration-color: var(--ink);
 }
 
 .dot {
   color: var(--ink-3);
+}
+
+/* ── 4-Fact Engineering Strip ─────────────────────────────────────────────── */
+
+.fact-strip {
+  max-width: 1000px;
+  margin: 0 auto 28px;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border: 1px solid var(--hair-strong);
+  border-radius: 10px;
+  background: var(--card);
+  overflow: hidden;
+}
+
+.fact-cell {
+  padding: 13px 15px;
+  border-right: 1px solid var(--hair);
+}
+
+.fact-cell:last-child {
+  border-right: 0;
+}
+
+.fact-title {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.fact-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-2);
 }
 
 /* ── Hero Screenshot Showcase ─────────────────────────────────────────────── */
@@ -309,6 +359,10 @@ dd code,
 }
 
 .showcase-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   font-size: 12.5px;
   color: var(--ink-3);
 }
@@ -401,10 +455,124 @@ dd code,
   font-weight: 600;
 }
 
+/* ── Cross-Machine Mesh Flow Bar ──────────────────────────────────────────── */
+
+.mesh-flow {
+  margin: 18px 0 0;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--hair-strong);
+  background: var(--card);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+}
+
+.mesh-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--hair-strong);
+  background: var(--subtle);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.mesh-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.mesh-dot.is-local {
+  background: var(--accent);
+}
+
+.mesh-dot.is-remote {
+  background: var(--ok);
+}
+
+.mesh-host {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mesh-sep {
+  color: var(--ink-3);
+}
+
+.mesh-agent {
+  color: var(--ink-2);
+}
+
+.mesh-lanes {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mesh-lane {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.mesh-edge-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--ink-3);
+  text-align: center;
+}
+
+.mesh-edge-track {
+  width: 100%;
+  display: flex;
+  align-items: center;
+}
+
+.mesh-edge-line {
+  flex: 1;
+  height: 1px;
+  background: var(--hair-strong);
+}
+
+.mesh-lane.is-return .mesh-edge-line {
+  background: repeating-linear-gradient(
+    to right,
+    var(--hair-strong) 0 4px,
+    transparent 4px 7px
+  );
+}
+
+.mesh-arrow-right,
+.mesh-arrow-left {
+  width: 0;
+  height: 0;
+  border-top: 3.5px solid transparent;
+  border-bottom: 3.5px solid transparent;
+  flex-shrink: 0;
+}
+
+.mesh-arrow-right {
+  border-left: 5px solid var(--hair-strong);
+}
+
+.mesh-arrow-left {
+  border-right: 5px solid var(--hair-strong);
+}
+
 /* ── Verbatim CLI Block ───────────────────────────────────────────────────── */
 
 .cli-block {
-  margin: 18px 0 0;
+  margin: 14px 0 0;
   padding: 16px 18px;
   border-radius: 10px;
   border: 1px solid var(--hair-strong);
@@ -443,6 +611,60 @@ dd code,
   color: var(--ink-3);
 }
 
+/* ── 2x2 Hairline Detail Grid ─────────────────────────────────────────────── */
+
+.detail-grid {
+  margin: 16px 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border: 1px solid var(--hair-strong);
+  border-radius: 10px;
+  background: var(--card);
+  overflow: hidden;
+}
+
+.detail-cell {
+  padding: 16px 18px;
+  border-right: 1px solid var(--hair);
+  border-bottom: 1px solid var(--hair);
+}
+
+.detail-cell:nth-child(2n) {
+  border-right: 0;
+}
+
+.detail-cell:nth-last-child(-n + 2) {
+  border-bottom: 0;
+}
+
+.detail-cell dt {
+  margin: 0 0 5px;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.detail-cell dd {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+
+.detail-grid.is-compact .detail-cell {
+  padding: 14px 16px;
+}
+
+.detail-grid.is-compact .detail-cell dt {
+  font-size: 13.5px;
+}
+
+.detail-grid.is-compact .detail-cell dd {
+  font-size: 13px;
+}
+
 /* ── Phone Approval Row ───────────────────────────────────────────────────── */
 
 .phone-section {
@@ -468,25 +690,6 @@ dd code,
   height: auto;
 }
 
-/* ── Detail List ──────────────────────────────────────────────────────────── */
-
-.detail-list {
-  margin: 0;
-  display: grid;
-  gap: 18px;
-}
-
-.detail-item dt {
-  font-weight: 600;
-  color: var(--ink);
-  margin-bottom: 3px;
-}
-
-.detail-item dd {
-  margin: 0;
-  color: var(--ink-2);
-}
-
 /* ── Agents Table ─────────────────────────────────────────────────────────── */
 
 .table-wrap {
@@ -500,13 +703,13 @@ dd code,
 .data-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13.5px;
+  font-size: 13px;
   text-align: left;
 }
 
 .data-table th,
 .data-table td {
-  padding: 10px 14px;
+  padding: 10px 13px;
   border-bottom: 1px solid var(--hair);
   white-space: nowrap;
 }
@@ -528,7 +731,7 @@ dd code,
 }
 
 .data-table td code {
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--ink);
 }
 
@@ -605,22 +808,10 @@ dd code,
   color: var(--ok);
 }
 
-/* ── Architecture Note & Footer ───────────────────────────────────────────── */
-
-.arch-note {
-  margin-top: 48px;
-  padding-top: 28px;
-  border-top: 1px solid var(--hair);
-  font-size: 13.5px;
-  color: var(--ink-3);
-}
-
-.arch-note p {
-  margin: 0;
-}
+/* ── Footer ───────────────────────────────────────────────────────────────── */
 
 .footer {
-  margin-top: 28px;
+  margin-top: 44px;
   padding-top: 18px;
   border-top: 1px solid var(--hair);
   display: flex;
@@ -701,9 +892,23 @@ dd code,
 
 /* ── Responsive ───────────────────────────────────────────────────────────── */
 
+@media (max-width: 860px) {
+  .fact-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .fact-cell:nth-child(2n) {
+    border-right: 0;
+  }
+
+  .fact-cell:nth-child(-n + 2) {
+    border-bottom: 1px solid var(--hair);
+  }
+}
+
 @media (max-width: 720px) {
   .page {
-    padding: 36px 16px 48px;
+    padding: 32px 16px 48px;
   }
 
   .hero {
@@ -715,7 +920,7 @@ dd code,
   }
 
   .lead {
-    font-size: 17px;
+    font-size: 17.5px;
   }
 
   .showcase-bar {
@@ -724,8 +929,39 @@ dd code,
     gap: 6px;
   }
 
+  .mesh-flow {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 13px 14px;
+  }
+
+  .mesh-node {
+    justify-content: center;
+  }
+
+  .mesh-lanes {
+    gap: 8px;
+  }
+
+  .detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .detail-cell {
+    border-right: 0;
+    border-bottom: 1px solid var(--hair);
+  }
+
+  .detail-cell:nth-last-child(-n + 2) {
+    border-bottom: 1px solid var(--hair);
+  }
+
+  .detail-cell:last-child {
+    border-bottom: 0;
+  }
+
   .phone-section {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 22px;
   }
 
@@ -751,5 +987,20 @@ dd code,
 
   .install-cmd {
     font-size: 11.5px;
+  }
+}
+
+@media (max-width: 520px) {
+  .fact-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .fact-cell {
+    border-right: 0;
+    border-bottom: 1px solid var(--hair);
+  }
+
+  .fact-cell:last-child {
+    border-bottom: 0;
   }
 }

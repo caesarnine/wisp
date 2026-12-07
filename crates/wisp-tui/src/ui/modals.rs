@@ -1,13 +1,18 @@
 use crate::state::{
     App, ConfigModal, ConfigSection, FleetModal, ForkModal, Modal, MoveModal, NewSessionField,
-    NewSessionModal,
+    NewSessionModal, QuickSwitcherModal,
 };
 use crate::theme;
+use crate::timeline::build_approval_inspect_lines;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Wrap,
+};
+use wisp_proto::PendingApproval;
 
 pub fn centered_rect(w: u16, h: u16, area: Rect) -> Rect {
     let rw = w.min(area.width.saturating_sub(2)).max(24);
@@ -64,6 +69,17 @@ pub fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
         Modal::Fork(m) => draw_fork(f, area, m),
         Modal::Move(m) => draw_move(f, area, m),
         Modal::Fleet(m) => draw_fleet(f, app, area, m),
+        Modal::ApprovalInspect { approval, scroll } => {
+            draw_approval_inspect(f, area, approval, *scroll)
+        }
+        Modal::DenyReason { tool, input, .. } => draw_text_prompt(
+            f,
+            area,
+            &format!(" Deny {tool} With Reason "),
+            "Tell the agent why you rejected this (optional):",
+            input,
+        ),
+        Modal::QuickSwitcher(m) => draw_quick_switcher(f, app, area, m),
     }
 }
 
@@ -109,6 +125,8 @@ fn draw_config(f: &mut Frame, area: Rect, m: &ConfigModal) {
     match m.section {
         ConfigSection::Model => {
             if m.custom_model_editing {
+                let max_w = rows[1].width.saturating_sub(4) as usize;
+                let (vis, cur_col) = m.custom_model_input.visible_slice_single_line(max_w);
                 lines.push(Line::from(Span::styled(
                     " Enter custom model ID (e.g. claude-sonnet-4-6, gpt-5.4):",
                     theme::dim(),
@@ -116,14 +134,10 @@ fn draw_config(f: &mut Frame, area: Rect, m: &ConfigModal) {
                 lines.push(Line::from(""));
                 lines.push(Line::from(vec![
                     Span::styled(" ❯ ", theme::accent_bold()),
-                    Span::styled(m.custom_model_input.text.clone(), theme::primary()),
+                    Span::styled(vis, theme::primary()),
                 ]));
                 f.render_widget(Paragraph::new(lines), rows[1]);
-                let cx = rows[1].x
-                    + 3
-                    + m.custom_model_input.text[..m.custom_model_input.cursor]
-                        .chars()
-                        .count() as u16;
+                let cx = rows[1].x + 3 + cur_col as u16;
                 f.set_cursor_position((cx.min(rows[1].right().saturating_sub(1)), rows[1].y + 2));
                 return;
             }
@@ -264,18 +278,29 @@ fn draw_new_session(f: &mut Frame, area: Rect, m: &NewSessionModal) {
     let mut lines = vec![Line::from("")];
     let mut cursor_pos: Option<(u16, u16)> = None;
 
+    let text_max_w = inner.width.saturating_sub(18).max(8) as usize;
     for (i, (field, label, val, is_text)) in rows_spec.into_iter().enumerate() {
         let active = m.field == field;
         let row_y = inner.y + 1 + i as u16;
-        let display_val = if is_text && val.is_empty() {
-            match field {
-                NewSessionField::Branch => "(optional, auto-named if worktree enabled)".into(),
-                NewSessionField::Title => "(optional)".into(),
-                NewSessionField::Prompt => "(optional)".into(),
-                _ => ".".into(),
-            }
+        let (display_val, cur_col) = if is_text && val.is_empty() {
+            let ph = match field {
+                NewSessionField::Branch => "(optional, auto-named if worktree enabled)",
+                NewSessionField::Title => "(optional)",
+                NewSessionField::Prompt => "(optional)",
+                _ => ".",
+            };
+            (theme::truncate_chars(ph, text_max_w), 0usize)
+        } else if is_text {
+            let input_ref = match field {
+                NewSessionField::Workspace => &m.workspace,
+                NewSessionField::Branch => &m.branch,
+                NewSessionField::Title => &m.title,
+                NewSessionField::Prompt => &m.prompt,
+                _ => &m.title,
+            };
+            input_ref.visible_slice_single_line(text_max_w)
         } else {
-            val.clone()
+            (theme::truncate_chars(&val, text_max_w), 0usize)
         };
         let val_style = if is_text && val.is_empty() {
             theme::dim()
@@ -298,16 +323,7 @@ fn draw_new_session(f: &mut Frame, area: Rect, m: &NewSessionModal) {
         ]));
 
         if active && is_text && row_y < inner.bottom() {
-            let input_ref = match field {
-                NewSessionField::Workspace => &m.workspace,
-                NewSessionField::Branch => &m.branch,
-                NewSessionField::Title => &m.title,
-                NewSessionField::Prompt => &m.prompt,
-                _ => &m.title,
-            };
-            let cx = inner.x
-                + 17
-                + input_ref.text[..input_ref.cursor].chars().count() as u16;
+            let cx = inner.x + 17 + cur_col as u16;
             cursor_pos = Some((cx.min(inner.right().saturating_sub(1)), row_y));
         }
     }
@@ -355,11 +371,13 @@ fn draw_fork(f: &mut Frame, area: Rect, m: &ForkModal) {
         .map(|(_, l)| l.clone())
         .unwrap_or_else(|| "Default".into());
 
+    let text_max_w = inner.width.saturating_sub(18).max(8) as usize;
+    let (title_vis, title_cur) = m.title.visible_slice_single_line(text_max_w);
     let items = [
         (0, "Agent", format!("‹ {drv} ›"), false),
         (1, "Model", format!("‹ {mdl} ›"), false),
         (2, "Review Mode", format!("‹ {mode} ›"), false),
-        (3, "Title", m.title.text.clone(), true),
+        (3, "Title", title_vis, true),
     ];
 
     let mut lines = vec![Line::from("")];
@@ -392,7 +410,7 @@ fn draw_fork(f: &mut Frame, area: Rect, m: &ForkModal) {
     )));
     f.render_widget(Paragraph::new(lines), inner);
     if m.field == 3 {
-        let cx = inner.x + 17 + m.title.text[..m.title.cursor].chars().count() as u16;
+        let cx = inner.x + 17 + title_cur as u16;
         f.set_cursor_position((cx.min(inner.right().saturating_sub(1)), inner.y + 4));
     }
 }
@@ -578,18 +596,248 @@ fn draw_text_prompt(
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
+    let max_w = inner.width.saturating_sub(4) as usize;
+    let (vis, cur_col) = input.visible_slice_single_line(max_w);
     let lines = vec![
         Line::from(Span::styled(format!(" {label}"), theme::dim())),
         Line::from(vec![
             Span::styled(" ❯ ", theme::accent_bold()),
-            Span::styled(input.text.clone(), theme::primary()),
+            Span::styled(vis, theme::primary()),
         ]),
         Line::from(""),
         Line::from(Span::styled(" [Enter] confirm · [Esc] cancel", theme::dim())),
     ];
     f.render_widget(Paragraph::new(lines), inner);
-    let cx = inner.x + 3 + input.text[..input.cursor].chars().count() as u16;
+    let cx = inner.x + 3 + cur_col as u16;
     f.set_cursor_position((cx.min(inner.right().saturating_sub(1)), inner.y + 1));
+}
+
+fn draw_approval_inspect(f: &mut Frame, area: Rect, apr: &PendingApproval, scroll: u16) {
+    let popup = centered_rect(86, 26, area);
+    f.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(Span::styled(
+            format!(" Inspect Approval · {} · [j/k] scroll  [Esc] close ", apr.tool),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+    if inner.height < 3 || inner.width < 20 {
+        return;
+    }
+
+    let panes = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(2), Constraint::Length(2)])
+        .split(inner);
+
+    let body_w = panes[0].width.saturating_sub(1) as usize;
+    let lines = build_approval_inspect_lines(apr, body_w);
+    let max_scroll = lines.len().saturating_sub(panes[0].height as usize) as u16;
+    let clamped = scroll.min(max_scroll);
+
+    f.render_widget(
+        Paragraph::new(lines).scroll((clamped, 0)),
+        Rect::new(panes[0].x, panes[0].y, panes[0].width.saturating_sub(1), panes[0].height),
+    );
+    if max_scroll > 0 {
+        let mut sb = ScrollbarState::new(max_scroll as usize + 1).position(clamped as usize);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_symbol("┃")
+                .track_symbol(Some("│"))
+                .thumb_style(Style::default().fg(Color::Yellow))
+                .track_style(theme::dim()),
+            panes[0],
+            &mut sb,
+        );
+    }
+
+    let footer = vec![
+        Line::from(Span::styled("─".repeat(panes[1].width as usize), theme::dim())),
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(" [a] Allow Once ", theme::pill_ok()),
+            Span::raw("  "),
+            Span::styled(" [s] Allow Session ", theme::pill_brand()),
+            Span::raw("  "),
+            Span::styled(" [d] Deny ", theme::pill_danger()),
+            Span::raw("  "),
+            Span::styled("[D] Deny w/ reason", theme::key_hint()),
+        ]),
+    ];
+    f.render_widget(Paragraph::new(footer), panes[1]);
+}
+
+#[derive(Debug, Clone)]
+pub enum SwitcherAction {
+    Session(String),
+    NewSession,
+    ToggleDiff,
+    OpenConfig,
+    OpenFleet,
+    PushBranch,
+    DrainLaptop,
+    YankReply,
+    ToggleMouse,
+}
+
+#[derive(Debug, Clone)]
+pub struct SwitcherItem {
+    pub label: String,
+    pub detail: String,
+    pub action: SwitcherAction,
+    pub score: u32,
+}
+
+pub fn build_quick_switcher_items(app: &App, query: &str) -> Vec<SwitcherItem> {
+    let mut out = Vec::new();
+    for s in &app.sessions {
+        let owner = if s.owner_name.is_empty() {
+            "local"
+        } else {
+            s.owner_name.as_str()
+        };
+        let hay = format!(
+            "@{owner} {owner}/{} {} {} {} {}",
+            s.title,
+            s.title,
+            s.driver,
+            s.model.as_deref().unwrap_or(""),
+            s.session_id
+        );
+        if let Some(score) = theme::fuzzy_score(&hay, query) {
+            let tag = if app.is_session_unread_done(s) {
+                "done (unread)"
+            } else {
+                theme::state_label(s.state)
+            };
+            out.push(SwitcherItem {
+                label: format!("@{owner} / {}", s.title),
+                detail: format!("{} · {tag}", s.driver),
+                action: SwitcherAction::Session(s.session_id.clone()),
+                score,
+            });
+        }
+    }
+
+    let actions = [
+        ("New session…", "create", "new start spawn session worktree", SwitcherAction::NewSession),
+        ("Toggle Git Changes diff", "diff", "git diff changes branch", SwitcherAction::ToggleDiff),
+        ("Configure model / effort / review mode", "config", "model effort review mode permission", SwitcherAction::OpenConfig),
+        ("Machines, agents & tunnels (Fleet)", "fleet", "machines nodes peers agents fleet", SwitcherAction::OpenFleet),
+        ("Push branch to remote", "git push", "push origin git branch", SwitcherAction::PushBranch),
+        ("Drain local sessions to server", "drain", "drain move laptop handoff", SwitcherAction::DrainLaptop),
+        ("Copy last reply (OSC 52)", "yank", "copy yank clipboard osc52", SwitcherAction::YankReply),
+        (
+            if app.mouse_captured {
+                "Disable mouse capture (drag-select text)"
+            } else {
+                "Enable mouse capture"
+            },
+            "mouse",
+            "mouse capture select copy drag",
+            SwitcherAction::ToggleMouse,
+        ),
+    ];
+
+    for (label, detail, kw, act) in actions {
+        let hay = format!("{label} {kw}");
+        if let Some(score) = theme::fuzzy_score(&hay, query) {
+            out.push(SwitcherItem {
+                label: label.to_string(),
+                detail: detail.to_string(),
+                action: act,
+                score: score + 20,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| a.score.cmp(&b.score));
+    out
+}
+
+fn draw_quick_switcher(f: &mut Frame, app: &App, area: Rect, m: &QuickSwitcherModal) {
+    let popup = centered_rect(68, 18, area);
+    f.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Quick Switcher (Ctrl+K) · [↑↓] select  [Enter] run  [Esc] close ",
+            theme::accent_bold(),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border_focused());
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+    if inner.height < 4 || inner.width < 16 {
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(2)])
+        .split(inner);
+
+    let max_q = rows[0].width.saturating_sub(4) as usize;
+    let (vis_q, cur_col) = m.query.visible_slice_single_line(max_q);
+    let q_lines = vec![
+        Line::from(vec![
+            Span::styled(" ❯ ", theme::accent_bold()),
+            if m.query.is_empty() {
+                Span::styled("Jump to session or run action…", theme::dim())
+            } else {
+                Span::styled(vis_q, theme::primary())
+            },
+        ]),
+        Line::from(Span::styled("─".repeat(rows[0].width as usize), theme::dim())),
+    ];
+    f.render_widget(Paragraph::new(q_lines), rows[0]);
+
+    let items = build_quick_switcher_items(app, &m.query.text);
+    if items.is_empty() {
+        f.render_widget(
+            Paragraph::new("  No matching sessions or commands.").style(theme::dim()),
+            rows[1],
+        );
+    } else {
+        let sel = m.selected.min(items.len().saturating_sub(1));
+        let start = sel.saturating_sub((rows[1].height as usize).saturating_sub(1));
+        let w = rows[1].width as usize;
+        let lines: Vec<Line> = items
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(rows[1].height as usize)
+            .map(|(idx, item)| {
+                let is_sel = idx == sel;
+                let max_l = w.saturating_sub(item.detail.chars().count() + 7).max(12);
+                Line::from(vec![
+                    Span::raw(if is_sel { " ▸ " } else { "   " }),
+                    Span::styled(
+                        theme::truncate_chars(&item.label, max_l),
+                        if is_sel {
+                            theme::selected_focused()
+                        } else {
+                            theme::primary()
+                        },
+                    ),
+                    Span::styled(format!("  {}", item.detail), theme::dim()),
+                ])
+            })
+            .collect();
+        f.render_widget(Paragraph::new(lines), rows[1]);
+    }
+
+    let cx = rows[0].x + 3 + cur_col as u16;
+    f.set_cursor_position((cx.min(rows[0].right().saturating_sub(1)), rows[0].y));
 }
 
 fn draw_confirm(
@@ -652,40 +900,42 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: u16) {
         .split(inner);
 
     let left = vec![
-        head("Navigation"),
-        row("j / k / ↑ / ↓", "Switch session (or scroll)"),
+        head("Navigation & Triage"),
+        row("Ctrl+K", "Fuzzy Quick Switcher (any width)"),
+        row("j / k / ↑ / ↓", "Switch session / scroll"),
         row("h / l / Tab", "Focus sidebar / timeline"),
-        row("PgUp / PgDn", "Scroll timeline or diff"),
+        row("Ctrl+D / U", "Half-page scroll (or PgUp/Dn)"),
         row("G / End", "Jump to bottom (auto-follow)"),
-        row("b", "Toggle sidebar (zen mode)"),
-        row("g", "Group: Machine / Thread / Recent"),
-        row("/", "Filter sessions"),
-        row("!", "Jump to next approval"),
+        row("b", "Toggle sidebar / narrow drawer"),
+        row("g / /", "Group mode / filter sessions"),
+        row("!", "Jump: approval → failed → done"),
+        row("y / M", "Yank reply (OSC52) / toggle mouse"),
         Line::from(""),
-        head("Approvals & View"),
-        row("a / s / d", "Allow once / session / deny"),
-        row("t / e", "Expand thinking / tool output"),
-        row("v", "Toggle Git Changes diff view"),
+        head("Approvals & Diff View"),
+        row("a / s / d / D", "Allow once/sess / deny / +note"),
+        row("I / Enter", "Inspect full approval / diff"),
+        row("v / s / w", "Diff view / scope / line wrap"),
+        row("Tab / [/] / n", "Next file / prev-next hunk"),
         row("C / P / u", "Commit / Pull local / Revert"),
     ];
 
     let right = vec![
         head("Sessions & Config"),
-        row("i", "Compose prompt (Insert mode)"),
+        row("i / Shift+Tab", "Insert mode / cycle review mode"),
         row("c", "Model / Effort / Review Mode"),
-        row("n", "New session (with worktree)"),
-        row("r / f / Del", "Rename / Fork / Delete"),
-        row("m / D", "Move session / Drain laptop"),
-        row("p / x", "Pause / Stop active turn"),
-        row("o", "Forward exposed remote port"),
+        row("t / e", "Expand thinking / tool output"),
+        row("n / r / f", "New / Rename / Fork session"),
+        row("m / D / Del", "Move / Drain / Delete session"),
+        row("p / x / o", "Pause / Stop / Forward port"),
         row("F", "Machines, agents & tunnels"),
         Line::from(""),
-        head("Composer & Slash Commands"),
-        row("Enter", "Send prompt"),
-        row("Alt+Enter", "Insert newline (paste safe)"),
-        row("@node/session", "Message another session"),
-        row("/model /mode", "Open config or set directly"),
-        row("/diff /fleet", "Jump straight to diff / fleet"),
+        head("Composer & Autocomplete"),
+        row("Enter / ^J", "Send prompt / insert newline"),
+        row("↑ / ↓", "Multi-line nav & prompt history"),
+        row("^W / ^U / ^K", "Delete word / to start / to EOL"),
+        row("Alt+← / Alt+→", "Jump word left / right"),
+        row("/ / @", "Live slash, @session & @file popup"),
+        row("Ctrl+C", "Close → clear → stop → quit (2×)"),
     ];
 
     f.render_widget(Paragraph::new(left).scroll((scroll, 0)), cols[0]);

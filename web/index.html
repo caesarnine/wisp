@@ -242,23 +242,69 @@
         </div>
         <div id="lan-pair-banner" class="lan-pair-banner hidden" role="status"></div>
 
-        <!-- Hidden initially until sessions load (zero-flash) -->
+        <!-- Hidden initially until sessions load (zero-flash): Composer-first empty canvas -->
         <section id="empty-state" class="empty-state hidden">
-          <div class="empty-card">
-            <h2 id="empty-heading">Start a coding session</h2>
-            <p class="empty-copy">
-              Run Claude Code, Codex, or Pi on this machine or any paired server. Review diffs,
-              open a terminal, preview local servers, or approve tool calls from your phone.
-            </p>
-            <div id="empty-agent-pills" class="empty-agent-pills"></div>
+          <div class="empty-canvas">
+            <div class="empty-canvas-head">
+              <p class="eyebrow">wisp studio</p>
+              <h2 id="empty-heading">What are we building?</h2>
+              <p class="empty-copy">
+                Start a session on this machine or any paired server with Claude Code, Codex, or Pi.
+              </p>
+              <div id="empty-agent-pills" class="empty-agent-pills"></div>
+            </div>
+
+            <form id="form-empty-start" class="empty-composer-card">
+              <textarea
+                id="empty-prompt-input"
+                rows="3"
+                placeholder="Describe a task, bug fix, or refactor… (⌘↵ or Enter to start)"
+                aria-label="Start a new session prompt"
+              ></textarea>
+              <div class="empty-composer-bar">
+                <div class="empty-composer-controls">
+                  <select
+                    id="empty-node"
+                    class="empty-pill-select"
+                    aria-label="Target machine"
+                    title="Machine to run on"
+                  ></select>
+                  <select
+                    id="empty-driver"
+                    class="empty-pill-select"
+                    aria-label="Coding agent"
+                    title="Agent to use"
+                  ></select>
+                  <label class="empty-folder-pill" title="Workspace folder">
+                    <span class="mono-subtle">dir</span>
+                    <input
+                      id="empty-workspace"
+                      type="text"
+                      value="."
+                      aria-label="Workspace folder"
+                      placeholder="."
+                    />
+                  </label>
+                  <label class="empty-worktree-pill" title="Run on an isolated git worktree branch">
+                    <input id="empty-worktree" type="checkbox" />
+                    <span>Worktree</span>
+                  </label>
+                </div>
+                <button id="btn-empty-start" class="btn btn-primary btn-sm" type="submit">
+                  Start ↵
+                </button>
+              </div>
+              <div id="empty-recent-folders" class="empty-recent-folders hidden"></div>
+            </form>
+
             <div class="empty-actions">
-              <button id="btn-empty-new" class="btn btn-primary" type="button">
-                + New Session
+              <button id="btn-empty-new" class="btn btn-secondary btn-sm" type="button">
+                + Advanced Setup…
               </button>
-              <button id="btn-empty-setup" class="btn btn-secondary" type="button">
+              <button id="btn-empty-setup" class="btn btn-ghost btn-sm" type="button">
                 Setup Agents
               </button>
-              <button id="btn-empty-demo" class="btn btn-ghost" type="button">
+              <button id="btn-empty-demo" class="btn btn-ghost btn-sm" type="button">
                 Try Demo
               </button>
             </div>
@@ -289,6 +335,8 @@
                     <span id="active-driver-tag" class="mono-subtle">mock</span>
                     <span class="sep">·</span>
                     <span id="active-workspace" class="mono-subtle truncate"></span>
+                    <span id="active-usage-sep" class="sep hidden">·</span>
+                    <span id="active-usage-tag" class="mono-subtle usage-pill hidden"></span>
                   </div>
                 </div>
               </div>
@@ -377,6 +425,37 @@
               </div>
             </header>
 
+            <!-- Inter-Agent Thread Participants Strip (visible when thread has 2+ sessions) -->
+            <div
+              id="thread-strip"
+              class="thread-strip hidden"
+              role="navigation"
+              aria-label="Thread participants"
+            ></div>
+
+            <!-- Scoped In-Thread / Diff Search Bar (⌘F) -->
+            <div id="thread-search-bar" class="thread-search-bar hidden" role="search">
+              <span class="mono-subtle">Find</span>
+              <input
+                id="thread-search-input"
+                type="text"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Search timeline or diff… (Enter next, Shift+Enter prev)"
+                aria-label="Search timeline or diff"
+              />
+              <span id="thread-search-count" class="mono-subtle nowrap">0/0</span>
+              <button id="btn-search-prev" type="button" class="icon-btn" title="Previous match (Shift+Enter)">
+                ↑
+              </button>
+              <button id="btn-search-next" type="button" class="icon-btn" title="Next match (Enter)">
+                ↓
+              </button>
+              <button id="btn-search-close" type="button" class="icon-btn" title="Close search (Esc)">
+                ✕
+              </button>
+            </div>
+
             <div class="timeline-stage">
               <div
                 id="timeline"
@@ -419,18 +498,32 @@
               </div>
 
               <div class="composer-wrap">
-                <!-- Inline @machine/session autocomplete popover -->
+                <!-- Inline @session / @file / /slash autocomplete popover -->
                 <div
                   id="mention-popover"
                   class="mention-popover hidden"
                   role="listbox"
-                  aria-label="Address another session or machine"
+                  aria-label="Autocomplete suggestions"
                 >
                   <div class="mention-popover-head">
-                    <span>Send to another session or machine</span>
+                    <span id="mention-popover-title">Suggestions</span>
                     <span class="mono-subtle">↑↓ · ↵ / Tab · Esc</span>
                   </div>
                   <div id="mention-list" class="mention-list"></div>
+                </div>
+
+                <!-- Custom accessible composer picker popover (Model / Effort / Review Mode) -->
+                <div
+                  id="composer-picker-popover"
+                  class="composer-picker-popover hidden"
+                  role="listbox"
+                  aria-label="Session configuration options"
+                >
+                  <div class="mention-popover-head">
+                    <span id="composer-picker-title">Select option</span>
+                    <span class="mono-subtle">↑↓ · ↵ · Esc</span>
+                  </div>
+                  <div id="composer-picker-list" class="composer-picker-list"></div>
                 </div>
 
                 <div class="composer-box">
@@ -475,10 +568,13 @@
                     This session was moved to another machine.
                   </div>
 
+                  <!-- Attached Diff Review Comments & Clipboard Image Chips -->
+                  <div id="composer-chips" class="composer-chips hidden"></div>
+
                   <textarea
                     id="prompt-input"
                     rows="1"
-                    placeholder="Ask anything, or type @ to message another session… (Enter to send)"
+                    placeholder="Ask anything, / command, @file or @session… (Enter to send)"
                     aria-label="Prompt input"
                   ></textarea>
 
@@ -511,31 +607,57 @@
                       <button
                         id="btn-composer-mention"
                         type="button"
-                        class="btn btn-ghost btn-xs"
-                        title="Message another session or start one on another machine (@)"
+                        class="btn btn-ghost btn-xs composer-at-btn"
+                        title="Reference a file, message another session, or start on another machine (@)"
                       >
-                        @ Send to
+                        @
                       </button>
+                      <!-- Desktop custom popover pills (zero double-chevron bug!) -->
                       <div id="composer-config-controls" class="composer-config-controls">
-                        <select
-                          id="composer-model"
-                          class="composer-select"
-                          aria-label="Session model"
-                          title="Model for this session"
-                        ></select>
-                        <select
-                          id="composer-effort"
-                          class="composer-select"
-                          aria-label="Reasoning effort"
-                          title="Reasoning effort level"
-                        ></select>
-                        <select
-                          id="composer-permission"
-                          class="composer-select hidden"
-                          aria-label="Review mode"
-                          title="Review & permission mode"
-                        ></select>
+                        <button
+                          id="btn-composer-model"
+                          type="button"
+                          class="composer-pill"
+                          aria-haspopup="listbox"
+                          aria-expanded="false"
+                          title="Switch model (⌘⇧M)"
+                        >
+                          <span id="lbl-composer-model" class="truncate">Default</span>
+                          <span class="pill-caret" aria-hidden="true">▾</span>
+                        </button>
+                        <button
+                          id="btn-composer-effort"
+                          type="button"
+                          class="composer-pill hidden"
+                          aria-haspopup="listbox"
+                          aria-expanded="false"
+                          title="Switch reasoning effort (⌘⇧E)"
+                        >
+                          <span id="lbl-composer-effort" class="truncate">Effort</span>
+                          <span class="pill-caret" aria-hidden="true">▾</span>
+                        </button>
+                        <button
+                          id="btn-composer-permission"
+                          type="button"
+                          class="composer-pill hidden"
+                          aria-haspopup="listbox"
+                          aria-expanded="false"
+                          title="Switch review mode (⌘⇧A)"
+                        >
+                          <span id="lbl-composer-permission" class="truncate">Ask</span>
+                          <span class="pill-caret" aria-hidden="true">▾</span>
+                        </button>
                       </div>
+                      <!-- Mobile compact single pill opening clean bottom sheet -->
+                      <button
+                        id="btn-mobile-config-pill"
+                        type="button"
+                        class="composer-pill mobile-config-pill hidden"
+                        aria-label="Model, effort, and review mode settings"
+                      >
+                        <span id="lbl-mobile-config" class="truncate">Default</span>
+                        <span class="pill-caret" aria-hidden="true">⚙</span>
+                      </button>
                     </div>
                     <div class="composer-bar-right">
                       <span id="composer-hint" class="composer-hint mono-subtle">Shift+↵ newline</span>
@@ -604,12 +726,12 @@
               </button>
             </header>
 
-            <!-- Tab 1: Live Git Changes / Diff -> Commit / Pull-Back -->
+            <!-- Tab 1: Live Git Changes / Studio Diff v2 -> Commit / Push / PR / Pull-Back -->
             <section id="panel-changes" class="wb-panel hidden" aria-label="Workspace changes">
-              <div class="wb-subbar">
+              <div class="wb-subbar changes-top-subbar">
                 <div class="wb-subbar-left">
                   <span id="changes-branch-pill" class="meta-chip">git</span>
-                  <span id="changes-head-pill" class="mono-subtle"></span>
+                  <span id="changes-head-pill" class="mono-subtle truncate"></span>
                 </div>
                 <div class="wb-subbar-right">
                   <button
@@ -618,7 +740,7 @@
                     class="btn btn-ghost btn-xs hidden"
                     title="Pull this session's uncommitted changes into a local repo"
                   >
-                    ↓ Pull Local
+                    ↓ Pull
                   </button>
                   <button
                     id="btn-changes-refresh"
@@ -628,6 +750,67 @@
                     aria-label="Refresh changes"
                   >
                     ↻
+                  </button>
+                </div>
+              </div>
+              <div class="wb-subbar changes-view-bar">
+                <div class="wb-subbar-left">
+                  <div
+                    id="changes-scope-switch"
+                    class="mini-switch"
+                    role="radiogroup"
+                    aria-label="Diff scope"
+                  >
+                    <button
+                      type="button"
+                      class="mini-btn active"
+                      data-diff-scope="working"
+                      title="Uncommitted changes vs HEAD"
+                    >
+                      Uncommitted
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      data-diff-scope="branch"
+                      title="Entire branch diff vs base branch"
+                    >
+                      Branch
+                    </button>
+                  </div>
+                  <span id="changes-base-badge" class="mono-subtle hidden"></span>
+                </div>
+                <div class="wb-subbar-right">
+                  <div
+                    id="changes-mode-switch"
+                    class="mini-switch"
+                    role="radiogroup"
+                    aria-label="Diff layout"
+                  >
+                    <button
+                      type="button"
+                      class="mini-btn active"
+                      data-diff-mode="unified"
+                      title="Unified diff layout"
+                    >
+                      Unified
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      data-diff-mode="split"
+                      title="Side-by-side split diff layout"
+                    >
+                      Split
+                    </button>
+                  </div>
+                  <button
+                    id="btn-diff-wrap"
+                    type="button"
+                    class="btn btn-ghost btn-xs is-active"
+                    title="Toggle line wrapping"
+                  >
+                    Wrap
                   </button>
                 </div>
               </div>
@@ -648,27 +831,57 @@
               </form>
               <div id="changes-files" class="changes-files"></div>
               <div id="changes-diff-stage" class="changes-diff-stage">
-                <pre id="changes-diff-pre" class="changes-diff-pre"></pre>
+                <div id="changes-diff-view" class="studio-diff-view"></div>
               </div>
-              <form id="form-commit" class="commit-bar">
-                <input
-                  id="commit-message-input"
-                  type="text"
-                  placeholder="Commit message…"
-                  aria-label="Commit message"
-                />
-                <button
-                  id="btn-commit-scope"
-                  type="button"
-                  class="btn btn-ghost btn-xs hidden"
-                  title="Toggle between committing only the selected file or all changed files"
-                >
-                  All
-                </button>
-                <button id="btn-commit-submit" type="submit" class="btn btn-primary btn-xs">
-                  Commit
-                </button>
-              </form>
+              <div class="changes-footer">
+                <form id="form-commit" class="commit-bar">
+                  <input
+                    id="commit-message-input"
+                    type="text"
+                    placeholder="Commit message…"
+                    aria-label="Commit message"
+                  />
+                  <button
+                    id="btn-commit-scope"
+                    type="button"
+                    class="btn btn-ghost btn-xs hidden"
+                    title="Toggle between committing only the selected file or all changed files"
+                  >
+                    All
+                  </button>
+                  <button id="btn-commit-submit" type="submit" class="btn btn-primary btn-xs">
+                    Commit
+                  </button>
+                </form>
+                <div class="changes-ship-row">
+                  <button
+                    id="btn-changes-review"
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    title="Ask the active agent to review this diff"
+                  >
+                    ✦ Review with Agent
+                  </button>
+                  <div class="changes-ship-right">
+                    <button
+                      id="btn-changes-push"
+                      type="button"
+                      class="btn btn-secondary btn-xs"
+                      title="Push current branch upstream (git push -u origin HEAD)"
+                    >
+                      ↑ Push
+                    </button>
+                    <button
+                      id="btn-changes-pr"
+                      type="button"
+                      class="btn btn-secondary btn-xs"
+                      title="Create a GitHub Pull Request via gh CLI"
+                    >
+                      PR ↗
+                    </button>
+                  </div>
+                </div>
+              </div>
             </section>
 
             <!-- Tab 2: Live Interactive Shell / PTY -->
@@ -852,10 +1065,120 @@
         <div class="palette-footer">
           <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
           <span><kbd>↵</kbd> run</span>
-          <span><kbd>Alt+A</kbd> next approval</span>
-          <span><kbd>a</kbd>/<kbd>d</kbd> approve/deny</span>
-          <span><kbd>⌘\</kbd> sidebar</span>
+          <span><kbd>Alt+A</kbd> next attention</span>
+          <span><kbd>⌘⇧M/E/A</kbd> model/effort/review</span>
+          <span><kbd>⌘/</kbd> shortcuts</span>
         </div>
+      </div>
+    </dialog>
+
+    <!-- Create Pull Request Modal -->
+    <dialog id="modal-pr" class="modal">
+      <form id="form-pr" method="dialog" class="modal-body">
+        <header class="modal-header">
+          <h3>Create Pull Request</h3>
+          <button type="button" class="icon-btn" data-close-modal="modal-pr" aria-label="Close">
+            ✕
+          </button>
+        </header>
+        <p class="modal-desc">
+          Opens a GitHub pull request from the current branch using the <code>gh</code> CLI. Push
+          your branch first if it isn't upstream yet.
+        </p>
+        <label class="field">
+          <span>PR Title</span>
+          <input id="pr-title-input" type="text" required placeholder="e.g., Fix QUIC frame EOF handling" />
+        </label>
+        <label class="field">
+          <span>Description (optional)</span>
+          <textarea
+            id="pr-body-input"
+            rows="4"
+            placeholder="Summary of changes and test plan…"
+          ></textarea>
+        </label>
+        <label class="field field-checkbox">
+          <input id="pr-draft-input" type="checkbox" />
+          <span>Create as draft PR</span>
+        </label>
+        <footer class="modal-footer">
+          <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-pr">
+            Cancel
+          </button>
+          <button id="btn-pr-submit" type="submit" class="btn btn-primary btn-sm">
+            Create PR ↗
+          </button>
+        </footer>
+      </form>
+    </dialog>
+
+    <!-- Mobile Bottom Sheet: Session Model / Effort / Review Mode -->
+    <dialog id="modal-mobile-config" class="modal modal-sheet">
+      <div class="modal-body">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <header class="modal-header">
+          <h3>Session Settings</h3>
+          <button
+            type="button"
+            class="icon-btn"
+            data-close-modal="modal-mobile-config"
+            aria-label="Close"
+          >
+            ✕
+          </button>
+        </header>
+        <div id="mobile-config-body" class="mobile-config-body"></div>
+        <footer class="modal-footer">
+          <button
+            type="button"
+            class="btn btn-primary btn-sm full-width"
+            data-close-modal="modal-mobile-config"
+          >
+            Done
+          </button>
+        </footer>
+      </div>
+    </dialog>
+
+    <!-- Keyboard Shortcuts Cheatsheet (⌘/) -->
+    <dialog id="modal-shortcuts" class="modal modal-wide">
+      <div class="modal-body">
+        <header class="modal-header">
+          <h3>Keyboard Shortcuts</h3>
+          <button
+            type="button"
+            class="icon-btn"
+            data-close-modal="modal-shortcuts"
+            aria-label="Close"
+          >
+            ✕
+          </button>
+        </header>
+        <div class="shortcuts-grid">
+          <div class="shortcuts-col">
+            <div class="shortcuts-heading">Navigation &amp; Triage</div>
+            <div class="shortcut-row"><span>Command Palette</span><kbd>⌘K</kbd></div>
+            <div class="shortcut-row"><span>Next Attention (Approval / Failed / Unread)</span><kbd>Alt+A</kbd></div>
+            <div class="shortcut-row"><span>Previous / Next Session</span><kbd>Alt+↑ / ↓</kbd></div>
+            <div class="shortcut-row"><span>Toggle Sidebar</span><kbd>⌘\</kbd></div>
+            <div class="shortcut-row"><span>Find in Thread or Diff</span><kbd>⌘F</kbd></div>
+            <div class="shortcut-row"><span>Shortcuts Reference</span><kbd>⌘/</kbd></div>
+          </div>
+          <div class="shortcuts-col">
+            <div class="shortcuts-heading">Composer &amp; Workbench</div>
+            <div class="shortcut-row"><span>Switch Model</span><kbd>⌘⇧M</kbd></div>
+            <div class="shortcut-row"><span>Switch Effort</span><kbd>⌘⇧E</kbd></div>
+            <div class="shortcut-row"><span>Switch Review Mode</span><kbd>⌘⇧A</kbd></div>
+            <div class="shortcut-row"><span>Toggle Changes Diff</span><kbd>⌘⇧D</kbd></div>
+            <div class="shortcut-row"><span>Toggle Terminal</span><kbd>⌘J</kbd></div>
+            <div class="shortcut-row"><span>Allow Once / Session / Deny</span><kbd>a / A / d</kbd></div>
+          </div>
+        </div>
+        <footer class="modal-footer">
+          <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-shortcuts">
+            Close
+          </button>
+        </footer>
       </div>
     </dialog>
 

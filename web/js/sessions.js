@@ -8,6 +8,7 @@ import {
   formatModelDisplay,
   formatPermissionModeDesc,
   formatPermissionModeLabel,
+  formatRelativeTime,
   formatStateLabel,
   formatWorkspaceTail,
   getDriverDescriptor,
@@ -20,6 +21,8 @@ import {
   getSortedPeers,
   hooks,
   isMobileViewport,
+  isSessionUnreadDone,
+  markSessionSeen,
   recordRecentFolder,
   setMobileDrawer,
   showToast,
@@ -503,6 +506,54 @@ function updateNewWorkspaceHelpers() {
   }
 }
 
+function syncEmptyComposerSelectors() {
+  const nodeSel = el("empty-node");
+  const drvSel = el("empty-driver");
+  const wsInput = el("empty-workspace");
+  const recentWrap = el("empty-recent-folders");
+  const peers = getSortedPeers();
+
+  if (nodeSel && peers.length > 0) {
+    const prev = nodeSel.value;
+    nodeSel.innerHTML = "";
+    for (const p of peers) {
+      const opt = document.createElement("option");
+      opt.value = p.endpoint_id;
+      opt.textContent = `@${p.label}`;
+      nodeSel.appendChild(opt);
+    }
+    if (prev && peers.some((p) => p.endpoint_id === prev)) {
+      nodeSel.value = prev;
+    }
+  }
+  if (drvSel) {
+    populateDriverSelect(drvSel, getPeerDrivers(nodeSel ? nodeSel.value : null));
+  }
+  if (wsInput && (!wsInput.value || wsInput.value === ".") && state.info && state.info.cwd) {
+    wsInput.placeholder = formatWorkspaceTail(state.info.cwd);
+  }
+  if (recentWrap) {
+    const recent = getRecentFolders();
+    recentWrap.innerHTML = "";
+    if (recent.length > 0) {
+      recentWrap.classList.remove("hidden");
+      for (const dir of recent.slice(0, 4)) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "chip chip-mono";
+        chip.textContent = formatWorkspaceTail(dir);
+        chip.title = dir;
+        chip.onclick = () => {
+          if (wsInput) wsInput.value = dir;
+        };
+        recentWrap.appendChild(chip);
+      }
+    } else {
+      recentWrap.classList.add("hidden");
+    }
+  }
+}
+
 export function renderEmptyState() {
   const empty = el("empty-state");
   const view = el("session-view");
@@ -521,6 +572,7 @@ export function renderEmptyState() {
 
   empty.classList.remove("hidden");
   view.classList.add("hidden");
+  syncEmptyComposerSelectors();
 
   const drivers = ((state.info && state.info.drivers) || []).filter((d) => d.name !== "mock");
   const readyDrivers = drivers.filter((d) => d.health === "ready");
@@ -544,7 +596,9 @@ export function renderEmptyState() {
       pill.innerHTML = `<span class="dot-state ${dotCls}"></span><span>${escapeHtml(d.name)}</span><span class="mono-subtle">${escapeHtml(hm.text.toLowerCase())}</span>`;
       pill.onclick = () => {
         if (hm.key === "ready") {
-          openNewSessionForNode(null, d.name);
+          const drvSel = el("empty-driver");
+          if (drvSel) drvSel.value = d.name;
+          el("empty-prompt-input")?.focus();
         } else {
           hooks.openConnectModal("harnesses");
         }
@@ -553,15 +607,13 @@ export function renderEmptyState() {
     }
   }
 
-  const newBtn = el("btn-empty-new");
   const setupBtn = el("btn-empty-setup");
-  if (newBtn && setupBtn) {
-    if (readyDrivers.length > 0) {
-      newBtn.className = "btn btn-primary";
-      setupBtn.className = "btn btn-secondary";
+  const startBtn = el("btn-empty-start");
+  if (setupBtn && startBtn) {
+    if (readyDrivers.length === 0) {
+      setupBtn.className = "btn btn-primary btn-sm";
     } else {
-      newBtn.className = "btn btn-secondary";
-      setupBtn.className = "btn btn-primary";
+      setupBtn.className = "btn btn-ghost btn-sm";
     }
   }
 }
@@ -669,26 +721,55 @@ export function renderPeers() {
 function createSessionButton(s, { showOwner = false } = {}) {
   const btn = document.createElement("button");
   btn.type = "button";
-  btn.className = `session-item ${s.session_id === state.activeSessionId ? "active" : ""}`;
+  const unreadDone = isSessionUnreadDone(s);
+  btn.className = `session-item ${s.session_id === state.activeSessionId ? "active" : ""} ${unreadDone ? "is-unread" : ""}`;
   btn.onclick = () => {
     selectSession(s.session_id);
     if (isMobileViewport()) setMobileDrawer(false);
   };
 
+  const relTime = formatRelativeTime(s.updated_at_ms);
   const apr =
     s.pending_approvals > 0
       ? `<span class="apr-count">${s.pending_approvals} pending</span>`
-      : "";
+      : unreadDone
+        ? `<span class="unread-badge" title="Finished — ready for review">done</span>`
+        : relTime
+          ? `<span class="session-item-time">${escapeHtml(relTime)}</span>`
+          : "";
+
+  const dotCls = unreadDone ? "dot-unread" : `dot-${s.state}`;
+  const stateTxt = unreadDone ? "done" : formatStateLabel(s.state);
   const ownerPrefix = showOwner ? `@${s.owner_name || "local"} · ` : "";
+
+  const diffInfo = state.diffSummaryBySession.get(s.session_id);
+  const isWorktree = String(s.workspace_path || "").includes("worktrees/");
+  const branchChip =
+    diffInfo && diffInfo.branch && diffInfo.branch !== "HEAD"
+      ? `<span class="session-branch-chip truncate" title="Branch: ${escapeHtml(diffInfo.branch)}">⎇ ${escapeHtml(diffInfo.branch)}</span>`
+      : isWorktree
+        ? `<span class="session-branch-chip" title="Isolated git worktree">⎇ wt</span>`
+        : "";
+  const diffBadge =
+    diffInfo && (diffInfo.insertions > 0 || diffInfo.deletions > 0)
+      ? `<span class="session-diff-stat">${diffInfo.insertions ? `<span class="stat-ins">+${diffInfo.insertions}</span>` : ""}${diffInfo.deletions ? `<span class="stat-del">-${diffInfo.deletions}</span>` : ""}</span>`
+      : "";
+
+  const extraRow =
+    branchChip || diffBadge
+      ? `<div class="session-item-extra">${branchChip}${diffBadge}</div>`
+      : "";
+
   btn.innerHTML = `
     <div class="session-item-top">
       <span class="session-item-title">${escapeHtml(s.title)}</span>
-      ${apr}
+      <span class="session-item-top-right">${apr}</span>
     </div>
     <div class="session-item-meta">
-      <span class="dot-state dot-${s.state}"></span>
-      <span>${escapeHtml(ownerPrefix)}${escapeHtml(s.driver)} · ${escapeHtml(formatStateLabel(s.state))}</span>
+      <span class="dot-state ${dotCls}"></span>
+      <span>${escapeHtml(ownerPrefix)}${escapeHtml(s.driver)} · ${escapeHtml(stateTxt)}</span>
     </div>
+    ${extraRow}
   `;
   return btn;
 }
@@ -941,9 +1022,13 @@ export function mergeEvents(sessionId, incoming) {
 
 export async function selectSession(sessionId) {
   state.activeSessionId = sessionId;
+  state.changes.activeCommentKey = null;
+  markSessionSeen(sessionId);
   hooks.clearComposerRoute();
+  hooks.closeComposerPicker();
   renderSessionList();
   renderActiveHeader();
+  hooks.renderThreadStrip();
   hooks.renderTimeline();
   hooks.renderApprovals();
   hooks.renderAttentionInbox();
@@ -966,10 +1051,14 @@ export async function selectSession(sessionId) {
     const afterSeq = existing.length ? existing[existing.length - 1].seq : 0;
     const events = await api(`/api/sessions/${sessionId}/events?after_seq=${afterSeq}`);
     mergeEvents(sessionId, events);
+    markSessionSeen(sessionId);
     await hooks.refreshApprovals(sessionId);
     if (state.activeSessionId !== sessionId) return;
+    renderSessionList();
+    hooks.renderThreadStrip();
     hooks.renderTimeline();
     hooks.renderApprovals();
+    hooks.renderAttentionInbox();
     el("timeline").scrollTop = el("timeline").scrollHeight;
   } catch (err) {
     showToast(`Failed to load session: ${err.message}`);
@@ -1168,6 +1257,55 @@ export function wireSessionModals() {
       workspace: { path: "." },
       initial_prompt: "Inspect the workspace and summarize what wisp can do",
     });
+
+  // Composer-first empty canvas wiring
+  const emptyNodeSel = el("empty-node");
+  if (emptyNodeSel) {
+    emptyNodeSel.onchange = () => {
+      populateDriverSelect(el("empty-driver"), getPeerDrivers(emptyNodeSel.value));
+    };
+  }
+  const emptyPromptInp = el("empty-prompt-input");
+  if (emptyPromptInp) {
+    emptyPromptInp.onkeydown = (e) => {
+      if (e.isComposing) return;
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        el("form-empty-start")?.requestSubmit();
+      }
+    };
+  }
+  const emptyForm = el("form-empty-start");
+  if (emptyForm) {
+    emptyForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const prompt = el("empty-prompt-input")?.value.trim() || "";
+      const driver = el("empty-driver")?.value || "mock";
+      const nodeId = el("empty-node")?.value || null;
+      const wsPath = el("empty-workspace")?.value.trim() || ".";
+      const isolate = Boolean(el("empty-worktree")?.checked);
+      const title = prompt
+        ? prompt.split("\n")[0].slice(0, 44).trim()
+        : `${driver} session`;
+      const btn = el("btn-empty-start");
+      if (btn) btn.disabled = true;
+      try {
+        await spawnSession({
+          node_id: nodeId,
+          title,
+          driver,
+          workspace: { path: wsPath },
+          initial_prompt: prompt || null,
+          isolate_worktree: isolate,
+        });
+        if (el("empty-prompt-input")) el("empty-prompt-input").value = "";
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    };
+  }
 
   el("btn-new-manage-agents").onclick = () => {
     el("modal-new")?.close();

@@ -4,8 +4,8 @@ use ratatui::text::{Line, Span};
 use serde_json::Value;
 use std::collections::HashMap;
 use wisp_proto::{
-    ApprovalDecision, DeltaChannel, EventKind, EventRecord, PromptMode, SessionState,
-    SessionSummary, TokenUsage,
+    ApprovalDecision, DeltaChannel, EventKind, EventRecord, PendingApproval, PromptMode,
+    SessionState, SessionSummary, TokenUsage,
 };
 
 enum BlockItem {
@@ -323,9 +323,61 @@ pub fn build_wrapped_timeline(
         }
     }
 
-    // 2. Render blocks into exact-width pre-wrapped Lines.
+    // 2. Render blocks into exact-width pre-wrapped Lines (folding consecutive read-only explore bursts when compact).
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for block in blocks {
+    let mut b_idx = 0usize;
+    while b_idx < blocks.len() {
+        if !expand_tools {
+            if let BlockItem::ToolCall {
+                ref name,
+                is_error: false,
+                ..
+            } = blocks[b_idx]
+            {
+                if is_read_only_explore_tool(name) {
+                    let mut end = b_idx + 1;
+                    while end < blocks.len() {
+                        if let BlockItem::ToolCall {
+                            name: ref n2,
+                            is_error: false,
+                            ..
+                        } = blocks[end]
+                        {
+                            if is_read_only_explore_tool(n2) {
+                                end += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    if end - b_idx >= 2 {
+                        let summary = summarize_explore_cluster(&blocks[b_idx..end]);
+                        let any_running = blocks[b_idx..end].iter().any(|b| {
+                            matches!(b, BlockItem::ToolCall { completed: false, .. })
+                        });
+                        let sym = if any_running {
+                            Span::styled(
+                                format!("{} ", theme::spinner(tick)),
+                                Style::default().fg(Color::Cyan),
+                            )
+                        } else {
+                            Span::styled("▸ ", theme::dim())
+                        };
+                        lines.push(Line::from(vec![
+                            Span::raw("  "),
+                            sym,
+                            Span::styled(summary, theme::dim()),
+                            Span::styled(" ([e] expand)", theme::italic_dim()),
+                        ]));
+                        b_idx = end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let block = &blocks[b_idx];
+        b_idx += 1;
         match block {
             BlockItem::UserPrompt {
                 label,
@@ -338,16 +390,16 @@ pub fn build_wrapped_timeline(
                 }
                 let mut hdr = vec![
                     Span::styled("▎ ", Style::default().fg(Color::Cyan)),
-                    Span::styled(label, theme::accent_bold()),
+                    Span::styled(label.clone(), theme::accent_bold()),
                 ];
-                if is_steer {
+                if *is_steer {
                     hdr.push(Span::styled(" [steer]", Style::default().fg(Color::Yellow)));
                 }
                 if !time.is_empty() {
                     hdr.push(Span::styled(format!(" · {time}"), theme::dim()));
                 }
                 lines.push(Line::from(hdr));
-                for wrapped in wrap_plain(&text, inner_w.saturating_sub(3)) {
+                for wrapped in wrap_plain(text, inner_w.saturating_sub(3)) {
                     lines.push(Line::from(vec![
                         Span::styled("▎ ", Style::default().fg(Color::Cyan)),
                         Span::styled(wrapped, theme::primary()),
@@ -403,7 +455,7 @@ pub fn build_wrapped_timeline(
                     hdr.push(Span::styled(format!(" · {time}"), theme::dim()));
                 }
                 lines.push(Line::from(hdr));
-                render_markdown_lines(&text, inner_w.saturating_sub(2), "  ", &mut lines);
+                render_markdown_lines(text, inner_w.saturating_sub(2), "  ", &mut lines);
                 if let Some(u) = usage {
                     let mut stats = format!(
                         "  {} in · {} out",
@@ -426,11 +478,11 @@ pub fn build_wrapped_timeline(
                 completed,
             } => {
                 render_tool_block(
-                    &name,
-                    &input,
+                    name,
+                    input,
                     output.as_ref(),
-                    is_error,
-                    completed,
+                    *is_error,
+                    *completed,
                     inner_w,
                     tick,
                     expand_tools,
@@ -453,11 +505,11 @@ pub fn build_wrapped_timeline(
                             .add_modifier(Modifier::BOLD),
                     ),
                 ];
-                if has_diff {
+                if *has_diff {
                     hdr.push(Span::styled(" [+git diff]", Style::default().fg(Color::Magenta)));
                 }
                 lines.push(Line::from(hdr));
-                for wl in wrap_plain(&body, inner_w.saturating_sub(5)) {
+                for wl in wrap_plain(body, inner_w.saturating_sub(5)) {
                     lines.push(Line::from(vec![
                         Span::styled("  │ ", Style::default().fg(Color::Blue)),
                         Span::styled(wl, theme::primary()),
@@ -465,10 +517,10 @@ pub fn build_wrapped_timeline(
                 }
             }
             BlockItem::System { text, style } => {
-                for wl in wrap_plain(&text, inner_w.saturating_sub(4)) {
+                for wl in wrap_plain(text, inner_w.saturating_sub(4)) {
                     lines.push(Line::from(vec![
                         Span::styled("  · ", theme::dim()),
-                        Span::styled(wl, style),
+                        Span::styled(wl, *style),
                     ]));
                 }
             }
@@ -484,6 +536,183 @@ pub fn build_wrapped_timeline(
             ),
             Span::styled(format!("{} is working…", session.driver), theme::dim()),
         ]));
+    }
+
+    lines
+}
+
+fn is_read_only_explore_tool(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if n.is_empty() || n.starts_with("wisp_") || n.contains("mcp") {
+        return false;
+    }
+    matches!(
+        n.as_str(),
+        "read"
+            | "read_file"
+            | "view"
+            | "view_file"
+            | "grep"
+            | "ripgrep"
+            | "search"
+            | "grep_search"
+            | "glob"
+            | "find"
+            | "find_by_name"
+            | "ls"
+            | "list"
+            | "list_dir"
+            | "websearch"
+            | "web_search"
+            | "webfetch"
+            | "fetch"
+    )
+}
+
+fn summarize_explore_cluster(items: &[BlockItem]) -> String {
+    let mut reads = 0usize;
+    let mut searches = 0usize;
+    let mut dirs = 0usize;
+    let mut running = 0usize;
+    for b in items {
+        if let BlockItem::ToolCall {
+            name, completed, ..
+        } = b
+        {
+            if !completed {
+                running += 1;
+            }
+            let n = name.to_ascii_lowercase();
+            if n.contains("grep") || n.contains("glob") || n.contains("search") || n.contains("find")
+            {
+                searches += 1;
+            } else if n == "ls" || n.starts_with("list") {
+                dirs += 1;
+            } else {
+                reads += 1;
+            }
+        }
+    }
+    let mut bits = Vec::new();
+    if reads > 0 {
+        bits.push(format!("{reads} file{}", if reads == 1 { "" } else { "s" }));
+    }
+    if searches > 0 {
+        bits.push(format!(
+            "{searches} search{}",
+            if searches == 1 { "" } else { "es" }
+        ));
+    }
+    if dirs > 0 {
+        bits.push(format!("{dirs} dir{}", if dirs == 1 { "" } else { "s" }));
+    }
+    let verb = if running > 0 { "Exploring" } else { "Explored" };
+    format!("{verb} {}", bits.join(" · "))
+}
+
+pub fn build_edit_diff_lines(input: &Value, max_lines: usize) -> Option<Vec<(char, String)>> {
+    let old_s = input
+        .get("old_string")
+        .or_else(|| input.get("old_str"))
+        .and_then(Value::as_str);
+    let new_s = input
+        .get("new_string")
+        .or_else(|| input.get("new_str"))
+        .and_then(Value::as_str);
+    if old_s.is_some() || new_s.is_some() {
+        let mut out = Vec::new();
+        for l in old_s.unwrap_or("").lines() {
+            if out.len() >= max_lines {
+                break;
+            }
+            out.push(('-', l.to_string()));
+        }
+        for l in new_s.unwrap_or("").lines() {
+            if out.len() >= max_lines {
+                break;
+            }
+            out.push(('+', l.to_string()));
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    if let Some(content) = input.get("content").and_then(Value::as_str) {
+        let mut out = Vec::new();
+        for l in content.lines().take(max_lines) {
+            out.push(('+', l.to_string()));
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// Build scrollable rich lines for the Approval Inspector modal (`[I]` / `Enter`).
+pub fn build_approval_inspect_lines(apr: &PendingApproval, width: usize) -> Vec<Line<'static>> {
+    let w = width.max(20);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(" Tool: ", theme::dim()),
+        Span::styled(apr.tool.clone(), theme::bold()),
+    ]));
+    if !apr.summary.trim().is_empty() {
+        for wl in wrap_plain(&apr.summary, w.saturating_sub(2)) {
+            lines.push(Line::from(Span::styled(format!(" {wl}"), theme::primary())));
+        }
+    }
+    if let Some(cwd) = apr.args.get("cwd").and_then(Value::as_str) {
+        lines.push(Line::from(vec![
+            Span::styled(" Cwd:  ", theme::dim()),
+            Span::styled(cwd.to_string(), theme::accent()),
+        ]));
+    }
+    if let Some(fp) = apr
+        .args
+        .get("file_path")
+        .or_else(|| apr.args.get("path"))
+        .and_then(Value::as_str)
+    {
+        lines.push(Line::from(vec![
+            Span::styled(" File: ", theme::dim()),
+            Span::styled(fp.to_string(), theme::accent()),
+        ]));
+    }
+    lines.push(Line::from(Span::styled("─".repeat(w), theme::dim())));
+
+    if let Some(cmd) = apr
+        .args
+        .get("command")
+        .or_else(|| apr.args.get("cmd"))
+        .and_then(Value::as_str)
+    {
+        for raw in cmd.lines() {
+            for wl in wrap_plain(raw, w.saturating_sub(4)) {
+                lines.push(Line::from(vec![
+                    Span::styled(" $ ", theme::accent_bold()),
+                    Span::styled(wl, theme::primary()),
+                ]));
+            }
+        }
+    } else if let Some(diff_lines) = build_edit_diff_lines(&apr.args, 400) {
+        for (sign, text) in diff_lines {
+            let style = match sign {
+                '+' => Style::default().fg(Color::Green),
+                '-' => Style::default().fg(Color::Red),
+                _ => theme::dim(),
+            };
+            for wl in wrap_plain(&text, w.saturating_sub(4)) {
+                lines.push(Line::from(Span::styled(format!(" {sign} {wl}"), style)));
+            }
+        }
+    } else {
+        let pretty = serde_json::to_string_pretty(&apr.args).unwrap_or_else(|_| apr.args.to_string());
+        for raw in pretty.lines() {
+            for wl in wrap_plain(raw, w.saturating_sub(2)) {
+                lines.push(Line::from(Span::styled(format!(" {wl}"), theme::primary())));
+            }
+        }
     }
 
     lines
@@ -536,12 +765,32 @@ fn render_tool_block(
     }
     out.push(Line::from(header_spans));
 
+    let body_w = width.saturating_sub(6).max(16);
+
+    // Inline colored diff preview for Edit/Write tools
+    if let Some(diff_preview) = build_edit_diff_lines(input, if expand_tools { 64 } else { 6 }) {
+        for (sign, text) in diff_preview {
+            let st = if sign == '+' {
+                Style::default().fg(Color::Green)
+            } else {
+                Style::default().fg(Color::Red)
+            };
+            out.push(Line::from(vec![
+                Span::styled("  │ ", rail_style),
+                Span::styled(
+                    format!("{sign} {}", theme::truncate_chars(&text, body_w.saturating_sub(2))),
+                    st,
+                ),
+            ]));
+        }
+    }
+
     if let Some(val) = output {
         let preview_text = extract_tool_output_text(val);
         let raw_lines: Vec<&str> = preview_text.lines().collect();
         if !raw_lines.is_empty() {
-            let max_show = if expand_tools { 32 } else { 4 };
-            let body_w = width.saturating_sub(6).max(16);
+            // Lifted 32-line ceiling: expanded mode shows up to 256 lines for full tracebacks & compiler errors
+            let max_show = if expand_tools { 256 } else { 4 };
             let mut shown = 0usize;
             for l in raw_lines.iter().take(max_show) {
                 for wl in wrap_plain(l, body_w) {
@@ -651,13 +900,16 @@ pub fn extract_tool_output_text(val: &Value) -> String {
     }
 }
 
-/// Lightweight terminal markdown renderer: headings, fenced code blocks, bullets,
-/// inline **bold**, *italic*, and `code`.
+/// Lightweight terminal markdown renderer: headings, fenced code blocks, tables,
+/// blockquotes, bullets, inline **bold**, *italic*, and `code`.
 fn render_markdown_lines(text: &str, width: usize, indent: &str, out: &mut Vec<Line<'static>>) {
     let mut in_code = false;
     let body_w = width.max(16);
+    let raw_lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
 
-    for raw in text.lines() {
+    while i < raw_lines.len() {
+        let raw = raw_lines[i];
         let trimmed = raw.trim_start();
         if let Some(lang) = trimmed.strip_prefix("```") {
             in_code = !in_code;
@@ -672,6 +924,7 @@ fn render_markdown_lines(text: &str, width: usize, indent: &str, out: &mut Vec<L
             } else {
                 out.push(Line::from(Span::styled(format!("{indent}└─"), theme::dim())));
             }
+            i += 1;
             continue;
         }
 
@@ -682,11 +935,33 @@ fn render_markdown_lines(text: &str, width: usize, indent: &str, out: &mut Vec<L
                     Span::styled(wl, Style::default().fg(Color::Cyan)),
                 ]));
             }
+            i += 1;
             continue;
         }
 
         if trimmed.is_empty() {
             out.push(Line::from(""));
+            i += 1;
+            continue;
+        }
+
+        // Markdown tables: header row + |---|---| separator
+        if trimmed.contains('|')
+            && i + 1 < raw_lines.len()
+            && is_md_table_separator(raw_lines[i + 1])
+        {
+            let headers = split_md_table_row(trimmed);
+            let mut body_rows: Vec<Vec<String>> = Vec::new();
+            i += 2;
+            while i < raw_lines.len() {
+                let row_t = raw_lines[i].trim();
+                if row_t.is_empty() || !row_t.contains('|') {
+                    break;
+                }
+                body_rows.push(split_md_table_row(row_t));
+                i += 1;
+            }
+            render_md_table(&headers, &body_rows, body_w, indent, out);
             continue;
         }
 
@@ -702,6 +977,20 @@ fn render_markdown_lines(text: &str, width: usize, indent: &str, out: &mut Vec<L
                     Span::styled(wl, theme::bold()),
                 ]));
             }
+            i += 1;
+            continue;
+        }
+
+        // Blockquotes (> ...)
+        if let Some(bq) = trimmed.strip_prefix("> ").or_else(|| trimmed.strip_prefix('>')) {
+            for wl in wrap_plain(bq.trim_start(), body_w.saturating_sub(3)) {
+                let mut spans = vec![Span::styled(format!("{indent}┃ "), theme::dim())];
+                for sp in parse_inline_md(&wl) {
+                    spans.push(Span::styled(sp.content, sp.style.add_modifier(Modifier::ITALIC)));
+                }
+                out.push(Line::from(spans));
+            }
+            i += 1;
             continue;
         }
 
@@ -715,9 +1004,9 @@ fn render_markdown_lines(text: &str, width: usize, indent: &str, out: &mut Vec<L
             let prefix = format!("{indent}{sub_indent}• ");
             let cont_prefix = format!("{indent}{sub_indent}  ");
             let wrapped = wrap_plain(item, body_w.saturating_sub(sub_indent.len() + 2));
-            for (i, wl) in wrapped.into_iter().enumerate() {
+            for (wi, wl) in wrapped.into_iter().enumerate() {
                 let mut spans = vec![Span::styled(
-                    if i == 0 {
+                    if wi == 0 {
                         prefix.clone()
                     } else {
                         cont_prefix.clone()
@@ -727,6 +1016,7 @@ fn render_markdown_lines(text: &str, width: usize, indent: &str, out: &mut Vec<L
                 spans.extend(parse_inline_md(&wl));
                 out.push(Line::from(spans));
             }
+            i += 1;
             continue;
         }
 
@@ -736,6 +1026,76 @@ fn render_markdown_lines(text: &str, width: usize, indent: &str, out: &mut Vec<L
             spans.extend(parse_inline_md(&wl));
             out.push(Line::from(spans));
         }
+        i += 1;
+    }
+}
+
+fn split_md_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim().trim_start_matches('|').trim_end_matches('|');
+    trimmed.split('|').map(|c| c.trim().to_string()).collect()
+}
+
+fn is_md_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return false;
+    }
+    let cells = split_md_table_row(trimmed);
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let s = c.trim_matches(':');
+            s.len() >= 2 && s.chars().all(|ch| ch == '-')
+        })
+}
+
+fn render_md_table(
+    headers: &[String],
+    rows: &[Vec<String>],
+    max_w: usize,
+    indent: &str,
+    out: &mut Vec<Line<'static>>,
+) {
+    let ncols = headers.len().max(1);
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for r in rows {
+        for (ci, cell) in r.iter().enumerate().take(ncols) {
+            widths[ci] = widths[ci].max(cell.chars().count());
+        }
+    }
+    // Cap column widths to fit terminal cleanly
+    let budget = max_w.saturating_sub(ncols * 3 + 1).max(ncols * 4);
+    let sum: usize = widths.iter().sum();
+    if sum > budget && sum > 0 {
+        for w in &mut widths {
+            *w = ((*w * budget) / sum).max(4);
+        }
+    }
+
+    let make_row = |cells: &[String], bold_cells: bool| -> Line<'static> {
+        let mut spans = vec![Span::styled(format!("{indent}│ "), theme::dim())];
+        for (ci, &cw) in widths.iter().enumerate() {
+            let raw = cells.get(ci).map(String::as_str).unwrap_or("");
+            let trunc = theme::truncate_chars(raw, cw);
+            let pad = cw.saturating_sub(trunc.chars().count());
+            let padded = format!("{trunc}{}", " ".repeat(pad));
+            spans.push(Span::styled(
+                padded,
+                if bold_cells { theme::bold() } else { theme::primary() },
+            ));
+            spans.push(Span::styled(" │ ", theme::dim()));
+        }
+        Line::from(spans)
+    };
+
+    let sep: String = widths
+        .iter()
+        .map(|&w| "─".repeat(w + 2))
+        .collect::<Vec<_>>()
+        .join("┼");
+    out.push(make_row(headers, true));
+    out.push(Line::from(Span::styled(format!("{indent}├{sep}┤"), theme::dim())));
+    for r in rows {
+        out.push(make_row(r, false));
     }
 }
 
@@ -771,6 +1131,18 @@ fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
                 spans.push(Span::styled(bold_text, theme::bold()));
                 i += end + 4;
                 continue;
+            }
+        }
+        // *italic*
+        if chars[i] == '*' && (i + 1 < chars.len() && chars[i + 1] != ' ' && chars[i + 1] != '*') {
+            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '*') {
+                if end > 0 && chars[i + end] != ' ' {
+                    flush(&mut buf, &mut spans);
+                    let italic_text: String = chars[i + 1..i + 1 + end].iter().collect();
+                    spans.push(Span::styled(italic_text, theme::italic()));
+                    i += end + 2;
+                    continue;
+                }
             }
         }
         buf.push(chars[i]);

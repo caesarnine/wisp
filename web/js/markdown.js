@@ -7,17 +7,312 @@ export function renderDiffLinesHtml(rawDiff) {
     .map((line) => {
       const esc = escapeHtml(line);
       if (line.startsWith("+") && !line.startsWith("+++")) {
-        return `<span class="diff-line diff-line-add">${esc}</span>`;
+        return `<span class="diff-line diff-line-add">${esc || " "}</span>`;
       }
       if (line.startsWith("-") && !line.startsWith("---")) {
-        return `<span class="diff-line diff-line-del">${esc}</span>`;
+        return `<span class="diff-line diff-line-del">${esc || " "}</span>`;
       }
       if (line.startsWith("@@") || line.startsWith("diff --git")) {
         return `<span class="diff-line diff-line-hunk">${esc}</span>`;
       }
-      return `<span class="diff-line">${esc}</span>`;
+      return `<span class="diff-line">${esc || " "}</span>`;
     })
-    .join("\n");
+    .join("");
+}
+
+/** Parse a unified git diff into clean per-file structured hunks with exact old/new line numbers. */
+export function parseUnifiedDiff(rawDiff) {
+  const text = String(rawDiff || "").replace(/\r\n/g, "\n");
+  if (!text.trim()) return [];
+
+  const files = [];
+  let curFile = null;
+  let curHunk = null;
+  let oldNum = 0;
+  let newNum = 0;
+
+  const ensureFile = (pathHint = "patch") => {
+    if (!curFile) {
+      curFile = {
+        path: pathHint,
+        oldPath: null,
+        status: "modified",
+        insertions: 0,
+        deletions: 0,
+        binary: false,
+        hunks: [],
+      };
+      files.push(curFile);
+    }
+    return curFile;
+  };
+
+  for (const line of text.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      const oldPath = m ? m[1] : null;
+      const newPath = m ? m[2] : line.slice("diff --git ".length).trim();
+      curFile = {
+        path: newPath,
+        oldPath: oldPath && oldPath !== newPath ? oldPath : null,
+        status: "modified",
+        insertions: 0,
+        deletions: 0,
+        binary: false,
+        hunks: [],
+      };
+      files.push(curFile);
+      curHunk = null;
+      continue;
+    }
+
+    if (
+      line.startsWith("index ") ||
+      line.startsWith("old mode ") ||
+      line.startsWith("new mode ") ||
+      line.startsWith("similarity index ") ||
+      line.startsWith("rename from ") ||
+      line.startsWith("rename to ")
+    ) {
+      if (curFile && line.startsWith("rename to ")) {
+        curFile.status = "renamed";
+        curFile.path = line.slice("rename to ".length).trim();
+      }
+      continue;
+    }
+
+    if (line.startsWith("new file mode")) {
+      if (curFile) curFile.status = "added";
+      continue;
+    }
+    if (line.startsWith("deleted file mode")) {
+      if (curFile) curFile.status = "deleted";
+      continue;
+    }
+    if (line.startsWith("Binary files ") || line.startsWith("GIT binary patch")) {
+      ensureFile().binary = true;
+      continue;
+    }
+    if (line.startsWith("--- ")) {
+      const p = line.slice(4).trim();
+      if (!curFile && p && p !== "/dev/null") {
+        ensureFile(p.replace(/^a\//, ""));
+      }
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      const p = line.slice(4).trim();
+      if (p && p !== "/dev/null") {
+        const clean = p.replace(/^b\//, "");
+        if (!curFile) ensureFile(clean);
+        else if (!curFile.path || curFile.path === "patch") curFile.path = clean;
+      }
+      continue;
+    }
+
+    const hunkMatch = line.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@(.*)$/);
+    if (hunkMatch) {
+      const f = ensureFile();
+      oldNum = Number(hunkMatch[1]);
+      newNum = Number(hunkMatch[2]);
+      curHunk = {
+        header: line,
+        context: (hunkMatch[3] || "").trim(),
+        lines: [],
+      };
+      f.hunks.push(curHunk);
+      continue;
+    }
+
+    if (!curHunk) {
+      if (line.startsWith("... [diff truncated")) {
+        const f = ensureFile("diff");
+        curHunk = { header: "", context: "", lines: [] };
+        f.hunks.push(curHunk);
+        curHunk.lines.push({ type: "meta", oldLine: null, newLine: null, content: line });
+      }
+      continue;
+    }
+
+    if (line.startsWith("+")) {
+      curHunk.lines.push({
+        type: "add",
+        oldLine: null,
+        newLine: newNum++,
+        content: line.slice(1),
+      });
+      if (curFile) curFile.insertions++;
+    } else if (line.startsWith("-")) {
+      curHunk.lines.push({
+        type: "del",
+        oldLine: oldNum++,
+        newLine: null,
+        content: line.slice(1),
+      });
+      if (curFile) curFile.deletions++;
+    } else if (line.startsWith("\\ No newline")) {
+      curHunk.lines.push({
+        type: "meta",
+        oldLine: null,
+        newLine: null,
+        content: line,
+      });
+    } else if (line.startsWith(" ") || line === "") {
+      if (line === "" && curHunk.lines.length === 0) continue;
+      curHunk.lines.push({
+        type: "ctx",
+        oldLine: oldNum++,
+        newLine: newNum++,
+        content: line.startsWith(" ") ? line.slice(1) : "",
+      });
+    }
+  }
+
+  // Trim trailing empty ctx artifact from final newline
+  for (const f of files) {
+    for (const h of f.hunks) {
+      while (h.lines.length > 0) {
+        const last = h.lines[h.lines.length - 1];
+        if (last.type === "ctx" && last.content === "") h.lines.pop();
+        else break;
+      }
+    }
+  }
+
+  return files;
+}
+
+/** Synthesize a clean unified diff string for Edit / MultiEdit / Write tool inputs & approvals. */
+export function buildEditDiffText(toolName, args) {
+  if (!args || typeof args !== "object") return null;
+  const lower = String(toolName || "").toLowerCase();
+  const filePath = String(args.file_path || args.path || args.file || "").trim();
+
+  if (typeof args.patch === "string" && args.patch.trim()) {
+    return { path: filePath || "patch", diff: args.patch, insertions: 0, deletions: 0 };
+  }
+  if (typeof args.diff === "string" && args.diff.trim()) {
+    return { path: filePath || "diff", diff: args.diff, insertions: 0, deletions: 0 };
+  }
+
+  const pairs = [];
+  if (typeof args.old_string === "string" || typeof args.new_string === "string") {
+    pairs.push([String(args.old_string ?? ""), String(args.new_string ?? "")]);
+  } else if (typeof args.old_str === "string" || typeof args.new_str === "string") {
+    pairs.push([String(args.old_str ?? ""), String(args.new_str ?? "")]);
+  } else if (Array.isArray(args.edits)) {
+    for (const ed of args.edits) {
+      if (ed && typeof ed === "object") {
+        pairs.push([
+          String(ed.old_string ?? ed.old_str ?? ""),
+          String(ed.new_string ?? ed.new_str ?? ""),
+        ]);
+      }
+    }
+  }
+
+  if (pairs.length > 0) {
+    const target = filePath || "file";
+    const out = [`diff --git a/${target} b/${target}`, `--- a/${target}`, `+++ b/${target}`];
+    let ins = 0;
+    let del = 0;
+    for (const [oldS, newS] of pairs) {
+      const oldL = oldS ? oldS.replace(/\r\n/g, "\n").split("\n") : [];
+      const newL = newS ? newS.replace(/\r\n/g, "\n").split("\n") : [];
+      // Trim shared prefix/suffix leaving up to 2 lines of context
+      let pre = 0;
+      while (pre < oldL.length && pre < newL.length && oldL[pre] === newL[pre]) pre++;
+      let suf = 0;
+      while (
+        suf < oldL.length - pre &&
+        suf < newL.length - pre &&
+        oldL[oldL.length - 1 - suf] === newL[newL.length - 1 - suf]
+      ) {
+        suf++;
+      }
+      const ctxPre = Math.max(0, pre - 2);
+      const ctxSufEndOld = Math.min(oldL.length, oldL.length - suf + 2);
+      const ctxSufEndNew = Math.min(newL.length, newL.length - suf + 2);
+      out.push(
+        `@@ -${ctxPre + 1},${Math.max(0, ctxSufEndOld - ctxPre)} +${ctxPre + 1},${Math.max(0, ctxSufEndNew - ctxPre)} @@`
+      );
+      for (let i = ctxPre; i < pre; i++) out.push(` ${oldL[i]}`);
+      for (let i = pre; i < oldL.length - suf; i++) {
+        out.push(`-${oldL[i]}`);
+        del++;
+      }
+      for (let i = pre; i < newL.length - suf; i++) {
+        out.push(`+${newL[i]}`);
+        ins++;
+      }
+      for (let i = oldL.length - suf; i < ctxSufEndOld; i++) out.push(` ${oldL[i]}`);
+    }
+    return { path: target, diff: out.join("\n"), insertions: ins, deletions: del };
+  }
+
+  if (
+    typeof args.content === "string" &&
+    (filePath || lower.includes("write") || lower.includes("create"))
+  ) {
+    const target = filePath || "new-file";
+    const lines = args.content.replace(/\r\n/g, "\n").split("\n");
+    const out = [
+      `diff --git a/${target} b/${target}`,
+      `new file mode 100644`,
+      `--- /dev/null`,
+      `+++ b/${target}`,
+      `@@ -0,0 +1,${lines.length} @@`,
+      ...lines.map((l) => `+${l}`),
+    ];
+    return { path: target, diff: out.join("\n"), insertions: lines.length, deletions: 0 };
+  }
+
+  return null;
+}
+
+/** Render a crisp compact unified diff widget for Approval Dock cards & Timeline Edit cards. */
+export function renderCompactDiffHtml(rawDiff, { maxLines = 40 } = {}) {
+  const files = parseUnifiedDiff(rawDiff);
+  if (files.length === 0) {
+    return `<pre class="inline-diff-pre">${renderDiffLinesHtml(rawDiff)}</pre>`;
+  }
+  const rows = [];
+  let shown = 0;
+  let omitted = 0;
+  for (const f of files) {
+    for (const h of f.hunks) {
+      for (const ln of h.lines) {
+        if (shown >= maxLines) {
+          omitted++;
+          continue;
+        }
+        const cls =
+          ln.type === "add"
+            ? "cdiff-add"
+            : ln.type === "del"
+              ? "cdiff-del"
+              : ln.type === "meta"
+                ? "cdiff-meta"
+                : "cdiff-ctx";
+        const sign = ln.type === "add" ? "+" : ln.type === "del" ? "−" : " ";
+        const num = ln.newLine ?? ln.oldLine ?? "";
+        rows.push(
+          `<div class="cdiff-row ${cls}">` +
+            `<span class="cdiff-num">${escapeHtml(num)}</span>` +
+            `<span class="cdiff-sign">${sign}</span>` +
+            `<span class="cdiff-code">${escapeHtml(ln.content || " ")}</span>` +
+            `</div>`
+        );
+        shown++;
+      }
+    }
+  }
+  if (omitted > 0) {
+    rows.push(
+      `<div class="cdiff-row cdiff-meta"><span class="cdiff-num"></span><span class="cdiff-sign">…</span><span class="cdiff-code">${omitted} more line${omitted === 1 ? "" : "s"} hidden</span></div>`
+    );
+  }
+  return `<div class="compact-diff">${rows.join("")}</div>`;
 }
 
 export function renderInlineMarkdown(text) {

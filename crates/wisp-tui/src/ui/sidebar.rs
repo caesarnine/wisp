@@ -145,22 +145,29 @@ pub fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                     continue;
                 };
                 let is_active = app.active_session_id.as_deref() == Some(session_id.as_str());
+                let is_unread = app.is_session_unread_done(s);
                 let row_h = if y + 1 < max_y { 2 } else { 1 };
                 let row_rect = Rect::new(list_area.x, y, list_area.width, row_h);
                 app.regions.sidebar_rows.push((row_rect, session_id.clone()));
 
-                let (icon, icon_style) = theme::state_indicator(s.state, app.tick);
-                let apr_badge = if s.pending_approvals > 0 {
-                    format!(" !{}", s.pending_approvals)
+                let (icon, icon_style) = if is_unread {
+                    ("●", theme::unread_dot())
                 } else {
-                    String::new()
+                    theme::state_indicator(s.state, app.tick)
                 };
-                let max_title = w.saturating_sub(apr_badge.len() + 5).max(8);
+                let badge_len = if s.pending_approvals > 0 {
+                    format!(" !{} ", s.pending_approvals).len() + 1
+                } else if is_unread {
+                    5 // " done"
+                } else {
+                    0
+                };
+                let max_title = w.saturating_sub(badge_len + 5).max(8);
                 let prefix = if is_active { "▸ " } else { "  " };
 
                 let title_style = if is_active && focused {
                     theme::selected_focused()
-                } else if is_active {
+                } else if is_active || is_unread {
                     theme::selected_unfocused()
                 } else {
                     theme::primary()
@@ -171,12 +178,14 @@ pub fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                     Span::styled(format!("{icon} "), icon_style),
                     Span::styled(theme::truncate_chars(&s.title, max_title), title_style),
                 ];
-                if !apr_badge.is_empty() {
+                if s.pending_approvals > 0 {
                     line1_spans.push(Span::raw(" "));
                     line1_spans.push(Span::styled(
                         format!(" !{} ", s.pending_approvals),
                         theme::pill_warn(),
                     ));
+                } else if is_unread {
+                    line1_spans.push(Span::styled(" done", theme::unread_dot()));
                 }
 
                 let mut lines = vec![Line::from(line1_spans)];
@@ -190,7 +199,7 @@ pub fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                     if let Some(ref pm) = s.permission_mode {
                         sub_bits.push(theme::format_permission_mode(Some(pm)));
                     }
-                    let sub_text = theme::truncate_chars(&sub_bits.join(" · "), w.saturating_sub(4));
+                    let sub_text = theme::truncate_chars(&sub_bits.join(" · "), w.saturating_sub(5));
                     let sub_style = if is_active && focused {
                         Style::default().fg(Color::Cyan)
                     } else {

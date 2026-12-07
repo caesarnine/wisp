@@ -130,15 +130,17 @@ impl Supervisor {
     pub async fn workspace_diff_routed(
         self: &Arc<Self>,
         session_id: &str,
+        scope: Option<String>,
     ) -> Result<WorkspaceDiffStatus> {
         match self.route_owner(session_id)? {
-            SessionOwner::Local => self.workspace_diff_local(session_id).await,
+            SessionOwner::Local => self.workspace_diff_local(session_id, scope).await,
             SessionOwner::Remote(peer_id) => {
                 match self
                     .call_remote(
                         &peer_id,
                         RpcRequest::WorkspaceDiff {
                             session_id: session_id.to_string(),
+                            scope,
                         },
                     )
                     .await?
@@ -150,13 +152,136 @@ impl Supervisor {
         }
     }
 
-    pub(super) async fn workspace_diff_local(&self, session_id: &str) -> Result<WorkspaceDiffStatus> {
+    pub(super) async fn workspace_diff_local(
+        &self,
+        session_id: &str,
+        scope: Option<String>,
+    ) -> Result<WorkspaceDiffStatus> {
         let row = self
             .store
             .get_session(session_id)?
             .ok_or_else(|| anyhow!("session {session_id} not found"))?;
         let ws = PathBuf::from(row.summary.workspace_path);
-        tokio::task::spawn_blocking(move || inspect_workspace_diff(&ws)).await?
+        let sc = scope.unwrap_or_else(|| "working".to_string());
+        tokio::task::spawn_blocking(move || inspect_workspace_diff_scoped(&ws, &sc)).await?
+    }
+
+    pub async fn workspace_push_routed(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<WorkspacePushResult> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => self.workspace_push_local(session_id).await,
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::WorkspacePush {
+                            session_id: session_id.to_string(),
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::WorkspacePush { result } => Ok(result),
+                    other => bail!("unexpected remote WorkspacePush response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    pub(super) async fn workspace_push_local(
+        &self,
+        session_id: &str,
+    ) -> Result<WorkspacePushResult> {
+        let row = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow!("session {session_id} not found"))?;
+        let ws = PathBuf::from(row.summary.workspace_path);
+        tokio::task::spawn_blocking(move || push_workspace_branch(&ws)).await?
+    }
+
+    pub async fn workspace_pr_routed(
+        self: &Arc<Self>,
+        session_id: &str,
+        title: String,
+        body: Option<String>,
+        draft: bool,
+    ) -> Result<WorkspacePrResult> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => self.workspace_pr_local(session_id, title, body, draft).await,
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::WorkspacePr {
+                            session_id: session_id.to_string(),
+                            title,
+                            body,
+                            draft,
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::WorkspacePr { result } => Ok(result),
+                    other => bail!("unexpected remote WorkspacePr response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    pub(super) async fn workspace_pr_local(
+        &self,
+        session_id: &str,
+        title: String,
+        body: Option<String>,
+        draft: bool,
+    ) -> Result<WorkspacePrResult> {
+        let row = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow!("session {session_id} not found"))?;
+        let ws = PathBuf::from(row.summary.workspace_path);
+        tokio::task::spawn_blocking(move || create_workspace_pr(&ws, &title, body.as_deref(), draft))
+            .await?
+    }
+
+    pub async fn workspace_files_routed(
+        self: &Arc<Self>,
+        session_id: &str,
+        query: Option<String>,
+    ) -> Result<WorkspaceFilesResult> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => self.workspace_files_local(session_id, query).await,
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::WorkspaceFiles {
+                            session_id: session_id.to_string(),
+                            query,
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::WorkspaceFiles { result } => Ok(result),
+                    other => bail!("unexpected remote WorkspaceFiles response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    pub(super) async fn workspace_files_local(
+        &self,
+        session_id: &str,
+        query: Option<String>,
+    ) -> Result<WorkspaceFilesResult> {
+        let row = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow!("session {session_id} not found"))?;
+        let ws = PathBuf::from(row.summary.workspace_path);
+        tokio::task::spawn_blocking(move || list_workspace_files(&ws, query.as_deref())).await?
     }
 
     pub async fn workspace_commit_routed(

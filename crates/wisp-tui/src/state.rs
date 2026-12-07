@@ -27,6 +27,68 @@ pub enum MainView {
     Diff,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiffScope {
+    #[default]
+    Working,
+    Branch,
+}
+
+impl DiffScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Branch => "branch",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Working => "Uncommitted",
+            Self::Branch => "Branch",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Working => Self::Branch,
+            Self::Branch => Self::Working,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionKind {
+    Slash,
+    Session,
+    File,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletionItem {
+    pub kind: CompletionKind,
+    pub label: String,
+    pub detail: String,
+    pub insert_text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CompletionState {
+    pub open: bool,
+    pub token_start: usize,
+    pub token_end: usize,
+    pub items: Vec<CompletionItem>,
+    pub selected: usize,
+}
+
+impl CompletionState {
+    pub fn close(&mut self) {
+        self.open = false;
+        self.items.clear();
+        self.selected = 0;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortMode {
     ByNode,
@@ -161,6 +223,119 @@ impl TextInput {
             .map(|rel| self.cursor + rel)
             .unwrap_or(self.text.len());
         self.cursor = line_end;
+    }
+
+    pub fn delete_to_end(&mut self) {
+        if self.cursor >= self.text.len() {
+            return;
+        }
+        let line_end = self.text[self.cursor..]
+            .find('\n')
+            .map(|rel| self.cursor + rel)
+            .unwrap_or(self.text.len());
+        let cut_end = if line_end == self.cursor && line_end < self.text.len() {
+            line_end + 1
+        } else {
+            line_end
+        };
+        self.text.replace_range(self.cursor..cut_end, "");
+    }
+
+    pub fn move_word_left(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let before = &self.text[..self.cursor];
+        let trimmed = before.trim_end_matches(|c: char| c.is_whitespace());
+        let target = trimmed
+            .rfind(|c: char| c.is_whitespace())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        self.cursor = target;
+    }
+
+    pub fn move_word_right(&mut self) {
+        if self.cursor >= self.text.len() {
+            return;
+        }
+        let after = &self.text[self.cursor..];
+        let mut idx = 0usize;
+        let mut chars = after.char_indices().peekable();
+        // Skip leading whitespace
+        while let Some(&(i, c)) = chars.peek() {
+            if !c.is_whitespace() {
+                idx = i;
+                break;
+            }
+            chars.next();
+            idx = after.len();
+        }
+        // Skip word chars
+        while let Some((i, c)) = chars.next() {
+            if c.is_whitespace() {
+                idx = i;
+                break;
+            }
+            idx = i + c.len_utf8();
+        }
+        self.cursor = (self.cursor + idx).min(self.text.len());
+    }
+
+    /// Move cursor up one logical line; returns `false` if already on the first line.
+    pub fn move_up(&mut self) -> bool {
+        let Some(prev_nl) = self.text[..self.cursor].rfind('\n') else {
+            return false;
+        };
+        let col_chars = self.text[prev_nl + 1..self.cursor].chars().count();
+        let prev_line_start = self.text[..prev_nl].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let prev_line = &self.text[prev_line_start..prev_nl];
+        let offset = prev_line
+            .char_indices()
+            .nth(col_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(prev_line.len());
+        self.cursor = prev_line_start + offset;
+        true
+    }
+
+    /// Move cursor down one logical line; returns `false` if already on the last line.
+    pub fn move_down(&mut self) -> bool {
+        let Some(rel_nl) = self.text[self.cursor..].find('\n') else {
+            return false;
+        };
+        let cur_line_start = self.text[..self.cursor]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let col_chars = self.text[cur_line_start..self.cursor].chars().count();
+        let next_line_start = self.cursor + rel_nl + 1;
+        let next_line_end = self.text[next_line_start..]
+            .find('\n')
+            .map(|r| next_line_start + r)
+            .unwrap_or(self.text.len());
+        let next_line = &self.text[next_line_start..next_line_end];
+        let offset = next_line
+            .char_indices()
+            .nth(col_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(next_line.len());
+        self.cursor = next_line_start + offset;
+        true
+    }
+
+    /// Horizontal scrolling window for single-line inputs: returns `(visible_slice, cursor_col)`.
+    pub fn visible_slice_single_line(&self, max_w: usize) -> (String, usize) {
+        let w = max_w.max(4);
+        let chars: Vec<char> = self.text.chars().collect();
+        let cur_char = self.text[..self.cursor].chars().count();
+        let start = if cur_char >= w {
+            cur_char.saturating_sub(w.saturating_sub(1))
+        } else {
+            0
+        };
+        let slice: String = chars.iter().skip(start).take(w).collect();
+        let col = cur_char.saturating_sub(start).min(w.saturating_sub(1));
+        (slice, col)
     }
 
     fn prev_char_boundary(&self, idx: usize) -> usize {
@@ -363,6 +538,12 @@ pub struct FleetModal {
 }
 
 #[derive(Debug, Clone)]
+pub struct QuickSwitcherModal {
+    pub query: TextInput,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone)]
 pub enum Modal {
     Help { scroll: u16 },
     Config(ConfigModal),
@@ -374,6 +555,14 @@ pub enum Modal {
     Commit { session_id: SessionId, input: TextInput },
     RevertConfirm { session_id: SessionId, path: Option<String> },
     Fleet(FleetModal),
+    ApprovalInspect { approval: PendingApproval, scroll: u16 },
+    DenyReason {
+        session_id: SessionId,
+        approval_id: String,
+        tool: String,
+        input: TextInput,
+    },
+    QuickSwitcher(QuickSwitcherModal),
 }
 
 /// Interactive hit regions recorded during render for mouse clicks & scrolling.
@@ -388,6 +577,9 @@ pub struct UiRegions {
     pub approve_once_btn: Rect,
     pub approve_session_btn: Rect,
     pub approve_deny_btn: Rect,
+    pub approve_inspect_btn: Rect,
+    pub diff_file_rows: Vec<(Rect, usize)>,
+    pub thread_peer_pills: Vec<(Rect, SessionId)>,
 }
 
 pub struct App {
@@ -401,8 +593,12 @@ pub struct App {
     pub events: HashMap<SessionId, Vec<EventRecord>>,
     pub approvals: HashMap<SessionId, Vec<PendingApproval>>,
     pub diffs: HashMap<SessionId, WorkspaceDiffStatus>,
+    pub diff_scope: DiffScope,
+    pub diff_wrap: bool,
     pub diff_selected_file: usize,
+    pub diff_file_scroll: usize,
     pub diff_scroll: u16,
+    pub diff_hunk_lines: Vec<u16>,
 
     pub focus: Focus,
     pub input_mode: InputMode,
@@ -410,15 +606,30 @@ pub struct App {
     pub prompt_mode: PromptMode,
     pub sort_mode: SortMode,
     pub sidebar_visible: bool,
+    pub sidebar_overlay: bool,
     pub sidebar_filter: TextInput,
 
     pub composer: TextInput,
+    pub prompt_history: Vec<String>,
+    pub history_idx: Option<usize>,
+    pub history_draft: String,
+    pub completion: CompletionState,
+    pub workspace_files: HashMap<SessionId, Vec<String>>,
+
     pub scroll_offset: u16,
     pub last_max_scroll: u16,
     pub auto_follow: bool,
     pub unseen_below: bool,
     pub expand_thinking: bool,
     pub expand_tools: bool,
+
+    pub last_seen_seq: HashMap<SessionId, u64>,
+    pub unread_done: HashSet<SessionId>,
+    pub last_ctrl_c: Option<Instant>,
+    pub mouse_captured: bool,
+    pub pending_mouse_toggle: Option<bool>,
+    pub pending_osc52: Option<String>,
+    pub last_terminal_width: u16,
 
     pub connected: bool,
     pub tick: u64,
@@ -446,22 +657,39 @@ impl App {
             events: HashMap::new(),
             approvals: HashMap::new(),
             diffs: HashMap::new(),
+            diff_scope: DiffScope::Working,
+            diff_wrap: true,
             diff_selected_file: 0,
+            diff_file_scroll: 0,
             diff_scroll: 0,
+            diff_hunk_lines: Vec::new(),
             focus: Focus::Sidebar,
             input_mode: InputMode::Normal,
             main_view: MainView::Chat,
             prompt_mode: PromptMode::FollowUp,
             sort_mode: SortMode::ByNode,
             sidebar_visible: true,
+            sidebar_overlay: false,
             sidebar_filter: TextInput::default(),
             composer: TextInput::default(),
+            prompt_history: Vec::new(),
+            history_idx: None,
+            history_draft: String::new(),
+            completion: CompletionState::default(),
+            workspace_files: HashMap::new(),
             scroll_offset: 0,
             last_max_scroll: 0,
             auto_follow: true,
             unseen_below: false,
             expand_thinking: false,
             expand_tools: false,
+            last_seen_seq: HashMap::new(),
+            unread_done: HashSet::new(),
+            last_ctrl_c: None,
+            mouse_captured: true,
+            pending_mouse_toggle: None,
+            pending_osc52: None,
+            last_terminal_width: 120,
             connected: false,
             tick: 0,
             busy_ops: 0,
@@ -748,38 +976,180 @@ impl App {
         Some(target)
     }
 
+    pub fn seed_last_seen_if_absent(&mut self, s: &SessionSummary) {
+        self.last_seen_seq
+            .entry(s.session_id.clone())
+            .or_insert(s.last_seq);
+    }
+
+    pub fn mark_session_seen(&mut self, session_id: &str, seq_override: Option<u64>) {
+        let sum_seq = self
+            .sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .map(|s| s.last_seq)
+            .unwrap_or(0);
+        let ev_seq = self
+            .events
+            .get(session_id)
+            .and_then(|v| v.last())
+            .map(|e| e.seq)
+            .unwrap_or(0);
+        let cur = self.last_seen_seq.get(session_id).copied().unwrap_or(0);
+        let next = cur.max(sum_seq).max(ev_seq).max(seq_override.unwrap_or(0));
+        self.last_seen_seq.insert(session_id.to_string(), next);
+        self.unread_done.remove(session_id);
+    }
+
+    pub fn is_session_unread_done(&self, s: &SessionSummary) -> bool {
+        if s.state != SessionState::Idle || s.pending_approvals > 0 {
+            return false;
+        }
+        if self.active_session_id.as_deref() == Some(s.session_id.as_str()) {
+            return false;
+        }
+        if self.unread_done.contains(&s.session_id) {
+            return true;
+        }
+        self.last_seen_seq
+            .get(&s.session_id)
+            .map(|&seen| s.last_seq > seen)
+            .unwrap_or(false)
+    }
+
+    pub fn attention_tier(&self, s: &SessionSummary) -> Option<u8> {
+        if s.state == SessionState::Moved {
+            return None;
+        }
+        if s.pending_approvals > 0 || s.state == SessionState::WaitingApproval {
+            return Some(0);
+        }
+        if s.state == SessionState::Failed {
+            return Some(1);
+        }
+        if self.is_session_unread_done(s) {
+            return Some(2);
+        }
+        None
+    }
+
+    pub fn total_unread_done(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| self.is_session_unread_done(s))
+            .count()
+    }
+
+    pub fn session_usage_totals(&self, session_id: &str) -> (u64, u64, f64, bool) {
+        let Some(evs) = self.events.get(session_id) else {
+            return (0, 0, 0.0, false);
+        };
+        let mut inp = 0u64;
+        let mut out = 0u64;
+        let mut cost = 0.0f64;
+        let mut any = false;
+        for ev in evs {
+            if let wisp_proto::EventKind::TurnCompleted {
+                usage: Some(ref u), ..
+            } = ev.kind
+            {
+                any = true;
+                inp = inp.saturating_add(u.input_tokens);
+                out = out.saturating_add(u.output_tokens);
+                if let Some(c) = u.cost_usd {
+                    if c.is_finite() && c > 0.0 {
+                        cost += c;
+                    }
+                }
+            }
+        }
+        (inp, out, cost, any)
+    }
+
+    pub fn thread_peers(&self, session: &SessionSummary) -> Vec<&SessionSummary> {
+        if session.thread_id.is_empty() {
+            return Vec::new();
+        }
+        let mut peers: Vec<&SessionSummary> = self
+            .sessions
+            .iter()
+            .filter(|s| s.thread_id == session.thread_id && s.state != SessionState::Moved)
+            .collect();
+        peers.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        if peers.len() < 2 {
+            Vec::new()
+        } else {
+            peers
+        }
+    }
+
+    pub fn last_assistant_text(&self) -> Option<String> {
+        let sid = self.active_session_id.as_deref()?;
+        let evs = self.events.get(sid)?;
+        let mut last_turn: Option<&str> = None;
+        for ev in evs.iter().rev() {
+            if let wisp_proto::EventKind::MessageDelta {
+                turn_id,
+                channel: wisp_proto::DeltaChannel::Assistant,
+                ..
+            } = &ev.kind
+            {
+                last_turn = Some(turn_id.as_str());
+                break;
+            }
+        }
+        let tid = last_turn?;
+        let mut out = String::new();
+        for ev in evs {
+            if let wisp_proto::EventKind::MessageDelta {
+                turn_id,
+                channel: wisp_proto::DeltaChannel::Assistant,
+                text,
+            } = &ev.kind
+            {
+                if turn_id == tid {
+                    out.push_str(text);
+                }
+            }
+        }
+        if out.trim().is_empty() { None } else { Some(out) }
+    }
+
     pub fn select_session_id(&mut self, session_id: SessionId) {
         if self.active_session_id.as_deref() != Some(session_id.as_str()) {
-            self.active_session_id = Some(session_id);
+            self.active_session_id = Some(session_id.clone());
             self.scroll_offset = 0;
             self.auto_follow = true;
             self.unseen_below = false;
             self.diff_selected_file = 0;
+            self.diff_file_scroll = 0;
             self.diff_scroll = 0;
+            self.completion.close();
         }
+        self.mark_session_seen(&session_id, None);
     }
 
     pub fn jump_next_attention(&mut self) -> Option<SessionId> {
-        let urgent: Vec<SessionId> = self
+        let mut ranked: Vec<(u8, i64, SessionId)> = self
             .sessions
             .iter()
-            .filter(|s| {
-                s.pending_approvals > 0
-                    || s.state == SessionState::WaitingApproval
-                    || s.state == SessionState::Failed
+            .filter_map(|s| {
+                let tier = self.attention_tier(s)?;
+                Some((tier, s.updated_at_ms, s.session_id.clone()))
             })
-            .map(|s| s.session_id.clone())
             .collect();
-        if urgent.is_empty() {
+        if ranked.is_empty() {
             return None;
         }
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        let ids: Vec<SessionId> = ranked.into_iter().map(|(_, _, id)| id).collect();
         let next_idx = self
             .active_session_id
             .as_deref()
-            .and_then(|id| urgent.iter().position(|x| x == id))
-            .map(|i| (i + 1) % urgent.len())
+            .and_then(|id| ids.iter().position(|x| x == id))
+            .map(|i| (i + 1) % ids.len())
             .unwrap_or(0);
-        let id = urgent[next_idx].clone();
+        let id = ids[next_idx].clone();
         self.select_session_id(id.clone());
         Some(id)
     }
