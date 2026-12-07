@@ -1,0 +1,10 @@
+{
+  "name": "wisp-site",
+  "compatibility_date": "2026-12-07",
+  // Static files only: no Worker code runs, so there is nothing to wake up or meter.
+  "assets": {
+    "directory": "./public",
+    "not_found_handling": "404-page"
+  },
+  "routes": [{ "pattern": "wisp.binal.pub", "custom_domain": true }]
+}
