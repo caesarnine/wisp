@@ -265,12 +265,16 @@ pub enum EventKind {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
     },
     SessionConfigUpdated {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
     },
     NativeSessionBound {
         driver: String,
@@ -411,6 +415,8 @@ pub struct SessionSummary {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
     pub workspace_path: String,
     pub repo_url: Option<String>,
     pub state: SessionState,
@@ -486,6 +492,8 @@ pub struct DriverDescriptor {
     pub models: Vec<ModelOption>,
     #[serde(default)]
     pub effort_levels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_modes: Vec<String>,
     #[serde(default)]
     pub supports_custom_model: bool,
 }
@@ -861,6 +869,8 @@ pub enum RpcRequest {
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
+        #[serde(default)]
+        permission_mode: Option<String>,
         workspace: WorkspaceSpec,
         #[serde(default)]
         initial_prompt: Option<String>,
@@ -918,6 +928,12 @@ pub enum RpcRequest {
             deserialize_with = "deserialize_patch_opt"
         )]
         effort: Option<Option<String>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_patch_opt"
+        )]
+        permission_mode: Option<Option<String>>,
     },
     DeleteSession {
         session_id: SessionId,
@@ -934,6 +950,8 @@ pub enum RpcRequest {
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
+        #[serde(default)]
+        permission_mode: Option<String>,
     },
     DeliverEnvelope {
         envelope: AgentEnvelope,
@@ -1091,6 +1109,7 @@ mod tests {
             session_id: "ses_1".into(),
             model: Some(Some("opus".into())),
             effort: Some(None),
+            permission_mode: Some(Some("auto".into())),
         };
         let raw = serde_json::to_string(&req).expect("serialize");
         let decoded: RpcRequest = serde_json::from_str(&raw).expect("deserialize");
@@ -1099,27 +1118,37 @@ mod tests {
                 session_id,
                 model,
                 effort,
+                permission_mode,
             } => {
                 assert_eq!(session_id, "ses_1");
                 assert_eq!(model, Some(Some("opus".into())));
                 assert_eq!(effort, Some(None));
+                assert_eq!(permission_mode, Some(Some("auto".into())));
             }
             other => panic!("unexpected variant: {other:?}"),
         }
 
-        // 2. Omitted effort stays None
+        // 2. Omitted effort & permission_mode stay None
         let req2 = RpcRequest::UpdateSessionConfig {
             session_id: "ses_2".into(),
             model: Some(Some("sonnet".into())),
             effort: None,
+            permission_mode: None,
         };
         let raw2 = serde_json::to_string(&req2).expect("serialize");
         assert!(!raw2.contains("\"effort\""));
+        assert!(!raw2.contains("\"permission_mode\""));
         let decoded2: RpcRequest = serde_json::from_str(&raw2).expect("deserialize");
         match decoded2 {
-            RpcRequest::UpdateSessionConfig { model, effort, .. } => {
+            RpcRequest::UpdateSessionConfig {
+                model,
+                effort,
+                permission_mode,
+                ..
+            } => {
                 assert_eq!(model, Some(Some("sonnet".into())));
                 assert_eq!(effort, None);
+                assert_eq!(permission_mode, None);
             }
             other => panic!("unexpected variant: {other:?}"),
         }

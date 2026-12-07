@@ -529,6 +529,12 @@
                           aria-label="Reasoning effort"
                           title="Reasoning effort level"
                         ></select>
+                        <select
+                          id="composer-permission"
+                          class="composer-select hidden"
+                          aria-label="Review mode"
+                          title="Review & permission mode"
+                        ></select>
                       </div>
                     </div>
                     <div class="composer-bar-right">
@@ -996,6 +1002,10 @@
             placeholder="e.g., claude-sonnet-4-6, gpt-5.4, or provider/model"
           />
         </label>
+        <label id="new-permission-field" class="field hidden">
+          <span>Review Mode</span>
+          <select id="new-permission"></select>
+        </label>
         <div class="field">
           <label for="new-workspace">Folder</label>
           <input id="new-workspace" type="text" value="." required />
@@ -1064,6 +1074,10 @@
             type="text"
             placeholder="e.g., claude-sonnet-4-6, gpt-5.4, or provider/model"
           />
+        </label>
+        <label id="fork-permission-field" class="field hidden">
+          <span>Review Mode</span>
+          <select id="fork-permission"></select>
         </label>
         <footer class="modal-footer">
           <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-fork">

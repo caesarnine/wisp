@@ -177,8 +177,34 @@ impl ClaudeCodeDriver {
         DriverModelCatalog {
             models,
             effort_levels: efforts,
+            permission_modes: claude_permission_modes(),
             supports_custom_model: true,
         }
+    }
+}
+
+fn claude_permission_modes() -> Vec<String> {
+    vec![
+        "ask".to_string(),
+        "accept_edits".to_string(),
+        "auto".to_string(),
+        "bypass".to_string(),
+        "plan".to_string(),
+    ]
+}
+
+/// Map a unified Wisp `permission_mode` to Claude Code CLI `(mode_arg, needs_allow_dangerously_flag)`.
+fn map_claude_permission_mode(mode: &str) -> (&str, bool) {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "ask" | "manual" => ("manual", false),
+        "accept_edits" | "acceptedits" => ("acceptEdits", false),
+        "auto" => ("auto", false),
+        "bypass" | "full_access" | "bypasspermissions" | "no_restrictions" => {
+            ("bypassPermissions", true)
+        }
+        "plan" => ("plan", false),
+        "dont_ask" | "dontask" => ("dontAsk", false),
+        _ => (mode.trim(), false),
     }
 }
 
@@ -193,6 +219,7 @@ struct ClaudeHandle {
     pending_permissions: Arc<Mutex<HashMap<String, PendingClaudePermission>>>,
     active_model: Arc<Mutex<Option<String>>>,
     active_effort: Arc<Mutex<Option<String>>>,
+    active_permission_mode: Arc<Mutex<Option<String>>>,
 }
 
 #[async_trait]
@@ -305,9 +332,15 @@ impl DriverHandle for ClaudeHandle {
         Ok(())
     }
 
-    async fn update_config(&self, model: Option<&str>, effort: Option<&str>) -> Result<bool> {
+    async fn update_config(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        permission_mode: Option<&str>,
+    ) -> Result<bool> {
         let new_model = model.map(String::from);
         let new_effort = effort.map(String::from);
+        let new_perm = permission_mode.map(String::from);
 
         let model_changed = {
             let mut m = self.active_model.lock().await;
@@ -321,8 +354,14 @@ impl DriverHandle for ClaudeHandle {
             *e = new_effort;
             changed
         };
+        let perm_changed = {
+            let mut p = self.active_permission_mode.lock().await;
+            let changed = *p != new_perm;
+            *p = new_perm;
+            changed
+        };
 
-        if !model_changed && !effort_changed {
+        if !model_changed && !effort_changed && !perm_changed {
             return Ok(true);
         }
 
@@ -345,9 +384,10 @@ impl DriverHandle for ClaudeHandle {
             stdin.flush().await?;
         }
 
-        // Effort level is applied cleanly via `--effort` on startup; if effort changed, ask
-        // supervisor to recycle an idle process (preserving conversation via `--resume`).
-        Ok(!effort_changed)
+        // Effort level (`--effort`) and review mode (`--permission-mode`) are applied cleanly on
+        // startup; if either changed, ask supervisor to recycle an idle process (preserving full
+        // conversation history via `--resume`).
+        Ok(!(effort_changed || perm_changed))
     }
 
     async fn interrupt(&self) -> Result<()> {
@@ -549,6 +589,18 @@ impl AgentDriver for ClaudeCodeDriver {
         if let Some(effort) = ctx.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cmd.args(["--effort", effort]);
         }
+        if let Some(perm_mode) = ctx
+            .permission_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (cli_mode, allow_dangerous) = map_claude_permission_mode(perm_mode);
+            if allow_dangerous {
+                cmd.arg("--allow-dangerously-skip-permissions");
+            }
+            cmd.args(["--permission-mode", cli_mode]);
+        }
         if let Some(mcp) = &ctx.mcp {
             cmd.args(["--mcp-config", &mcp.config_file_path.to_string_lossy()]);
             cmd.env("WISP_SESSION_ID", &mcp.session_id)
@@ -684,6 +736,7 @@ impl AgentDriver for ClaudeCodeDriver {
                 pending_permissions,
                 active_model: Arc::new(Mutex::new(ctx.model)),
                 active_effort: Arc::new(Mutex::new(ctx.effort)),
+                active_permission_mode: Arc::new(Mutex::new(ctx.permission_mode)),
             }),
             event_rx,
         ))

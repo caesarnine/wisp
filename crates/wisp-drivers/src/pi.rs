@@ -226,6 +226,7 @@ impl PiDriver {
         DriverModelCatalog {
             models,
             effort_levels: thinking_levels,
+            permission_modes: Vec::new(),
             supports_custom_model: true,
         }
     }
@@ -285,7 +286,12 @@ impl DriverHandle for PiHandle {
         self.write_json(&frame).await
     }
 
-    async fn update_config(&self, model: Option<&str>, effort: Option<&str>) -> Result<bool> {
+    async fn update_config(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        _permission_mode: Option<&str>,
+    ) -> Result<bool> {
         let new_model = model.map(String::from);
         let new_effort = effort.map(String::from);
 

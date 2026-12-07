@@ -194,6 +194,9 @@ enum Commands {
         /// Optional reasoning/thinking effort level (e.g., `low`, `medium`, `high`, `max`, `xhigh`).
         #[arg(long)]
         effort: Option<String>,
+        /// Optional review/permission mode (`ask`, `accept_edits`, `auto`, `bypass`, `plan`).
+        #[arg(long, alias = "permission-mode")]
+        mode: Option<String>,
         #[arg(long, default_value = ".")]
         workspace: String,
         #[arg(long)]
@@ -211,13 +214,16 @@ enum Commands {
     Ls,
     /// Rename an existing session.
     Rename { session_id: String, title: String },
-    /// Update a session's model and/or reasoning effort (`default` resets to harness default).
+    /// Update a session's model, effort, and/or review mode (`default` resets to harness default).
     Config {
         session_id: String,
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        /// Review/permission mode (`ask`, `accept_edits`, `auto`, `bypass`, `plan`, or `default`).
+        #[arg(long, alias = "permission-mode")]
+        mode: Option<String>,
     },
     /// Delete a session and its local event history.
     Rm { session_id: String },
@@ -276,7 +282,7 @@ enum Commands {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Fork a session into a new conversation (optionally switching agents, model, or effort).
+    /// Fork a session into a new conversation (optionally switching agents, model, effort, or review mode).
     Fork {
         session_id: String,
         #[arg(long)]
@@ -285,6 +291,8 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        #[arg(long, alias = "permission-mode")]
+        mode: Option<String>,
         #[arg(long)]
         title: Option<String>,
     },
@@ -433,6 +441,7 @@ async fn main() -> Result<()> {
             driver,
             model,
             effort,
+            mode,
             workspace,
             title,
             prompt,
@@ -440,7 +449,8 @@ async fn main() -> Result<()> {
             branch,
         } => {
             commands::cmd_spawn(
-                &client, node, driver, model, effort, workspace, title, prompt, worktree, branch,
+                &client, node, driver, model, effort, mode, workspace, title, prompt, worktree,
+                branch,
             )
             .await?
         }
@@ -452,7 +462,8 @@ async fn main() -> Result<()> {
             session_id,
             model,
             effort,
-        } => commands::cmd_config(&client, session_id, model, effort).await?,
+            mode,
+        } => commands::cmd_config(&client, session_id, model, effort, mode).await?,
         Commands::Rm { session_id } => commands::cmd_rm(&client, session_id).await?,
         Commands::Diff { session_id } => commands::cmd_diff(&client, session_id).await?,
         Commands::Commit {
@@ -498,8 +509,9 @@ async fn main() -> Result<()> {
             driver,
             model,
             effort,
+            mode,
             title,
-        } => commands::cmd_fork(&client, session_id, driver, model, effort, title).await?,
+        } => commands::cmd_fork(&client, session_id, driver, model, effort, mode, title).await?,
         Commands::Move {
             session_id,
             to,

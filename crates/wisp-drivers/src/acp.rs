@@ -218,7 +218,12 @@ impl DriverHandle for AcpHandle {
         self.write_json(&frame).await
     }
 
-    async fn update_config(&self, model: Option<&str>, effort: Option<&str>) -> Result<bool> {
+    async fn update_config(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        _permission_mode: Option<&str>,
+    ) -> Result<bool> {
         let Some(sid) = self.session_id.lock().await.clone() else {
             return Ok(false);
         };
@@ -301,6 +306,7 @@ impl AgentDriver for AcpDriver {
         let catalog = DriverModelCatalog {
             models: Vec::new(),
             effort_levels: vec!["low".into(), "medium".into(), "high".into()],
+            permission_modes: Vec::new(),
             supports_custom_model: true,
         };
         if let Some((bin, args)) = self.resolve_launch() {

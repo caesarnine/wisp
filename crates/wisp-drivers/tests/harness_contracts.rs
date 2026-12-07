@@ -59,6 +59,7 @@ async fn real_pi_binary_rpc_get_state_binds_native_session() -> Result<()> {
             native_session_id: None,
             model: None,
             effort: None,
+            permission_mode: None,
             handoff_context: None,
             mcp: None,
         })
@@ -102,6 +103,7 @@ async fn real_codex_binary_app_server_starts_thread_with_mcp_injection() -> Resu
             native_session_id: None,
             model: None,
             effort: None,
+            permission_mode: None,
             handoff_context: None,
             mcp: Some(McpInjectionContext {
                 wisp_binary: "wisp".into(),
@@ -274,6 +276,7 @@ rl.on("line", (line) => {
             native_session_id: None,
             model: None,
             effort: None,
+            permission_mode: None,
             handoff_context: None,
             mcp: Some(McpInjectionContext {
                 wisp_binary: "wisp".into(),
@@ -352,6 +355,7 @@ rl.on("line", (line) => {
             native_session_id: Some(restored_id),
             model: None,
             effort: None,
+            permission_mode: None,
             handoff_context: None,
             mcp: None,
         })
@@ -517,6 +521,7 @@ rl.on('line', (line) => {
             native_session_id: None,
             model: None,
             effort: None,
+            permission_mode: None,
             handoff_context: None,
             mcp: Some(McpInjectionContext {
                 wisp_binary: "wisp".into(),
@@ -720,6 +725,7 @@ rl.on("line", (line) => {
             native_session_id: None,
             model: None,
             effort: None,
+            permission_mode: None,
             handoff_context: None,
             mcp: None,
         })
@@ -817,6 +823,7 @@ rl.on("line", (line) => {
             native_session_id: None,
             model: None,
             effort: None,
+            permission_mode: None,
             handoff_context: None,
             mcp: None,
         })
@@ -907,6 +914,7 @@ for line in sys.stdin:
             native_session_id: None,
             model: None,
             effort: None,
+            permission_mode: None,
             handoff_context: None,
             mcp: None,
         })
@@ -982,16 +990,28 @@ for line in sys.stdin:
             native_session_id: None,
             model: Some("opus".into()),
             effort: Some("high".into()),
+            permission_mode: Some("bypass".into()),
             handoff_context: None,
             mcp: None,
         })
         .await?;
     // Wait for shim to emit initial system frame so python3 is fully started
     let _ = tokio::time::timeout(Duration::from_secs(3), rx_c.recv()).await?;
-    // Live model switch (effort unchanged) should apply in-place (Ok(true))
-    assert!(h_c.update_config(Some("sonnet"), Some("high")).await?);
+    // Live model switch (effort & permission_mode unchanged) should apply in-place (Ok(true))
+    assert!(
+        h_c.update_config(Some("sonnet"), Some("high"), Some("bypass"))
+            .await?
+    );
     // Changing effort should return Ok(false) so supervisor recycles idle process
-    assert!(!h_c.update_config(Some("sonnet"), Some("max")).await?);
+    assert!(
+        !h_c.update_config(Some("sonnet"), Some("max"), Some("bypass"))
+            .await?
+    );
+    // Changing permission_mode should also return Ok(false) so supervisor recycles idle process
+    assert!(
+        !h_c.update_config(Some("sonnet"), Some("max"), Some("auto"))
+            .await?
+    );
     let mut c_raw = String::new();
     for _ in 0..30 {
         c_raw = std::fs::read_to_string(&claude_log).unwrap_or_default();
@@ -1004,6 +1024,11 @@ for line in sys.stdin:
 
     assert!(c_raw.contains("--model opus"), "claude argv missing --model: {c_raw}");
     assert!(c_raw.contains("--effort high"), "claude argv missing --effort: {c_raw}");
+    assert!(
+        c_raw.contains("--allow-dangerously-skip-permissions")
+            && c_raw.contains("--permission-mode bypassPermissions"),
+        "claude argv missing bypass permission flags: {c_raw}"
+    );
     assert!(
         c_raw.contains(r#""subtype":"set_model""#) && c_raw.contains(r#""model":"sonnet""#),
         "claude stdin missing set_model control_request: {c_raw}"
@@ -1081,26 +1106,42 @@ for line in sys.stdin:
             native_session_id: None,
             model: Some("gpt-5.4".into()),
             effort: Some("high".into()),
+            permission_mode: Some("auto".into()),
             handoff_context: None,
             mcp: None,
         })
         .await?;
-    assert!(h_x.update_config(Some("gpt-5.3-codex"), Some("xhigh")).await?);
+    // Updating to explicit permission_mode ("bypass") applies live on next turn/start (Ok(true))
+    assert!(
+        h_x.update_config(Some("gpt-5.3-codex"), Some("xhigh"), Some("bypass"))
+            .await?
+    );
     h_x.send_turn("ping", PromptMode::FollowUp, &[]).await?;
+    // Clearing permission_mode back to None returns Ok(false) so idle process recycles to defaults
+    assert!(
+        !h_x.update_config(Some("gpt-5.3-codex"), Some("xhigh"), None)
+            .await?
+    );
     h_x.shutdown().await?;
 
     let x_raw = std::fs::read_to_string(&codex_log)?;
     assert!(
         x_raw.contains(r#""method":"thread/start""#)
             && x_raw.contains(r#""model":"gpt-5.4""#)
-            && x_raw.contains(r#""model_reasoning_effort":"high""#),
-        "codex thread/start missing initial model/effort: {x_raw}"
+            && x_raw.contains(r#""model_reasoning_effort":"high""#)
+            && x_raw.contains(r#""approvalPolicy":"on-request""#)
+            && x_raw.contains(r#""approvalsReviewer":"auto_review""#)
+            && x_raw.contains(r#""sandbox":"workspace-write""#),
+        "codex thread/start missing initial model/effort/review-mode: {x_raw}"
     );
     assert!(
         x_raw.contains(r#""method":"turn/start""#)
             && x_raw.contains(r#""model":"gpt-5.3-codex""#)
-            && x_raw.contains(r#""effort":"xhigh""#),
-        "codex turn/start missing updated model/effort: {x_raw}"
+            && x_raw.contains(r#""effort":"xhigh""#)
+            && x_raw.contains(r#""approvalPolicy":"never""#)
+            && x_raw.contains(r#""approvalsReviewer":"user""#)
+            && x_raw.contains(r#""type":"dangerFullAccess""#),
+        "codex turn/start missing updated model/effort/review-mode: {x_raw}"
     );
 
     // 3. Pi shim: records argv + set_model + set_thinking_level RPC commands
@@ -1137,12 +1178,13 @@ for line in sys.stdin:
             native_session_id: None,
             model: Some("anthropic/claude-sonnet-4-6".into()),
             effort: Some("medium".into()),
+            permission_mode: None,
             handoff_context: None,
             mcp: None,
         })
         .await?;
     assert!(
-        h_p.update_config(Some("openai/gpt-5.4"), Some("high"))
+        h_p.update_config(Some("openai/gpt-5.4"), Some("high"), None)
             .await?
     );
     let mut p_raw = String::new();
@@ -1171,5 +1213,208 @@ for line in sys.stdin:
             && p_raw.contains(r#""level":"high""#),
         "pi stdin missing set_thinking_level: {p_raw}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_mcp_elicitation_and_user_input_approvals_roundtrip() -> Result<()> {
+    let tmp = TempGuard::new("codex_elicit")?;
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws)?;
+
+    let codex_shim = write_executable_script(
+        tmp.path(),
+        "fake-codex-elicit",
+        r#"#!/usr/bin/env node
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin });
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ id: msg.id, result: { userAgent: "fake-codex/0.174" } });
+    return;
+  }
+  if (msg.method === "initialized") return;
+  if (msg.method === "thread/start") {
+    send({ id: msg.id, result: { thread: { id: "thr_elicit_1" } } });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    const text = msg.params.input[0].text;
+    send({ id: msg.id, result: { turn: { id: "trn_1" } } });
+    send({ method: "turn/started", params: { threadId: "thr_elicit_1", turn: { id: "trn_1" } } });
+    if (text === "mcp_allow_session") {
+      send({
+        id: 101,
+        method: "mcpServer/elicitation/request",
+        params: {
+          threadId: "thr_elicit_1",
+          turnId: "trn_1",
+          serverName: "wisp",
+          mode: "form",
+          message: "Allow the wisp MCP server to run tool \"wisp_list_peers\"?",
+          requestedSchema: { type: "object", properties: {} },
+          _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "wisp_list_peers" }
+        }
+      });
+    } else if (text === "mcp_deny") {
+      send({
+        id: 102,
+        method: "mcpServer/elicitation/request",
+        params: {
+          threadId: "thr_elicit_1",
+          turnId: "trn_1",
+          serverName: "wisp",
+          mode: "form",
+          message: "Allow the wisp MCP server to run tool \"wisp_spawn\"?",
+          requestedSchema: { type: "object", properties: {} },
+          _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "wisp_spawn" }
+        }
+      });
+    } else if (text === "user_input") {
+      send({
+        id: 103,
+        method: "item/tool/requestUserInput",
+        params: {
+          threadId: "thr_elicit_1",
+          turnId: "trn_1",
+          itemId: "item_q1",
+          questions: [{
+            id: "q_confirm",
+            header: "Network Access",
+            question: "Allow outbound request to api.example.com?",
+            options: [
+              { label: "Allow once", description: "Allow this request only" },
+              { label: "Always allow for session", description: "Allow for the rest of this session" },
+              { label: "Decline", description: "Block this request" }
+            ]
+          }]
+        }
+      });
+    }
+    return;
+  }
+  if (msg.id === 101 && msg.result) {
+    const r = msg.result;
+    const ok = r.action === "accept" && r.content && typeof r.content === "object" && r._meta && r._meta.persist === "session";
+    send({ method: "item/agentMessage/delta", params: { itemId: "m1", delta: `ELICIT_101:${ok}` } });
+    send({ method: "turn/completed", params: { turn: { id: "trn_1", status: "completed" } } });
+  } else if (msg.id === 102 && msg.result) {
+    const r = msg.result;
+    const ok = r.action === "decline" && r.content === null;
+    send({ method: "item/agentMessage/delta", params: { itemId: "m2", delta: `ELICIT_102:${ok}` } });
+    send({ method: "turn/completed", params: { turn: { id: "trn_1", status: "completed" } } });
+  } else if (msg.id === 103 && msg.result) {
+    const picked = msg.result.answers?.q_confirm?.answers?.[0] || "";
+    send({ method: "item/agentMessage/delta", params: { itemId: "m3", delta: `USER_INPUT_103:${picked}` } });
+    send({ method: "turn/completed", params: { turn: { id: "trn_1", status: "completed" } } });
+  }
+});
+"#,
+    )?;
+
+    let driver = CodexDriver {
+        binary: codex_shim.display().to_string(),
+        config_dir: Some(tmp.path().join("codex_home")),
+    };
+    let (handle, mut rx) = driver
+        .start(DriverStartContext {
+            session_id: "ses_elicit".into(),
+            workspace_path: ws,
+            native_session_id: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            handoff_context: None,
+            mcp: None,
+        })
+        .await?;
+
+    // 1. MCP elicitation AllowSession
+    handle.send_turn("mcp_allow_session", PromptMode::FollowUp, &[]).await?;
+    let mut out1 = String::new();
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await? {
+        match ev {
+            DriverEvent::ApprovalRequested {
+                vendor_request_id,
+                tool,
+                summary,
+                ..
+            } => {
+                assert_eq!(tool, "wisp/wisp_list_peers");
+                assert!(summary.contains("wisp_list_peers"), "got summary: {summary}");
+                handle
+                    .resolve_approval(&vendor_request_id, ApprovalDecision::AllowSession)
+                    .await?;
+            }
+            DriverEvent::MessageDelta { channel: DeltaChannel::Assistant, text, .. } => {
+                out1.push_str(&text);
+            }
+            DriverEvent::TurnCompleted { .. } => break,
+            DriverEvent::Error { message } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(out1, "ELICIT_101:true");
+
+    // 2. MCP elicitation Deny
+    handle.send_turn("mcp_deny", PromptMode::FollowUp, &[]).await?;
+    let mut out2 = String::new();
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await? {
+        match ev {
+            DriverEvent::ApprovalRequested {
+                vendor_request_id,
+                tool,
+                ..
+            } => {
+                assert_eq!(tool, "wisp/wisp_spawn");
+                handle
+                    .resolve_approval(&vendor_request_id, ApprovalDecision::Deny { reason: None })
+                    .await?;
+            }
+            DriverEvent::MessageDelta { channel: DeltaChannel::Assistant, text, .. } => {
+                out2.push_str(&text);
+            }
+            DriverEvent::TurnCompleted { .. } => break,
+            DriverEvent::Error { message } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(out2, "ELICIT_102:true");
+
+    // 3. item/tool/requestUserInput AllowSession picks the session-scoped option label
+    handle.send_turn("user_input", PromptMode::FollowUp, &[]).await?;
+    let mut out3 = String::new();
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await? {
+        match ev {
+            DriverEvent::ApprovalRequested {
+                vendor_request_id,
+                tool,
+                summary,
+                ..
+            } => {
+                assert_eq!(tool, "Network Access");
+                assert!(summary.contains("api.example.com"), "got summary: {summary}");
+                handle
+                    .resolve_approval(&vendor_request_id, ApprovalDecision::AllowSession)
+                    .await?;
+            }
+            DriverEvent::MessageDelta { channel: DeltaChannel::Assistant, text, .. } => {
+                out3.push_str(&text);
+            }
+            DriverEvent::TurnCompleted { .. } => break,
+            DriverEvent::Error { message } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(out3, "USER_INPUT_103:Always allow for session");
+
+    handle.shutdown().await?;
     Ok(())
 }

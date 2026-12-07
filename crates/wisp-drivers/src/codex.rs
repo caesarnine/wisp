@@ -263,6 +263,7 @@ fn parse_codex_models_cache(
     Some(DriverModelCatalog {
         models,
         effort_levels: all_efforts,
+        permission_modes: codex_permission_modes(),
         supports_custom_model: true,
     })
 }
@@ -336,7 +337,50 @@ fn default_codex_catalog(cfg_model: Option<&str>, cfg_effort: Option<&str>) -> D
     DriverModelCatalog {
         models,
         effort_levels: full_efforts,
+        permission_modes: codex_permission_modes(),
         supports_custom_model: true,
+    }
+}
+
+fn codex_permission_modes() -> Vec<String> {
+    vec![
+        "ask".to_string(),
+        "auto".to_string(),
+        "bypass".to_string(),
+        "plan".to_string(),
+    ]
+}
+
+/// Map a unified Wisp `permission_mode` to Codex `(approvalPolicy, approvalsReviewer, threadSandbox, turnSandboxPolicy)`.
+fn map_codex_permission_mode(
+    mode: &str,
+) -> Option<(&'static str, &'static str, &'static str, Value)> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "ask" | "manual" | "accept_edits" | "acceptedits" => Some((
+            "on-request",
+            "user",
+            "workspace-write",
+            json!({ "type": "workspaceWrite" }),
+        )),
+        "auto" => Some((
+            "on-request",
+            "auto_review",
+            "workspace-write",
+            json!({ "type": "workspaceWrite" }),
+        )),
+        "bypass" | "full_access" | "bypasspermissions" | "no_restrictions" | "never" => Some((
+            "never",
+            "user",
+            "danger-full-access",
+            json!({ "type": "dangerFullAccess" }),
+        )),
+        "plan" | "read_only" | "readonly" => Some((
+            "on-request",
+            "user",
+            "read-only",
+            json!({ "type": "readOnly" }),
+        )),
+        _ => None,
     }
 }
 
@@ -355,6 +399,7 @@ struct CodexHandle {
     active_turn_id: Arc<Mutex<Option<String>>>,
     active_model: Arc<Mutex<Option<String>>>,
     active_effort: Arc<Mutex<Option<String>>>,
+    active_permission_mode: Arc<Mutex<Option<String>>>,
     pending_rpc: Arc<Mutex<HashMap<u64, RpcWaiter>>>,
     pending_approvals: Arc<Mutex<HashMap<String, PendingCodexApproval>>>,
     next_id: AtomicU64,
@@ -469,6 +514,15 @@ impl DriverHandle for CodexHandle {
         if let Some(effort) = self.active_effort.lock().await.clone() {
             start_params["effort"] = Value::String(effort);
         }
+        if let Some(perm_mode) = self.active_permission_mode.lock().await.clone() {
+            if let Some((approval_policy, reviewer, _thread_sandbox, sandbox_policy)) =
+                map_codex_permission_mode(&perm_mode)
+            {
+                start_params["approvalPolicy"] = Value::String(approval_policy.to_string());
+                start_params["approvalsReviewer"] = Value::String(reviewer.to_string());
+                start_params["sandboxPolicy"] = sandbox_policy;
+            }
+        }
         let result = self
             .call_rpc("turn/start", start_params, Duration::from_secs(15))
             .await?;
@@ -524,6 +578,47 @@ impl DriverHandle for CodexHandle {
                     "scope": "turn",
                 }),
             },
+            "mcpServer/elicitation/request" => {
+                let is_url_mode = orig_params
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(|m| m.eq_ignore_ascii_case("url"))
+                    .unwrap_or(false);
+                let accept_content = if is_url_mode {
+                    Value::Null
+                } else {
+                    let mut obj = serde_json::Map::new();
+                    if let Some(props) = orig_params
+                        .pointer("/requestedSchema/properties")
+                        .and_then(Value::as_object)
+                    {
+                        for (k, spec) in props {
+                            if let Some(def) = spec.get("default") {
+                                obj.insert(k.clone(), def.clone());
+                            }
+                        }
+                    }
+                    Value::Object(obj)
+                };
+                match decision {
+                    ApprovalDecision::AllowOnce => json!({
+                        "action": "accept",
+                        "content": accept_content,
+                    }),
+                    ApprovalDecision::AllowSession => json!({
+                        "action": "accept",
+                        "content": accept_content,
+                        "_meta": { "persist": "session" },
+                    }),
+                    ApprovalDecision::Deny { .. } => json!({
+                        "action": "decline",
+                        "content": Value::Null,
+                    }),
+                }
+            }
+            "item/tool/requestUserInput" => {
+                build_codex_user_input_response(&orig_params, &decision)
+            }
             _ => {
                 let decision_str = match decision {
                     ApprovalDecision::AllowOnce => "accept",
@@ -542,9 +637,15 @@ impl DriverHandle for CodexHandle {
         self.write_json(&resp).await
     }
 
-    async fn update_config(&self, model: Option<&str>, effort: Option<&str>) -> Result<bool> {
+    async fn update_config(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        permission_mode: Option<&str>,
+    ) -> Result<bool> {
         let new_model = model.map(String::from);
         let new_effort = effort.map(String::from);
+        let new_perm = permission_mode.map(String::from);
 
         let cleared_model = {
             let mut m = self.active_model.lock().await;
@@ -558,11 +659,17 @@ impl DriverHandle for CodexHandle {
             *e = new_effort;
             cleared
         };
+        let cleared_perm = {
+            let mut p = self.active_permission_mode.lock().await;
+            let cleared = p.is_some() && new_perm.is_none();
+            *p = new_perm;
+            cleared
+        };
 
-        // Explicit model/effort overrides apply live on the very next `turn/start`.
+        // Explicit model/effort/review-mode overrides apply live on the very next `turn/start`.
         // Clearing an override back to harness default recycles an idle process so Codex's
         // thread-level sticky override doesn't keep the previous value.
-        Ok(!(cleared_model || cleared_effort))
+        Ok(!(cleared_model || cleared_effort || cleared_perm))
     }
 
     async fn interrupt(&self) -> Result<()> {
@@ -803,6 +910,13 @@ impl AgentDriver for CodexDriver {
                 .filter(|s| !s.is_empty())
                 .map(String::from),
         ));
+        let active_permission_mode = Arc::new(Mutex::new(
+            ctx.permission_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        ));
         let handle = CodexHandle {
             stdin: Arc::clone(&stdin),
             child: Arc::clone(&child),
@@ -810,6 +924,7 @@ impl AgentDriver for CodexDriver {
             active_turn_id: Arc::clone(&active_turn_id),
             active_model: Arc::clone(&active_model),
             active_effort: Arc::clone(&active_effort),
+            active_permission_mode: Arc::clone(&active_permission_mode),
             pending_rpc: Arc::clone(&pending_rpc),
             pending_approvals: Arc::clone(&pending_approvals),
             next_id: AtomicU64::new(1),
@@ -844,6 +959,7 @@ impl AgentDriver for CodexDriver {
         let cwd_str = normalize_path_str(&clean_cwd);
         let init_model = active_model.lock().await.clone();
         let init_effort = active_effort.lock().await.clone();
+        let init_perm = active_permission_mode.lock().await.clone();
 
         let build_thread_params = |native_id: Option<&str>| {
             let mut p = json!({ "cwd": cwd_str });
@@ -855,6 +971,15 @@ impl AgentDriver for CodexDriver {
             }
             if let Some(ref e) = init_effort {
                 p["config"] = json!({ "model_reasoning_effort": e });
+            }
+            if let Some(ref pm) = init_perm {
+                if let Some((approval_policy, reviewer, thread_sandbox, _)) =
+                    map_codex_permission_mode(pm)
+                {
+                    p["approvalPolicy"] = Value::String(approval_policy.to_string());
+                    p["approvalsReviewer"] = Value::String(reviewer.to_string());
+                    p["sandbox"] = Value::String(thread_sandbox.to_string());
+                }
             }
             p
         };
@@ -1016,7 +1141,11 @@ impl AgentDriver for CodexDriver {
 
                 // 2. Server-initiated JSON-RPC Request (has both `id` and `method`)
                 if let Some(req_id) = val.get("id") {
-                    if method_str.contains("Approval") || method_str.contains("approval") {
+                    let is_interactive_approval = method_str.contains("Approval")
+                        || method_str.contains("approval")
+                        || method_str == "mcpServer/elicitation/request"
+                        || method_str == "item/tool/requestUserInput";
+                    if is_interactive_approval {
                         let req_key = match req_id {
                             Value::String(s) => s.clone(),
                             other => other.to_string(),
@@ -1586,6 +1715,84 @@ fn describe_codex_approval(method: &str, params: &Value) -> (String, String) {
                 .unwrap_or_else(|| "Codex requests additional workspace/network permissions".into());
             ("permissions".into(), summary)
         }
+        "mcpServer/elicitation/request" => {
+            let server = params
+                .get("serverName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let tool_name = params
+                .pointer("/_meta/tool_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let tool = match (server, tool_name) {
+                (Some(s), Some(t)) => format!("{s}/{t}"),
+                (Some(s), None) => format!("mcp:{s}"),
+                (None, Some(t)) => t.to_string(),
+                (None, None) => "mcpElicitation".into(),
+            };
+            let msg = params
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let url = params
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let summary = match (msg, url) {
+                (Some(m), Some(u)) => format!("{m} ({u})"),
+                (Some(m), None) => m.to_string(),
+                (None, Some(u)) => format!("Codex requests confirmation for `{tool}` ({u})"),
+                (None, None) => format!("Codex requests permission to run MCP tool `{tool}`"),
+            };
+            (tool, summary)
+        }
+        "item/tool/requestUserInput" => {
+            let questions = params.get("questions").and_then(Value::as_array);
+            let tool = questions
+                .and_then(|qs| qs.first())
+                .and_then(|q| q.get("header"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("requestUserInput")
+                .to_string();
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(qs) = questions {
+                for q in qs {
+                    if let Some(text) = q
+                        .get("question")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let opts: Vec<&str> = q
+                            .get("options")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|o| o.get("label").and_then(Value::as_str))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if opts.is_empty() {
+                            parts.push(text.to_string());
+                        } else {
+                            parts.push(format!("{text} [{}]", opts.join(" / ")));
+                        }
+                    }
+                }
+            }
+            let summary = if parts.is_empty() {
+                "Codex requests confirmation".into()
+            } else {
+                parts.join(" · ")
+            };
+            (tool, summary)
+        }
         other => (
             other.to_string(),
             reason
@@ -1593,4 +1800,92 @@ fn describe_codex_approval(method: &str, params: &Value) -> (String, String) {
                 .unwrap_or_else(|| "Codex requests approval".into()),
         ),
     }
+}
+
+fn build_codex_user_input_response(orig_params: &Value, decision: &ApprovalDecision) -> Value {
+    let mut answers = serde_json::Map::new();
+    if let Some(questions) = orig_params.get("questions").and_then(Value::as_array) {
+        for q in questions {
+            let Some(qid) = q.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let labels: Vec<&str> = q
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|o| o.get("label").and_then(Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let picked = match decision {
+                ApprovalDecision::AllowOnce => labels
+                    .iter()
+                    .find(|l| {
+                        let lo = l.to_ascii_lowercase();
+                        (lo.contains("allow") || lo.contains("yes") || lo.contains("approve") || lo.contains("once"))
+                            && !lo.contains("always")
+                            && !lo.contains("session")
+                    })
+                    .or_else(|| {
+                        labels.iter().find(|l| {
+                            let lo = l.to_ascii_lowercase();
+                            lo.contains("allow") || lo.contains("yes") || lo.contains("approve")
+                        })
+                    })
+                    .or_else(|| labels.first())
+                    .copied()
+                    .unwrap_or("Yes")
+                    .to_string(),
+                ApprovalDecision::AllowSession => labels
+                    .iter()
+                    .find(|l| {
+                        let lo = l.to_ascii_lowercase();
+                        lo.contains("always") || lo.contains("session")
+                    })
+                    .or_else(|| {
+                        labels.iter().find(|l| {
+                            let lo = l.to_ascii_lowercase();
+                            lo.contains("allow") || lo.contains("yes") || lo.contains("approve")
+                        })
+                    })
+                    .or_else(|| labels.first())
+                    .copied()
+                    .unwrap_or("Always allow")
+                    .to_string(),
+                ApprovalDecision::Deny { reason } => labels
+                    .iter()
+                    .find(|l| {
+                        let lo = l.to_ascii_lowercase();
+                        lo.contains("deny")
+                            || lo.contains("decline")
+                            || lo.contains("cancel")
+                            || lo.contains("reject")
+                            || lo == "no"
+                            || lo.starts_with("no ")
+                    })
+                    .copied()
+                    .map(String::from)
+                    .or_else(|| {
+                        reason
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                    })
+                    .or_else(|| {
+                        if labels.len() > 1 {
+                            labels.last().copied().map(String::from)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| "Decline".to_string()),
+            };
+
+            answers.insert(qid.to_string(), json!({ "answers": [picked] }));
+        }
+    }
+    json!({ "answers": answers })
 }

@@ -126,6 +126,7 @@ impl Supervisor {
             driver_name,
             None,
             None,
+            None,
             workspace,
             initial_prompt,
             policy,
@@ -145,6 +146,7 @@ impl Supervisor {
         driver_name: String,
         model: Option<String>,
         effort: Option<String>,
+        permission_mode: Option<String>,
         workspace: WorkspaceSpec,
         initial_prompt: Option<String>,
         policy: SessionPolicy,
@@ -163,6 +165,7 @@ impl Supervisor {
                             driver: driver_name,
                             model,
                             effort,
+                            permission_mode,
                             workspace,
                             initial_prompt,
                             policy,
@@ -187,6 +190,7 @@ impl Supervisor {
             driver_name,
             model,
             effort,
+            permission_mode,
             workspace,
             initial_prompt,
             policy,
@@ -210,6 +214,7 @@ impl Supervisor {
             title,
             thread_id,
             driver_name,
+            None,
             None,
             None,
             workspace,
@@ -239,6 +244,7 @@ impl Supervisor {
             driver_name,
             None,
             None,
+            None,
             workspace,
             initial_prompt,
             policy,
@@ -257,6 +263,7 @@ impl Supervisor {
         driver_name: String,
         model: Option<String>,
         effort: Option<String>,
+        permission_mode: Option<String>,
         workspace: WorkspaceSpec,
         initial_prompt: Option<String>,
         policy: SessionPolicy,
@@ -322,6 +329,7 @@ impl Supervisor {
             driver_name,
             model,
             effort,
+            permission_mode,
             ws,
             policy,
             None,
@@ -394,6 +402,7 @@ impl Supervisor {
             native_session_id: row.summary.native_session_id.clone(),
             model: row.summary.model.clone(),
             effort: row.summary.effort.clone(),
+            permission_mode: row.summary.permission_mode.clone(),
             handoff_context: None,
             mcp,
         };
@@ -896,9 +905,13 @@ impl Supervisor {
         session_id: &str,
         model: Option<Option<String>>,
         effort: Option<Option<String>>,
+        permission_mode: Option<Option<String>>,
     ) -> Result<SessionSummary> {
         match self.route_owner(session_id)? {
-            SessionOwner::Local => self.update_session_config(session_id, model, effort).await,
+            SessionOwner::Local => {
+                self.update_session_config(session_id, model, effort, permission_mode)
+                    .await
+            }
             SessionOwner::Remote(peer_id) => {
                 match self
                     .call_remote(
@@ -907,6 +920,7 @@ impl Supervisor {
                             session_id: session_id.to_string(),
                             model,
                             effort,
+                            permission_mode,
                         },
                     )
                     .await?
@@ -926,20 +940,25 @@ impl Supervisor {
         session_id: &str,
         model: Option<Option<String>>,
         effort: Option<Option<String>>,
+        permission_mode: Option<Option<String>>,
     ) -> Result<SessionSummary> {
         let lock = self.session_wake_lock(session_id).await;
         let _wake_guard = lock.lock().await;
 
-        let (ev, sum) = self
-            .store
-            .update_session_config(session_id, model, effort)?;
+        let (ev, sum) =
+            self.store
+                .update_session_config(session_id, model, effort, permission_mode)?;
         let tagged = self.tag_local(sum);
         self.emit_local(ev, tagged.clone());
 
         let warm_handle = self.actors.read().await.get(session_id).cloned();
         if let Some(handle) = warm_handle {
             let applied_live = match handle
-                .update_config(tagged.model.as_deref(), tagged.effort.as_deref())
+                .update_config(
+                    tagged.model.as_deref(),
+                    tagged.effort.as_deref(),
+                    tagged.permission_mode.as_deref(),
+                )
                 .await
             {
                 Ok(v) => v,
@@ -948,8 +967,8 @@ impl Supervisor {
                     false
                 }
             };
-            // If the driver requires fresh startup flags (e.g. Claude `--effort` change) and is idle,
-            // recycle the subprocess cleanly so the next prompt resumes with the updated config.
+            // If the driver requires fresh startup flags (e.g. Claude `--effort` / `--permission-mode`)
+            // and is idle, recycle the subprocess cleanly so the next prompt resumes with the updated config.
             if !applied_live && tagged.state == SessionState::Idle {
                 if let Some(removed) = self.actors.write().await.remove(session_id) {
                     let _ = removed.shutdown().await;
@@ -1031,10 +1050,12 @@ impl Supervisor {
             title,
             None,
             None,
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn fork_session_routed_with_config(
         self: &Arc<Self>,
         source_session_id: &str,
@@ -1043,6 +1064,7 @@ impl Supervisor {
         title: Option<String>,
         model: Option<String>,
         effort: Option<String>,
+        permission_mode: Option<String>,
     ) -> Result<SessionSummary> {
         match self.route_owner(source_session_id)? {
             SessionOwner::Local => {
@@ -1053,6 +1075,7 @@ impl Supervisor {
                     title,
                     model,
                     effort,
+                    permission_mode,
                 )
                 .await
             }
@@ -1067,6 +1090,7 @@ impl Supervisor {
                             title,
                             model,
                             effort,
+                            permission_mode,
                         },
                     )
                     .await?
@@ -1088,10 +1112,19 @@ impl Supervisor {
         override_driver: Option<String>,
         title: Option<String>,
     ) -> Result<SessionSummary> {
-        self.fork_session_with_config(source_session_id, at_seq, override_driver, title, None, None)
-            .await
+        self.fork_session_with_config(
+            source_session_id,
+            at_seq,
+            override_driver,
+            title,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn fork_session_with_config(
         self: &Arc<Self>,
         source_session_id: &str,
@@ -1100,6 +1133,7 @@ impl Supervisor {
         title: Option<String>,
         model: Option<String>,
         effort: Option<String>,
+        permission_mode: Option<String>,
     ) -> Result<SessionSummary> {
         if let Some(ref d) = override_driver {
             if self.drivers.get(d).is_none() {
@@ -1113,6 +1147,7 @@ impl Supervisor {
             title,
             model,
             effort,
+            permission_mode,
         )?;
         let tagged = self.tag_local(summary);
         let _ = self.store.upsert_directory_summary(&tagged);

@@ -31,6 +31,7 @@ struct MockHandle {
     interrupted: Arc<Mutex<bool>>,
     active_model: Arc<Mutex<Option<String>>>,
     active_effort: Arc<Mutex<Option<String>>>,
+    active_permission_mode: Arc<Mutex<Option<String>>>,
 }
 
 #[async_trait]
@@ -64,9 +65,15 @@ impl DriverHandle for MockHandle {
         Ok(())
     }
 
-    async fn update_config(&self, model: Option<&str>, effort: Option<&str>) -> Result<bool> {
+    async fn update_config(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        permission_mode: Option<&str>,
+    ) -> Result<bool> {
         *self.active_model.lock().await = model.map(String::from);
         *self.active_effort.lock().await = effort.map(String::from);
+        *self.active_permission_mode.lock().await = permission_mode.map(String::from);
         Ok(true)
     }
 
@@ -141,6 +148,7 @@ impl AgentDriver for MockDriver {
                     },
                 ],
                 effort_levels: efforts,
+                permission_modes: vec!["ask".into(), "auto".into(), "bypass".into()],
                 supports_custom_model: true,
             },
         }
@@ -158,12 +166,14 @@ impl AgentDriver for MockDriver {
         let interrupted = Arc::new(Mutex::new(false));
         let active_model = Arc::new(Mutex::new(ctx.model.clone()));
         let active_effort = Arc::new(Mutex::new(ctx.effort.clone()));
+        let active_permission_mode = Arc::new(Mutex::new(ctx.permission_mode.clone()));
 
         let steer_clone = steer_notes.clone();
         let approvals_clone = pending_approvals.clone();
         let interrupted_clone = interrupted.clone();
         let model_clone = active_model.clone();
         let effort_clone = active_effort.clone();
+        let perm_clone = active_permission_mode.clone();
 
         tokio::spawn(async move {
             let resumed = ctx.native_session_id.is_some();
@@ -205,11 +215,21 @@ impl AgentDriver for MockDriver {
                         // 1. Stream reasoning delta
                         let cur_model = model_clone.lock().await.clone();
                         let cur_effort = effort_clone.lock().await.clone();
-                        let cfg_tag = match (cur_model.as_deref(), cur_effort.as_deref()) {
-                            (Some(m), Some(e)) => format!(" [{m} · {e} effort]"),
-                            (Some(m), None) => format!(" [{m}]"),
-                            (None, Some(e)) => format!(" [{e} effort]"),
-                            (None, None) => String::new(),
+                        let cur_perm = perm_clone.lock().await.clone();
+                        let mut tag_parts: Vec<String> = Vec::new();
+                        if let Some(m) = cur_model.as_deref() {
+                            tag_parts.push(m.to_string());
+                        }
+                        if let Some(e) = cur_effort.as_deref() {
+                            tag_parts.push(format!("{e} effort"));
+                        }
+                        if let Some(pm) = cur_perm.as_deref() {
+                            tag_parts.push(format!("mode:{pm}"));
+                        }
+                        let cfg_tag = if tag_parts.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", tag_parts.join(" · "))
                         };
                         let reasoning = if resumed && turn_counter == 1 {
                             format!(
@@ -344,7 +364,11 @@ impl AgentDriver for MockDriver {
                                 "sh -c 'echo \"executing requested action for: {}\"'",
                                 truncate(&prompt.replace('\'', ""), 48)
                             );
-                            let mut approved = allow_session_tools;
+                            let perm_auto = matches!(
+                                cur_perm.as_deref(),
+                                Some("auto") | Some("bypass")
+                            );
+                            let mut approved = allow_session_tools || perm_auto;
                             if !approved {
                                 let vendor_req_id = format!("mock_apr_{}", ulid::Ulid::new());
                                 let (tx, rx) = oneshot::channel();
@@ -390,6 +414,11 @@ impl AgentDriver for MockDriver {
                                         approval_note = "Approval channel closed.".into();
                                     }
                                 }
+                            } else if perm_auto && !allow_session_tools {
+                                approval_note = format!(
+                                    "Auto-approved by {} review mode. ",
+                                    cur_perm.as_deref().unwrap_or("auto")
+                                );
                             } else {
                                 approval_note =
                                     "Auto-approved by prior Allow Session policy. ".to_string();
@@ -483,6 +512,7 @@ impl AgentDriver for MockDriver {
                 interrupted,
                 active_model,
                 active_effort,
+                active_permission_mode,
             }),
             event_rx,
         ))

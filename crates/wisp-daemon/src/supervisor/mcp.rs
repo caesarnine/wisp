@@ -100,6 +100,10 @@ impl Supervisor {
                 let title = args.get("title").and_then(Value::as_str).map(String::from);
                 let model = args.get("model").and_then(Value::as_str).map(String::from);
                 let effort = args.get("effort").and_then(Value::as_str).map(String::from);
+                let permission_mode = args
+                    .get("permission_mode")
+                    .and_then(Value::as_str)
+                    .map(String::from);
                 let workspace_path = args
                     .get("workspace")
                     .and_then(Value::as_str)
@@ -132,6 +136,7 @@ impl Supervisor {
                         driver,
                         model,
                         effort,
+                        permission_mode,
                         WorkspaceSpec {
                             path: workspace_path,
                             repo_url: caller.summary.repo_url.clone(),
@@ -153,6 +158,7 @@ impl Supervisor {
                     "driver": spawned.driver,
                     "model": spawned.model,
                     "effort": spawned.effort,
+                    "permission_mode": spawned.permission_mode,
                     "workspace_path": spawned.workspace_path,
                     "workspace_blob": delta.map(|d| d.blob_hash),
                 }))

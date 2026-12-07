@@ -237,6 +237,7 @@ impl SupervisorRpc {
                         driver,
                         model,
                         effort,
+                        permission_mode,
                         workspace,
                         initial_prompt,
                         policy,
@@ -251,6 +252,7 @@ impl SupervisorRpc {
                                 driver,
                                 model,
                                 effort,
+                                permission_mode,
                                 workspace,
                                 initial_prompt,
                                 policy,
@@ -292,9 +294,10 @@ impl SupervisorRpc {
                         session_id,
                         model,
                         effort,
+                        permission_mode,
                     } => Ok(RpcResponse::Session {
                         session: sup
-                            .update_session_config(&session_id, model, effort)
+                            .update_session_config(&session_id, model, effort, permission_mode)
                             .await?,
                     }),
                     RpcRequest::DeleteSession { session_id } => {
@@ -308,6 +311,7 @@ impl SupervisorRpc {
                         title,
                         model,
                         effort,
+                        permission_mode,
                     } => Ok(RpcResponse::Session {
                         session: sup
                             .fork_session_with_config(
@@ -317,6 +321,7 @@ impl SupervisorRpc {
                                 title,
                                 model,
                                 effort,
+                                permission_mode,
                             )
                             .await?,
                     }),

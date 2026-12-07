@@ -13,7 +13,11 @@ import {
   showToast,
   state,
 } from "./state.js";
-import { populateEffortSelect, populateModelSelect } from "./sessions.js";
+import {
+  populateEffortSelect,
+  populateModelSelect,
+  populatePermissionSelect,
+} from "./sessions.js";
 
 export function updateComposerState() {
   const s = state.sessions.get(state.activeSessionId);
@@ -64,10 +68,11 @@ export function updateComposerState() {
     sendBtn.disabled = isMoved && !state.routeTarget;
   }
 
-  // Sync live inline Model & Effort controls for the active session
+  // Sync live inline Model, Effort & Review Mode controls for the active session
   const cfgWrap = el("composer-config-controls");
   const modelSel = el("composer-model");
   const effortSel = el("composer-effort");
+  const permSel = el("composer-permission");
   if (cfgWrap && modelSel && effortSel) {
     const showCfg = Boolean(s && !isMoved && !state.routeTarget);
     cfgWrap.classList.toggle("hidden", !showCfg);
@@ -80,6 +85,11 @@ export function updateComposerState() {
       populateEffortSelect(effortSel, null, desc, s.model || "", s.effort || "", {
         compact: true,
       });
+      if (permSel) {
+        populatePermissionSelect(permSel, null, desc, s.permission_mode || "", {
+          compact: true,
+        });
+      }
     }
   }
 }
@@ -456,6 +466,14 @@ export function wireComposerEvents() {
     effortSel.onchange = async () => {
       if (!state.activeSessionId) return;
       await hooks.updateActiveSessionConfig({ effort: effortSel.value || null });
+    };
+  }
+
+  const permSel = el("composer-permission");
+  if (permSel) {
+    permSel.onchange = async () => {
+      if (!state.activeSessionId) return;
+      await hooks.updateActiveSessionConfig({ permission_mode: permSel.value || null });
     };
   }
 

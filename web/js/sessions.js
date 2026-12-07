@@ -6,6 +6,8 @@ import {
   escapeHtml,
   formatEffortLabel,
   formatModelDisplay,
+  formatPermissionModeDesc,
+  formatPermissionModeLabel,
   formatStateLabel,
   formatWorkspaceTail,
   getDriverDescriptor,
@@ -13,6 +15,7 @@ import {
   getLocalSessions,
   getOnlineRemotePeers,
   getPeerDrivers,
+  getPermissionModesFor,
   getRecentFolders,
   getSortedPeers,
   hooks,
@@ -196,6 +199,66 @@ export function populateEffortSelect(
   }
 }
 
+export function populatePermissionSelect(
+  selectEl,
+  wrapperEl,
+  driverDesc,
+  selectedMode = "",
+  { compact = false } = {}
+) {
+  if (!selectEl) return;
+  const modes = getPermissionModesFor(driverDesc);
+  const chosen = (selectedMode || "").trim();
+  const hasOptions = modes.length > 0 || Boolean(chosen);
+
+  if (wrapperEl) {
+    wrapperEl.classList.toggle("hidden", !hasOptions);
+  } else {
+    selectEl.classList.toggle("hidden", !hasOptions);
+  }
+  if (!hasOptions) {
+    selectEl.innerHTML = "";
+    selectEl.classList.remove("is-danger", "is-auto");
+    return;
+  }
+
+  selectEl.innerHTML = "";
+  const defOpt = document.createElement("option");
+  defOpt.value = "";
+  defOpt.textContent = compact ? "Review: Default" : "Default (harness config)";
+  selectEl.appendChild(defOpt);
+
+  const list = [...modes];
+  if (chosen && !list.includes(chosen)) {
+    list.push(chosen);
+  }
+  for (const m of list) {
+    const opt = document.createElement("option");
+    opt.value = m;
+    const lbl = formatPermissionModeLabel(m);
+    const desc = formatPermissionModeDesc(m);
+    opt.textContent = compact ? `Review: ${lbl}` : desc ? `${lbl} — ${desc}` : lbl;
+    selectEl.appendChild(opt);
+  }
+
+  if (chosen && list.includes(chosen)) {
+    selectEl.value = chosen;
+  } else {
+    selectEl.value = "";
+  }
+
+  const activeVal = selectEl.value;
+  selectEl.classList.toggle("is-danger", activeVal === "bypass");
+  selectEl.classList.toggle("is-auto", activeVal === "auto");
+
+  if (compact) {
+    const desc = formatPermissionModeDesc(activeVal);
+    selectEl.title = activeVal
+      ? `Review mode: ${formatPermissionModeLabel(activeVal)}${desc ? ` — ${desc}` : ""}`
+      : "Review mode: Default (follows agent config)";
+  }
+}
+
 function readModalModelValue(selectId, customInputId) {
   const sel = el(selectId);
   if (!sel) return null;
@@ -211,6 +274,7 @@ function syncNewModelAndEffort({ reset = false } = {}) {
   const drvSel = el("new-driver");
   const modelSel = el("new-model");
   const effortSel = el("new-effort");
+  const permSel = el("new-permission");
   const customWrap = el("new-model-custom-field");
   const customInput = el("new-model-custom");
   if (!drvSel || !modelSel || !effortSel) return;
@@ -218,6 +282,7 @@ function syncNewModelAndEffort({ reset = false } = {}) {
   const desc = getDriverDescriptor(nodeSel ? nodeSel.value : null, drvSel.value);
   const prevModel = reset ? "" : modelSel.value;
   const prevEffort = reset ? "" : effortSel.value;
+  const prevPerm = reset ? "" : permSel ? permSel.value : "";
   if (reset && customInput) customInput.value = "";
 
   populateModelSelect(modelSel, desc, prevModel, { compact: false, includeCustom: true });
@@ -228,13 +293,24 @@ function syncNewModelAndEffort({ reset = false } = {}) {
   populateEffortSelect(effortSel, el("new-effort-field"), desc, effectiveModel, prevEffort, {
     compact: false,
   });
+  if (permSel) {
+    populatePermissionSelect(permSel, el("new-permission-field"), desc, prevPerm, {
+      compact: false,
+    });
+  }
 }
 
-function syncForkModelAndEffort({ reset = false, model = null, effort = null } = {}) {
+function syncForkModelAndEffort({
+  reset = false,
+  model = null,
+  effort = null,
+  permissionMode = null,
+} = {}) {
   const s = state.sessions.get(state.activeSessionId);
   const drvSel = el("fork-driver");
   const modelSel = el("fork-model");
   const effortSel = el("fork-effort");
+  const permSel = el("fork-permission");
   const customWrap = el("fork-model-custom-field");
   const customInput = el("fork-model-custom");
   if (!drvSel || !modelSel || !effortSel) return;
@@ -242,6 +318,8 @@ function syncForkModelAndEffort({ reset = false, model = null, effort = null } =
   const desc = getDriverDescriptor(s ? s.owner_node : null, drvSel.value);
   const nextModel = model !== null ? model : reset ? "" : modelSel.value;
   const nextEffort = effort !== null ? effort : reset ? "" : effortSel.value;
+  const nextPerm =
+    permissionMode !== null ? permissionMode : reset ? "" : permSel ? permSel.value : "";
   if (reset && customInput) customInput.value = "";
 
   populateModelSelect(modelSel, desc, nextModel, { compact: false, includeCustom: true });
@@ -252,6 +330,11 @@ function syncForkModelAndEffort({ reset = false, model = null, effort = null } =
   populateEffortSelect(effortSel, el("fork-effort-field"), desc, effectiveModel, nextEffort, {
     compact: false,
   });
+  if (permSel) {
+    populatePermissionSelect(permSel, el("fork-permission-field"), desc, nextPerm, {
+      compact: false,
+    });
+  }
 }
 
 export async function updateActiveSessionConfig(patch) {
@@ -276,6 +359,9 @@ export async function updateActiveSessionConfig(patch) {
   }
   if (Object.prototype.hasOwnProperty.call(patch, "effort")) {
     body.effort = patch.effort || null;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, "permission_mode")) {
+    body.permission_mode = patch.permission_mode || null;
   }
 
   try {
@@ -304,7 +390,19 @@ export async function updateActiveSessionConfig(patch) {
     } else if (autoClearedEffort) {
       parts.push("effort reset to default");
     }
-    if (prev.state === "running" && prev.driver === "claude" && Object.prototype.hasOwnProperty.call(body, "effort")) {
+    if (Object.prototype.hasOwnProperty.call(body, "permission_mode")) {
+      parts.push(
+        updated.permission_mode
+          ? `Review: ${formatPermissionModeLabel(updated.permission_mode)}`
+          : "Review mode reset to default"
+      );
+    }
+    if (
+      prev.state === "running" &&
+      prev.driver === "claude" &&
+      (Object.prototype.hasOwnProperty.call(body, "effort") ||
+        Object.prototype.hasOwnProperty.call(body, "permission_mode"))
+    ) {
       parts.push("applies on next fresh turn");
     }
     if (parts.length > 0) showToast(parts.join(" · "));
@@ -797,7 +895,12 @@ export function renderActiveHeader() {
   el("active-node-tag").textContent = `@${s.owner_name || "local"}`;
   const drvTag = el("active-driver-tag");
   drvTag.textContent = s.driver;
-  const drvMeta = [s.driver, s.model, s.effort ? `${s.effort} effort` : null]
+  const drvMeta = [
+    s.driver,
+    s.model,
+    s.effort ? `${s.effort} effort` : null,
+    s.permission_mode ? `review: ${formatPermissionModeLabel(s.permission_mode)}` : null,
+  ]
     .filter(Boolean)
     .join(" · ");
   drvTag.title = drvMeta;
@@ -1115,12 +1218,14 @@ export function wireSessionModals() {
       const branch = isolate && el("new-branch") ? el("new-branch").value.trim() || null : null;
       const model = readModalModelValue("new-model", "new-model-custom");
       const effort = el("new-effort")?.value.trim() || null;
+      const permission_mode = el("new-permission")?.value.trim() || null;
       await spawnSession({
         node_id: el("new-node").value || null,
         title: el("new-title").value.trim() || null,
         driver: el("new-driver").value,
         model,
         effort,
+        permission_mode,
         workspace: { path: el("new-workspace").value.trim() || "." },
         initial_prompt: el("new-prompt").value.trim() || null,
         isolate_worktree: isolate,
@@ -1344,6 +1449,7 @@ export function wireSessionModals() {
       reset: false,
       model: s.model || "",
       effort: s.effort || "",
+      permissionMode: s.permission_mode || "",
     });
     el("modal-fork").showModal();
   };
@@ -1375,6 +1481,7 @@ export function wireSessionModals() {
     try {
       const model = readModalModelValue("fork-model", "fork-model-custom");
       const effort = el("fork-effort")?.value.trim() || null;
+      const permission_mode = el("fork-permission")?.value.trim() || null;
       const forked = await api(`/api/sessions/${state.activeSessionId}/fork`, {
         method: "POST",
         body: JSON.stringify({
@@ -1382,6 +1489,7 @@ export function wireSessionModals() {
           override_driver: el("fork-driver").value,
           model,
           effort,
+          permission_mode,
         }),
       });
       state.sessions.set(forked.session_id, forked);

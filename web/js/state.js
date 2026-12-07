@@ -524,6 +524,45 @@ export function formatModelDisplay(driverDesc, modelId) {
   return hit ? hit.label : modelId;
 }
 
+const PERMISSION_MODE_LABELS = {
+  ask: "Ask",
+  manual: "Ask",
+  accept_edits: "Accept Edits",
+  auto: "Auto",
+  bypass: "No Restrictions",
+  plan: "Plan",
+};
+
+const PERMISSION_MODE_DESCS = {
+  ask: "Prompt before running tools or commands",
+  manual: "Prompt before running tools or commands",
+  accept_edits: "Auto-approve file edits; ask before commands",
+  auto: "Let the agent review & auto-approve safe actions",
+  bypass: "Skip all permission prompts and sandbox restrictions",
+  plan: "Read-only planning mode",
+};
+
+export function formatPermissionModeLabel(mode) {
+  if (!mode) return "Default";
+  const key = String(mode).trim().toLowerCase();
+  return PERMISSION_MODE_LABELS[key] || key.charAt(0).toUpperCase() + key.slice(1);
+}
+
+export function formatPermissionModeDesc(mode) {
+  if (!mode) return "";
+  const key = String(mode).trim().toLowerCase();
+  return PERMISSION_MODE_DESCS[key] || "";
+}
+
+export function getPermissionModesFor(driverDesc) {
+  return (
+    (driverDesc &&
+      Array.isArray(driverDesc.permission_modes) &&
+      driverDesc.permission_modes) ||
+    []
+  );
+}
+
 export function pickDefaultDriverForNode(endpointId) {
   const drivers = getPeerDrivers(endpointId);
   const preferred = ["claude", "codex", "pi", "acp", "mock"];

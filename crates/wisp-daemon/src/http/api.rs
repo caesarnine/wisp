@@ -185,6 +185,8 @@ pub(super) struct SpawnSessionRequest {
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
+    #[serde(default)]
+    permission_mode: Option<String>,
     workspace: WorkspaceSpec,
     #[serde(default)]
     initial_prompt: Option<String>,
@@ -208,6 +210,7 @@ pub(super) async fn create_session(
             req.driver,
             req.model,
             req.effort,
+            req.permission_mode,
             req.workspace,
             req.initial_prompt,
             req.policy,
@@ -244,6 +247,8 @@ pub(super) struct UpdateSessionConfigRequest {
     model: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_patch_opt")]
     effort: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_patch_opt")]
+    permission_mode: Option<Option<String>>,
 }
 
 pub(super) async fn update_session_config(
@@ -252,7 +257,7 @@ pub(super) async fn update_session_config(
     Json(req): Json<UpdateSessionConfigRequest>,
 ) -> Response {
     match sup
-        .update_session_config_routed(&id, req.model, req.effort)
+        .update_session_config_routed(&id, req.model, req.effort, req.permission_mode)
         .await
     {
         Ok(summary) => Json(summary).into_response(),
@@ -341,6 +346,8 @@ pub(super) struct ForkRequest {
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
+    #[serde(default)]
+    permission_mode: Option<String>,
 }
 
 pub(super) async fn fork_session(
@@ -356,6 +363,7 @@ pub(super) async fn fork_session(
             req.title,
             req.model,
             req.effort,
+            req.permission_mode,
         )
         .await
     {

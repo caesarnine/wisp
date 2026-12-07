@@ -2237,6 +2237,23 @@ a {
   color: var(--text-primary);
 }
 
+.composer-select.is-auto {
+  border-color: var(--accent-border);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+.composer-select.is-danger {
+  border-color: var(--state-danger-border);
+  background-color: var(--state-danger-soft);
+  color: var(--state-danger);
+}
+
+.composer-select.is-danger:hover {
+  border-color: var(--state-danger);
+  color: var(--state-danger);
+}
+
 .composer-bar-right {
   display: flex;
   align-items: center;

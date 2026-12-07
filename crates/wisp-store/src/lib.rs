@@ -172,6 +172,7 @@ impl Store {
         );
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN model TEXT", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN effort TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN permission_mode TEXT", []);
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -207,6 +208,7 @@ impl Store {
         session_id: &str,
         model_patch: Option<Option<String>>,
         effort_patch: Option<Option<String>>,
+        permission_mode_patch: Option<Option<String>>,
     ) -> Result<(EventRecord, SessionSummary)> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -225,11 +227,15 @@ impl Store {
             Some(e) => normalize_config_value(e),
             None => existing.summary.effort.clone(),
         };
+        let new_permission_mode = match permission_mode_patch {
+            Some(p) => normalize_config_value(p),
+            None => existing.summary.permission_mode.clone(),
+        };
 
         let ts = now_ms();
         tx.execute(
-            "UPDATE sessions SET model = ?1, effort = ?2, updated_at_ms = ?3 WHERE session_id = ?4",
-            params![new_model, new_effort, ts, session_id],
+            "UPDATE sessions SET model = ?1, effort = ?2, permission_mode = ?3, updated_at_ms = ?4 WHERE session_id = ?5",
+            params![new_model, new_effort, new_permission_mode, ts, session_id],
         )?;
 
         let res = append_event_tx(
@@ -238,6 +244,7 @@ impl Store {
             EventKind::SessionConfigUpdated {
                 model: new_model,
                 effort: new_effort,
+                permission_mode: new_permission_mode,
             },
             None,
         )?;
@@ -275,6 +282,7 @@ impl Store {
             driver,
             None,
             None,
+            None,
             workspace,
             policy,
             forked_from,
@@ -289,6 +297,7 @@ impl Store {
         driver: String,
         model: Option<String>,
         effort: Option<String>,
+        permission_mode: Option<String>,
         workspace: WorkspaceSpec,
         policy: SessionPolicy,
         forked_from: Option<SessionId>,
@@ -302,12 +311,13 @@ impl Store {
         let policy_json = serde_json::to_string(&policy)?;
         let model = normalize_config_value(model);
         let effort = normalize_config_value(effort);
+        let permission_mode = normalize_config_value(permission_mode);
 
         tx.execute(
             "INSERT INTO sessions (
-                session_id, thread_id, title, generation, driver, native_session_id, model, effort,
+                session_id, thread_id, title, generation, driver, native_session_id, model, effort, permission_mode,
                 workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms
-             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?6, ?7, ?8, 'cold', NULL, ?9, 1, ?10)",
+             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?6, ?7, ?8, ?9, 'cold', NULL, ?10, 1, ?11)",
             params![
                 session_id,
                 thread_id,
@@ -315,6 +325,7 @@ impl Store {
                 driver,
                 model,
                 effort,
+                permission_mode,
                 workspace.path,
                 workspace.repo_url,
                 policy_json,
@@ -330,6 +341,7 @@ impl Store {
             forked_from,
             model,
             effort,
+            permission_mode,
         };
         let payload_json = serde_json::to_string(&kind)?;
 
@@ -368,7 +380,7 @@ impl Store {
                 s.session_id, s.thread_id, s.title, s.generation, s.driver, s.native_session_id,
                 s.workspace_path, s.repo_url, s.state, s.moved_to_endpoint, s.last_seq, s.updated_at_ms,
                 (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending'),
-                s.model, s.effort
+                s.model, s.effort, s.permission_mode
              FROM sessions s
              ORDER BY s.updated_at_ms DESC",
         )?;
@@ -704,9 +716,18 @@ impl Store {
         override_driver: Option<String>,
         title: Option<String>,
     ) -> Result<(SessionSummary, Vec<EventRecord>)> {
-        self.fork_session_with_config(source_session_id, at_seq, override_driver, title, None, None)
+        self.fork_session_with_config(
+            source_session_id,
+            at_seq,
+            override_driver,
+            title,
+            None,
+            None,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn fork_session_with_config(
         &self,
         source_session_id: &str,
@@ -715,6 +736,7 @@ impl Store {
         title: Option<String>,
         override_model: Option<String>,
         override_effort: Option<String>,
+        override_permission_mode: Option<String>,
     ) -> Result<(SessionSummary, Vec<EventRecord>)> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -736,6 +758,10 @@ impl Store {
             None if same_driver => source.summary.effort.clone(),
             None => None,
         };
+        let permission_mode = match override_permission_mode {
+            Some(p) => normalize_config_value(Some(p)),
+            None => source.summary.permission_mode.clone(),
+        };
         let new_title = title.unwrap_or_else(|| format!("{} (fork)", source.summary.title));
         let ts = now_ms();
         let policy_json = serde_json::to_string(&source.policy)?;
@@ -756,9 +782,9 @@ impl Store {
 
         tx.execute(
             "INSERT INTO sessions (
-                session_id, thread_id, title, generation, driver, native_session_id, model, effort,
+                session_id, thread_id, title, generation, driver, native_session_id, model, effort, permission_mode,
                 workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms
-             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?6, ?7, ?8, 'cold', NULL, ?9, 0, ?10)",
+             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?6, ?7, ?8, ?9, 'cold', NULL, ?10, 0, ?11)",
             params![
                 new_id,
                 source.summary.thread_id,
@@ -766,6 +792,7 @@ impl Store {
                 driver,
                 model,
                 effort,
+                permission_mode,
                 source.summary.workspace_path,
                 source.summary.repo_url,
                 policy_json,
@@ -788,6 +815,7 @@ impl Store {
                 forked_from: Some(source_session_id.to_string()),
                 model,
                 effort,
+                permission_mode,
             },
             None,
         )?;
@@ -1227,14 +1255,15 @@ impl Store {
 
         tx.execute(
             "INSERT INTO sessions (
-                session_id, thread_id, title, generation, driver, native_session_id, model, effort,
+                session_id, thread_id, title, generation, driver, native_session_id, model, effort, permission_mode,
                 workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'cold', NULL, ?11, ?12, ?13)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'cold', NULL, ?12, ?13, ?14)
              ON CONFLICT(session_id) DO UPDATE SET
                 generation = excluded.generation,
                 native_session_id = excluded.native_session_id,
                 model = excluded.model,
                 effort = excluded.effort,
+                permission_mode = excluded.permission_mode,
                 workspace_path = excluded.workspace_path,
                 state = 'cold',
                 moved_to_endpoint = NULL,
@@ -1250,6 +1279,7 @@ impl Store {
                 imported_native_id,
                 bundle.session.model,
                 bundle.session.effort,
+                bundle.session.permission_mode,
                 resolved_workspace,
                 bundle.session.repo_url,
                 policy_json,
@@ -1424,7 +1454,7 @@ fn fetch_summary_tx(conn: &Connection, session_id: &str) -> Result<Option<Sessio
             s.session_id, s.thread_id, s.title, s.generation, s.driver, s.native_session_id,
             s.workspace_path, s.repo_url, s.state, s.moved_to_endpoint, s.last_seq, s.updated_at_ms,
             (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending'),
-            s.model, s.effort
+            s.model, s.effort, s.permission_mode
          FROM sessions s
          WHERE s.session_id = ?1",
         params![session_id],
@@ -1445,11 +1475,11 @@ fn fetch_session_row_tx(conn: &Connection, session_id: &str) -> Result<Option<Se
                 s.session_id, s.thread_id, s.title, s.generation, s.driver, s.native_session_id,
                 s.workspace_path, s.repo_url, s.state, s.moved_to_endpoint, s.last_seq, s.updated_at_ms,
                 (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending'),
-                s.model, s.effort, s.policy_json
+                s.model, s.effort, s.permission_mode, s.policy_json
              FROM sessions s
              WHERE s.session_id = ?1",
             params![session_id],
-            |r| Ok((row_to_summary(r)?, r.get(15)?)),
+            |r| Ok((row_to_summary(r)?, r.get(16)?)),
         )
         .optional()?;
 
@@ -1471,6 +1501,7 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
         native_session_id: r.get(5)?,
         model: r.get(13)?,
         effort: r.get(14)?,
+        permission_mode: r.get(15)?,
         workspace_path: r.get(6)?,
         repo_url: r.get(7)?,
         state: SessionState::from_db(&state_str),
@@ -1736,6 +1767,7 @@ mod tests {
             "claude".into(),
             Some("opus".into()),
             Some("high".into()),
+            Some("auto".into()),
             WorkspaceSpec {
                 path: "/tmp/repo".into(),
                 repo_url: None,
@@ -1745,34 +1777,40 @@ mod tests {
         )?;
         assert_eq!(summary.model.as_deref(), Some("opus"));
         assert_eq!(summary.effort.as_deref(), Some("high"));
+        assert_eq!(summary.permission_mode.as_deref(), Some("auto"));
         assert!(matches!(
             first_ev.kind,
             EventKind::SessionCreated {
                 model: Some(ref m),
                 effort: Some(ref e),
+                permission_mode: Some(ref p),
                 ..
-            } if m == "opus" && e == "high"
+            } if m == "opus" && e == "high" && p == "auto"
         ));
 
-        // Update only effort, keep model untouched
+        // Update effort and permission_mode, keep model untouched
         let (_ev, updated) = store.update_session_config(
             &summary.session_id,
             None,
             Some(Some("max".into())),
+            Some(Some("bypass".into())),
         )?;
         assert_eq!(updated.model.as_deref(), Some("opus"));
         assert_eq!(updated.effort.as_deref(), Some("max"));
+        assert_eq!(updated.permission_mode.as_deref(), Some("bypass"));
 
-        // Clear model back to default, keep effort
+        // Clear model back to default, keep effort & permission_mode
         let (_ev2, updated2) = store.update_session_config(
             &summary.session_id,
             Some(None),
             None,
+            None,
         )?;
         assert_eq!(updated2.model, None);
         assert_eq!(updated2.effort.as_deref(), Some("max"));
+        assert_eq!(updated2.permission_mode.as_deref(), Some("bypass"));
 
-        // Fork with same driver inherits effort; fork with different driver clears incompatible config
+        // Fork inherits effort & permission_mode
         let (same_fork, _) = store.fork_session_with_config(
             &summary.session_id,
             None,
@@ -1780,8 +1818,10 @@ mod tests {
             None,
             None,
             None,
+            None,
         )?;
         assert_eq!(same_fork.effort.as_deref(), Some("max"));
+        assert_eq!(same_fork.permission_mode.as_deref(), Some("bypass"));
 
         let (cross_fork, _) = store.fork_session_with_config(
             &summary.session_id,
@@ -1790,10 +1830,12 @@ mod tests {
             None,
             Some("gpt-5.4".into()),
             Some("xhigh".into()),
+            Some("ask".into()),
         )?;
         assert_eq!(cross_fork.driver, "codex");
         assert_eq!(cross_fork.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(cross_fork.effort.as_deref(), Some("xhigh"));
+        assert_eq!(cross_fork.permission_mode.as_deref(), Some("ask"));
         Ok(())
     }
 }

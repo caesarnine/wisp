@@ -23,6 +23,7 @@ use wisp_proto::{
 pub struct DriverModelCatalog {
     pub models: Vec<ModelOption>,
     pub effort_levels: Vec<String>,
+    pub permission_modes: Vec<String>,
     pub supports_custom_model: bool,
 }
 
@@ -66,6 +67,8 @@ pub struct DriverStartContext {
     pub model: Option<String>,
     /// Optional reasoning/thinking effort level (`None` = harness default).
     pub effort: Option<String>,
+    /// Optional review / permission mode (`ask`, `accept_edits`, `auto`, `bypass`, `plan`; `None` = harness default).
+    pub permission_mode: Option<String>,
     /// Optional condensed checkpoint text used when cold-resuming after a cross-driver fork.
     pub handoff_context: Option<String>,
     /// Optional scoped local MCP server config auto-injected into native agent CLIs.
@@ -136,10 +139,15 @@ pub trait DriverHandle: Send + Sync {
         decision: ApprovalDecision,
     ) -> Result<()>;
 
-    /// Update active model / effort mid-session.
+    /// Update active model, effort, or permission mode mid-session.
     /// Returns `Ok(true)` if applied live in-process, or `Ok(false)` if the supervisor should
     /// recycle an idle subprocess so the new startup flags apply cleanly on the next turn.
-    async fn update_config(&self, _model: Option<&str>, _effort: Option<&str>) -> Result<bool> {
+    async fn update_config(
+        &self,
+        _model: Option<&str>,
+        _effort: Option<&str>,
+        _permission_mode: Option<&str>,
+    ) -> Result<bool> {
         Ok(false)
     }
 
@@ -342,6 +350,7 @@ impl DriverRegistry {
                     login_command: diag.login_command,
                     models: diag.catalog.models,
                     effort_levels: diag.catalog.effort_levels,
+                    permission_modes: diag.catalog.permission_modes,
                     supports_custom_model: diag.catalog.supports_custom_model,
                 }
             })

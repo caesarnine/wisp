@@ -287,6 +287,8 @@ async fn session_model_and_effort_config_end_to_end() -> Result<()> {
         .expect("mock driver present");
     assert!(!mock_drv.models.is_empty());
     assert!(!mock_drv.effort_levels.is_empty());
+    assert!(mock_drv.permission_modes.iter().any(|m| m == "auto"));
+    assert!(mock_drv.permission_modes.iter().any(|m| m == "bypass"));
     assert!(mock_drv.supports_custom_model);
 
     let claude_drv = info
@@ -296,6 +298,8 @@ async fn session_model_and_effort_config_end_to_end() -> Result<()> {
         .expect("claude driver present");
     assert!(claude_drv.models.iter().any(|m| m.id == "opus"));
     assert!(claude_drv.effort_levels.iter().any(|e| e == "high"));
+    assert!(claude_drv.permission_modes.iter().any(|m| m == "auto"));
+    assert!(claude_drv.permission_modes.iter().any(|m| m == "bypass"));
 
     let codex_drv = info
         .drivers
@@ -304,8 +308,10 @@ async fn session_model_and_effort_config_end_to_end() -> Result<()> {
         .expect("codex driver present");
     assert!(!codex_drv.models.is_empty());
     assert!(codex_drv.effort_levels.iter().any(|e| e == "high"));
+    assert!(codex_drv.permission_modes.iter().any(|m| m == "auto"));
+    assert!(codex_drv.permission_modes.iter().any(|m| m == "bypass"));
 
-    // 2. Spawn session with explicit model & effort
+    // 2. Spawn session with explicit model, effort & review mode
     let created: SessionSummary = http
         .post(format!("{base_url}/api/sessions"))
         .json(&json!({
@@ -313,6 +319,7 @@ async fn session_model_and_effort_config_end_to_end() -> Result<()> {
             "driver": "mock",
             "model": "mock-deep",
             "effort": "high",
+            "permission_mode": "auto",
             "workspace": { "path": tmp.path().display().to_string() },
         }))
         .send()
@@ -322,8 +329,9 @@ async fn session_model_and_effort_config_end_to_end() -> Result<()> {
         .await?;
     assert_eq!(created.model.as_deref(), Some("mock-deep"));
     assert_eq!(created.effort.as_deref(), Some("high"));
+    assert_eq!(created.permission_mode.as_deref(), Some("auto"));
 
-    // 3. Send a turn so the driver warms up and verify initial model/effort in reasoning
+    // 3. Send a turn so the driver warms up and verify initial model/effort/mode in reasoning
     http.post(format!("{base_url}/api/sessions/{}/prompt", created.session_id))
         .json(&json!({ "text": "check status" }))
         .send()
@@ -331,7 +339,7 @@ async fn session_model_and_effort_config_end_to_end() -> Result<()> {
         .error_for_status()?;
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
 
-    // 4. Live-update model only (effort stays "high")
+    // 4. Live-update model only (effort stays "high", permission_mode stays "auto")
     let updated: SessionSummary = http
         .patch(format!("{base_url}/api/sessions/{}/config", created.session_id))
         .json(&json!({ "model": "mock-fast" }))
@@ -342,11 +350,12 @@ async fn session_model_and_effort_config_end_to_end() -> Result<()> {
         .await?;
     assert_eq!(updated.model.as_deref(), Some("mock-fast"));
     assert_eq!(updated.effort.as_deref(), Some("high"));
+    assert_eq!(updated.permission_mode.as_deref(), Some("auto"));
 
-    // 5. Clear effort back to default (null) while keeping model
+    // 5. Clear effort back to default (null) & switch permission_mode to "bypass" while keeping model
     let updated2: SessionSummary = http
         .patch(format!("{base_url}/api/sessions/{}/config", created.session_id))
-        .json(&json!({ "effort": null }))
+        .json(&json!({ "effort": null, "permission_mode": "bypass" }))
         .send()
         .await?
         .error_for_status()?
@@ -354,22 +363,33 @@ async fn session_model_and_effort_config_end_to_end() -> Result<()> {
         .await?;
     assert_eq!(updated2.model.as_deref(), Some("mock-fast"));
     assert_eq!(updated2.effort, None);
+    assert_eq!(updated2.permission_mode.as_deref(), Some("bypass"));
 
-    // 6. Send another turn and verify live updated model appears in new events
+    // 6. Send a risky prompt ("deploy") and verify bypass mode auto-approves cleanly + updated config appears
     http.post(format!("{base_url}/api/sessions/{}/prompt", created.session_id))
-        .json(&json!({ "text": "second check" }))
+        .json(&json!({ "text": "deploy build now" }))
         .send()
         .await?
         .error_for_status()?;
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
 
-    let events: Vec<wisp_proto::EventRecord> = http
-        .get(format!("{base_url}/api/sessions/{}/events?after_seq=0", created.session_id))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let mut events: Vec<wisp_proto::EventRecord> = Vec::new();
+    for _ in 0..50 {
+        events = http
+            .get(format!("{base_url}/api/sessions/{}/events?after_seq=0", created.session_id))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let completed_turns = events
+            .iter()
+            .filter(|e| matches!(e.kind, wisp_proto::EventKind::TurnCompleted { .. }))
+            .count();
+        if completed_turns >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let reasoning_text: String = events
         .iter()
         .filter_map(|e| match &e.kind {
@@ -382,25 +402,41 @@ async fn session_model_and_effort_config_end_to_end() -> Result<()> {
         })
         .collect();
     assert!(
-        reasoning_text.contains("[mock-deep · high effort]"),
-        "expected initial model/effort in reasoning: {reasoning_text}"
+        reasoning_text.contains("[mock-deep · high effort · mode:auto]"),
+        "expected initial model/effort/mode in reasoning: {reasoning_text}"
     );
     assert!(
-        reasoning_text.contains("[mock-fast]"),
-        "expected updated model in reasoning: {reasoning_text}"
+        reasoning_text.contains("[mock-fast · mode:bypass]"),
+        "expected updated model/mode in reasoning: {reasoning_text}"
+    );
+    let assistant_text: String = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            wisp_proto::EventKind::MessageDelta {
+                channel: wisp_proto::DeltaChannel::Assistant,
+                text,
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        assistant_text.contains("Auto-approved by bypass review mode"),
+        "expected bypass mode to auto-approve risky prompt: {assistant_text}"
     );
     assert!(events.iter().any(|e| matches!(
         e.kind,
         wisp_proto::EventKind::SessionConfigUpdated { .. }
     )));
 
-    // 7. Fork with custom model & effort override
+    // 7. Fork with custom model, effort & review mode override
     let forked: SessionSummary = http
         .post(format!("{base_url}/api/sessions/{}/fork", created.session_id))
         .json(&json!({
             "override_driver": "mock",
             "model": "mock-balanced",
             "effort": "low",
+            "permission_mode": "ask",
             "title": "Forked Model Test",
         }))
         .send()
@@ -410,6 +446,7 @@ async fn session_model_and_effort_config_end_to_end() -> Result<()> {
         .await?;
     assert_eq!(forked.model.as_deref(), Some("mock-balanced"));
     assert_eq!(forked.effort.as_deref(), Some("low"));
+    assert_eq!(forked.permission_mode.as_deref(), Some("ask"));
 
     sup.shutdown().await;
     Ok(())

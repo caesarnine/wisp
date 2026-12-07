@@ -199,6 +199,12 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {},
                 "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
             }
         }),
         json!({
@@ -211,6 +217,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "driver": { "type": "string", "description": "Agent driver: claude, codex, pi, or mock" },
                     "model": { "type": "string", "description": "Optional model ID or alias for the agent driver (e.g., sonnet, opus, gpt-5.4)" },
                     "effort": { "type": "string", "description": "Optional reasoning/thinking effort level (e.g., low, medium, high, max, xhigh)" },
+                    "permission_mode": { "type": "string", "description": "Optional review/permission mode (ask, accept_edits, auto, bypass, plan)" },
                     "title": { "type": "string", "description": "Optional human-readable title for the spawned session" },
                     "workspace": { "type": "string", "description": "Optional workspace path on the target node" },
                     "prompt": { "type": "string", "description": "Optional initial prompt for the new agent" },
@@ -218,6 +225,11 @@ pub fn tool_definitions() -> Vec<Value> {
                 },
                 "required": ["driver"],
                 "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "openWorldHint": false
             }
         }),
         json!({
@@ -234,6 +246,11 @@ pub fn tool_definitions() -> Vec<Value> {
                 },
                 "required": ["target_session", "message"],
                 "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "openWorldHint": false
             }
         }),
         json!({
@@ -249,6 +266,11 @@ pub fn tool_definitions() -> Vec<Value> {
                 },
                 "required": ["target_session", "correlation_id", "message"],
                 "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "openWorldHint": false
             }
         }),
         json!({
@@ -262,6 +284,11 @@ pub fn tool_definitions() -> Vec<Value> {
                 },
                 "required": ["path"],
                 "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "openWorldHint": false
             }
         }),
         json!({
@@ -275,6 +302,11 @@ pub fn tool_definitions() -> Vec<Value> {
                 },
                 "required": ["port"],
                 "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "openWorldHint": false
             }
         }),
         json!({
@@ -284,6 +316,12 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {},
                 "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
             }
         }),
     ]

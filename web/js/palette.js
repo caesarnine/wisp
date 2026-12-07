@@ -3,10 +3,12 @@ import {
   el,
   escapeHtml,
   formatEffortLabel,
+  formatPermissionModeLabel,
   formatStateLabel,
   getAttentionSessions,
   getDriverDescriptor,
   getEffortOptionsFor,
+  getPermissionModesFor,
   getSortedPeers,
   hooks,
   setSidebarCollapsed,
@@ -162,6 +164,15 @@ export function buildPaletteItems(rawQuery) {
         },
       },
       {
+        title: "Switch review mode…",
+        sub: "review",
+        keywords: "review mode permission approval auto bypass no restrictions ask plan",
+        run: () => {
+          const sel = el("composer-permission");
+          if (sel && !sel.classList.contains("hidden")) sel.focus();
+        },
+      },
+      {
         title: "Set custom model ID…",
         sub: "model",
         keywords: "custom model id bedrock openrouter",
@@ -252,6 +263,30 @@ export function buildPaletteItems(rawQuery) {
           dotClass: activeSess.effort === lv ? "dot-running" : null,
           run: () => hooks.updateActiveSessionConfig({ effort: lv }),
         });
+      }
+    }
+    const permModes = getPermissionModesFor(desc);
+    if (permModes.length > 0) {
+      const modeEntries = [
+        { id: "", label: "Default", extra: "default reset harness" },
+        ...permModes.map((m) => ({
+          id: m,
+          label: formatPermissionModeLabel(m),
+          extra: m === "bypass" ? "bypass full access unrestricted danger skip" : m,
+        })),
+      ];
+      for (const me of modeEntries) {
+        const hay = `review mode permission approval ${me.id} ${me.label} ${me.extra}`.toLowerCase();
+        if (hay.includes(ql)) {
+          const isAct = (activeSess.permission_mode || "") === me.id;
+          items.push({
+            group: "Review Mode",
+            title: `Set review mode: ${me.label}`,
+            sub: isAct ? "active" : me.id || "default",
+            dotClass: isAct ? "dot-running" : me.id === "bypass" ? "dot-failed" : null,
+            run: () => hooks.updateActiveSessionConfig({ permission_mode: me.id || null }),
+          });
+        }
       }
     }
   }

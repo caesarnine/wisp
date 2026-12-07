@@ -4,6 +4,7 @@ import {
   el,
   escapeHtml,
   formatBytes,
+  formatPermissionModeLabel,
   formatStateLabel,
   formatTime,
   formatWorkspaceTail,
@@ -616,7 +617,13 @@ function renderEventEntry(wrap, ev) {
   }
 
   if (k.type === "session_created") {
-    const cfgBits = [k.model, k.effort ? `${k.effort} effort` : null].filter(Boolean).join(" · ");
+    const cfgBits = [
+      k.model,
+      k.effort ? `${k.effort} effort` : null,
+      k.permission_mode ? `review: ${formatPermissionModeLabel(k.permission_mode)}` : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
     const cfgStr = cfgBits ? ` (${escapeHtml(cfgBits)})` : "";
     wrap.innerHTML = `<div class="entry-system">Session started · <code>${escapeHtml(k.driver)}</code>${cfgStr} · ${escapeHtml(formatWorkspaceTail(k.workspace.path))}</div>`;
     return;
@@ -625,7 +632,10 @@ function renderEventEntry(wrap, ev) {
   if (k.type === "session_config_updated") {
     const modelLabel = k.model ? `<code>${escapeHtml(k.model)}</code>` : "default model";
     const effortLabel = k.effort ? `<code>${escapeHtml(k.effort)}</code> effort` : "default effort";
-    wrap.innerHTML = `<div class="entry-system">Config updated · ${modelLabel} · ${effortLabel}</div>`;
+    const modeLabel = k.permission_mode
+      ? `review: <code>${escapeHtml(formatPermissionModeLabel(k.permission_mode))}</code>`
+      : "default review";
+    wrap.innerHTML = `<div class="entry-system">Config updated · ${modelLabel} · ${effortLabel} · ${modeLabel}</div>`;
     return;
   }
 

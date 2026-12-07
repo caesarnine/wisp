@@ -159,6 +159,7 @@ pub async fn cmd_spawn(
     driver: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    permission_mode: Option<String>,
     workspace: String,
     title: Option<String>,
     prompt: Option<String>,
@@ -226,6 +227,7 @@ pub async fn cmd_spawn(
         "driver": chosen_driver,
         "model": model,
         "effort": effort,
+        "permission_mode": permission_mode,
         "workspace": { "path": resolved_workspace },
         "initial_prompt": prompt,
         "isolate_worktree": worktree,
@@ -238,6 +240,9 @@ pub async fn cmd_spawn(
     }
     if let Some(ref e) = resp.effort {
         cfg_parts.push(e.as_str());
+    }
+    if let Some(ref p) = resp.permission_mode {
+        cfg_parts.push(p.as_str());
     }
     let cfg_suffix = if cfg_parts.is_empty() {
         String::new()
@@ -308,9 +313,12 @@ pub async fn cmd_config(
     session_id: String,
     model: Option<String>,
     effort: Option<String>,
+    permission_mode: Option<String>,
 ) -> Result<()> {
-    if model.is_none() && effort.is_none() {
-        anyhow::bail!("specify --model <MODEL> and/or --effort <EFFORT> (use `default` to reset)");
+    if model.is_none() && effort.is_none() && permission_mode.is_none() {
+        anyhow::bail!(
+            "specify --model <MODEL>, --effort <EFFORT>, and/or --mode <MODE> (use `default` to reset)"
+        );
     }
     let mut body = serde_json::Map::new();
     if let Some(m) = model {
@@ -329,6 +337,17 @@ pub async fn cmd_config(
             body.insert("effort".into(), serde_json::Value::String(trimmed.to_string()));
         }
     }
+    if let Some(p) = permission_mode {
+        let trimmed = p.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            body.insert("permission_mode".into(), serde_json::Value::Null);
+        } else {
+            body.insert(
+                "permission_mode".into(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        }
+    }
     let updated: SessionSummary = client
         .patch_json(
             &format!("/api/sessions/{session_id}/config"),
@@ -336,11 +355,12 @@ pub async fn cmd_config(
         )
         .await?;
     println!(
-        "Updated {} ({}) -> model: {}, effort: {}",
+        "Updated {} ({}) -> model: {}, effort: {}, mode: {}",
         updated.session_id,
         updated.driver,
         updated.model.as_deref().unwrap_or("default"),
         updated.effort.as_deref().unwrap_or("default"),
+        updated.permission_mode.as_deref().unwrap_or("default"),
     );
     Ok(())
 }
@@ -528,6 +548,7 @@ pub async fn cmd_fork(
     driver: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    permission_mode: Option<String>,
     title: Option<String>,
 ) -> Result<()> {
     let forked: SessionSummary = client
@@ -537,6 +558,7 @@ pub async fn cmd_fork(
                 "override_driver": driver,
                 "model": model,
                 "effort": effort,
+                "permission_mode": permission_mode,
                 "title": title,
             }),
         )
