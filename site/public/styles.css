@@ -428,6 +428,21 @@ dd code,
   color: var(--ok);
 }
 
+.t-key {
+  color: var(--ink-2);
+}
+
+.t-str {
+  color: var(--ok);
+}
+
+.tool-line {
+  margin: 12px 0 0;
+  font-size: 12.5px;
+  line-height: 1.8;
+  color: var(--ink-3);
+}
+
 /* ── Phone Approval Row ───────────────────────────────────────────────────── */
 
 .phone-section {

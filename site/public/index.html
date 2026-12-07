@@ -42,8 +42,8 @@
             Run Claude Code, Codex, Pi, and OpenCode across your laptop, servers, and phone.
           </p>
           <p class="sublead">
-            One Rust binary. Uses the CLIs and subscriptions already on each machine, synced over
-            encrypted Iroh QUIC.
+            One Rust binary. Uses the CLIs already on each machine, synced over encrypted Iroh QUIC,
+            with a built-in MCP bridge so agents can message and hand off work across machines.
           </p>
 
           <div class="install-box">
@@ -160,6 +160,42 @@
       </header>
 
       <div class="content">
+        <section class="section" aria-labelledby="sec-agents-mesh">
+          <h2 id="sec-agents-mesh">Agents can message and spawn each other across machines</h2>
+          <p class="section-prose">
+            Every managed session automatically receives a scoped local stdio MCP server
+            (<code>wisp mcp-bridge</code>). A Claude session on your laptop can spawn or message a
+            Codex session on a Linux or GPU server, attach its uncommitted git diff and untracked
+            files (<code>attach_workspace: true</code>), share build outputs via the BLAKE3 blob
+            store, or receive a correlated reply when the run finishes.
+          </p>
+          <p class="section-prose">
+            Messages travel over mutual-Ed25519 Iroh QUIC into a durable SQLite inbox and wake
+            hibernated sessions automatically. Per-thread hop budgets prevent runaway loops, and
+            you can watch, approve, or steer any thread yourself with <code>@machine/session</code>.
+          </p>
+          <pre class="cli-block"><code><span class="t-dim">// Claude on @macbook hands uncommitted changes to Codex on @gpu-box</span>
+<span class="t-prompt">wisp_send</span>({
+  <span class="t-key">"target_session"</span>: <span class="t-str">"ses_gpu_codex"</span>,
+  <span class="t-key">"message"</span>: <span class="t-str">"Run the benchmark suite against this patch and send back the latency diff."</span>,
+  <span class="t-key">"attach_workspace"</span>: true
+})
+
+<span class="t-dim">// Codex wakes on @gpu-box, applies the diff, and replies with a content-addressed artifact</span>
+<span class="t-prompt">wisp_share_artifact</span>({ <span class="t-key">"path"</span>: <span class="t-str">"bench/results.json"</span> })
+<span class="t-prompt">wisp_reply</span>({
+  <span class="t-key">"target_session"</span>: <span class="t-str">"ses_mac_claude"</span>,
+  <span class="t-key">"correlation_id"</span>: <span class="t-str">"msg_01jq8f"</span>,
+  <span class="t-key">"message"</span>: <span class="t-str">"p99 dropped 18% (41.2ms -&gt; 33.8ms). Attached bench/results.json."</span>
+})</code></pre>
+          <p class="tool-line">
+            Scoped MCP tools per session:
+            <code>wisp_list_peers</code> · <code>wisp_spawn</code> · <code>wisp_send</code> ·
+            <code>wisp_reply</code> · <code>wisp_share_artifact</code> ·
+            <code>wisp_expose_port</code> · <code>wisp_thread_status</code>
+          </p>
+        </section>
+
         <section class="section" aria-labelledby="sec-drain">
           <h2 id="sec-drain">Move live sessions before closing your laptop</h2>
           <p class="section-prose">
@@ -223,15 +259,8 @@ Moved 2 session(s) from @macbook -&gt; @gpu-box. Safe to close your laptop.</cod
               <dd>
                 Open a shell in any session's workspace or run <code>wisp forward gpu-box 5173</code>
                 to preview a remote dev server in your local browser over the peer connection.
-              </dd>
-            </div>
-            <div class="detail-item">
-              <dt>Session-to-session MCP bridge</dt>
-              <dd>
-                Each managed agent gets a scoped stdio MCP server (<code>wisp mcp-bridge</code>)
-                with <code>wisp_list_peers</code>, <code>wisp_spawn</code>, <code>wisp_send</code>,
-                <code>wisp_share_artifact</code>, and <code>wisp_expose_port</code> so agents can
-                hand off branches and diffs across machines.
+                Agents can also publish loopback dev servers directly via
+                <code>wisp_expose_port</code>.
               </dd>
             </div>
           </dl>

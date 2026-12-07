@@ -2,7 +2,7 @@
 
 Run Claude Code, Codex, Pi, and OpenCode across your laptop, remote servers, and phone from one browser tab or terminal.
 
-Wisp is a single Rust binary backed by a local SQLite WAL event log and direct peer-to-peer Iroh QUIC connections. There is no account to create and no API proxy: each machine runs the coding CLIs you already have installed using your own subscriptions or API keys.
+Wisp is a single Rust binary backed by a local SQLite WAL event log and direct peer-to-peer Iroh QUIC connections. There is no account to create and no API proxy: each machine runs the coding CLIs you already have installed using your own subscriptions or API keys, and every session gets a scoped stdio MCP bridge so agents can message, spawn, and pass diffs to each other across machines.
 
 Website: https://wisp.binal.pub
 
@@ -118,9 +118,30 @@ Run `wisp tui` for a full-screen terminal client backed by the same daemon, usin
 
 Key shortcuts: `i` compose prompt, `a`/`s`/`d` allow once / allow session / deny approval, `c` model/effort/review picker, `v` git diff view, `n` new session, `m` move session, `F` machines and agents, `?` help.
 
-### Agent-to-agent MCP bridge
+### Agent-to-agent messaging across machines
 
-Every managed Claude, Codex, Pi, or ACP session automatically receives a scoped stdio MCP server (`wisp mcp-bridge`) exposing `wisp_list_peers`, `wisp_thread_status`, `wisp_spawn`, `wisp_send`, `wisp_reply`, `wisp_share_artifact`, and `wisp_expose_port`. Sessions can spawn helpers on other paired machines, pass uncommitted git diffs, share artifacts, and expose preview ports.
+Every managed Claude, Codex, Pi, or ACP session automatically receives a scoped local stdio MCP server (`wisp mcp-bridge`). One agent can spawn or message another session on any paired machine, attach its uncommitted git diff and untracked files (`attach_workspace: true`), publish files into the BLAKE3 blob store, or expose a loopback dev port over Iroh.
+
+```json
+// Claude on @macbook hands uncommitted changes to Codex on @gpu-box
+wisp_send({
+  "target_session": "ses_gpu_codex",
+  "message": "Run the benchmark suite against this patch and send back the latency diff.",
+  "attach_workspace": true
+})
+
+// Codex wakes on @gpu-box, applies the diff, and replies with a content-addressed artifact
+wisp_share_artifact({ "path": "bench/results.json" })
+wisp_reply({
+  "target_session": "ses_mac_claude",
+  "correlation_id": "msg_01jq8f",
+  "message": "p99 dropped 18% (41.2ms -> 33.8ms). Attached bench/results.json."
+})
+```
+
+Delivery runs over mutual-Ed25519 Iroh QUIC into a durable SQLite inbox and wakes hibernated sessions automatically. Per-thread hop budgets prevent runaway loops, and you can jump into any thread yourself with `@machine/session` from the Web UI or `wisp tui`.
+
+Injected MCP tools: `wisp_list_peers`, `wisp_thread_status`, `wisp_spawn`, `wisp_send`, `wisp_reply`, `wisp_share_artifact`, and `wisp_expose_port`.
 
 ## Architecture and security model
 

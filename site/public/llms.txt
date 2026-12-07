@@ -58,13 +58,13 @@ cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
 
 ## Agent-to-Agent MCP Tools
 
-Every managed Claude, Codex, Pi, or ACP session receives a scoped stdio MCP bridge (`wisp mcp-bridge`) exposing:
-- `wisp_list_peers` (read-only)
-- `wisp_thread_status` (read-only)
-- `wisp_spawn` (start a session on any paired machine, with optional `model`, `effort`, `permission_mode`, and workspace diff)
-- `wisp_send` / `wisp_reply` (inter-session messaging with optional uncommitted git diff attachment)
-- `wisp_share_artifact` (publish workspace files across sessions)
-- `wisp_expose_port` (publish a dev server preview)
+Every managed Claude, Codex, Pi, or ACP session receives a scoped stdio MCP bridge (`wisp mcp-bridge`). Delivery goes over mutual-Ed25519 Iroh QUIC into a durable SQLite inbox with automatic wake-on-message for hibernated sessions and per-thread hop budgets to prevent runaway loops:
+- `wisp_list_peers` (read-only): list paired nodes, online status, drivers, and active sessions
+- `wisp_thread_status` (read-only): inspect peer sessions in the current thread and remaining hop budget
+- `wisp_spawn`: start a peer session on any paired machine, with optional `model`, `effort`, `permission_mode`, and `attach_workspace: true` (transfers uncommitted git diff + untracked files)
+- `wisp_send` / `wisp_reply`: durable async messaging with `correlation_id`, optional `attach_workspace: true`, and optional `interrupt: true` (mid-turn steer)
+- `wisp_share_artifact`: publish a workspace file into the content-addressed BLAKE3 blob store
+- `wisp_expose_port`: expose a local loopback dev server over an authenticated Iroh tunnel
 
 ## Links
 
