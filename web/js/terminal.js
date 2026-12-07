@@ -17,6 +17,10 @@ function linkifyEscapedText(escaped) {
 export function sanitizeAndRenderAnsi(raw, { linkifyUrls = false } = {}) {
   let s = String(raw || "")
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    // Treat CSI clear-line (\x1b[2K, \x1b[K) & cursor-col-1 (\x1b[1G, \x1b[G) as carriage return
+    // so npm/curl progress spinners overwrite cleanly in place instead of piling horizontally.
+    .replace(/\x1b\[(?:2|0)?K/g, "\r")
+    .replace(/\x1b\[(?:1|0)?G/g, "\r")
     .replace(/\x1b\[[0-9;?]*[A-LN-Za-ln-z]/g, "")
     .replace(/\x1b[()][A-Za-z0-9]/g, "");
 
@@ -108,9 +112,12 @@ export function createTerminalController({
   defaultCols = 90,
   defaultRows = 24,
   onExit = null,
+  onError = null,
+  onUnexpectedClose = null,
 }) {
   let ws = null;
   let connected = false;
+  let sawTerminalEnd = false;
   let raw = "";
   let lastCols = defaultCols;
   let lastRows = defaultRows;
@@ -167,6 +174,7 @@ export function createTerminalController({
 
   function connect(wsUrlBuilder, bannerText = "") {
     disconnect();
+    sawTerminalEnd = false;
     const { cols, rows } = computeSize();
     lastCols = cols;
     lastRows = rows;
@@ -196,6 +204,7 @@ export function createTerminalController({
           if (raw.length > 160000) raw = raw.slice(-120000);
           render();
         } else if (msg.type === "exited") {
+          sawTerminalEnd = true;
           connected = false;
           if (statusDotEl) statusDotEl.classList.remove("online");
           if (onExit) {
@@ -206,9 +215,11 @@ export function createTerminalController({
           }
           render();
         } else if (msg.type === "error") {
+          sawTerminalEnd = true;
           connected = false;
           if (statusDotEl) statusDotEl.classList.remove("online");
           raw += `\n\x1b[31m[terminal error: ${msg.message}]\x1b[0m\n`;
+          if (onError) onError(msg.message);
           render();
         }
       } catch {
@@ -220,6 +231,13 @@ export function createTerminalController({
       if (ws !== sock) return;
       connected = false;
       if (statusDotEl) statusDotEl.classList.remove("online");
+      if (!sawTerminalEnd && onUnexpectedClose) {
+        const extra = onUnexpectedClose();
+        if (typeof extra === "string") {
+          raw += extra;
+          render();
+        }
+      }
     };
   }
 
@@ -284,6 +302,11 @@ export function createTerminalController({
     connect,
     disconnect,
     send,
+    append(text) {
+      if (!text) return;
+      raw += text;
+      render();
+    },
     clear() {
       raw = "";
       render({ forceScroll: true });

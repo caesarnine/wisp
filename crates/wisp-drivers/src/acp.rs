@@ -1,3 +1,4 @@
+use crate::teleport::home_dir;
 use crate::{
     AgentDriver, DriverCapabilities, DriverDiagnostic, DriverEvent, DriverHandle,
     DriverModelCatalog, DriverStartContext, binary_in_path, resolve_binary_path, run_probe_cmd,
@@ -65,6 +66,15 @@ impl AcpDriver {
         ] {
             if binary_in_path(bin) {
                 return Some((bin.to_string(), args));
+            }
+        }
+        // Check official native OpenCode install paths (~/.opencode/bin/opencode, ~/.local/bin/opencode)
+        for cand in [
+            home_dir().join(".opencode/bin/opencode"),
+            home_dir().join(".local/bin/opencode"),
+        ] {
+            if cand.is_file() {
+                return Some((cand.display().to_string(), vec!["acp".to_string()]));
             }
         }
         None
@@ -286,8 +296,8 @@ impl AgentDriver for AcpDriver {
     }
 
     fn diagnose(&self) -> DriverDiagnostic {
-        let install_cmd = Some("npm install -g opencode-ai@latest".to_string());
-        let upgrade_cmd = Some("npm install -g opencode-ai@latest".to_string());
+        let install_cmd = Some("curl -fsSL https://opencode.ai/v2/install | bash".to_string());
+        let upgrade_cmd = Some("opencode upgrade || curl -fsSL https://opencode.ai/v2/install | bash".to_string());
         let catalog = DriverModelCatalog {
             models: Vec::new(),
             effort_levels: vec!["low".into(), "medium".into(), "high".into()],
@@ -297,16 +307,11 @@ impl AgentDriver for AcpDriver {
             let resolved = resolve_binary_path(&bin)
                 .map(|p| p.display().to_string())
                 .unwrap_or(bin.clone());
-            let version = if bin == "opencode" {
-                run_probe_cmd(&resolved, &["--version"], 1500)
+            let is_opencode = bin == "opencode" || bin.ends_with("/opencode");
+            let version = if is_opencode {
+                run_probe_cmd(&resolved, &["--version"], 2500)
                     .filter(|o| o.status.success())
-                    .and_then(|o| {
-                        String::from_utf8_lossy(&o.stdout)
-                            .lines()
-                            .next()
-                            .map(|s| s.trim().to_string())
-                    })
-                    .filter(|s| !s.is_empty())
+                    .and_then(|o| crate::extract_probe_version(&o))
             } else {
                 None
             };

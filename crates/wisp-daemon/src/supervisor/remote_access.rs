@@ -2,19 +2,33 @@ use super::*;
 
 impl Supervisor {
     /// Re-run live health & auth diagnostics on all drivers and broadcast the refreshed descriptors.
+    /// Single-flight coalescing ensures concurrent callers reuse a refresh that finishes after they arrive.
     pub async fn refresh_drivers(&self) -> Vec<DriverDescriptor> {
-        let drivers = Arc::clone(&self.drivers);
-        let refreshed = tokio::task::spawn_blocking(move || drivers.refresh_diagnostics())
-            .await
-            .unwrap_or_else(|_| self.drivers.descriptors());
-        let msg = WsServerMessage::DriversUpdated {
-            drivers: refreshed.clone(),
+        let entered_at = Instant::now();
+        let mut last_finished = self.driver_refresh_lock.lock().await;
+        let reused = last_finished.map(|prev| prev >= entered_at).unwrap_or(false);
+        let refreshed = if reused {
+            self.drivers.descriptors()
+        } else {
+            let drivers = Arc::clone(&self.drivers);
+            let out = tokio::task::spawn_blocking(move || drivers.refresh_diagnostics())
+                .await
+                .unwrap_or_else(|_| self.drivers.descriptors());
+            *last_finished = Some(Instant::now());
+            out
         };
-        let _ = self.bus.send(msg.clone());
-        let _ = self.local_origin_bus.send(msg);
-        if let Ok(peers) = self.list_peers().await {
-            if let Some(local) = peers.into_iter().find(|p| p.is_local) {
-                let _ = self.bus.send(WsServerMessage::PeerUpdated { peer: local });
+        drop(last_finished);
+
+        if !reused {
+            let msg = WsServerMessage::DriversUpdated {
+                drivers: refreshed.clone(),
+            };
+            let _ = self.bus.send(msg.clone());
+            let _ = self.local_origin_bus.send(msg);
+            if let Ok(peers) = self.list_peers().await {
+                if let Some(local) = peers.into_iter().find(|p| p.is_local) {
+                    let _ = self.bus.send(WsServerMessage::PeerUpdated { peer: local });
+                }
             }
         }
         refreshed
@@ -162,8 +176,8 @@ impl Supervisor {
         let (claude, codex, pi, acp) = tokio::join!(
             fetch_claude_latest(&client),
             fetch_npm_latest(&client, "codex", "@openai/codex"),
-            fetch_npm_latest(&client, "pi", "@mariozechner/pi-coding-agent"),
-            fetch_npm_latest(&client, "acp", "opencode-ai"),
+            fetch_npm_latest(&client, "pi", "@earendil-works/pi-coding-agent"),
+            fetch_npm_latest(&client, "acp", "@opencode/cli"),
         );
 
         let results = vec![claude, codex, pi, acp];

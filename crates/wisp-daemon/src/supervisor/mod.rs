@@ -116,6 +116,8 @@ pub struct Supervisor {
     pending_lan_pairs: Mutex<HashMap<String, StoredLanPair>>,
     /// Cached latest published versions for external coding agent CLIs (15-min TTL).
     driver_updates_cache: Mutex<Option<(Instant, Vec<DriverUpdateInfo>)>>,
+    /// Serializes & coalesces back-to-back driver diagnostic probes to avoid CPU storms on upgrade exit.
+    driver_refresh_lock: Mutex<Option<Instant>>,
     /// Graceful daemon shutdown signal watched by HTTP servers, LAN discovery, and background loops.
     shutdown_tx: watch::Sender<bool>,
 }
@@ -183,6 +185,7 @@ impl Supervisor {
             lan_peers: RwLock::new(HashMap::new()),
             pending_lan_pairs: Mutex::new(HashMap::new()),
             driver_updates_cache: Mutex::new(None),
+            driver_refresh_lock: Mutex::new(None),
             shutdown_tx,
         });
 

@@ -1437,8 +1437,11 @@
 
           <div id="setup-term-wrap" class="setup-term-wrap hidden">
             <div class="setup-term-header">
-              <span id="setup-term-title" class="mono-subtle">Setup terminal</span>
-              <div style="display:flex;gap:6px;">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                <span id="setup-term-title" class="mono-subtle truncate">Setup terminal</span>
+                <span id="setup-term-status" class="tier-badge tier-2">Idle</span>
+              </div>
+              <div style="display:flex;gap:6px;flex-shrink:0;">
                 <button id="btn-setup-ctrlc" type="button" class="btn btn-ghost btn-xs">^C</button>
                 <button id="btn-setup-close" type="button" class="btn btn-ghost btn-xs">Close</button>
               </div>

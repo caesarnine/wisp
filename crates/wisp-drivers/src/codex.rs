@@ -47,6 +47,11 @@ fn resolve_default_codex_binary() -> String {
     if binary_in_path("codex") && probe_binary_runs("codex") {
         return "codex".into();
     }
+    // Check official native standalone installer location (~/.local/bin/codex)
+    let local_bin = home_dir().join(".local/bin/codex");
+    if local_bin.is_file() && probe_binary_runs(&local_bin.display().to_string()) {
+        return local_bin.display().to_string();
+    }
     // Fall back to macOS bundled Codex CLI binaries if `codex` on PATH is missing or broken
     // (for example, an npm `@openai/codex` wrapper whose native vendor binary is absent).
     let bundle_candidates = [
@@ -589,8 +594,8 @@ impl AgentDriver for CodexDriver {
     }
 
     fn diagnose(&self) -> DriverDiagnostic {
-        let install_cmd = Some("npm install -g @openai/codex@latest".to_string());
-        let upgrade_cmd = Some("npm install -g @openai/codex@latest".to_string());
+        let install_cmd = Some("curl -fsSL https://chatgpt.com/codex/install.sh | sh".to_string());
+        let upgrade_cmd = Some("codex update".to_string());
         let login_cmd = Some("codex login".to_string());
         let catalog = self.build_catalog();
         let bin = self.resolved_binary();
@@ -639,11 +644,7 @@ impl AgentDriver for CodexDriver {
                 catalog,
             };
         }
-        let version = String::from_utf8_lossy(&ver_out.stdout)
-            .lines()
-            .next()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let version = crate::extract_probe_version(&ver_out);
 
         let has_auth = std::env::var("OPENAI_API_KEY")
             .map(|v| !v.trim().is_empty())

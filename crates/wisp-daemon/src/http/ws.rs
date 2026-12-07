@@ -267,7 +267,7 @@ async fn handle_ws_setup_shell(socket: WebSocket, sup: Arc<Supervisor>, q: Setup
         }
     };
 
-    let banner_text = if q.driver == "all" {
+    let banner_text = if shell_cmd.len() > 72 || shell_cmd.contains(';') {
         format!("\x1b[90m# [@{target_node_name}] {label}\x1b[0m\r\n")
     } else {
         format!("\x1b[90m# [@{target_node_name}] {label}: {shell_cmd}\x1b[0m\r\n")

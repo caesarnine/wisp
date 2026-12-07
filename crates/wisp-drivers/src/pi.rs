@@ -45,6 +45,19 @@ impl PiDriver {
             .unwrap_or_else(|_| home_dir().join(".pi").join("agent"))
     }
 
+    fn resolved_binary(&self) -> String {
+        if binary_in_path(&self.binary) {
+            return self.binary.clone();
+        }
+        if self.binary == "pi" {
+            let local_bin = home_dir().join(".local/bin/pi");
+            if local_bin.is_file() {
+                return local_bin.display().to_string();
+            }
+        }
+        self.binary.clone()
+    }
+
     fn build_catalog(&self) -> DriverModelCatalog {
         let thinking_levels = vec![
             "off".to_string(),
@@ -353,14 +366,17 @@ impl AgentDriver for PiDriver {
     }
 
     fn is_available(&self) -> bool {
-        binary_in_path(&self.binary)
+        binary_in_path(&self.resolved_binary())
     }
 
     fn diagnose(&self) -> DriverDiagnostic {
-        let install_cmd = Some("npm install -g @mariozechner/pi-coding-agent@latest".to_string());
-        let upgrade_cmd = Some("npm install -g @mariozechner/pi-coding-agent@latest".to_string());
+        let install_cmd = Some(
+            "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@latest".to_string(),
+        );
+        let upgrade_cmd = Some("pi update self".to_string());
         let login_cmd = Some("pi".to_string());
-        let Some(path) = resolve_binary_path(&self.binary) else {
+        let bin = self.resolved_binary();
+        let Some(path) = resolve_binary_path(&bin) else {
             return DriverDiagnostic {
                 available: false,
                 health: DriverHealth::NotInstalled,
@@ -374,17 +390,12 @@ impl AgentDriver for PiDriver {
             };
         };
         let path_str = path.display().to_string();
-        let ver_out = run_probe_cmd(&path_str, &["--version"], 2000);
+        // Node.js cold startup right after npm upgrade can take >2s on small VMs; allow 4s.
+        let ver_out = run_probe_cmd(&path_str, &["--version"], 4000);
         let version = ver_out
             .as_ref()
             .filter(|o| o.status.success())
-            .and_then(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .next()
-                    .map(|s| s.trim().to_string())
-            })
-            .filter(|s| !s.is_empty());
+            .and_then(crate::extract_probe_version);
         let ok = ver_out.as_ref().map(|o| o.status.success()).unwrap_or(false);
         if !ok {
             return DriverDiagnostic {
@@ -429,7 +440,8 @@ impl AgentDriver for PiDriver {
         &self,
         ctx: DriverStartContext,
     ) -> Result<(Box<dyn DriverHandle>, mpsc::Receiver<DriverEvent>)> {
-        let mut cmd = Command::new(&self.binary);
+        let bin = self.resolved_binary();
+        let mut cmd = Command::new(&bin);
         cmd.current_dir(&ctx.workspace_path)
             .args(["--mode", "rpc"])
             .stdin(Stdio::piped())

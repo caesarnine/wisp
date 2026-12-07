@@ -442,11 +442,7 @@ impl AgentDriver for ClaudeCodeDriver {
                 catalog,
             };
         }
-        let version = String::from_utf8_lossy(&ver_out.stdout)
-            .lines()
-            .next()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let version = crate::extract_probe_version(&ver_out);
 
         // Fast env/file auth check, corroborated with `claude auth status`
         let has_env_auth = [

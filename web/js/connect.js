@@ -21,6 +21,14 @@ import { createTerminalController } from "./terminal.js";
 
 let setupTerm = null;
 let activeSetupNodeId = null;
+let setupRunCounter = 0;
+
+function setSetupTermStatus(label, cls = "tier-badge tier-2") {
+  const badge = el("setup-term-status");
+  if (!badge) return;
+  badge.textContent = label;
+  badge.className = cls;
+}
 
 function ensureSetupTerm() {
   if (setupTerm) return setupTerm;
@@ -32,10 +40,35 @@ function ensureSetupTerm() {
     defaultCols: 90,
     defaultRows: 18,
     onExit: (code) => {
-      refreshDriversStatus({ nodeId: activeSetupNodeId });
+      const runId = setupRunCounter;
+      const nodeId = activeSetupNodeId;
+      setSetupTermStatus(
+        code === 0 ? "Refreshing…" : `Failed (${code})`,
+        code === 0 ? "tier-badge tier-update" : "tier-badge tier-danger"
+      );
+      refreshDriversStatus({ nodeId }).then((ok) => {
+        if (runId !== setupRunCounter) return;
+        if (code === 0) {
+          setSetupTermStatus("Done", "tier-badge tier-1");
+          setupTerm?.append(
+            ok
+              ? `\x1b[32m[✓ agent status refreshed]\x1b[0m\n`
+              : `\x1b[33m[! finished, but status refresh timed out — click Re-check]\x1b[0m\n`
+          );
+        } else {
+          setSetupTermStatus(`Failed (${code})`, "tier-badge tier-danger");
+        }
+      });
       return code === 0
-        ? `\n\x1b[32m[done — re-checking agent status…]\x1b[0m\n`
+        ? `\n\x1b[90m[exited 0 — refreshing agent status…]\x1b[0m\n`
         : `\n\x1b[31m[exited with code ${code}]\x1b[0m\n`;
+    },
+    onError: () => {
+      setSetupTermStatus("Error", "tier-badge tier-danger");
+    },
+    onUnexpectedClose: () => {
+      setSetupTermStatus("Disconnected", "tier-badge tier-warn");
+      return `\n\x1b[33m[connection closed before command finished — click Re-check to verify status]\x1b[0m\n`;
     },
   });
   return setupTerm;
@@ -708,10 +741,13 @@ export async function refreshDriversStatus({ nodeId = null, toast = false } = {}
   const targetId = peer ? peer.endpoint_id : nodeId || state.info?.node_id || null;
   const isLocal = !targetId || (state.info && targetId === state.info.node_id);
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
   try {
     const drivers = await api("/api/drivers/refresh", {
       method: "POST",
       body: JSON.stringify(isLocal ? {} : { node_id: targetId }),
+      signal: controller.signal,
     });
     if (Array.isArray(drivers)) {
       if (isLocal && state.info) {
@@ -726,15 +762,25 @@ export async function refreshDriversStatus({ nodeId = null, toast = false } = {}
       if (toast) {
         showToast(`Refreshed agents on @${peer?.label || state.info?.node_name || "local"}`);
       }
+      return true;
     }
+    return false;
   } catch (err) {
-    if (toast) showToast(`Refresh failed: ${err.message}`);
+    if (toast) {
+      const msg = err.name === "AbortError" ? "timed out" : err.message;
+      showToast(`Refresh failed: ${msg}`);
+    }
+    return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 export function closeSetupTerminal() {
+  setupRunCounter++;
   if (setupTerm) setupTerm.disconnect();
   activeSetupNodeId = null;
+  setSetupTermStatus("Idle", "tier-badge tier-2");
   el("setup-term-wrap")?.classList.add("hidden");
 }
 
@@ -743,6 +789,7 @@ export function openSetupTerminal(driver, action, label, nodeId = null) {
   const title = el("setup-term-title");
   if (!wrap) return;
 
+  setupRunCounter++;
   const isRemote = Boolean(nodeId && state.info && nodeId !== state.info.node_id);
   const targetPeer = isRemote ? state.peers.get(nodeId) : null;
   const fullLabel = targetPeer ? `@${targetPeer.label} · ${label}` : label;
@@ -750,6 +797,7 @@ export function openSetupTerminal(driver, action, label, nodeId = null) {
 
   const term = ensureSetupTerm();
   if (title) title.textContent = fullLabel;
+  setSetupTermStatus("Running…", "tier-badge tier-update");
   wrap.classList.remove("hidden");
 
   term.connect(

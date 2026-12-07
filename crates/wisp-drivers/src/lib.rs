@@ -312,51 +312,130 @@ impl DriverRegistry {
 }
 
 /// Strictly allowlisted install, upgrade & sign-in commands executed inside the interactive setup PTY.
+/// Uses official native installers for fresh installs and auto-detects the existing installation
+/// method (native binary, Homebrew, or npm) on upgrades so duplicate binaries never shadow PATH.
 /// Returns `(human_label, shell_command)` for recognized `(driver, action)` pairs.
 pub fn setup_command_for(driver: &str, action: &str) -> Option<(&'static str, &'static str)> {
+    const CLAUDE_UPGRADE: &str = concat!(
+        "export PATH=\"$HOME/.local/bin:$PATH\"; ",
+        "bin=\"$(command -v claude 2>/dev/null || true)\"; ",
+        "real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
+        "case \"$bin:$real\" in ",
+        "*Caskroom/claude-code*|*homebrew*claude*) brew upgrade --cask claude-code ;; ",
+        "*node_modules/@anthropic-ai/claude-code*) npm install -g --no-fund --no-audit --progress=false @anthropic-ai/claude-code@latest ;; ",
+        "*) (command -v claude >/dev/null 2>&1 && claude update) || curl -fsSL https://claude.ai/install.sh | bash ;; ",
+        "esac"
+    );
+
+    const CODEX_INSTALL: &str = concat!(
+        "export PATH=\"$HOME/.local/bin:$PATH\"; ",
+        "bin=\"$(command -v codex 2>/dev/null || true)\"; ",
+        "real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
+        "case \"$bin:$real\" in ",
+        "*node_modules/@openai/codex*) npm install -g --no-fund --no-audit --progress=false @openai/codex@latest ;; ",
+        "*Caskroom/codex*) brew upgrade --cask codex ;; ",
+        "*) curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=true sh ;; ",
+        "esac"
+    );
+
+    const CODEX_UPGRADE: &str = concat!(
+        "export PATH=\"$HOME/.local/bin:$PATH\"; ",
+        "bin=\"$(command -v codex 2>/dev/null || true)\"; ",
+        "real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
+        "if [ -n \"$bin\" ] && codex update; then exit 0; fi; ",
+        "case \"$bin:$real\" in ",
+        "*Caskroom/codex*) brew upgrade --cask codex ;; ",
+        "*node_modules/@openai/codex*) npm install -g --no-fund --no-audit --progress=false @openai/codex@latest ;; ",
+        "*) curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=true sh ;; ",
+        "esac"
+    );
+
+    const PI_INSTALL: &str =
+        "npm install -g --ignore-scripts --no-fund --no-audit --progress=false @earendil-works/pi-coding-agent@latest";
+
+    const PI_UPGRADE: &str = concat!(
+        "export PATH=\"$HOME/.local/bin:$PATH\"; ",
+        "bin=\"$(command -v pi 2>/dev/null || true)\"; ",
+        "real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
+        "case \"$bin:$real\" in ",
+        "*node_modules/@mariozechner/pi-coding-agent*) ",
+        "echo '==> Migrating deprecated @mariozechner/pi-coding-agent to @earendil-works/pi-coding-agent...'; ",
+        "npm uninstall -g @mariozechner/pi-coding-agent || true; ",
+        "npm install -g --ignore-scripts --no-fund --no-audit --progress=false @earendil-works/pi-coding-agent@latest ;; ",
+        "*) (command -v pi >/dev/null 2>&1 && pi update self) || npm install -g --ignore-scripts --no-fund --no-audit --progress=false @earendil-works/pi-coding-agent@latest ;; ",
+        "esac"
+    );
+
+    const ACP_INSTALL: &str = "curl -fsSL https://opencode.ai/v2/install | bash";
+
+    const ACP_UPGRADE: &str = concat!(
+        "export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:$PATH\"; ",
+        "bin=\"$(command -v opencode 2>/dev/null || true)\"; ",
+        "real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
+        "case \"$bin:$real\" in ",
+        "*Cellar/opencode*|*homebrew*opencode*) brew upgrade opencode || brew upgrade anomalyco/tap/opencode-v2 ;; ",
+        "*node_modules/@opencode/cli*) npm install -g --no-fund --no-audit --progress=false @opencode/cli@latest ;; ",
+        "*node_modules/opencode-ai*) npm install -g --no-fund --no-audit --progress=false opencode-ai@latest ;; ",
+        "*) (command -v opencode >/dev/null 2>&1 && opencode upgrade) || curl -fsSL https://opencode.ai/v2/install | bash ;; ",
+        "esac"
+    );
+
+    const ALL_UPGRADE: &str = concat!(
+        "export PATH=\"$HOME/.opencode/bin:$HOME/.local/bin:$PATH\"; ",
+        "status=0; found=0; ",
+        "if command -v claude >/dev/null 2>&1; then found=1; echo '==> Upgrading Claude Code...'; ",
+        "(bin=\"$(command -v claude)\"; real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
+        "case \"$bin:$real\" in ",
+        "*Caskroom/claude-code*|*homebrew*claude*) brew upgrade --cask claude-code ;; ",
+        "*node_modules/@anthropic-ai/claude-code*) npm install -g --no-fund --no-audit --progress=false @anthropic-ai/claude-code@latest ;; ",
+        "*) claude update || curl -fsSL https://claude.ai/install.sh | bash ;; esac) || status=1; fi; ",
+        "if command -v codex >/dev/null 2>&1; then found=1; echo '==> Upgrading Codex CLI...'; ",
+        "(bin=\"$(command -v codex)\"; real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
+        "codex update || case \"$bin:$real\" in ",
+        "*Caskroom/codex*) brew upgrade --cask codex ;; ",
+        "*node_modules/@openai/codex*) npm install -g --no-fund --no-audit --progress=false @openai/codex@latest ;; ",
+        "*) curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=true sh ;; esac) || status=1; fi; ",
+        "if command -v pi >/dev/null 2>&1; then found=1; echo '==> Upgrading Pi Coding Agent...'; ",
+        "(bin=\"$(command -v pi)\"; real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
+        "case \"$bin:$real\" in ",
+        "*node_modules/@mariozechner/pi-coding-agent*) npm uninstall -g @mariozechner/pi-coding-agent || true; npm install -g --ignore-scripts --no-fund --no-audit --progress=false @earendil-works/pi-coding-agent@latest ;; ",
+        "*) pi update self || npm install -g --ignore-scripts --no-fund --no-audit --progress=false @earendil-works/pi-coding-agent@latest ;; esac) || status=1; fi; ",
+        "if command -v opencode >/dev/null 2>&1; then found=1; echo '==> Upgrading OpenCode (ACP)...'; ",
+        "(bin=\"$(command -v opencode)\"; real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
+        "case \"$bin:$real\" in ",
+        "*Cellar/opencode*|*homebrew*opencode*) brew upgrade opencode || brew upgrade anomalyco/tap/opencode-v2 ;; ",
+        "*node_modules/@opencode/cli*) npm install -g --no-fund --no-audit --progress=false @opencode/cli@latest ;; ",
+        "*node_modules/opencode-ai*) npm install -g --no-fund --no-audit --progress=false opencode-ai@latest ;; ",
+        "*) opencode upgrade || curl -fsSL https://opencode.ai/v2/install | bash ;; esac) || status=1; fi; ",
+        "if [ \"$found\" -eq 0 ]; then echo 'No upgradable coding agents found on PATH.'; fi; ",
+        "exit \"$status\""
+    );
+
     match (driver, action) {
         ("claude", "install") => Some((
             "Install Claude Code",
             "curl -fsSL https://claude.ai/install.sh | bash",
         )),
-        ("claude", "upgrade") => Some((
-            "Upgrade Claude Code",
-            "export PATH=\"$HOME/.local/bin:$PATH\"; (command -v claude >/dev/null 2>&1 && claude update) || curl -fsSL https://claude.ai/install.sh | bash",
-        )),
+        ("claude", "upgrade") => Some(("Upgrade Claude Code", CLAUDE_UPGRADE)),
         ("claude", "login") => Some((
             "Sign in to Claude Code",
             "export PATH=\"$HOME/.local/bin:$PATH\"; claude auth login",
         )),
-        ("codex", "install") => Some((
-            "Install / Repair Codex CLI",
-            "npm install -g @openai/codex@latest",
+        ("codex", "install") => Some(("Install / Repair Codex CLI", CODEX_INSTALL)),
+        ("codex", "upgrade") => Some(("Upgrade Codex CLI", CODEX_UPGRADE)),
+        ("codex", "login") => Some((
+            "Sign in to Codex",
+            "export PATH=\"$HOME/.local/bin:$PATH\"; codex login",
         )),
-        ("codex", "upgrade") => Some(("Upgrade Codex CLI", "npm install -g @openai/codex@latest")),
-        ("codex", "login") => Some(("Sign in to Codex", "codex login")),
-        ("pi", "install") => Some((
-            "Install Pi Coding Agent",
-            "npm install -g @mariozechner/pi-coding-agent@latest",
+        ("pi", "install") => Some(("Install Pi Coding Agent", PI_INSTALL)),
+        ("pi", "upgrade") => Some(("Upgrade Pi Coding Agent", PI_UPGRADE)),
+        ("pi", "login") => Some((
+            "Configure Pi Coding Agent",
+            "export PATH=\"$HOME/.local/bin:$PATH\"; pi",
         )),
-        ("pi", "upgrade") => Some((
-            "Upgrade Pi Coding Agent",
-            "npm install -g @mariozechner/pi-coding-agent@latest",
-        )),
-        ("pi", "login") => Some(("Configure Pi Coding Agent", "pi")),
-        ("acp", "install") => Some(("Install OpenCode (ACP)", "npm install -g opencode-ai@latest")),
-        ("acp", "upgrade") => Some(("Upgrade OpenCode (ACP)", "npm install -g opencode-ai@latest")),
-        ("all", "upgrade") => Some((
-            "Upgrade All Installed Agents",
-            concat!(
-                "export PATH=\"$HOME/.local/bin:$PATH\"; ",
-                "status=0; found=0; ",
-                "if command -v claude >/dev/null 2>&1; then found=1; echo '==> Upgrading Claude Code...'; (claude update || curl -fsSL https://claude.ai/install.sh | bash) || status=1; fi; ",
-                "if command -v codex >/dev/null 2>&1; then found=1; echo '==> Upgrading Codex CLI...'; npm install -g @openai/codex@latest || status=1; fi; ",
-                "if command -v pi >/dev/null 2>&1; then found=1; echo '==> Upgrading Pi Coding Agent...'; npm install -g @mariozechner/pi-coding-agent@latest || status=1; fi; ",
-                "if command -v opencode >/dev/null 2>&1; then found=1; echo '==> Upgrading OpenCode (ACP)...'; npm install -g opencode-ai@latest || status=1; fi; ",
-                "if [ \"$found\" -eq 0 ]; then echo 'No upgradable coding agents found on PATH.'; fi; ",
-                "exit \"$status\""
-            ),
-        )),
+        ("acp", "install") => Some(("Install OpenCode (ACP)", ACP_INSTALL)),
+        ("acp", "upgrade") => Some(("Upgrade OpenCode (ACP)", ACP_UPGRADE)),
+        ("all", "upgrade") => Some(("Upgrade All Installed Agents", ALL_UPGRADE)),
         _ => None,
     }
 }
@@ -508,6 +587,24 @@ pub(crate) fn resolve_binary_path(bin: &str) -> Option<PathBuf> {
 
 pub(crate) fn binary_in_path(bin: &str) -> bool {
     resolve_binary_path(bin).is_some()
+}
+
+/// Extract the first non-empty version line from a probe command's stdout, falling back to stderr
+/// (some CLIs such as `pi 0.73+` print `--version` to stderr).
+pub(crate) fn extract_probe_version(output: &std::process::Output) -> Option<String> {
+    let from_stdout = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(String::from);
+    if from_stdout.is_some() {
+        return from_stdout;
+    }
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(String::from)
 }
 
 /// Run a short synchronous probe command (`--version`, `auth status`, etc.) with a hard timeout
