@@ -4,6 +4,7 @@ import {
   el,
   escapeHtml,
   formatStateLabel,
+  getDriverDescriptor,
   getPeerDrivers,
   getSortedPeers,
   hooks,
@@ -12,6 +13,7 @@ import {
   showToast,
   state,
 } from "./state.js";
+import { populateEffortSelect, populateModelSelect } from "./sessions.js";
 
 export function updateComposerState() {
   const s = state.sessions.get(state.activeSessionId);
@@ -60,6 +62,25 @@ export function updateComposerState() {
   }
   if (sendBtn && !state.sendingPrompt) {
     sendBtn.disabled = isMoved && !state.routeTarget;
+  }
+
+  // Sync live inline Model & Effort controls for the active session
+  const cfgWrap = el("composer-config-controls");
+  const modelSel = el("composer-model");
+  const effortSel = el("composer-effort");
+  if (cfgWrap && modelSel && effortSel) {
+    const showCfg = Boolean(s && !isMoved && !state.routeTarget);
+    cfgWrap.classList.toggle("hidden", !showCfg);
+    if (showCfg) {
+      const desc = getDriverDescriptor(s.owner_node, s.driver);
+      populateModelSelect(modelSel, desc, s.model || "", {
+        compact: true,
+        includeCustom: true,
+      });
+      populateEffortSelect(effortSel, null, desc, s.model || "", s.effort || "", {
+        compact: true,
+      });
+    }
   }
 }
 
@@ -410,6 +431,33 @@ export function wireComposerEvents() {
     autoGrowComposer();
     updateMentionFromInput();
   };
+
+  const modelSel = el("composer-model");
+  if (modelSel) {
+    modelSel.onchange = async () => {
+      const s = state.sessions.get(state.activeSessionId);
+      if (!s) return;
+      if (modelSel.value === "__custom__") {
+        const inp = el("custom-model-input");
+        if (inp) inp.value = s.model || "";
+        el("modal-custom-model")?.showModal();
+        setTimeout(() => {
+          inp?.focus();
+          inp?.select();
+        }, 20);
+        return;
+      }
+      await hooks.updateActiveSessionConfig({ model: modelSel.value || null });
+    };
+  }
+
+  const effortSel = el("composer-effort");
+  if (effortSel) {
+    effortSel.onchange = async () => {
+      if (!state.activeSessionId) return;
+      await hooks.updateActiveSessionConfig({ effort: effortSel.value || null });
+    };
+  }
 
   document.querySelectorAll(".chip[data-prompt]").forEach((chip) => {
     chip.onclick = () => {

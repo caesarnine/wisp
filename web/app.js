@@ -67,6 +67,7 @@ import {
   renderSessionList,
   selectSession,
   spawnSession,
+  updateActiveSessionConfig,
   wireSessionModals,
 } from "./js/sessions.js";
 import { openPalette, wirePaletteEvents } from "./js/palette.js";
@@ -81,6 +82,7 @@ Object.assign(hooks, {
   openDrainModal,
   openRenameModal,
   deleteActiveSession,
+  updateActiveSessionConfig,
   refreshPeers,
   refreshLanPeers,
   refreshSessionChanges,

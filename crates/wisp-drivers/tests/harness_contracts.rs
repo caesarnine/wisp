@@ -57,6 +57,8 @@ async fn real_pi_binary_rpc_get_state_binds_native_session() -> Result<()> {
             session_id: "ses_real_pi".into(),
             workspace_path: tmp.path().to_path_buf(),
             native_session_id: None,
+            model: None,
+            effort: None,
             handoff_context: None,
             mcp: None,
         })
@@ -98,6 +100,8 @@ async fn real_codex_binary_app_server_starts_thread_with_mcp_injection() -> Resu
             session_id: "ses_real_codex".into(),
             workspace_path: tmp.path().to_path_buf(),
             native_session_id: None,
+            model: None,
+            effort: None,
             handoff_context: None,
             mcp: Some(McpInjectionContext {
                 wisp_binary: "wisp".into(),
@@ -268,6 +272,8 @@ rl.on("line", (line) => {
             session_id: "ses_c1".into(),
             workspace_path: ws_a.clone(),
             native_session_id: None,
+            model: None,
+            effort: None,
             handoff_context: None,
             mcp: Some(McpInjectionContext {
                 wisp_binary: "wisp".into(),
@@ -344,6 +350,8 @@ rl.on("line", (line) => {
             session_id: "ses_c1".into(),
             workspace_path: ws_b.clone(),
             native_session_id: Some(restored_id),
+            model: None,
+            effort: None,
             handoff_context: None,
             mcp: None,
         })
@@ -507,6 +515,8 @@ rl.on('line', (line) => {
             session_id: "ses_acp_1".into(),
             workspace_path: ws.clone(),
             native_session_id: None,
+            model: None,
+            effort: None,
             handoff_context: None,
             mcp: Some(McpInjectionContext {
                 wisp_binary: "wisp".into(),
@@ -708,6 +718,8 @@ rl.on("line", (line) => {
             session_id: "ses_codex_strict".into(),
             workspace_path: ws.clone(),
             native_session_id: None,
+            model: None,
+            effort: None,
             handoff_context: None,
             mcp: None,
         })
@@ -803,6 +815,8 @@ rl.on("line", (line) => {
             session_id: "ses_broken".into(),
             workspace_path: ws.clone(),
             native_session_id: None,
+            model: None,
+            effort: None,
             handoff_context: None,
             mcp: None,
         })
@@ -891,6 +905,8 @@ for line in sys.stdin:
             session_id: "ses_pi_stderr".into(),
             workspace_path: ws,
             native_session_id: None,
+            model: None,
+            effort: None,
             handoff_context: None,
             mcp: None,
         })
@@ -917,5 +933,243 @@ for line in sys.stdin:
     assert!(completed, "PiDriver deadlocked on large stderr output");
     assert!(got_text.contains("stderr-drained-ok"), "got: {got_text}");
     handle.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_codex_pi_pass_model_and_effort_startup_and_live_updates() -> Result<()> {
+    let tmp = TempGuard::new("model_effort_contracts")?;
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws)?;
+
+    // 1. Claude shim: records argv + stdin frames to a file
+    let claude_log = tmp.path().join("claude_log.txt");
+    let claude_shim = write_executable_script(
+        tmp.path(),
+        "fake-claude-model",
+        &format!(
+            r#"#!/bin/sh
+python3 -u -c '
+import sys, json
+log_path = {:?}
+with open(log_path, "a") as f:
+    f.write("ARGV:" + " ".join(sys.argv[1:]) + "\n")
+print(json.dumps({{"type": "system", "session_id": "claude_sid_1"}}), flush=True)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    with open(log_path, "a") as f:
+        f.write("STDIN:" + line + "\n")
+    msg = json.loads(line)
+    if msg.get("type") == "user":
+        print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "ok"}}]}}}}, flush=True))
+        print(json.dumps({{"type": "result", "stop_reason": "end_turn"}}), flush=True)
+' "$@"
+"#,
+            claude_log.display().to_string()
+        ),
+    )?;
+
+    let claude = ClaudeCodeDriver {
+        binary: claude_shim.display().to_string(),
+        config_dir: Some(tmp.path().join("claude_cfg")),
+    };
+    let (h_c, mut rx_c) = claude
+        .start(DriverStartContext {
+            session_id: "ses_cm".into(),
+            workspace_path: ws.clone(),
+            native_session_id: None,
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            handoff_context: None,
+            mcp: None,
+        })
+        .await?;
+    // Wait for shim to emit initial system frame so python3 is fully started
+    let _ = tokio::time::timeout(Duration::from_secs(3), rx_c.recv()).await?;
+    // Live model switch (effort unchanged) should apply in-place (Ok(true))
+    assert!(h_c.update_config(Some("sonnet"), Some("high")).await?);
+    // Changing effort should return Ok(false) so supervisor recycles idle process
+    assert!(!h_c.update_config(Some("sonnet"), Some("max")).await?);
+    let mut c_raw = String::new();
+    for _ in 0..30 {
+        c_raw = std::fs::read_to_string(&claude_log).unwrap_or_default();
+        if c_raw.contains("set_model") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    h_c.shutdown().await?;
+
+    assert!(c_raw.contains("--model opus"), "claude argv missing --model: {c_raw}");
+    assert!(c_raw.contains("--effort high"), "claude argv missing --effort: {c_raw}");
+    assert!(
+        c_raw.contains(r#""subtype":"set_model""#) && c_raw.contains(r#""model":"sonnet""#),
+        "claude stdin missing set_model control_request: {c_raw}"
+    );
+
+    // 2. Codex shim + models_cache.json discovery + thread/start & turn/start overrides
+    let codex_home = tmp.path().join("codex_home");
+    std::fs::create_dir_all(&codex_home)?;
+    std::fs::write(
+        codex_home.join("models_cache.json"),
+        r#"{
+            "models": [
+                {
+                    "slug": "gpt-5.4",
+                    "display_name": "GPT-5.4",
+                    "description": "Flagship coding",
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [
+                        {"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"}
+                    ]
+                },
+                {
+                    "slug": "hidden-model",
+                    "visibility": "hide"
+                }
+            ]
+        }"#,
+    )?;
+    let codex_log = tmp.path().join("codex_log.txt");
+    let codex_shim = write_executable_script(
+        tmp.path(),
+        "fake-codex-model",
+        &format!(
+            r#"#!/bin/sh
+python3 -u -c '
+import sys, json
+log_path = {:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    with open(log_path, "a") as f:
+        f.write(line + "\n")
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{}}}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"thread": {{"id": "thr_codex_1"}}}}}}), flush=True)
+    elif m == "turn/start":
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"turn": {{"id": "trn_1"}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"turn": {{"status": "completed"}}}}}}), flush=True)
+'
+"#,
+            codex_log.display().to_string()
+        ),
+    )?;
+    let codex = CodexDriver {
+        binary: codex_shim.display().to_string(),
+        config_dir: Some(codex_home),
+    };
+    let diag = codex.diagnose();
+    assert_eq!(diag.catalog.models.len(), 1);
+    assert_eq!(diag.catalog.models[0].id, "gpt-5.4");
+    assert_eq!(
+        diag.catalog.models[0].effort_levels,
+        vec!["low", "medium", "high", "xhigh"]
+    );
+
+    let (h_x, _rx_x) = codex
+        .start(DriverStartContext {
+            session_id: "ses_xm".into(),
+            workspace_path: ws.clone(),
+            native_session_id: None,
+            model: Some("gpt-5.4".into()),
+            effort: Some("high".into()),
+            handoff_context: None,
+            mcp: None,
+        })
+        .await?;
+    assert!(h_x.update_config(Some("gpt-5.3-codex"), Some("xhigh")).await?);
+    h_x.send_turn("ping", PromptMode::FollowUp, &[]).await?;
+    h_x.shutdown().await?;
+
+    let x_raw = std::fs::read_to_string(&codex_log)?;
+    assert!(
+        x_raw.contains(r#""method":"thread/start""#)
+            && x_raw.contains(r#""model":"gpt-5.4""#)
+            && x_raw.contains(r#""model_reasoning_effort":"high""#),
+        "codex thread/start missing initial model/effort: {x_raw}"
+    );
+    assert!(
+        x_raw.contains(r#""method":"turn/start""#)
+            && x_raw.contains(r#""model":"gpt-5.3-codex""#)
+            && x_raw.contains(r#""effort":"xhigh""#),
+        "codex turn/start missing updated model/effort: {x_raw}"
+    );
+
+    // 3. Pi shim: records argv + set_model + set_thinking_level RPC commands
+    let pi_log = tmp.path().join("pi_log.txt");
+    let pi_shim = write_executable_script(
+        tmp.path(),
+        "fake-pi-model",
+        &format!(
+            r#"#!/bin/sh
+python3 -u -c '
+import sys, json
+log_path = {:?}
+with open(log_path, "a") as f:
+    f.write("ARGV:" + " ".join(sys.argv[1:]) + "\n")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    with open(log_path, "a") as f:
+        f.write("STDIN:" + line + "\n")
+' "$@"
+"#,
+            pi_log.display().to_string()
+        ),
+    )?;
+    let pi = PiDriver {
+        binary: pi_shim.display().to_string(),
+        config_dir: Some(tmp.path().join("pi_cfg")),
+    };
+    let (h_p, _rx_p) = pi
+        .start(DriverStartContext {
+            session_id: "ses_pm".into(),
+            workspace_path: ws,
+            native_session_id: None,
+            model: Some("anthropic/claude-sonnet-4-6".into()),
+            effort: Some("medium".into()),
+            handoff_context: None,
+            mcp: None,
+        })
+        .await?;
+    assert!(
+        h_p.update_config(Some("openai/gpt-5.4"), Some("high"))
+            .await?
+    );
+    let mut p_raw = String::new();
+    for _ in 0..40 {
+        p_raw = std::fs::read_to_string(&pi_log).unwrap_or_default();
+        if p_raw.contains("set_thinking_level") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    h_p.shutdown().await?;
+
+    assert!(
+        p_raw.contains("--model anthropic/claude-sonnet-4-6")
+            && p_raw.contains("--thinking medium"),
+        "pi argv missing --model/--thinking: {p_raw}"
+    );
+    assert!(
+        p_raw.contains(r#""type":"set_model""#)
+            && p_raw.contains(r#""provider":"openai""#)
+            && p_raw.contains(r#""modelId":"gpt-5.4""#),
+        "pi stdin missing set_model: {p_raw}"
+    );
+    assert!(
+        p_raw.contains(r#""type":"set_thinking_level""#)
+            && p_raw.contains(r#""level":"high""#),
+        "pi stdin missing set_thinking_level: {p_raw}"
+    );
     Ok(())
 }

@@ -98,6 +98,8 @@ impl Supervisor {
                     .ok_or_else(|| anyhow!("missing required argument 'driver'"))?
                     .to_string();
                 let title = args.get("title").and_then(Value::as_str).map(String::from);
+                let model = args.get("model").and_then(Value::as_str).map(String::from);
+                let effort = args.get("effort").and_then(Value::as_str).map(String::from);
                 let workspace_path = args
                     .get("workspace")
                     .and_then(Value::as_str)
@@ -123,11 +125,13 @@ impl Supervisor {
                 child_policy.can_spawn = false;
 
                 let spawned = self
-                    .spawn_session_on_with_delta(
+                    .spawn_session_on_opts(
                         node,
                         title,
                         Some(caller.summary.thread_id.clone()),
                         driver,
+                        model,
+                        effort,
                         WorkspaceSpec {
                             path: workspace_path,
                             repo_url: caller.summary.repo_url.clone(),
@@ -135,6 +139,8 @@ impl Supervisor {
                         prompt,
                         child_policy,
                         delta.clone(),
+                        false,
+                        None,
                     )
                     .await?;
 
@@ -145,6 +151,8 @@ impl Supervisor {
                     "owner_node": spawned.owner_node,
                     "owner_name": spawned.owner_name,
                     "driver": spawned.driver,
+                    "model": spawned.model,
+                    "effort": spawned.effort,
                     "workspace_path": spawned.workspace_path,
                     "workspace_blob": delta.map(|d| d.blob_hash),
                 }))

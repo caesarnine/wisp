@@ -8,6 +8,7 @@ export const hooks = {
   openDrainModal: async () => {},
   openRenameModal: () => {},
   deleteActiveSession: async () => {},
+  updateActiveSessionConfig: async () => {},
   refreshPeers: async () => {},
   refreshLanPeers: async () => {},
   refreshSessionChanges: async () => {},
@@ -410,6 +411,53 @@ export function getPeerDrivers(endpointId) {
     return peer.drivers;
   }
   return (state.info && state.info.drivers) || [];
+}
+
+export function getDriverDescriptor(endpointId, driverName) {
+  const drivers = getPeerDrivers(endpointId);
+  const hit = drivers.find((d) => d.name === driverName);
+  if (hit) return hit;
+  return ((state.info && state.info.drivers) || []).find((d) => d.name === driverName) || null;
+}
+
+const EFFORT_LABELS = {
+  off: "Off",
+  none: "None",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra High",
+  max: "Max",
+  ultra: "Ultra",
+};
+
+export function formatEffortLabel(level) {
+  if (!level) return "Default";
+  const key = String(level).trim().toLowerCase();
+  return EFFORT_LABELS[key] || key.charAt(0).toUpperCase() + key.slice(1);
+}
+
+export function getEffortOptionsFor(driverDesc, modelId) {
+  const models = (driverDesc && Array.isArray(driverDesc.models) && driverDesc.models) || [];
+  const driverEfforts =
+    (driverDesc && Array.isArray(driverDesc.effort_levels) && driverDesc.effort_levels) || [];
+  const matched = modelId
+    ? models.find((m) => m.id === modelId)
+    : models.find((m) => m.is_default) || null;
+  const levels =
+    matched && Array.isArray(matched.effort_levels) && matched.effort_levels.length > 0
+      ? matched.effort_levels
+      : driverEfforts;
+  const defaultEffort = (matched && matched.default_effort) || null;
+  return { levels, defaultEffort };
+}
+
+export function formatModelDisplay(driverDesc, modelId) {
+  if (!modelId) return "Default";
+  const models = (driverDesc && Array.isArray(driverDesc.models) && driverDesc.models) || [];
+  const hit = models.find((m) => m.id === modelId);
+  return hit ? hit.label : modelId;
 }
 
 export function pickDefaultDriverForNode(endpointId) {

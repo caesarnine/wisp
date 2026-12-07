@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use wisp_proto::{
     ApprovalDecision, DeliveryPriority, PeerRole, PromptMode, SessionId, SessionPolicy,
-    WorkspaceSpec,
+    WorkspaceSpec, deserialize_patch_opt,
 };
 
 pub(super) async fn get_info(State(sup): State<Arc<Supervisor>>) -> impl IntoResponse {
@@ -154,6 +154,10 @@ pub(super) struct SpawnSessionRequest {
     #[serde(default)]
     thread_id: Option<String>,
     driver: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
     workspace: WorkspaceSpec,
     #[serde(default)]
     initial_prompt: Option<String>,
@@ -175,6 +179,8 @@ pub(super) async fn create_session(
             req.title,
             req.thread_id,
             req.driver,
+            req.model,
+            req.effort,
             req.workspace,
             req.initial_prompt,
             req.policy,
@@ -200,6 +206,28 @@ pub(super) async fn rename_session(
     Json(req): Json<RenameSessionRequest>,
 ) -> Response {
     match sup.rename_session_routed(&id, req.title).await {
+        Ok(summary) => Json(summary).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct UpdateSessionConfigRequest {
+    #[serde(default, deserialize_with = "deserialize_patch_opt")]
+    model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_patch_opt")]
+    effort: Option<Option<String>>,
+}
+
+pub(super) async fn update_session_config(
+    State(sup): State<Arc<Supervisor>>,
+    Path(id): Path<SessionId>,
+    Json(req): Json<UpdateSessionConfigRequest>,
+) -> Response {
+    match sup
+        .update_session_config_routed(&id, req.model, req.effort)
+        .await
+    {
         Ok(summary) => Json(summary).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
@@ -282,6 +310,10 @@ pub(super) struct ForkRequest {
     override_driver: Option<String>,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 pub(super) async fn fork_session(
@@ -290,7 +322,14 @@ pub(super) async fn fork_session(
     Json(req): Json<ForkRequest>,
 ) -> Response {
     match sup
-        .fork_session_routed(&id, req.at_seq, req.override_driver, req.title)
+        .fork_session_routed_with_config(
+            &id,
+            req.at_seq,
+            req.override_driver,
+            req.title,
+            req.model,
+            req.effort,
+        )
         .await
     {
         Ok(summary) => (StatusCode::CREATED, Json(summary)).into_response(),

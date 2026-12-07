@@ -2,8 +2,11 @@
 import {
   el,
   escapeHtml,
+  formatEffortLabel,
   formatStateLabel,
   getAttentionSessions,
+  getDriverDescriptor,
+  getEffortOptionsFor,
   getSortedPeers,
   hooks,
   setSidebarCollapsed,
@@ -140,6 +143,27 @@ export function buildPaletteItems(rawQuery) {
         run: () => hooks.openRenameModal(),
       },
       {
+        title: "Switch model…",
+        sub: "model",
+        keywords: "model llm opus sonnet haiku gpt codex custom",
+        run: () => {
+          const sel = el("composer-model");
+          if (sel && !sel.classList.contains("hidden")) sel.focus();
+        },
+      },
+      {
+        title: "Set custom model ID…",
+        sub: "model",
+        keywords: "custom model id bedrock openrouter",
+        run: () => {
+          const s = state.sessions.get(state.activeSessionId);
+          const inp = el("custom-model-input");
+          if (inp && s) inp.value = s.model || "";
+          el("modal-custom-model")?.showModal();
+          setTimeout(() => inp?.focus(), 20);
+        },
+      },
+      {
         title: "Move this session to another machine",
         sub: "move",
         keywords: "hand off move migrate transfer node machine",
@@ -186,6 +210,39 @@ export function buildPaletteItems(rawQuery) {
         dotClass: null,
         run: act.run,
       });
+    }
+  }
+
+  // Dynamic quick Model & Effort switches when filtering in ⌘K
+  const activeSess = state.activeSessionId ? state.sessions.get(state.activeSessionId) : null;
+  if (activeSess && ql) {
+    const desc = getDriverDescriptor(activeSess.owner_node, activeSess.driver);
+    const models = (desc && Array.isArray(desc.models) && desc.models) || [];
+    for (const m of models) {
+      const hay = `model ${m.id} ${m.label} ${m.description || ""}`.toLowerCase();
+      if (hay.includes(ql)) {
+        items.push({
+          group: "Model",
+          title: `Use ${m.label}`,
+          sub: activeSess.model === m.id ? "active" : m.id,
+          dotClass: activeSess.model === m.id ? "dot-running" : null,
+          run: () => hooks.updateActiveSessionConfig({ model: m.id }),
+        });
+      }
+    }
+    const { levels } = getEffortOptionsFor(desc, activeSess.model || "");
+    for (const lv of levels) {
+      const lbl = formatEffortLabel(lv);
+      const hay = `effort thinking reasoning ${lv} ${lbl}`.toLowerCase();
+      if (hay.includes(ql)) {
+        items.push({
+          group: "Effort",
+          title: `Set effort: ${lbl}`,
+          sub: activeSess.effort === lv ? "active" : lv,
+          dotClass: activeSess.effort === lv ? "dot-running" : null,
+          run: () => hooks.updateActiveSessionConfig({ effort: lv }),
+        });
+      }
     }
   }
 

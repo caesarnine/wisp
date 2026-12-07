@@ -4,7 +4,7 @@ use crate::teleport::{
 };
 use crate::{
     AgentDriver, DriverCapabilities, DriverDiagnostic, DriverEvent, DriverHandle,
-    DriverStartContext, binary_in_path, resolve_binary_path, run_probe_cmd,
+    DriverModelCatalog, DriverStartContext, binary_in_path, resolve_binary_path, run_probe_cmd,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -15,7 +15,9 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc};
-use wisp_proto::{ApprovalDecision, DeltaChannel, DriverHealth, PromptMode, new_turn_id};
+use wisp_proto::{
+    ApprovalDecision, DeltaChannel, DriverHealth, ModelOption, PromptMode, new_turn_id,
+};
 
 /// Subprocess adapter driving Pi (`pi.dev`) via `pi --mode rpc` stdio JSON-RPC.
 pub struct PiDriver {
@@ -42,11 +44,185 @@ impl PiDriver {
             .map(PathBuf::from)
             .unwrap_or_else(|_| home_dir().join(".pi").join("agent"))
     }
+
+    fn build_catalog(&self) -> DriverModelCatalog {
+        let thinking_levels = vec![
+            "off".to_string(),
+            "minimal".to_string(),
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+            "xhigh".to_string(),
+        ];
+
+        let agent_dir = self.effective_agent_dir();
+        let settings_json: Option<Value> = std::fs::read_to_string(agent_dir.join("settings.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let default_provider = settings_json
+            .as_ref()
+            .and_then(|v| v.get("defaultProvider"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let default_model = settings_json
+            .as_ref()
+            .and_then(|v| v.get("defaultModel"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let default_thinking = settings_json
+            .as_ref()
+            .and_then(|v| v.get("defaultThinkingLevel"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let default_full = match (default_provider.as_deref(), default_model.as_deref()) {
+            (Some(p), Some(m)) => Some(format!("{p}/{m}")),
+            _ => None,
+        };
+
+        let mut models = Vec::new();
+        // Load any custom provider/model definitions from `~/.pi/agent/models.json`
+        if let Ok(raw) = std::fs::read_to_string(agent_dir.join("models.json")) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(providers) = val.get("providers").and_then(Value::as_object) {
+                    for (prov_name, prov_val) in providers {
+                        if let Some(arr) = prov_val.get("models").and_then(Value::as_array) {
+                            for m in arr {
+                                let Some(mid) = m
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                else {
+                                    continue;
+                                };
+                                let id = format!("{prov_name}/{mid}");
+                                let name = m
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(mid);
+                                let reasoning = m
+                                    .get("reasoning")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true);
+                                let is_default = default_full.as_deref() == Some(id.as_str());
+                                models.push(ModelOption {
+                                    id,
+                                    label: format!("{name} ({prov_name})"),
+                                    description: Some("Configured in Pi models.json".into()),
+                                    effort_levels: if reasoning {
+                                        thinking_levels.clone()
+                                    } else {
+                                        vec!["off".into()]
+                                    },
+                                    default_effort: if reasoning {
+                                        default_thinking.clone()
+                                    } else {
+                                        Some("off".into())
+                                    },
+                                    is_default,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let curated = [
+            (
+                "anthropic/claude-sonnet-4-6",
+                "Claude Sonnet 4.6 (anthropic)",
+                "Balanced coding model",
+                "medium",
+            ),
+            (
+                "anthropic/claude-opus-4-6",
+                "Claude Opus 4.6 (anthropic)",
+                "Deep reasoning",
+                "high",
+            ),
+            (
+                "anthropic/claude-haiku-4-5",
+                "Claude Haiku 4.5 (anthropic)",
+                "Fast & lightweight",
+                "low",
+            ),
+            (
+                "openai/gpt-5.4",
+                "GPT-5.4 (openai)",
+                "OpenAI flagship",
+                "medium",
+            ),
+            (
+                "openai-codex/gpt-5.3-codex",
+                "GPT-5.3 Codex (openai-codex)",
+                "Agentic coding",
+                "medium",
+            ),
+            (
+                "google/gemini-2.5-pro",
+                "Gemini 2.5 Pro (google)",
+                "Google Gemini Pro",
+                "medium",
+            ),
+            (
+                "google/gemini-2.5-flash",
+                "Gemini 2.5 Flash (google)",
+                "Fast multimodal",
+                "low",
+            ),
+        ];
+
+        for (id, label, desc, def_eff) in curated {
+            if !models.iter().any(|m| m.id == id) {
+                models.push(ModelOption {
+                    id: id.into(),
+                    label: label.into(),
+                    description: Some(desc.into()),
+                    effort_levels: thinking_levels.clone(),
+                    default_effort: default_thinking.clone().or_else(|| Some(def_eff.into())),
+                    is_default: default_full.as_deref() == Some(id),
+                });
+            }
+        }
+
+        if let Some(df) = default_full {
+            if !models.iter().any(|m| m.id == df) {
+                models.insert(
+                    0,
+                    ModelOption {
+                        id: df.clone(),
+                        label: df,
+                        description: Some("Configured Pi default".into()),
+                        effort_levels: thinking_levels.clone(),
+                        default_effort: default_thinking,
+                        is_default: true,
+                    },
+                );
+            }
+        }
+
+        DriverModelCatalog {
+            models,
+            effort_levels: thinking_levels,
+            supports_custom_model: true,
+        }
+    }
 }
 
 struct PiHandle {
     stdin: Arc<Mutex<ChildStdin>>,
     child: Arc<Mutex<Child>>,
+    active_model: Arc<Mutex<Option<String>>>,
+    active_effort: Arc<Mutex<Option<String>>>,
 }
 
 impl PiHandle {
@@ -96,6 +272,59 @@ impl DriverHandle for PiHandle {
         self.write_json(&frame).await
     }
 
+    async fn update_config(&self, model: Option<&str>, effort: Option<&str>) -> Result<bool> {
+        let new_model = model.map(String::from);
+        let new_effort = effort.map(String::from);
+
+        let model_changed = {
+            let mut m = self.active_model.lock().await;
+            let changed = *m != new_model;
+            *m = new_model.clone();
+            changed
+        };
+        let effort_changed = {
+            let mut e = self.active_effort.lock().await;
+            let changed = *e != new_effort;
+            *e = new_effort.clone();
+            changed
+        };
+
+        if !model_changed && !effort_changed {
+            return Ok(true);
+        }
+
+        let mut applied_live = true;
+        if model_changed {
+            if let Some((provider, model_id)) = new_model.as_deref().and_then(|s| s.split_once('/'))
+            {
+                let frame = json!({
+                    "id": format!("mdl_{}", ulid::Ulid::new()),
+                    "type": "set_model",
+                    "provider": provider,
+                    "modelId": model_id,
+                });
+                self.write_json(&frame).await?;
+            } else {
+                // Fuzzy pattern or reset to default -> recycle idle process so `--model` / default applies.
+                applied_live = false;
+            }
+        }
+        if effort_changed {
+            if let Some(level) = new_effort.as_deref() {
+                let frame = json!({
+                    "id": format!("thk_{}", ulid::Ulid::new()),
+                    "type": "set_thinking_level",
+                    "level": level,
+                });
+                self.write_json(&frame).await?;
+            } else {
+                applied_live = false;
+            }
+        }
+
+        Ok(applied_live)
+    }
+
     async fn interrupt(&self) -> Result<()> {
         self.write_json(&json!({ "type": "abort" })).await
     }
@@ -139,6 +368,7 @@ impl AgentDriver for PiDriver {
                 status_detail: Some("Pi CLI not found on PATH".into()),
                 install_command: install_cmd,
                 login_command: login_cmd,
+                catalog: self.build_catalog(),
             };
         };
         let path_str = path.display().to_string();
@@ -163,12 +393,14 @@ impl AgentDriver for PiDriver {
                 status_detail: Some("`pi --version` failed".into()),
                 install_command: install_cmd,
                 login_command: login_cmd,
+                catalog: self.build_catalog(),
             };
         }
         let has_auth = self.effective_agent_dir().join("auth.json").is_file()
             || ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"]
                 .iter()
                 .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
+        let catalog = self.build_catalog();
         DriverDiagnostic {
             available: true,
             health: if has_auth {
@@ -185,6 +417,7 @@ impl AgentDriver for PiDriver {
             }),
             install_command: install_cmd,
             login_command: login_cmd,
+            catalog,
         }
     }
 
@@ -205,6 +438,12 @@ impl AgentDriver for PiDriver {
         }
         if let Some(native_id) = &ctx.native_session_id {
             cmd.args(["--session", native_id]);
+        }
+        if let Some(model) = ctx.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.args(["--model", model]);
+        }
+        if let Some(effort) = ctx.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.args(["--thinking", effort]);
         }
         if let Some(mcp) = &ctx.mcp {
             cmd.env("WISP_MCP_CONFIG", &mcp.config_file_path)
@@ -238,6 +477,8 @@ impl AgentDriver for PiDriver {
         let handle = PiHandle {
             stdin: Arc::new(Mutex::new(stdin)),
             child: Arc::clone(&child_arc),
+            active_model: Arc::new(Mutex::new(ctx.model)),
+            active_effort: Arc::new(Mutex::new(ctx.effort)),
         };
 
         // Query initial state immediately so Pi reports its `sessionFile` / `sessionId`

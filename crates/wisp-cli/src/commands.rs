@@ -157,6 +157,8 @@ pub async fn cmd_spawn(
     client: &DaemonClient,
     node: Option<String>,
     driver: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
     workspace: String,
     title: Option<String>,
     prompt: Option<String>,
@@ -222,17 +224,32 @@ pub async fn cmd_spawn(
         "node_id": node,
         "title": title,
         "driver": chosen_driver,
+        "model": model,
+        "effort": effort,
         "workspace": { "path": resolved_workspace },
         "initial_prompt": prompt,
         "isolate_worktree": worktree,
         "branch": branch,
     });
     let resp: SessionSummary = client.post_json("/api/sessions", &body).await?;
+    let mut cfg_parts = Vec::new();
+    if let Some(ref m) = resp.model {
+        cfg_parts.push(m.as_str());
+    }
+    if let Some(ref e) = resp.effort {
+        cfg_parts.push(e.as_str());
+    }
+    let cfg_suffix = if cfg_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", cfg_parts.join(" · "))
+    };
     println!(
-        "Started {} on @{} ({}) · {} · {}",
+        "Started {} on @{} ({}{}) · {} · {}",
         resp.session_id,
         resp.owner_name,
         resp.driver,
+        cfg_suffix,
         resp.state.as_str(),
         resp.workspace_path
     );
@@ -283,6 +300,48 @@ pub async fn cmd_rename(client: &DaemonClient, session_id: String, title: String
         )
         .await?;
     println!("Renamed {} -> \"{}\"", updated.session_id, updated.title);
+    Ok(())
+}
+
+pub async fn cmd_config(
+    client: &DaemonClient,
+    session_id: String,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<()> {
+    if model.is_none() && effort.is_none() {
+        anyhow::bail!("specify --model <MODEL> and/or --effort <EFFORT> (use `default` to reset)");
+    }
+    let mut body = serde_json::Map::new();
+    if let Some(m) = model {
+        let trimmed = m.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            body.insert("model".into(), serde_json::Value::Null);
+        } else {
+            body.insert("model".into(), serde_json::Value::String(trimmed.to_string()));
+        }
+    }
+    if let Some(e) = effort {
+        let trimmed = e.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            body.insert("effort".into(), serde_json::Value::Null);
+        } else {
+            body.insert("effort".into(), serde_json::Value::String(trimmed.to_string()));
+        }
+    }
+    let updated: SessionSummary = client
+        .patch_json(
+            &format!("/api/sessions/{session_id}/config"),
+            &serde_json::Value::Object(body),
+        )
+        .await?;
+    println!(
+        "Updated {} ({}) -> model: {}, effort: {}",
+        updated.session_id,
+        updated.driver,
+        updated.model.as_deref().unwrap_or("default"),
+        updated.effort.as_deref().unwrap_or("default"),
+    );
     Ok(())
 }
 
@@ -467,6 +526,8 @@ pub async fn cmd_fork(
     client: &DaemonClient,
     session_id: String,
     driver: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
     title: Option<String>,
 ) -> Result<()> {
     let forked: SessionSummary = client
@@ -474,6 +535,8 @@ pub async fn cmd_fork(
             &format!("/api/sessions/{session_id}/fork"),
             &serde_json::json!({
                 "override_driver": driver,
+                "model": model,
+                "effort": effort,
                 "title": title,
             }),
         )

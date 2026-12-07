@@ -4,7 +4,7 @@ use crate::teleport::{
 };
 use crate::{
     AgentDriver, DriverCapabilities, DriverDiagnostic, DriverEvent, DriverHandle,
-    DriverStartContext, binary_in_path, resolve_binary_path, run_probe_cmd,
+    DriverModelCatalog, DriverStartContext, binary_in_path, resolve_binary_path, run_probe_cmd,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -19,7 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc};
 use wisp_proto::{
-    ApprovalDecision, DeltaChannel, DriverHealth, PromptMode, TokenUsage, new_turn_id,
+    ApprovalDecision, DeltaChannel, DriverHealth, ModelOption, PromptMode, TokenUsage, new_turn_id,
 };
 
 /// Subprocess adapter driving Claude Code via bidirectional NDJSON (`stream-json`).
@@ -72,6 +72,114 @@ impl ClaudeCodeDriver {
         }
         self.binary.clone()
     }
+
+    fn build_catalog(&self) -> DriverModelCatalog {
+        let mut efforts = vec![
+            "low".to_string(),
+            "medium".to_string(),
+            "high".to_string(),
+            "max".to_string(),
+        ];
+
+        // Inspect ~/.claude/settings.json for any user-configured default model or effortLevel
+        let settings_path = self.effective_config_dir().join("settings.json");
+        let settings_json: Option<Value> = std::fs::read_to_string(&settings_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let configured_model = settings_json
+            .as_ref()
+            .and_then(|v| v.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let configured_effort = settings_json
+            .as_ref()
+            .and_then(|v| v.get("effortLevel"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if let Some(ref ce) = configured_effort {
+            if !efforts.iter().any(|e| e == ce) {
+                efforts.push(ce.clone());
+            }
+        }
+
+        let haiku_efforts = vec!["low".to_string(), "medium".to_string(), "high".to_string()];
+        let mut models = vec![
+            ModelOption {
+                id: "sonnet".into(),
+                label: "Claude Sonnet".into(),
+                description: Some("Balanced everyday coding".into()),
+                effort_levels: efforts.clone(),
+                default_effort: configured_effort.clone().or_else(|| Some("medium".into())),
+                is_default: configured_model.as_deref() == Some("sonnet"),
+            },
+            ModelOption {
+                id: "opus".into(),
+                label: "Claude Opus".into(),
+                description: Some("Deep reasoning & complex refactors".into()),
+                effort_levels: efforts.clone(),
+                default_effort: configured_effort.clone().or_else(|| Some("high".into())),
+                is_default: configured_model.as_deref() == Some("opus"),
+            },
+            ModelOption {
+                id: "haiku".into(),
+                label: "Claude Haiku".into(),
+                description: Some("Fast & lightweight tasks".into()),
+                effort_levels: haiku_efforts,
+                default_effort: Some("low".into()),
+                is_default: configured_model.as_deref() == Some("haiku"),
+            },
+            ModelOption {
+                id: "sonnet[1m]".into(),
+                label: "Claude Sonnet (1M)".into(),
+                description: Some("Extended 1M context window".into()),
+                effort_levels: efforts.clone(),
+                default_effort: configured_effort.clone().or_else(|| Some("medium".into())),
+                is_default: configured_model.as_deref() == Some("sonnet[1m]"),
+            },
+            ModelOption {
+                id: "opus[1m]".into(),
+                label: "Claude Opus (1M)".into(),
+                description: Some("Opus with 1M context window".into()),
+                effort_levels: efforts.clone(),
+                default_effort: configured_effort.clone().or_else(|| Some("high".into())),
+                is_default: configured_model.as_deref() == Some("opus[1m]"),
+            },
+            ModelOption {
+                id: "opusplan".into(),
+                label: "Opus Plan → Sonnet".into(),
+                description: Some("Opus for planning, Sonnet for coding".into()),
+                effort_levels: efforts.clone(),
+                default_effort: configured_effort.clone().or_else(|| Some("high".into())),
+                is_default: configured_model.as_deref() == Some("opusplan"),
+            },
+        ];
+
+        if let Some(cm) = configured_model {
+            if !models.iter().any(|m| m.id == cm) {
+                models.insert(
+                    0,
+                    ModelOption {
+                        id: cm.clone(),
+                        label: cm,
+                        description: Some("Configured in Claude settings".into()),
+                        effort_levels: efforts.clone(),
+                        default_effort: configured_effort,
+                        is_default: true,
+                    },
+                );
+            }
+        }
+
+        DriverModelCatalog {
+            models,
+            effort_levels: efforts,
+            supports_custom_model: true,
+        }
+    }
 }
 
 struct PendingClaudePermission {
@@ -83,6 +191,8 @@ struct ClaudeHandle {
     stdin: Arc<Mutex<ChildStdin>>,
     child: Arc<Mutex<Child>>,
     pending_permissions: Arc<Mutex<HashMap<String, PendingClaudePermission>>>,
+    active_model: Arc<Mutex<Option<String>>>,
+    active_effort: Arc<Mutex<Option<String>>>,
 }
 
 #[async_trait]
@@ -195,6 +305,51 @@ impl DriverHandle for ClaudeHandle {
         Ok(())
     }
 
+    async fn update_config(&self, model: Option<&str>, effort: Option<&str>) -> Result<bool> {
+        let new_model = model.map(String::from);
+        let new_effort = effort.map(String::from);
+
+        let model_changed = {
+            let mut m = self.active_model.lock().await;
+            let changed = *m != new_model;
+            *m = new_model.clone();
+            changed
+        };
+        let effort_changed = {
+            let mut e = self.active_effort.lock().await;
+            let changed = *e != new_effort;
+            *e = new_effort;
+            changed
+        };
+
+        if !model_changed && !effort_changed {
+            return Ok(true);
+        }
+
+        if model_changed {
+            let frame = json!({
+                "type": "control_request",
+                "request_id": format!("mdl_{}", ulid::Ulid::new()),
+                "request": {
+                    "subtype": "set_model",
+                    "model": new_model,
+                }
+            });
+            let mut line = serde_json::to_string(&frame)?;
+            line.push('\n');
+            let mut stdin = self.stdin.lock().await;
+            stdin
+                .write_all(line.as_bytes())
+                .await
+                .context("writing set_model control_request to claude stdin")?;
+            stdin.flush().await?;
+        }
+
+        // Effort level is applied cleanly via `--effort` on startup; if effort changed, ask
+        // supervisor to recycle an idle process (preserving conversation via `--resume`).
+        Ok(!effort_changed)
+    }
+
     async fn interrupt(&self) -> Result<()> {
         let frame = json!({
             "type": "control_request",
@@ -239,6 +394,7 @@ impl AgentDriver for ClaudeCodeDriver {
     fn diagnose(&self) -> DriverDiagnostic {
         let install_cmd = Some("curl -fsSL https://claude.ai/install.sh | bash".to_string());
         let login_cmd = Some("claude auth login".to_string());
+        let catalog = self.build_catalog();
         let bin = self.resolved_binary();
         let Some(path) = resolve_binary_path(&bin) else {
             return DriverDiagnostic {
@@ -249,6 +405,7 @@ impl AgentDriver for ClaudeCodeDriver {
                 status_detail: Some("Claude Code CLI not found on PATH or ~/.local/bin".into()),
                 install_command: install_cmd,
                 login_command: login_cmd,
+                catalog,
             };
         };
         let path_str = path.display().to_string();
@@ -261,6 +418,7 @@ impl AgentDriver for ClaudeCodeDriver {
                 status_detail: Some("`claude --version` timed out or could not execute".into()),
                 install_command: install_cmd,
                 login_command: login_cmd,
+                catalog,
             };
         };
         if !ver_out.status.success() {
@@ -277,6 +435,7 @@ impl AgentDriver for ClaudeCodeDriver {
                 }),
                 install_command: install_cmd,
                 login_command: login_cmd,
+                catalog,
             };
         }
         let version = String::from_utf8_lossy(&ver_out.stdout)
@@ -344,6 +503,7 @@ impl AgentDriver for ClaudeCodeDriver {
             status_detail: Some(detail),
             install_command: install_cmd,
             login_command: login_cmd,
+            catalog,
         }
     }
 
@@ -377,6 +537,12 @@ impl AgentDriver for ClaudeCodeDriver {
         }
         if let Some(native_id) = &ctx.native_session_id {
             cmd.args(["--resume", native_id]);
+        }
+        if let Some(model) = ctx.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.args(["--model", model]);
+        }
+        if let Some(effort) = ctx.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.args(["--effort", effort]);
         }
         if let Some(mcp) = &ctx.mcp {
             cmd.args(["--mcp-config", &mcp.config_file_path.to_string_lossy()]);
@@ -511,6 +677,8 @@ impl AgentDriver for ClaudeCodeDriver {
                 stdin: Arc::new(Mutex::new(stdin)),
                 child,
                 pending_permissions,
+                active_model: Arc::new(Mutex::new(ctx.model)),
+                active_effort: Arc::new(Mutex::new(ctx.effort)),
             }),
             event_rx,
         ))

@@ -4,8 +4,12 @@ import {
   copyText,
   el,
   escapeHtml,
+  formatEffortLabel,
+  formatModelDisplay,
   formatStateLabel,
   formatWorkspaceTail,
+  getDriverDescriptor,
+  getEffortOptionsFor,
   getLocalSessions,
   getOnlineRemotePeers,
   getPeerDrivers,
@@ -67,6 +71,248 @@ export function populateDriverSelect(selectEl, drivers, selectedValue = null) {
   }
   if (selectEl.id === "new-driver") {
     updateNewDriverWarning();
+    syncNewModelAndEffort({ reset: false });
+  } else if (selectEl.id === "fork-driver") {
+    syncForkModelAndEffort({ reset: false });
+  }
+}
+
+export function populateModelSelect(
+  selectEl,
+  driverDesc,
+  selectedModel = "",
+  { compact = false, includeCustom = true } = {}
+) {
+  if (!selectEl) return;
+  const models = (driverDesc && Array.isArray(driverDesc.models) && driverDesc.models) || [];
+  const defaultModel = models.find((m) => m.is_default) || null;
+  selectEl.innerHTML = "";
+
+  const defOpt = document.createElement("option");
+  defOpt.value = "";
+  defOpt.textContent = compact
+    ? "Model: Default"
+    : defaultModel
+      ? `Default (${defaultModel.label})`
+      : "Default";
+  selectEl.appendChild(defOpt);
+
+  for (const m of models) {
+    const opt = document.createElement("option");
+    opt.value = m.id;
+    opt.textContent =
+      compact || !m.description ? m.label : `${m.label} — ${m.description}`;
+    selectEl.appendChild(opt);
+  }
+
+  const chosen = (selectedModel || "").trim();
+  if (chosen && chosen !== "__custom__" && !models.some((m) => m.id === chosen)) {
+    const customExisting = document.createElement("option");
+    customExisting.value = chosen;
+    customExisting.textContent = chosen;
+    selectEl.appendChild(customExisting);
+  }
+
+  if (includeCustom && (!driverDesc || driverDesc.supports_custom_model !== false)) {
+    const customOpt = document.createElement("option");
+    customOpt.value = "__custom__";
+    customOpt.textContent = "Custom model…";
+    selectEl.appendChild(customOpt);
+  }
+
+  if (chosen && Array.from(selectEl.options).some((o) => o.value === chosen)) {
+    selectEl.value = chosen;
+  } else {
+    selectEl.value = "";
+  }
+
+  if (compact) {
+    selectEl.title = chosen
+      ? `Model: ${formatModelDisplay(driverDesc, chosen)} (${chosen})`
+      : defaultModel
+        ? `Model: Default (${defaultModel.label})`
+        : "Model: Default";
+  }
+}
+
+export function populateEffortSelect(
+  selectEl,
+  wrapperEl,
+  driverDesc,
+  modelId = "",
+  selectedEffort = "",
+  { compact = false } = {}
+) {
+  if (!selectEl) return;
+  const { levels, defaultEffort } = getEffortOptionsFor(driverDesc, modelId);
+  const chosen = (selectedEffort || "").trim();
+  const hasOptions = levels.length > 0 || Boolean(chosen);
+
+  if (wrapperEl) {
+    wrapperEl.classList.toggle("hidden", !hasOptions);
+  } else {
+    selectEl.classList.toggle("hidden", !hasOptions);
+  }
+  if (!hasOptions) {
+    selectEl.innerHTML = "";
+    return;
+  }
+
+  selectEl.innerHTML = "";
+  const defOpt = document.createElement("option");
+  defOpt.value = "";
+  if (compact) {
+    defOpt.textContent = "Effort: Default";
+  } else {
+    defOpt.textContent = defaultEffort
+      ? `Default (${formatEffortLabel(defaultEffort)})`
+      : "Default";
+  }
+  selectEl.appendChild(defOpt);
+
+  const list = [...levels];
+  if (chosen && !list.includes(chosen)) {
+    list.push(chosen);
+  }
+  for (const lv of list) {
+    const opt = document.createElement("option");
+    opt.value = lv;
+    opt.textContent = compact ? `Effort: ${formatEffortLabel(lv)}` : formatEffortLabel(lv);
+    selectEl.appendChild(opt);
+  }
+
+  if (chosen && list.includes(chosen)) {
+    selectEl.value = chosen;
+  } else {
+    selectEl.value = "";
+  }
+
+  if (compact) {
+    selectEl.title = chosen
+      ? `Reasoning effort: ${formatEffortLabel(chosen)}`
+      : defaultEffort
+        ? `Reasoning effort: Default (${formatEffortLabel(defaultEffort)})`
+        : "Reasoning effort: Default";
+  }
+}
+
+function readModalModelValue(selectId, customInputId) {
+  const sel = el(selectId);
+  if (!sel) return null;
+  if (sel.value === "__custom__") {
+    const custom = el(customInputId)?.value.trim();
+    return custom || null;
+  }
+  return sel.value.trim() || null;
+}
+
+function syncNewModelAndEffort({ reset = false } = {}) {
+  const nodeSel = el("new-node");
+  const drvSel = el("new-driver");
+  const modelSel = el("new-model");
+  const effortSel = el("new-effort");
+  const customWrap = el("new-model-custom-field");
+  const customInput = el("new-model-custom");
+  if (!drvSel || !modelSel || !effortSel) return;
+
+  const desc = getDriverDescriptor(nodeSel ? nodeSel.value : null, drvSel.value);
+  const prevModel = reset ? "" : modelSel.value;
+  const prevEffort = reset ? "" : effortSel.value;
+  if (reset && customInput) customInput.value = "";
+
+  populateModelSelect(modelSel, desc, prevModel, { compact: false, includeCustom: true });
+  const isCustom = modelSel.value === "__custom__";
+  if (customWrap) customWrap.classList.toggle("hidden", !isCustom);
+
+  const effectiveModel = isCustom ? customInput?.value.trim() || "" : modelSel.value;
+  populateEffortSelect(effortSel, el("new-effort-field"), desc, effectiveModel, prevEffort, {
+    compact: false,
+  });
+}
+
+function syncForkModelAndEffort({ reset = false, model = null, effort = null } = {}) {
+  const s = state.sessions.get(state.activeSessionId);
+  const drvSel = el("fork-driver");
+  const modelSel = el("fork-model");
+  const effortSel = el("fork-effort");
+  const customWrap = el("fork-model-custom-field");
+  const customInput = el("fork-model-custom");
+  if (!drvSel || !modelSel || !effortSel) return;
+
+  const desc = getDriverDescriptor(s ? s.owner_node : null, drvSel.value);
+  const nextModel = model !== null ? model : reset ? "" : modelSel.value;
+  const nextEffort = effort !== null ? effort : reset ? "" : effortSel.value;
+  if (reset && customInput) customInput.value = "";
+
+  populateModelSelect(modelSel, desc, nextModel, { compact: false, includeCustom: true });
+  const isCustom = modelSel.value === "__custom__";
+  if (customWrap) customWrap.classList.toggle("hidden", !isCustom);
+
+  const effectiveModel = isCustom ? customInput?.value.trim() || "" : modelSel.value;
+  populateEffortSelect(effortSel, el("fork-effort-field"), desc, effectiveModel, nextEffort, {
+    compact: false,
+  });
+}
+
+export async function updateActiveSessionConfig(patch) {
+  const sid = state.activeSessionId;
+  if (!sid) return null;
+  const prev = state.sessions.get(sid);
+  if (!prev) return null;
+
+  const desc = getDriverDescriptor(prev.owner_node, prev.driver);
+  const body = {};
+  let autoClearedEffort = false;
+
+  if (Object.prototype.hasOwnProperty.call(patch, "model")) {
+    body.model = patch.model || null;
+    if (!Object.prototype.hasOwnProperty.call(patch, "effort") && prev.effort) {
+      const { levels } = getEffortOptionsFor(desc, body.model || "");
+      if (levels.length > 0 && !levels.includes(prev.effort)) {
+        body.effort = null;
+        autoClearedEffort = true;
+      }
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, "effort")) {
+    body.effort = patch.effort || null;
+  }
+
+  try {
+    const updated = await api(`/api/sessions/${sid}/config`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+    state.sessions.set(updated.session_id, updated);
+    renderActiveHeader();
+    renderSessionList();
+
+    const parts = [];
+    if (Object.prototype.hasOwnProperty.call(body, "model")) {
+      parts.push(
+        updated.model
+          ? `Model: ${formatModelDisplay(desc, updated.model)}`
+          : "Model reset to default"
+      );
+    }
+    if (Object.prototype.hasOwnProperty.call(body, "effort") && !autoClearedEffort) {
+      parts.push(
+        updated.effort
+          ? `Effort: ${formatEffortLabel(updated.effort)}`
+          : "Effort reset to default"
+      );
+    } else if (autoClearedEffort) {
+      parts.push("effort reset to default");
+    }
+    if (prev.state === "running" && prev.driver === "claude" && Object.prototype.hasOwnProperty.call(body, "effort")) {
+      parts.push("applies on next fresh turn");
+    }
+    if (parts.length > 0) showToast(parts.join(" · "));
+    return updated;
+  } catch (err) {
+    showToast(`Failed to update config: ${err.message}`);
+    hooks.updateComposerState();
+    return null;
   }
 }
 
@@ -223,6 +469,7 @@ export function renderDrivers() {
   const selectedNewNode = el("new-node") && el("new-node").value;
   populateDriverSelect(el("new-driver"), getPeerDrivers(selectedNewNode));
   hooks.updateAgentsBadgeDot();
+  hooks.updateComposerState();
   renderEmptyState();
 }
 
@@ -331,6 +578,7 @@ export function openNewSessionForNode(endpointId = null, preselectDriver = null)
   const sel = el("new-node");
   if (sel && endpointId) sel.value = endpointId;
   populateDriverSelect(el("new-driver"), getPeerDrivers(sel ? sel.value : null), preselectDriver);
+  syncNewModelAndEffort({ reset: true });
   updateNewWorkspaceHelpers();
   el("modal-new").showModal();
   setTimeout(() => el("new-title").focus(), 20);
@@ -526,7 +774,12 @@ export function renderActiveHeader() {
   pill.textContent = formatStateLabel(s.state);
   pill.className = `state-pill state-${s.state}`;
   el("active-node-tag").textContent = `@${s.owner_name || "local"}`;
-  el("active-driver-tag").textContent = s.driver;
+  const drvTag = el("active-driver-tag");
+  drvTag.textContent = s.driver;
+  const drvMeta = [s.driver, s.model, s.effort ? `${s.effort} effort` : null]
+    .filter(Boolean)
+    .join(" · ");
+  drvTag.title = drvMeta;
 
   const wsEl = el("active-workspace");
   wsEl.textContent = formatWorkspaceTail(s.workspace_path);
@@ -799,9 +1052,33 @@ export function wireSessionModals() {
 
   el("new-node").onchange = () => {
     populateDriverSelect(el("new-driver"), getPeerDrivers(el("new-node").value));
+    syncNewModelAndEffort({ reset: true });
     updateNewWorkspaceHelpers();
   };
-  el("new-driver").onchange = () => updateNewDriverWarning();
+  el("new-driver").onchange = () => {
+    updateNewDriverWarning();
+    syncNewModelAndEffort({ reset: true });
+  };
+  el("new-model").onchange = () => {
+    const isCustom = el("new-model").value === "__custom__";
+    el("new-model-custom-field")?.classList.toggle("hidden", !isCustom);
+    if (isCustom) {
+      setTimeout(() => el("new-model-custom")?.focus(), 10);
+    }
+    const desc = getDriverDescriptor(el("new-node")?.value, el("new-driver")?.value);
+    const prevEffort = el("new-effort")?.value || "";
+    const effectiveModel = isCustom
+      ? el("new-model-custom")?.value.trim() || ""
+      : el("new-model").value;
+    populateEffortSelect(
+      el("new-effort"),
+      el("new-effort-field"),
+      desc,
+      effectiveModel,
+      prevEffort,
+      { compact: false }
+    );
+  };
   el("new-workspace").oninput = () => updateNewWorkspaceHelpers();
 
   if (el("new-worktree")) {
@@ -815,10 +1092,14 @@ export function wireSessionModals() {
     try {
       const isolate = Boolean(el("new-worktree") && el("new-worktree").checked);
       const branch = isolate && el("new-branch") ? el("new-branch").value.trim() || null : null;
+      const model = readModalModelValue("new-model", "new-model-custom");
+      const effort = el("new-effort")?.value.trim() || null;
       await spawnSession({
         node_id: el("new-node").value || null,
         title: el("new-title").value.trim() || null,
         driver: el("new-driver").value,
+        model,
+        effort,
         workspace: { path: el("new-workspace").value.trim() || "." },
         initial_prompt: el("new-prompt").value.trim() || null,
         isolate_worktree: isolate,
@@ -826,6 +1107,8 @@ export function wireSessionModals() {
       });
       el("new-title").value = "";
       el("new-prompt").value = "";
+      if (el("new-model-custom")) el("new-model-custom").value = "";
+      el("new-model-custom-field")?.classList.add("hidden");
       if (el("new-worktree")) el("new-worktree").checked = false;
       if (el("new-branch")) el("new-branch").value = "";
       el("new-branch-field")?.classList.add("hidden");
@@ -1036,18 +1319,48 @@ export function wireSessionModals() {
     const s = state.sessions.get(state.activeSessionId);
     el("fork-title").value = `${s.title} (fork)`;
     populateDriverSelect(el("fork-driver"), getPeerDrivers(s.owner_node), s.driver);
+    syncForkModelAndEffort({
+      reset: false,
+      model: s.model || "",
+      effort: s.effort || "",
+    });
     el("modal-fork").showModal();
+  };
+
+  el("fork-driver").onchange = () => syncForkModelAndEffort({ reset: true });
+  el("fork-model").onchange = () => {
+    const isCustom = el("fork-model").value === "__custom__";
+    el("fork-model-custom-field")?.classList.toggle("hidden", !isCustom);
+    if (isCustom) setTimeout(() => el("fork-model-custom")?.focus(), 10);
+    const s = state.sessions.get(state.activeSessionId);
+    const desc = getDriverDescriptor(s ? s.owner_node : null, el("fork-driver")?.value);
+    const prevEffort = el("fork-effort")?.value || "";
+    const effectiveModel = isCustom
+      ? el("fork-model-custom")?.value.trim() || ""
+      : el("fork-model").value;
+    populateEffortSelect(
+      el("fork-effort"),
+      el("fork-effort-field"),
+      desc,
+      effectiveModel,
+      prevEffort,
+      { compact: false }
+    );
   };
 
   el("form-fork").onsubmit = async (e) => {
     e.preventDefault();
     if (!state.activeSessionId) return;
     try {
+      const model = readModalModelValue("fork-model", "fork-model-custom");
+      const effort = el("fork-effort")?.value.trim() || null;
       const forked = await api(`/api/sessions/${state.activeSessionId}/fork`, {
         method: "POST",
         body: JSON.stringify({
           title: el("fork-title").value.trim() || null,
           override_driver: el("fork-driver").value,
+          model,
+          effort,
         }),
       });
       state.sessions.set(forked.session_id, forked);
@@ -1058,6 +1371,23 @@ export function wireSessionModals() {
       showToast(err.message);
     }
   };
+
+  // Custom model modal (for live composer custom model entry)
+  const customDlg = el("modal-custom-model");
+  if (customDlg) {
+    customDlg.addEventListener("close", () => {
+      hooks.updateComposerState();
+    });
+  }
+  const customForm = el("form-custom-model");
+  if (customForm) {
+    customForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const val = el("custom-model-input")?.value.trim() || "";
+      el("modal-custom-model")?.close();
+      await updateActiveSessionConfig({ model: val || null });
+    };
+  }
 
   // Message another session modal
   el("btn-msg-peer").onclick = () => {

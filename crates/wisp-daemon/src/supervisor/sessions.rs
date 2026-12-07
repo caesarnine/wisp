@@ -124,6 +124,8 @@ impl Supervisor {
             title,
             thread_id,
             driver_name,
+            None,
+            None,
             workspace,
             initial_prompt,
             policy,
@@ -141,6 +143,8 @@ impl Supervisor {
         title: Option<String>,
         thread_id: Option<ThreadId>,
         driver_name: String,
+        model: Option<String>,
+        effort: Option<String>,
         workspace: WorkspaceSpec,
         initial_prompt: Option<String>,
         policy: SessionPolicy,
@@ -157,6 +161,8 @@ impl Supervisor {
                             title,
                             thread_id,
                             driver: driver_name,
+                            model,
+                            effort,
                             workspace,
                             initial_prompt,
                             policy,
@@ -179,6 +185,8 @@ impl Supervisor {
             title,
             thread_id,
             driver_name,
+            model,
+            effort,
             workspace,
             initial_prompt,
             policy,
@@ -202,6 +210,8 @@ impl Supervisor {
             title,
             thread_id,
             driver_name,
+            None,
+            None,
             workspace,
             initial_prompt,
             policy,
@@ -227,6 +237,8 @@ impl Supervisor {
             title,
             thread_id,
             driver_name,
+            None,
+            None,
             workspace,
             initial_prompt,
             policy,
@@ -243,6 +255,8 @@ impl Supervisor {
         title: Option<String>,
         thread_id: Option<ThreadId>,
         driver_name: String,
+        model: Option<String>,
+        effort: Option<String>,
         workspace: WorkspaceSpec,
         initial_prompt: Option<String>,
         policy: SessionPolicy,
@@ -302,9 +316,16 @@ impl Supervisor {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| format!("{driver_name} session"));
 
-        let (summary, created_ev) =
-            self.store
-                .create_session(title, thread_id, driver_name, ws, policy, None)?;
+        let (summary, created_ev) = self.store.create_session_with_config(
+            title,
+            thread_id,
+            driver_name,
+            model,
+            effort,
+            ws,
+            policy,
+            None,
+        )?;
         let tagged = self.tag_local(summary);
         self.emit_local(created_ev, tagged.clone());
 
@@ -371,6 +392,8 @@ impl Supervisor {
             session_id: session_id.to_string(),
             workspace_path: PathBuf::from(&row.summary.workspace_path),
             native_session_id: row.summary.native_session_id.clone(),
+            model: row.summary.model.clone(),
+            effort: row.summary.effort.clone(),
             handoff_context: None,
             mcp,
         };
@@ -866,6 +889,85 @@ impl Supervisor {
         Ok(tagged)
     }
 
+    pub async fn update_session_config_routed(
+        self: &Arc<Self>,
+        session_id: &str,
+        model: Option<Option<String>>,
+        effort: Option<Option<String>>,
+    ) -> Result<SessionSummary> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => self.update_session_config(session_id, model, effort).await,
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::UpdateSessionConfig {
+                            session_id: session_id.to_string(),
+                            model,
+                            effort,
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::Session { session } => {
+                        self.emit_summary_only(session.clone(), false);
+                        Ok(session)
+                    }
+                    other => bail!("unexpected remote UpdateSessionConfig response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    pub async fn update_session_config(
+        self: &Arc<Self>,
+        session_id: &str,
+        model: Option<Option<String>>,
+        effort: Option<Option<String>>,
+    ) -> Result<SessionSummary> {
+        let lock = self.session_wake_lock(session_id).await;
+        let _wake_guard = lock.lock().await;
+
+        let (ev, sum) = self
+            .store
+            .update_session_config(session_id, model, effort)?;
+        let tagged = self.tag_local(sum);
+        self.emit_local(ev, tagged.clone());
+
+        let warm_handle = self.actors.read().await.get(session_id).cloned();
+        if let Some(handle) = warm_handle {
+            let applied_live = match handle
+                .update_config(tagged.model.as_deref(), tagged.effort.as_deref())
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    warn!(session_id, ?err, "live driver update_config failed; will recycle if idle");
+                    false
+                }
+            };
+            // If the driver requires fresh startup flags (e.g. Claude `--effort` change) and is idle,
+            // recycle the subprocess cleanly so the next prompt resumes with the updated config.
+            if !applied_live && tagged.state == SessionState::Idle {
+                if let Some(removed) = self.actors.write().await.remove(session_id) {
+                    let _ = removed.shutdown().await;
+                }
+                self.cleanup_mcp_session(session_id).await;
+                if let Ok((st_ev, st_sum)) = self.store.set_state(
+                    session_id,
+                    SessionState::Cold,
+                    Some("config_updated".into()),
+                ) {
+                    let st_tagged = self.tag_local(st_sum);
+                    self.emit_local(st_ev, st_tagged.clone());
+                    return Ok(st_tagged);
+                }
+            }
+        }
+
+        Ok(tagged)
+    }
+
     pub async fn delete_session_routed(self: &Arc<Self>, session_id: &str) -> Result<bool> {
         match self.route_owner(session_id)? {
             SessionOwner::Local => self.delete_session(session_id).await,
@@ -920,10 +1022,37 @@ impl Supervisor {
         override_driver: Option<String>,
         title: Option<String>,
     ) -> Result<SessionSummary> {
+        self.fork_session_routed_with_config(
+            source_session_id,
+            at_seq,
+            override_driver,
+            title,
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn fork_session_routed_with_config(
+        self: &Arc<Self>,
+        source_session_id: &str,
+        at_seq: Option<u64>,
+        override_driver: Option<String>,
+        title: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<SessionSummary> {
         match self.route_owner(source_session_id)? {
             SessionOwner::Local => {
-                self.fork_session(source_session_id, at_seq, override_driver, title)
-                    .await
+                self.fork_session_with_config(
+                    source_session_id,
+                    at_seq,
+                    override_driver,
+                    title,
+                    model,
+                    effort,
+                )
+                .await
             }
             SessionOwner::Remote(peer_id) => {
                 match self
@@ -934,6 +1063,8 @@ impl Supervisor {
                             at_seq,
                             override_driver,
                             title,
+                            model,
+                            effort,
                         },
                     )
                     .await?
@@ -955,14 +1086,32 @@ impl Supervisor {
         override_driver: Option<String>,
         title: Option<String>,
     ) -> Result<SessionSummary> {
+        self.fork_session_with_config(source_session_id, at_seq, override_driver, title, None, None)
+            .await
+    }
+
+    pub async fn fork_session_with_config(
+        self: &Arc<Self>,
+        source_session_id: &str,
+        at_seq: Option<u64>,
+        override_driver: Option<String>,
+        title: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<SessionSummary> {
         if let Some(ref d) = override_driver {
             if self.drivers.get(d).is_none() {
                 bail!("unknown driver '{d}'");
             }
         }
-        let (summary, events) =
-            self.store
-                .fork_session(source_session_id, at_seq, override_driver, title)?;
+        let (summary, events) = self.store.fork_session_with_config(
+            source_session_id,
+            at_seq,
+            override_driver,
+            title,
+            model,
+            effort,
+        )?;
         let tagged = self.tag_local(summary);
         let _ = self.store.upsert_directory_summary(&tagged);
         for ev in events {

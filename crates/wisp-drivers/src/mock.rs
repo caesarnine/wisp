@@ -1,6 +1,6 @@
 use crate::{
     AgentDriver, DriverCapabilities, DriverDiagnostic, DriverEvent, DriverHandle,
-    DriverStartContext,
+    DriverModelCatalog, DriverStartContext,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use wisp_proto::{
-    ApprovalDecision, DeltaChannel, DriverHealth, PromptMode, TokenUsage, new_turn_id,
+    ApprovalDecision, DeltaChannel, DriverHealth, ModelOption, PromptMode, TokenUsage, new_turn_id,
 };
 
 /// Deterministic, zero-cost interactive driver that exercises every wisp actor primitive:
@@ -29,6 +29,8 @@ struct MockHandle {
     steer_notes: Arc<Mutex<Vec<String>>>,
     pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
     interrupted: Arc<Mutex<bool>>,
+    active_model: Arc<Mutex<Option<String>>>,
+    active_effort: Arc<Mutex<Option<String>>>,
 }
 
 #[async_trait]
@@ -60,6 +62,12 @@ impl DriverHandle for MockHandle {
             let _ = tx.send(decision);
         }
         Ok(())
+    }
+
+    async fn update_config(&self, model: Option<&str>, effort: Option<&str>) -> Result<bool> {
+        *self.active_model.lock().await = model.map(String::from);
+        *self.active_effort.lock().await = effort.map(String::from);
+        Ok(true)
     }
 
     async fn interrupt(&self) -> Result<()> {
@@ -95,6 +103,7 @@ impl AgentDriver for MockDriver {
     }
 
     fn diagnose(&self) -> DriverDiagnostic {
+        let efforts = vec!["low".into(), "medium".into(), "high".into()];
         DriverDiagnostic {
             available: true,
             health: DriverHealth::Ready,
@@ -103,6 +112,36 @@ impl AgentDriver for MockDriver {
             status_detail: Some("Always ready (zero-cost simulator)".into()),
             install_command: None,
             login_command: None,
+            catalog: DriverModelCatalog {
+                models: vec![
+                    ModelOption {
+                        id: "mock-balanced".into(),
+                        label: "Mock Balanced".into(),
+                        description: Some("Default demo model".into()),
+                        effort_levels: efforts.clone(),
+                        default_effort: Some("medium".into()),
+                        is_default: true,
+                    },
+                    ModelOption {
+                        id: "mock-fast".into(),
+                        label: "Mock Fast".into(),
+                        description: Some("Lightweight simulator".into()),
+                        effort_levels: vec!["low".into(), "medium".into()],
+                        default_effort: Some("low".into()),
+                        is_default: false,
+                    },
+                    ModelOption {
+                        id: "mock-deep".into(),
+                        label: "Mock Deep".into(),
+                        description: Some("Thorough reasoning simulator".into()),
+                        effort_levels: efforts.clone(),
+                        default_effort: Some("high".into()),
+                        is_default: false,
+                    },
+                ],
+                effort_levels: efforts,
+                supports_custom_model: true,
+            },
         }
     }
 
@@ -116,10 +155,14 @@ impl AgentDriver for MockDriver {
         let pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let interrupted = Arc::new(Mutex::new(false));
+        let active_model = Arc::new(Mutex::new(ctx.model.clone()));
+        let active_effort = Arc::new(Mutex::new(ctx.effort.clone()));
 
         let steer_clone = steer_notes.clone();
         let approvals_clone = pending_approvals.clone();
         let interrupted_clone = interrupted.clone();
+        let model_clone = active_model.clone();
+        let effort_clone = active_effort.clone();
 
         tokio::spawn(async move {
             let resumed = ctx.native_session_id.is_some();
@@ -159,17 +202,27 @@ impl AgentDriver for MockDriver {
                         let lower = user_prompt.to_lowercase();
 
                         // 1. Stream reasoning delta
+                        let cur_model = model_clone.lock().await.clone();
+                        let cur_effort = effort_clone.lock().await.clone();
+                        let cfg_tag = match (cur_model.as_deref(), cur_effort.as_deref()) {
+                            (Some(m), Some(e)) => format!(" [{m} · {e} effort]"),
+                            (Some(m), None) => format!(" [{m}]"),
+                            (None, Some(e)) => format!(" [{e} effort]"),
+                            (None, None) => String::new(),
+                        };
                         let reasoning = if resumed && turn_counter == 1 {
                             format!(
-                                "Cold-resumed native session {} in {}. Reviewing request: \"{}\"",
+                                "Cold-resumed native session {} in {}{}. Reviewing request: \"{}\"",
                                 native_id,
                                 ctx.workspace_path.display(),
+                                cfg_tag,
                                 truncate(user_prompt, 80)
                             )
                         } else {
                             format!(
-                                "Analyzing workspace {} for request: \"{}\"",
+                                "Analyzing workspace {}{} for request: \"{}\"",
                                 ctx.workspace_path.display(),
+                                cfg_tag,
                                 truncate(user_prompt, 80)
                             )
                         };
@@ -427,6 +480,8 @@ impl AgentDriver for MockDriver {
                 steer_notes,
                 pending_approvals,
                 interrupted,
+                active_model,
+                active_effort,
             }),
             event_rx,
         ))

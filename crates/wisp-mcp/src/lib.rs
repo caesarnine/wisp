@@ -209,6 +209,8 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "node": { "type": "string", "description": "Target node name or EndpointId prefix (omit for local node)" },
                     "driver": { "type": "string", "description": "Agent driver: claude, codex, pi, or mock" },
+                    "model": { "type": "string", "description": "Optional model ID or alias for the agent driver (e.g., sonnet, opus, gpt-5.4)" },
+                    "effort": { "type": "string", "description": "Optional reasoning/thinking effort level (e.g., low, medium, high, max, xhigh)" },
                     "title": { "type": "string", "description": "Optional human-readable title for the spawned session" },
                     "workspace": { "type": "string", "description": "Optional workspace path on the target node" },
                     "prompt": { "type": "string", "description": "Optional initial prompt for the new agent" },

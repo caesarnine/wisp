@@ -1,11 +1,11 @@
 use crate::{
     AgentDriver, DriverCapabilities, DriverDiagnostic, DriverEvent, DriverHandle,
-    DriverStartContext, binary_in_path, resolve_binary_path,
+    DriverModelCatalog, DriverStartContext, binary_in_path, resolve_binary_path,
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -88,6 +88,7 @@ struct AcpHandle {
     next_id: Arc<AtomicI64>,
     session_id: Arc<Mutex<Option<String>>>,
     active_turn_id: Arc<Mutex<Option<String>>>,
+    prompt_rpc_ids: Arc<Mutex<HashSet<i64>>>,
     pending_permissions: Arc<Mutex<HashMap<String, AcpPendingPermission>>>,
 }
 
@@ -129,6 +130,7 @@ impl DriverHandle for AcpHandle {
         *self.active_turn_id.lock().await = Some(turn_id);
 
         let id = self.alloc_id();
+        self.prompt_rpc_ids.lock().await.insert(id);
         let frame = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -206,6 +208,41 @@ impl DriverHandle for AcpHandle {
         self.write_json(&frame).await
     }
 
+    async fn update_config(&self, model: Option<&str>, effort: Option<&str>) -> Result<bool> {
+        let Some(sid) = self.session_id.lock().await.clone() else {
+            return Ok(false);
+        };
+        if let Some(m) = model {
+            let id = self.alloc_id();
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": sid,
+                    "configId": "model",
+                    "value": m,
+                }
+            });
+            self.write_json(&frame).await?;
+        }
+        if let Some(e) = effort {
+            let id = self.alloc_id();
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": sid,
+                    "configId": "thought_level",
+                    "value": e,
+                }
+            });
+            self.write_json(&frame).await?;
+        }
+        Ok(model.is_some() || effort.is_some())
+    }
+
     async fn interrupt(&self) -> Result<()> {
         let sid = self
             .session_id
@@ -250,6 +287,11 @@ impl AgentDriver for AcpDriver {
 
     fn diagnose(&self) -> DriverDiagnostic {
         let install_cmd = Some("npm install -g opencode-ai".to_string());
+        let catalog = DriverModelCatalog {
+            models: Vec::new(),
+            effort_levels: vec!["low".into(), "medium".into(), "high".into()],
+            supports_custom_model: true,
+        };
         if let Some((bin, args)) = self.resolve_launch() {
             let resolved = resolve_binary_path(&bin)
                 .map(|p| p.display().to_string())
@@ -267,6 +309,7 @@ impl AgentDriver for AcpDriver {
                 status_detail: Some(detail),
                 install_command: install_cmd,
                 login_command: None,
+                catalog,
             }
         } else {
             DriverDiagnostic {
@@ -279,6 +322,7 @@ impl AgentDriver for AcpDriver {
                 ),
                 install_command: install_cmd,
                 login_command: None,
+                catalog,
             }
         }
     }
@@ -313,6 +357,7 @@ impl AgentDriver for AcpDriver {
         let next_id = Arc::new(AtomicI64::new(10));
         let session_id = Arc::new(Mutex::new(ctx.native_session_id.clone()));
         let active_turn_id = Arc::new(Mutex::new(None::<String>));
+        let prompt_rpc_ids = Arc::new(Mutex::new(HashSet::<i64>::new()));
         let pending_permissions = Arc::new(Mutex::new(HashMap::<String, AcpPendingPermission>::new()));
 
         let (tx, rx) = mpsc::channel(256);
@@ -400,7 +445,11 @@ impl AgentDriver for AcpDriver {
         // Parse ACP JSON-RPC stdout frames
         let sid_ref = Arc::clone(&session_id);
         let turn_ref = Arc::clone(&active_turn_id);
+        let prompt_ids_ref = Arc::clone(&prompt_rpc_ids);
         let perm_ref = Arc::clone(&pending_permissions);
+        let stdin_cfg = Arc::clone(&stdin);
+        let init_model = ctx.model.clone();
+        let init_effort = ctx.effort.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -591,27 +640,66 @@ impl AgentDriver for AcpDriver {
                                         native_id: sid.to_string(),
                                     })
                                     .await;
+                                // Apply initial model / effort via ACP session/set_config_option (ids 3 & 4)
+                                if init_model.is_some() || init_effort.is_some() {
+                                    let mut s = stdin_cfg.lock().await;
+                                    if let Some(ref m) = init_model {
+                                        let req = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": 3,
+                                            "method": "session/set_config_option",
+                                            "params": {
+                                                "sessionId": sid,
+                                                "configId": "model",
+                                                "value": m,
+                                            }
+                                        });
+                                        if let Ok(mut line) = serde_json::to_string(&req) {
+                                            line.push('\n');
+                                            let _ = s.write_all(line.as_bytes()).await;
+                                        }
+                                    }
+                                    if let Some(ref e) = init_effort {
+                                        let req = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": 4,
+                                            "method": "session/set_config_option",
+                                            "params": {
+                                                "sessionId": sid,
+                                                "configId": "thought_level",
+                                                "value": e,
+                                            }
+                                        });
+                                        if let Ok(mut line) = serde_json::to_string(&req) {
+                                            line.push('\n');
+                                            let _ = s.write_all(line.as_bytes()).await;
+                                        }
+                                    }
+                                    let _ = s.flush().await;
+                                }
                             }
-                        } else if id_val.as_i64().unwrap_or(0) >= 10 {
-                            // Response to session/prompt -> turn completed!
-                            let stop_reason = result
-                                .get("stopReason")
-                                .and_then(Value::as_str)
-                                .unwrap_or("end_turn")
-                                .to_string();
-                            let turn_id = turn_ref
-                                .lock()
-                                .await
-                                .take()
-                                .unwrap_or_else(|| "acp_turn".into());
-                            let _ = tx
-                                .send(DriverEvent::TurnCompleted {
-                                    turn_id,
-                                    usage: None,
-                                    stop_reason,
-                                    raw: Some(val),
-                                })
-                                .await;
+                        } else if let Some(id_num) = id_val.as_i64() {
+                            if prompt_ids_ref.lock().await.remove(&id_num) {
+                                // Response to session/prompt -> turn completed!
+                                let stop_reason = result
+                                    .get("stopReason")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("end_turn")
+                                    .to_string();
+                                let turn_id = turn_ref
+                                    .lock()
+                                    .await
+                                    .take()
+                                    .unwrap_or_else(|| "acp_turn".into());
+                                let _ = tx
+                                    .send(DriverEvent::TurnCompleted {
+                                        turn_id,
+                                        usage: None,
+                                        stop_reason,
+                                        raw: Some(val),
+                                    })
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -630,6 +718,7 @@ impl AgentDriver for AcpDriver {
                 next_id,
                 session_id,
                 active_turn_id,
+                prompt_rpc_ids,
                 pending_permissions,
             }),
             rx,

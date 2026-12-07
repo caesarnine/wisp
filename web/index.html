@@ -516,6 +516,20 @@
                       >
                         @ Send to
                       </button>
+                      <div id="composer-config-controls" class="composer-config-controls">
+                        <select
+                          id="composer-model"
+                          class="composer-select"
+                          aria-label="Session model"
+                          title="Model for this session"
+                        ></select>
+                        <select
+                          id="composer-effort"
+                          class="composer-select"
+                          aria-label="Reasoning effort"
+                          title="Reasoning effort level"
+                        ></select>
+                      </div>
                     </div>
                     <div class="composer-bar-right">
                       <span id="composer-hint" class="composer-hint mono-subtle">Shift+↵ newline</span>
@@ -861,6 +875,47 @@
       </form>
     </dialog>
 
+    <!-- Custom Model Modal (for live composer custom model entry) -->
+    <dialog id="modal-custom-model" class="modal">
+      <form id="form-custom-model" method="dialog" class="modal-body">
+        <header class="modal-header">
+          <h3>Custom Model</h3>
+          <button
+            type="button"
+            class="icon-btn"
+            data-close-modal="modal-custom-model"
+            aria-label="Close"
+          >
+            ✕
+          </button>
+        </header>
+        <p class="modal-desc">
+          Enter any model alias or provider-specific ID supported by this agent (leave blank to use
+          the agent's default).
+        </p>
+        <label class="field">
+          <span>Model ID</span>
+          <input
+            id="custom-model-input"
+            type="text"
+            placeholder="e.g., claude-sonnet-4-6, gpt-5.4, or provider/model"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </label>
+        <footer class="modal-footer">
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            data-close-modal="modal-custom-model"
+          >
+            Cancel
+          </button>
+          <button type="submit" class="btn btn-primary btn-sm">Apply Model</button>
+        </footer>
+      </form>
+    </dialog>
+
     <!-- Share File Modal -->
     <dialog id="modal-share" class="modal">
       <form id="form-share" method="dialog" class="modal-body">
@@ -923,6 +978,24 @@
           <select id="new-driver"></select>
           <div id="new-driver-warning" class="inline-warn-box hidden"></div>
         </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="new-model">Model</label>
+            <select id="new-model"></select>
+          </div>
+          <div id="new-effort-field" class="field">
+            <label for="new-effort">Effort</label>
+            <select id="new-effort"></select>
+          </div>
+        </div>
+        <label id="new-model-custom-field" class="field hidden">
+          <span>Custom Model ID</span>
+          <input
+            id="new-model-custom"
+            type="text"
+            placeholder="e.g., claude-sonnet-4-6, gpt-5.4, or provider/model"
+          />
+        </label>
         <div class="field">
           <label for="new-workspace">Folder</label>
           <input id="new-workspace" type="text" value="." required />
@@ -973,6 +1046,24 @@
         <label class="field">
           <span>Agent</span>
           <select id="fork-driver"></select>
+        </label>
+        <div class="field-row">
+          <div class="field">
+            <label for="fork-model">Model</label>
+            <select id="fork-model"></select>
+          </div>
+          <div id="fork-effort-field" class="field">
+            <label for="fork-effort">Effort</label>
+            <select id="fork-effort"></select>
+          </div>
+        </div>
+        <label id="fork-model-custom-field" class="field hidden">
+          <span>Custom Model ID</span>
+          <input
+            id="fork-model-custom"
+            type="text"
+            placeholder="e.g., claude-sonnet-4-6, gpt-5.4, or provider/model"
+          />
         </label>
         <footer class="modal-footer">
           <button type="button" class="btn btn-secondary btn-sm" data-close-modal="modal-fork">

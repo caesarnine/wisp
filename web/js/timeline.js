@@ -616,7 +616,16 @@ function renderEventEntry(wrap, ev) {
   }
 
   if (k.type === "session_created") {
-    wrap.innerHTML = `<div class="entry-system">Session started · <code>${escapeHtml(k.driver)}</code> · ${escapeHtml(formatWorkspaceTail(k.workspace.path))}</div>`;
+    const cfgBits = [k.model, k.effort ? `${k.effort} effort` : null].filter(Boolean).join(" · ");
+    const cfgStr = cfgBits ? ` (${escapeHtml(cfgBits)})` : "";
+    wrap.innerHTML = `<div class="entry-system">Session started · <code>${escapeHtml(k.driver)}</code>${cfgStr} · ${escapeHtml(formatWorkspaceTail(k.workspace.path))}</div>`;
+    return;
+  }
+
+  if (k.type === "session_config_updated") {
+    const modelLabel = k.model ? `<code>${escapeHtml(k.model)}</code>` : "default model";
+    const effortLabel = k.effort ? `<code>${escapeHtml(k.effort)}</code> effort` : "default effort";
+    wrap.innerHTML = `<div class="entry-system">Config updated · ${modelLabel} · ${effortLabel}</div>`;
     return;
   }
 

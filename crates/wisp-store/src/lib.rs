@@ -6,7 +6,7 @@ use wisp_proto::{
     AgentEnvelope, ApprovalDecision, ApprovalId, DriverDescriptor, EndpointId, EventKind,
     EventRecord, MessageId, MigrationAck, MigrationBundle, PeerInfo, PeerRole, PendingApproval,
     SessionId, SessionPolicy, SessionState, SessionSummary, ThreadId, WorkspaceSpec,
-    new_session_id, new_thread_id, now_ms,
+    new_session_id, new_thread_id, normalize_config_value, now_ms,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     generation          INTEGER NOT NULL DEFAULT 1,
     driver              TEXT NOT NULL,
     native_session_id   TEXT,
+    model               TEXT,
+    effort              TEXT,
     workspace_path      TEXT NOT NULL,
     repo_url            TEXT,
     state               TEXT NOT NULL,
@@ -162,12 +164,14 @@ impl Store {
         .context("configuring sqlite pragmas")?;
         conn.execute_batch(SCHEMA_SQL)
             .context("applying wisp sqlite schema")?;
-        // Idempotent upgrades for Phase 1 SQLite files created before addr_json / summary_json.
+        // Idempotent upgrades for existing SQLite files.
         let _ = conn.execute("ALTER TABLE peers ADD COLUMN addr_json TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE session_directory ADD COLUMN summary_json TEXT",
             [],
         );
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN model TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN effort TEXT", []);
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -198,6 +202,49 @@ impl Store {
         Ok(row.summary)
     }
 
+    pub fn update_session_config(
+        &self,
+        session_id: &str,
+        model_patch: Option<Option<String>>,
+        effort_patch: Option<Option<String>>,
+    ) -> Result<(EventRecord, SessionSummary)> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing = fetch_session_row_tx(&tx, session_id)?
+            .ok_or_else(|| anyhow!("session '{session_id}' not found"))?;
+        if existing.summary.state == SessionState::Moved {
+            bail!("session {session_id} has moved to another node (read-only tombstone)");
+        }
+
+        let new_model = match model_patch {
+            Some(m) => normalize_config_value(m),
+            None => existing.summary.model.clone(),
+        };
+        let new_effort = match effort_patch {
+            Some(e) => normalize_config_value(e),
+            None => existing.summary.effort.clone(),
+        };
+
+        let ts = now_ms();
+        tx.execute(
+            "UPDATE sessions SET model = ?1, effort = ?2, updated_at_ms = ?3 WHERE session_id = ?4",
+            params![new_model, new_effort, ts, session_id],
+        )?;
+
+        let res = append_event_tx(
+            &tx,
+            session_id,
+            EventKind::SessionConfigUpdated {
+                model: new_model,
+                effort: new_effort,
+            },
+            None,
+        )?;
+        tx.commit()?;
+        Ok(res)
+    }
+
     pub fn delete_session(&self, session_id: &str) -> Result<bool> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -222,6 +269,30 @@ impl Store {
         policy: SessionPolicy,
         forked_from: Option<SessionId>,
     ) -> Result<(SessionSummary, EventRecord)> {
+        self.create_session_with_config(
+            title,
+            thread_id,
+            driver,
+            None,
+            None,
+            workspace,
+            policy,
+            forked_from,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_with_config(
+        &self,
+        title: String,
+        thread_id: Option<ThreadId>,
+        driver: String,
+        model: Option<String>,
+        effort: Option<String>,
+        workspace: WorkspaceSpec,
+        policy: SessionPolicy,
+        forked_from: Option<SessionId>,
+    ) -> Result<(SessionSummary, EventRecord)> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -229,17 +300,21 @@ impl Store {
         let thread_id = thread_id.unwrap_or_else(new_thread_id);
         let ts = now_ms();
         let policy_json = serde_json::to_string(&policy)?;
+        let model = normalize_config_value(model);
+        let effort = normalize_config_value(effort);
 
         tx.execute(
             "INSERT INTO sessions (
-                session_id, thread_id, title, generation, driver, native_session_id,
+                session_id, thread_id, title, generation, driver, native_session_id, model, effort,
                 workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms
-             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?6, 'cold', NULL, ?7, 1, ?8)",
+             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?6, ?7, ?8, 'cold', NULL, ?9, 1, ?10)",
             params![
                 session_id,
                 thread_id,
                 title,
                 driver,
+                model,
+                effort,
                 workspace.path,
                 workspace.repo_url,
                 policy_json,
@@ -253,6 +328,8 @@ impl Store {
             workspace: workspace.clone(),
             policy: policy.clone(),
             forked_from,
+            model,
+            effort,
         };
         let payload_json = serde_json::to_string(&kind)?;
 
@@ -290,7 +367,8 @@ impl Store {
             "SELECT
                 s.session_id, s.thread_id, s.title, s.generation, s.driver, s.native_session_id,
                 s.workspace_path, s.repo_url, s.state, s.moved_to_endpoint, s.last_seq, s.updated_at_ms,
-                (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending')
+                (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending'),
+                s.model, s.effort
              FROM sessions s
              ORDER BY s.updated_at_ms DESC",
         )?;
@@ -626,6 +704,18 @@ impl Store {
         override_driver: Option<String>,
         title: Option<String>,
     ) -> Result<(SessionSummary, Vec<EventRecord>)> {
+        self.fork_session_with_config(source_session_id, at_seq, override_driver, title, None, None)
+    }
+
+    pub fn fork_session_with_config(
+        &self,
+        source_session_id: &str,
+        at_seq: Option<u64>,
+        override_driver: Option<String>,
+        title: Option<String>,
+        override_model: Option<String>,
+        override_effort: Option<String>,
+    ) -> Result<(SessionSummary, Vec<EventRecord>)> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -635,6 +725,17 @@ impl Store {
 
         let new_id = new_session_id();
         let driver = override_driver.unwrap_or_else(|| source.summary.driver.clone());
+        let same_driver = driver == source.summary.driver;
+        let model = match override_model {
+            Some(m) => normalize_config_value(Some(m)),
+            None if same_driver => source.summary.model.clone(),
+            None => None,
+        };
+        let effort = match override_effort {
+            Some(e) => normalize_config_value(Some(e)),
+            None if same_driver => source.summary.effort.clone(),
+            None => None,
+        };
         let new_title = title.unwrap_or_else(|| format!("{} (fork)", source.summary.title));
         let ts = now_ms();
         let policy_json = serde_json::to_string(&source.policy)?;
@@ -655,14 +756,16 @@ impl Store {
 
         tx.execute(
             "INSERT INTO sessions (
-                session_id, thread_id, title, generation, driver, native_session_id,
+                session_id, thread_id, title, generation, driver, native_session_id, model, effort,
                 workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms
-             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?6, 'cold', NULL, ?7, 0, ?8)",
+             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?6, ?7, ?8, 'cold', NULL, ?9, 0, ?10)",
             params![
                 new_id,
                 source.summary.thread_id,
                 new_title,
                 driver,
+                model,
+                effort,
                 source.summary.workspace_path,
                 source.summary.repo_url,
                 policy_json,
@@ -683,6 +786,8 @@ impl Store {
                 },
                 policy: source.policy.clone(),
                 forked_from: Some(source_session_id.to_string()),
+                model,
+                effort,
             },
             None,
         )?;
@@ -1122,12 +1227,14 @@ impl Store {
 
         tx.execute(
             "INSERT INTO sessions (
-                session_id, thread_id, title, generation, driver, native_session_id,
+                session_id, thread_id, title, generation, driver, native_session_id, model, effort,
                 workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'cold', NULL, ?9, ?10, ?11)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'cold', NULL, ?11, ?12, ?13)
              ON CONFLICT(session_id) DO UPDATE SET
                 generation = excluded.generation,
                 native_session_id = excluded.native_session_id,
+                model = excluded.model,
+                effort = excluded.effort,
                 workspace_path = excluded.workspace_path,
                 state = 'cold',
                 moved_to_endpoint = NULL,
@@ -1141,6 +1248,8 @@ impl Store {
                 new_generation as i64,
                 bundle.session.driver,
                 imported_native_id,
+                bundle.session.model,
+                bundle.session.effort,
                 resolved_workspace,
                 bundle.session.repo_url,
                 policy_json,
@@ -1314,7 +1423,8 @@ fn fetch_summary_tx(conn: &Connection, session_id: &str) -> Result<Option<Sessio
         "SELECT
             s.session_id, s.thread_id, s.title, s.generation, s.driver, s.native_session_id,
             s.workspace_path, s.repo_url, s.state, s.moved_to_endpoint, s.last_seq, s.updated_at_ms,
-            (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending')
+            (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending'),
+            s.model, s.effort
          FROM sessions s
          WHERE s.session_id = ?1",
         params![session_id],
@@ -1335,11 +1445,11 @@ fn fetch_session_row_tx(conn: &Connection, session_id: &str) -> Result<Option<Se
                 s.session_id, s.thread_id, s.title, s.generation, s.driver, s.native_session_id,
                 s.workspace_path, s.repo_url, s.state, s.moved_to_endpoint, s.last_seq, s.updated_at_ms,
                 (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending'),
-                s.policy_json
+                s.model, s.effort, s.policy_json
              FROM sessions s
              WHERE s.session_id = ?1",
             params![session_id],
-            |r| Ok((row_to_summary(r)?, r.get(13)?)),
+            |r| Ok((row_to_summary(r)?, r.get(15)?)),
         )
         .optional()?;
 
@@ -1359,6 +1469,8 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
         generation: r.get::<_, i64>(3)? as u64,
         driver: r.get(4)?,
         native_session_id: r.get(5)?,
+        model: r.get(13)?,
+        effort: r.get(14)?,
         workspace_path: r.get(6)?,
         repo_url: r.get(7)?,
         state: SessionState::from_db(&state_str),
@@ -1612,6 +1724,76 @@ mod tests {
         assert!(store.delete_session(&summary.session_id)?);
         assert!(store.get_session(&summary.session_id)?.is_none());
         assert!(!store.delete_session(&summary.session_id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn model_and_effort_persist_across_update_and_fork() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let (summary, first_ev) = store.create_session_with_config(
+            "Deep Refactor".into(),
+            None,
+            "claude".into(),
+            Some("opus".into()),
+            Some("high".into()),
+            WorkspaceSpec {
+                path: "/tmp/repo".into(),
+                repo_url: None,
+            },
+            SessionPolicy::default(),
+            None,
+        )?;
+        assert_eq!(summary.model.as_deref(), Some("opus"));
+        assert_eq!(summary.effort.as_deref(), Some("high"));
+        assert!(matches!(
+            first_ev.kind,
+            EventKind::SessionCreated {
+                model: Some(ref m),
+                effort: Some(ref e),
+                ..
+            } if m == "opus" && e == "high"
+        ));
+
+        // Update only effort, keep model untouched
+        let (_ev, updated) = store.update_session_config(
+            &summary.session_id,
+            None,
+            Some(Some("max".into())),
+        )?;
+        assert_eq!(updated.model.as_deref(), Some("opus"));
+        assert_eq!(updated.effort.as_deref(), Some("max"));
+
+        // Clear model back to default, keep effort
+        let (_ev2, updated2) = store.update_session_config(
+            &summary.session_id,
+            Some(None),
+            None,
+        )?;
+        assert_eq!(updated2.model, None);
+        assert_eq!(updated2.effort.as_deref(), Some("max"));
+
+        // Fork with same driver inherits effort; fork with different driver clears incompatible config
+        let (same_fork, _) = store.fork_session_with_config(
+            &summary.session_id,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(same_fork.effort.as_deref(), Some("max"));
+
+        let (cross_fork, _) = store.fork_session_with_config(
+            &summary.session_id,
+            None,
+            Some("codex".into()),
+            None,
+            Some("gpt-5.4".into()),
+            Some("xhigh".into()),
+        )?;
+        assert_eq!(cross_fork.driver, "codex");
+        assert_eq!(cross_fork.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(cross_fork.effort.as_deref(), Some("xhigh"));
         Ok(())
     }
 }

@@ -261,6 +261,16 @@ pub enum EventKind {
         policy: SessionPolicy,
         #[serde(default)]
         forked_from: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    SessionConfigUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     NativeSessionBound {
         driver: String,
@@ -355,6 +365,7 @@ impl EventKind {
     pub fn event_type(&self) -> &'static str {
         match self {
             Self::SessionCreated { .. } => "session_created",
+            Self::SessionConfigUpdated { .. } => "session_config_updated",
             Self::NativeSessionBound { .. } => "native_session_bound",
             Self::SessionStateChanged { .. } => "session_state_changed",
             Self::PromptAccepted { .. } => "prompt_accepted",
@@ -396,6 +407,10 @@ pub struct SessionSummary {
     pub generation: u64,
     pub driver: String,
     pub native_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub workspace_path: String,
     pub repo_url: Option<String>,
     pub state: SessionState,
@@ -430,6 +445,20 @@ impl DriverHealth {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effort_levels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriverDescriptor {
     pub name: String,
@@ -451,6 +480,12 @@ pub struct DriverDescriptor {
     pub install_command: Option<String>,
     #[serde(default)]
     pub login_command: Option<String>,
+    #[serde(default)]
+    pub models: Vec<ModelOption>,
+    #[serde(default)]
+    pub effort_levels: Vec<String>,
+    #[serde(default)]
+    pub supports_custom_model: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -755,6 +790,26 @@ pub struct PendingLanPairRequest {
     pub expires_at_ms: i64,
 }
 
+/// Deserializer for tri-state optional patches: omitted -> `None`, `null` -> `Some(None)`, `"x"` -> `Some(Some("x"))`.
+pub fn deserialize_patch_opt<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
+/// Normalize an optional string config value (trimming whitespace and turning empty/"default" into `None`).
+pub fn normalize_config_value(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
 /// RPC requests exchanged over Iroh QUIC bi-streams on `WISP_RPC_ALPN`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -790,6 +845,10 @@ pub enum RpcRequest {
         #[serde(default)]
         thread_id: Option<ThreadId>,
         driver: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
         workspace: WorkspaceSpec,
         #[serde(default)]
         initial_prompt: Option<String>,
@@ -833,6 +892,21 @@ pub enum RpcRequest {
         session_id: SessionId,
         title: String,
     },
+    UpdateSessionConfig {
+        session_id: SessionId,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_patch_opt"
+        )]
+        model: Option<Option<String>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_patch_opt"
+        )]
+        effort: Option<Option<String>>,
+    },
     DeleteSession {
         session_id: SessionId,
     },
@@ -844,6 +918,10 @@ pub enum RpcRequest {
         override_driver: Option<String>,
         #[serde(default)]
         title: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
     },
     DeliverEnvelope {
         envelope: AgentEnvelope,
@@ -989,5 +1067,46 @@ mod tests {
         let d2 = PairingTicket::decode(&pasted).expect("forgiving decode");
         assert_eq!(d2.endpoint_id, "node_abc");
         assert_eq!(d2.token, "tok_12345");
+    }
+
+    #[test]
+    fn update_session_config_tri_state_roundtrip() {
+        // 1. Omitted field stays None (unchanged), explicit null becomes Some(None) (clear to default)
+        let req = RpcRequest::UpdateSessionConfig {
+            session_id: "ses_1".into(),
+            model: Some(Some("opus".into())),
+            effort: Some(None),
+        };
+        let raw = serde_json::to_string(&req).expect("serialize");
+        let decoded: RpcRequest = serde_json::from_str(&raw).expect("deserialize");
+        match decoded {
+            RpcRequest::UpdateSessionConfig {
+                session_id,
+                model,
+                effort,
+            } => {
+                assert_eq!(session_id, "ses_1");
+                assert_eq!(model, Some(Some("opus".into())));
+                assert_eq!(effort, Some(None));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // 2. Omitted effort stays None
+        let req2 = RpcRequest::UpdateSessionConfig {
+            session_id: "ses_2".into(),
+            model: Some(Some("sonnet".into())),
+            effort: None,
+        };
+        let raw2 = serde_json::to_string(&req2).expect("serialize");
+        assert!(!raw2.contains("\"effort\""));
+        let decoded2: RpcRequest = serde_json::from_str(&raw2).expect("deserialize");
+        match decoded2 {
+            RpcRequest::UpdateSessionConfig { model, effort, .. } => {
+                assert_eq!(model, Some(Some("sonnet".into())));
+                assert_eq!(effort, None);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }

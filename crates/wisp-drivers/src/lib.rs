@@ -15,9 +15,16 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use wisp_proto::{
-    ApprovalDecision, DeltaChannel, DriverDescriptor, DriverHealth, PromptMode, SessionId,
-    TokenUsage,
+    ApprovalDecision, DeltaChannel, DriverDescriptor, DriverHealth, ModelOption, PromptMode,
+    SessionId, TokenUsage,
 };
+
+#[derive(Debug, Clone, Default)]
+pub struct DriverModelCatalog {
+    pub models: Vec<ModelOption>,
+    pub effort_levels: Vec<String>,
+    pub supports_custom_model: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct DriverDiagnostic {
@@ -28,6 +35,7 @@ pub struct DriverDiagnostic {
     pub status_detail: Option<String>,
     pub install_command: Option<String>,
     pub login_command: Option<String>,
+    pub catalog: DriverModelCatalog,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +61,10 @@ pub struct DriverStartContext {
     pub session_id: SessionId,
     pub workspace_path: PathBuf,
     pub native_session_id: Option<String>,
+    /// Optional model identifier or alias requested for this session (`None` = harness default).
+    pub model: Option<String>,
+    /// Optional reasoning/thinking effort level (`None` = harness default).
+    pub effort: Option<String>,
     /// Optional condensed checkpoint text used when cold-resuming after a cross-driver fork.
     pub handoff_context: Option<String>,
     /// Optional scoped local MCP server config auto-injected into native agent CLIs.
@@ -123,6 +135,13 @@ pub trait DriverHandle: Send + Sync {
         decision: ApprovalDecision,
     ) -> Result<()>;
 
+    /// Update active model / effort mid-session.
+    /// Returns `Ok(true)` if applied live in-process, or `Ok(false)` if the supervisor should
+    /// recycle an idle subprocess so the new startup flags apply cleanly on the next turn.
+    async fn update_config(&self, _model: Option<&str>, _effort: Option<&str>) -> Result<bool> {
+        Ok(false)
+    }
+
     async fn interrupt(&self) -> Result<()>;
 
     async fn shutdown(&self) -> Result<()>;
@@ -149,6 +168,7 @@ pub trait AgentDriver: Send + Sync {
             status_detail: None,
             install_command: None,
             login_command: None,
+            catalog: DriverModelCatalog::default(),
         }
     }
 
@@ -279,6 +299,9 @@ impl DriverRegistry {
                     status_detail: diag.status_detail,
                     install_command: diag.install_command,
                     login_command: diag.login_command,
+                    models: diag.catalog.models,
+                    effort_levels: diag.catalog.effort_levels,
+                    supports_custom_model: diag.catalog.supports_custom_model,
                 }
             })
             .collect()

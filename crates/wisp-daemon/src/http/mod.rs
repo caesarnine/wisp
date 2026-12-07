@@ -71,6 +71,7 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
             "/api/sessions/{id}",
             patch(api::rename_session).delete(api::delete_session),
         )
+        .route("/api/sessions/{id}/config", patch(api::update_session_config))
         .route("/api/sessions/{id}/events", get(api::list_events))
         .route("/api/sessions/{id}/prompt", post(api::send_prompt))
         .route("/api/sessions/{id}/interrupt", post(api::interrupt_session))

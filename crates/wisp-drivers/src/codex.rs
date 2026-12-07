@@ -4,7 +4,7 @@ use crate::teleport::{
 };
 use crate::{
     AgentDriver, DriverCapabilities, DriverDiagnostic, DriverEvent, DriverHandle,
-    DriverStartContext, binary_in_path, resolve_binary_path, run_probe_cmd,
+    DriverModelCatalog, DriverStartContext, binary_in_path, resolve_binary_path, run_probe_cmd,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -19,7 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use wisp_proto::{
-    ApprovalDecision, DeltaChannel, DriverHealth, PromptMode, TokenUsage, new_turn_id,
+    ApprovalDecision, DeltaChannel, DriverHealth, ModelOption, PromptMode, TokenUsage, new_turn_id,
 };
 
 /// Subprocess adapter driving OpenAI Codex via `codex app-server --listen stdio://` JSON-RPC 2.0.
@@ -91,6 +91,235 @@ impl CodexDriver {
             self.binary.clone()
         }
     }
+
+    fn build_catalog(&self) -> DriverModelCatalog {
+        let codex_home = self.effective_codex_home();
+        let (cfg_model, cfg_effort) = read_codex_config_defaults(&codex_home.join("config.toml"));
+        if let Some(cat) = parse_codex_models_cache(
+            &codex_home.join("models_cache.json"),
+            cfg_model.as_deref(),
+            cfg_effort.as_deref(),
+        ) {
+            return cat;
+        }
+        default_codex_catalog(cfg_model.as_deref(), cfg_effort.as_deref())
+    }
+}
+
+fn read_codex_config_defaults(path: &Path) -> (Option<String>, Option<String>) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let mut model = None;
+    let mut effort = None;
+    // Only scan top-level keys before the first `[section]` header.
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim();
+            if val.is_empty() {
+                continue;
+            }
+            if key == "model" {
+                model = Some(val.to_string());
+            } else if key == "model_reasoning_effort" {
+                effort = Some(val.to_string());
+            }
+        }
+    }
+    (model, effort)
+}
+
+fn parse_codex_models_cache(
+    path: &Path,
+    cfg_model: Option<&str>,
+    cfg_effort: Option<&str>,
+) -> Option<DriverModelCatalog> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let arr = val
+        .get("models")
+        .or_else(|| val.get("data"))
+        .and_then(Value::as_array)?;
+
+    let mut models = Vec::new();
+    let mut all_efforts: Vec<String> = Vec::new();
+    for item in arr {
+        let hidden = item.get("hidden").and_then(Value::as_bool).unwrap_or(false)
+            || item.get("visibility").and_then(Value::as_str) == Some("hide");
+        if hidden {
+            continue;
+        }
+        let Some(id) = item
+            .get("slug")
+            .or_else(|| item.get("model"))
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let label = item
+            .get("display_name")
+            .or_else(|| item.get("displayName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let mut effort_levels = Vec::new();
+        if let Some(levels) = item
+            .get("supported_reasoning_levels")
+            .or_else(|| item.get("supportedReasoningEfforts"))
+            .and_then(Value::as_array)
+        {
+            for lv in levels {
+                let eff = lv
+                    .as_str()
+                    .or_else(|| lv.get("effort").and_then(Value::as_str))
+                    .or_else(|| lv.get("reasoningEffort").and_then(Value::as_str));
+                if let Some(e) = eff.map(str::trim).filter(|s| !s.is_empty()) {
+                    if !effort_levels.iter().any(|x| x == e) {
+                        effort_levels.push(e.to_string());
+                    }
+                    if !all_efforts.iter().any(|x| x == e) {
+                        all_efforts.push(e.to_string());
+                    }
+                }
+            }
+        }
+        let default_effort = item
+            .get("default_reasoning_level")
+            .or_else(|| item.get("defaultReasoningEffort"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| cfg_effort.map(String::from));
+
+        let is_default = cfg_model.map(|c| c == id).unwrap_or_else(|| {
+            item.get("is_default")
+                .or_else(|| item.get("isDefault"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        });
+
+        models.push(ModelOption {
+            id: id.to_string(),
+            label,
+            description,
+            effort_levels,
+            default_effort,
+            is_default,
+        });
+    }
+
+    if models.is_empty() {
+        return None;
+    }
+    if all_efforts.is_empty() {
+        all_efforts = vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()];
+    }
+    Some(DriverModelCatalog {
+        models,
+        effort_levels: all_efforts,
+        supports_custom_model: true,
+    })
+}
+
+fn default_codex_catalog(cfg_model: Option<&str>, cfg_effort: Option<&str>) -> DriverModelCatalog {
+    let full_efforts = vec![
+        "low".to_string(),
+        "medium".to_string(),
+        "high".to_string(),
+        "xhigh".to_string(),
+    ];
+    let std_efforts = vec!["low".to_string(), "medium".to_string(), "high".to_string()];
+    let def_eff = cfg_effort.map(String::from).or_else(|| Some("medium".into()));
+    let mut models = vec![
+        ModelOption {
+            id: "gpt-5.4".into(),
+            label: "GPT-5.4".into(),
+            description: Some("Flagship coding & reasoning".into()),
+            effort_levels: full_efforts.clone(),
+            default_effort: def_eff.clone(),
+            is_default: cfg_model.map(|m| m == "gpt-5.4").unwrap_or(true),
+        },
+        ModelOption {
+            id: "gpt-5.3-codex".into(),
+            label: "GPT-5.3 Codex".into(),
+            description: Some("Agentic software engineering".into()),
+            effort_levels: full_efforts.clone(),
+            default_effort: def_eff.clone(),
+            is_default: cfg_model == Some("gpt-5.3-codex"),
+        },
+        ModelOption {
+            id: "gpt-5.2-codex".into(),
+            label: "GPT-5.2 Codex".into(),
+            description: Some("Balanced coding & tool use".into()),
+            effort_levels: full_efforts.clone(),
+            default_effort: def_eff.clone(),
+            is_default: cfg_model == Some("gpt-5.2-codex"),
+        },
+        ModelOption {
+            id: "gpt-5.1-codex-mini".into(),
+            label: "GPT-5.1 Codex Mini".into(),
+            description: Some("Fast & lightweight".into()),
+            effort_levels: std_efforts.clone(),
+            default_effort: Some("low".into()),
+            is_default: cfg_model == Some("gpt-5.1-codex-mini"),
+        },
+        ModelOption {
+            id: "o3".into(),
+            label: "o3".into(),
+            description: Some("Deep analytical reasoning".into()),
+            effort_levels: std_efforts,
+            default_effort: def_eff.clone(),
+            is_default: cfg_model == Some("o3"),
+        },
+    ];
+    if let Some(cm) = cfg_model {
+        if !models.iter().any(|m| m.id == cm) {
+            models.insert(
+                0,
+                ModelOption {
+                    id: cm.to_string(),
+                    label: cm.to_string(),
+                    description: Some("Configured in ~/.codex/config.toml".into()),
+                    effort_levels: full_efforts.clone(),
+                    default_effort: def_eff,
+                    is_default: true,
+                },
+            );
+        }
+    }
+    DriverModelCatalog {
+        models,
+        effort_levels: full_efforts,
+        supports_custom_model: true,
+    }
 }
 
 struct PendingCodexApproval {
@@ -106,6 +335,8 @@ struct CodexHandle {
     child: Arc<Mutex<Child>>,
     thread_id: Arc<Mutex<Option<String>>>,
     active_turn_id: Arc<Mutex<Option<String>>>,
+    active_model: Arc<Mutex<Option<String>>>,
+    active_effort: Arc<Mutex<Option<String>>>,
     pending_rpc: Arc<Mutex<HashMap<u64, RpcWaiter>>>,
     pending_approvals: Arc<Mutex<HashMap<String, PendingCodexApproval>>>,
     next_id: AtomicU64,
@@ -210,10 +441,16 @@ impl DriverHandle for CodexHandle {
             }
         }
 
-        let start_params = json!({
+        let mut start_params = json!({
             "threadId": thread_id,
             "input": input,
         });
+        if let Some(model) = self.active_model.lock().await.clone() {
+            start_params["model"] = Value::String(model);
+        }
+        if let Some(effort) = self.active_effort.lock().await.clone() {
+            start_params["effort"] = Value::String(effort);
+        }
         let result = self
             .call_rpc("turn/start", start_params, Duration::from_secs(15))
             .await?;
@@ -287,6 +524,29 @@ impl DriverHandle for CodexHandle {
         self.write_json(&resp).await
     }
 
+    async fn update_config(&self, model: Option<&str>, effort: Option<&str>) -> Result<bool> {
+        let new_model = model.map(String::from);
+        let new_effort = effort.map(String::from);
+
+        let cleared_model = {
+            let mut m = self.active_model.lock().await;
+            let cleared = m.is_some() && new_model.is_none();
+            *m = new_model;
+            cleared
+        };
+        let cleared_effort = {
+            let mut e = self.active_effort.lock().await;
+            let cleared = e.is_some() && new_effort.is_none();
+            *e = new_effort;
+            cleared
+        };
+
+        // Explicit model/effort overrides apply live on the very next `turn/start`.
+        // Clearing an override back to harness default recycles an idle process so Codex's
+        // thread-level sticky override doesn't keep the previous value.
+        Ok(!(cleared_model || cleared_effort))
+    }
+
     async fn interrupt(&self) -> Result<()> {
         let thread_id = self.thread_id.lock().await.clone();
         let turn_id = self.active_turn_id.lock().await.clone();
@@ -331,6 +591,7 @@ impl AgentDriver for CodexDriver {
     fn diagnose(&self) -> DriverDiagnostic {
         let install_cmd = Some("npm install -g @openai/codex".to_string());
         let login_cmd = Some("codex login".to_string());
+        let catalog = self.build_catalog();
         let bin = self.resolved_binary();
         let Some(path) = resolve_binary_path(&bin) else {
             return DriverDiagnostic {
@@ -341,6 +602,7 @@ impl AgentDriver for CodexDriver {
                 status_detail: Some("Codex CLI not found on PATH".into()),
                 install_command: install_cmd,
                 login_command: login_cmd,
+                catalog,
             };
         };
         let path_str = path.display().to_string();
@@ -353,6 +615,7 @@ impl AgentDriver for CodexDriver {
                 status_detail: Some("`codex --version` timed out or could not execute".into()),
                 install_command: install_cmd,
                 login_command: login_cmd,
+                catalog,
             };
         };
         if !ver_out.status.success() {
@@ -369,6 +632,7 @@ impl AgentDriver for CodexDriver {
                 }),
                 install_command: install_cmd,
                 login_command: login_cmd,
+                catalog,
             };
         }
         let version = String::from_utf8_lossy(&ver_out.stdout)
@@ -409,6 +673,7 @@ impl AgentDriver for CodexDriver {
             status_detail: Some(detail),
             install_command: install_cmd,
             login_command: login_cmd,
+            catalog,
         }
     }
 
@@ -501,11 +766,27 @@ impl AgentDriver for CodexDriver {
         }
 
         let stdin = Arc::new(Mutex::new(stdin));
+        let active_model = Arc::new(Mutex::new(
+            ctx.model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        ));
+        let active_effort = Arc::new(Mutex::new(
+            ctx.effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        ));
         let handle = CodexHandle {
             stdin: Arc::clone(&stdin),
             child: Arc::clone(&child),
             thread_id: Arc::clone(&thread_id),
             active_turn_id: Arc::clone(&active_turn_id),
+            active_model: Arc::clone(&active_model),
+            active_effort: Arc::clone(&active_effort),
             pending_rpc: Arc::clone(&pending_rpc),
             pending_approvals: Arc::clone(&pending_approvals),
             next_id: AtomicU64::new(1),
@@ -538,13 +819,26 @@ impl AgentDriver for CodexDriver {
         let clean_cwd = std::fs::canonicalize(&ctx.workspace_path)
             .unwrap_or_else(|_| ctx.workspace_path.clone());
         let cwd_str = normalize_path_str(&clean_cwd);
+        let init_model = active_model.lock().await.clone();
+        let init_effort = active_effort.lock().await.clone();
+
+        let build_thread_params = |native_id: Option<&str>| {
+            let mut p = json!({ "cwd": cwd_str });
+            if let Some(nid) = native_id {
+                p["threadId"] = Value::String(nid.to_string());
+            }
+            if let Some(ref m) = init_model {
+                p["model"] = Value::String(m.clone());
+            }
+            if let Some(ref e) = init_effort {
+                p["config"] = json!({ "model_reasoning_effort": e });
+            }
+            p
+        };
 
         let bound_tid = if let Some(native_id) = &ctx.native_session_id {
             let resume_id = handle
-                .send_rpc_only(
-                    "thread/resume",
-                    json!({ "threadId": native_id, "cwd": cwd_str }),
-                )
+                .send_rpc_only("thread/resume", build_thread_params(Some(native_id)))
                 .await?;
             match wait_handshake_response(
                 &mut reader,
@@ -573,7 +867,7 @@ impl AgentDriver for CodexDriver {
                         "codex thread/resume failed; falling back to thread/start"
                     );
                     let start_id = handle
-                        .send_rpc_only("thread/start", json!({ "cwd": cwd_str }))
+                        .send_rpc_only("thread/start", build_thread_params(None))
                         .await?;
                     let res = wait_handshake_response(
                         &mut reader,
@@ -594,7 +888,7 @@ impl AgentDriver for CodexDriver {
             }
         } else {
             let start_id = handle
-                .send_rpc_only("thread/start", json!({ "cwd": cwd_str }))
+                .send_rpc_only("thread/start", build_thread_params(None))
                 .await?;
             let res = wait_handshake_response(
                 &mut reader,

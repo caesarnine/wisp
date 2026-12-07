@@ -265,3 +265,152 @@ async fn cswsh_csrf_preview_scrubbing_artifact_confinement_logout_and_session_cr
     strict_sup.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn session_model_and_effort_config_end_to_end() -> Result<()> {
+    let tmp = TempDirGuard::new("model_effort_e2e")?;
+    let (base_url, sup) = spawn_test_node("cfg-node", tmp.path(), None, false).await?;
+    let http = reqwest::Client::new();
+
+    // 1. /api/info advertises per-driver model catalogs and effort levels
+    let info: wisp_proto::NodeInfo = http
+        .get(format!("{base_url}/api/info"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mock_drv = info
+        .drivers
+        .iter()
+        .find(|d| d.name == "mock")
+        .expect("mock driver present");
+    assert!(!mock_drv.models.is_empty());
+    assert!(!mock_drv.effort_levels.is_empty());
+    assert!(mock_drv.supports_custom_model);
+
+    let claude_drv = info
+        .drivers
+        .iter()
+        .find(|d| d.name == "claude")
+        .expect("claude driver present");
+    assert!(claude_drv.models.iter().any(|m| m.id == "opus"));
+    assert!(claude_drv.effort_levels.iter().any(|e| e == "high"));
+
+    let codex_drv = info
+        .drivers
+        .iter()
+        .find(|d| d.name == "codex")
+        .expect("codex driver present");
+    assert!(!codex_drv.models.is_empty());
+    assert!(codex_drv.effort_levels.iter().any(|e| e == "high"));
+
+    // 2. Spawn session with explicit model & effort
+    let created: SessionSummary = http
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({
+            "title": "Model Test",
+            "driver": "mock",
+            "model": "mock-deep",
+            "effort": "high",
+            "workspace": { "path": tmp.path().display().to_string() },
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(created.model.as_deref(), Some("mock-deep"));
+    assert_eq!(created.effort.as_deref(), Some("high"));
+
+    // 3. Send a turn so the driver warms up and verify initial model/effort in reasoning
+    http.post(format!("{base_url}/api/sessions/{}/prompt", created.session_id))
+        .json(&json!({ "text": "check status" }))
+        .send()
+        .await?
+        .error_for_status()?;
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+
+    // 4. Live-update model only (effort stays "high")
+    let updated: SessionSummary = http
+        .patch(format!("{base_url}/api/sessions/{}/config", created.session_id))
+        .json(&json!({ "model": "mock-fast" }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(updated.model.as_deref(), Some("mock-fast"));
+    assert_eq!(updated.effort.as_deref(), Some("high"));
+
+    // 5. Clear effort back to default (null) while keeping model
+    let updated2: SessionSummary = http
+        .patch(format!("{base_url}/api/sessions/{}/config", created.session_id))
+        .json(&json!({ "effort": null }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(updated2.model.as_deref(), Some("mock-fast"));
+    assert_eq!(updated2.effort, None);
+
+    // 6. Send another turn and verify live updated model appears in new events
+    http.post(format!("{base_url}/api/sessions/{}/prompt", created.session_id))
+        .json(&json!({ "text": "second check" }))
+        .send()
+        .await?
+        .error_for_status()?;
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+
+    let events: Vec<wisp_proto::EventRecord> = http
+        .get(format!("{base_url}/api/sessions/{}/events?after_seq=0", created.session_id))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let reasoning_text: String = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            wisp_proto::EventKind::MessageDelta {
+                channel: wisp_proto::DeltaChannel::Reasoning,
+                text,
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        reasoning_text.contains("[mock-deep · high effort]"),
+        "expected initial model/effort in reasoning: {reasoning_text}"
+    );
+    assert!(
+        reasoning_text.contains("[mock-fast]"),
+        "expected updated model in reasoning: {reasoning_text}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e.kind,
+        wisp_proto::EventKind::SessionConfigUpdated { .. }
+    )));
+
+    // 7. Fork with custom model & effort override
+    let forked: SessionSummary = http
+        .post(format!("{base_url}/api/sessions/{}/fork", created.session_id))
+        .json(&json!({
+            "override_driver": "mock",
+            "model": "mock-balanced",
+            "effort": "low",
+            "title": "Forked Model Test",
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(forked.model.as_deref(), Some("mock-balanced"));
+    assert_eq!(forked.effort.as_deref(), Some("low"));
+
+    sup.shutdown().await;
+    Ok(())
+}

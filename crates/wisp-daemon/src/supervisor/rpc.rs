@@ -222,6 +222,8 @@ impl SupervisorRpc {
                         title,
                         thread_id,
                         driver,
+                        model,
+                        effort,
                         workspace,
                         initial_prompt,
                         policy,
@@ -234,6 +236,8 @@ impl SupervisorRpc {
                                 title,
                                 thread_id,
                                 driver,
+                                model,
+                                effort,
                                 workspace,
                                 initial_prompt,
                                 policy,
@@ -271,6 +275,15 @@ impl SupervisorRpc {
                     RpcRequest::RenameSession { session_id, title } => Ok(RpcResponse::Session {
                         session: sup.rename_session(&session_id, &title)?,
                     }),
+                    RpcRequest::UpdateSessionConfig {
+                        session_id,
+                        model,
+                        effort,
+                    } => Ok(RpcResponse::Session {
+                        session: sup
+                            .update_session_config(&session_id, model, effort)
+                            .await?,
+                    }),
                     RpcRequest::DeleteSession { session_id } => {
                         sup.delete_session(&session_id).await?;
                         Ok(RpcResponse::Ok)
@@ -280,9 +293,18 @@ impl SupervisorRpc {
                         at_seq,
                         override_driver,
                         title,
+                        model,
+                        effort,
                     } => Ok(RpcResponse::Session {
                         session: sup
-                            .fork_session(&source_session_id, at_seq, override_driver, title)
+                            .fork_session_with_config(
+                                &source_session_id,
+                                at_seq,
+                                override_driver,
+                                title,
+                                model,
+                                effort,
+                            )
                             .await?,
                     }),
                     RpcRequest::DeliverEnvelope { envelope } => {
