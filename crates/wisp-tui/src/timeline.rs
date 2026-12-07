@@ -1,8 +1,8 @@
-use crate::theme;
+use crate::theme::{self, Theme};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wisp_proto::{
     ApprovalDecision, DeltaChannel, EventKind, EventRecord, PendingApproval, PromptMode,
     SessionState, SessionSummary, TokenUsage,
@@ -33,53 +33,205 @@ enum BlockItem {
     },
     System {
         text: String,
-        style: Style,
+        tone: SystemTone,
     },
     Envelope {
         direction: &'static str,
         peer: String,
+        time: String,
         body: String,
         has_diff: bool,
     },
 }
 
+#[derive(Clone, Copy)]
+enum SystemTone {
+    Muted,
+    Accent,
+    Ok,
+    Warn,
+    Danger,
+    Violet,
+}
+
+struct ParsedEnvelopePrompt<'a> {
+    body: &'a str,
+    msg_id: Option<&'a str>,
+    from_session: Option<&'a str>,
+}
+
+struct PendingEnvelopeRecord {
+    msg_id: Option<String>,
+    from_session_id: Option<String>,
+    from_label: String,
+    body: String,
+}
+
+fn extract_meta_field<'a>(header: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}:");
+    let pos = header.find(&needle)?;
+    let rest = header[pos + needle.len()..].trim_start();
+    let end = rest
+        .find(|c: char| matches!(c, ',' | ')' | ']'))
+        .unwrap_or(rest.len());
+    let val = rest[..end].trim();
+    if val.is_empty() { None } else { Some(val) }
+}
+
+fn parse_injected_envelope_prompt(text: &str) -> Option<ParsedEnvelopePrompt<'_>> {
+    if !text.starts_with("[Message from ") {
+        return None;
+    }
+    let (first_line, body) = match text.find('\n') {
+        Some(nl) => (&text[..nl], text[nl + 1..].trim()),
+        None => (text, ""),
+    };
+    if !first_line.ends_with(']') {
+        return None;
+    }
+    Some(ParsedEnvelopePrompt {
+        body,
+        msg_id: extract_meta_field(first_line, "msg_id"),
+        from_session: extract_meta_field(first_line, "from_session"),
+    })
+}
+
+/// Strip `(msg_id: ..., from_session: ..., correlation_id: ...)` metadata noise from a standalone
+/// `[Message from ...]` prompt header when no preceding `EnvelopeReceived` card exists.
+pub fn clean_standalone_envelope_prompt(text: &str) -> String {
+    if !text.starts_with("[Message from ") {
+        return text.to_string();
+    }
+    let (first_line, rest) = match text.find('\n') {
+        Some(nl) => (&text[..nl], Some(&text[nl + 1..])),
+        None => (text, None),
+    };
+    let Some(inner) = first_line.strip_suffix(']') else {
+        return text.to_string();
+    };
+    // Find the trailing parenthetical starting with `(msg_id:`, `(from_session:`, or `(correlation_id:`
+    let cleaned_inner = if let Some(paren_idx) = inner
+        .rfind("(msg_id:")
+        .or_else(|| inner.rfind("(from_session:"))
+        .or_else(|| inner.rfind("(correlation_id:"))
+    {
+        if inner[paren_idx..].ends_with(')') {
+            inner[..paren_idx].trim_end()
+        } else {
+            inner
+        }
+    } else {
+        inner
+    };
+    match rest {
+        Some(body) => format!("{cleaned_inner}]\n{body}"),
+        None => format!("{cleaned_inner}]"),
+    }
+}
+
+fn resolve_peer_label(
+    sessions: &[SessionSummary],
+    session_id: Option<&str>,
+    fallback: &str,
+) -> String {
+    if let Some(sid) = session_id {
+        if let Some(s) = sessions.iter().find(|x| x.session_id == sid) {
+            let owner = if s.owner_name.is_empty() {
+                "local"
+            } else {
+                s.owner_name.as_str()
+            };
+            return format!("@{owner}/{}", s.title);
+        }
+    }
+    fallback.to_string()
+}
+
+/// Render one full-width shaded card line with left canvas margin, colored `▎` rail,
+/// and exact right padding in `bg` so cards read as crisp tonal surfaces on `th.canvas`.
+fn card_line(
+    th: &Theme,
+    bg: Color,
+    rail_col: Color,
+    content: Vec<Span<'static>>,
+    card_w: usize,
+) -> Line<'static> {
+    let mut spans = Vec::with_capacity(content.len() + 4);
+    spans.push(Span::styled("  ", th.surface(th.canvas)));
+    spans.push(Span::styled("▎ ", Style::default().fg(rail_col).bg(bg)));
+    let mut used = 2usize;
+    for sp in content {
+        used += sp.content.chars().count();
+        let style = if sp.style.bg.is_none() {
+            sp.style.bg(bg)
+        } else {
+            sp.style
+        };
+        spans.push(Span::styled(sp.content, style));
+    }
+    if used < card_w {
+        spans.push(Span::styled(
+            " ".repeat(card_w - used),
+            Style::default().bg(bg),
+        ));
+    }
+    Line::from(spans)
+}
+
 /// Build pre-wrapped visual lines sized to `width` columns, so scroll math and
 /// auto-follow are exact even for long paragraphs, code blocks, and tool outputs.
+#[allow(clippy::too_many_arguments)]
 pub fn build_wrapped_timeline(
     session: &SessionSummary,
     events: &[EventRecord],
+    sessions: &[SessionSummary],
     width: usize,
     tick: u64,
     expand_thinking: bool,
     expand_tools: bool,
+    th: &Theme,
 ) -> Vec<Line<'static>> {
-    let inner_w = width.max(20);
+    let inner_w = width.max(24);
+    // `width` already reserves 1 right column for the scrollbar, so 2 left + 1 right = 3 cols
+    // aligns timeline cards to the exact same left & right columns as Approval and Composer cards.
+    let card_w = inner_w.saturating_sub(3).max(18);
+    let card_text_w = card_w.saturating_sub(3).max(12);
+
     if events.is_empty() {
+        let owner = if session.owner_name.is_empty() {
+            "local"
+        } else {
+            &session.owner_name
+        };
         return vec![
             Line::from(""),
-            Line::from(Span::styled(
-                format!(
-                    "  {} on @{} · {}",
-                    session.driver,
-                    if session.owner_name.is_empty() {
-                        "local"
-                    } else {
-                        &session.owner_name
-                    },
-                    theme::short_workspace(&session.workspace_path)
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled("◆ ", th.accent()),
+                Span::styled(session.driver.clone(), th.bold()),
+                Span::styled(
+                    format!(
+                        " on @{owner} · {}",
+                        theme::short_workspace(&session.workspace_path)
+                    ),
+                    th.muted(),
                 ),
-                theme::dim(),
-            )),
+            ]),
+            Line::from(""),
             Line::from(Span::styled(
-                "  Press [i] to send a prompt, [c] to pick model/review mode, or [?] for shortcuts.",
-                theme::dim(),
+                "  Press [i] to send a prompt, [c] to configure model/review mode, or [?] for help.",
+                th.muted(),
             )),
         ];
     }
 
-    // 1. Aggregate raw events into semantic conversation blocks, pairing tools by call_id.
+    // 1. Aggregate raw events into semantic conversation blocks, pairing tools by call_id
+    //    and deduplicating redundant PromptAccepted injections after EnvelopeReceived.
     let mut blocks: Vec<BlockItem> = Vec::new();
     let mut tool_index: HashMap<String, usize> = HashMap::new();
+    let mut seen_envelope_msg_ids: HashSet<String> = HashSet::new();
+    let mut pending_envelopes: Vec<PendingEnvelopeRecord> = Vec::new();
+    let mut prev_was_envelope_received = false;
 
     for ev in events {
         let ts = theme::format_time_hm(ev.timestamp_ms);
@@ -105,8 +257,9 @@ pub fn build_wrapped_timeline(
                 bits.push(theme::short_workspace(&workspace.path));
                 blocks.push(BlockItem::System {
                     text: format!("Session started · {}", bits.join(" · ")),
-                    style: theme::dim(),
+                    tone: SystemTone::Muted,
                 });
+                prev_was_envelope_received = false;
             }
             EventKind::SessionConfigUpdated {
                 model,
@@ -123,12 +276,57 @@ pub fn build_wrapped_timeline(
                             .unwrap_or_else(|| "default effort".into()),
                         theme::format_permission_mode(permission_mode.as_deref()),
                     ),
-                    style: theme::dim(),
+                    tone: SystemTone::Muted,
                 });
+                prev_was_envelope_received = false;
             }
             EventKind::PromptAccepted {
                 source, text, mode, ..
             } => {
+                let parsed = parse_injected_envelope_prompt(text);
+                let src_sid = source.session_id.as_deref();
+                let mut suppress = false;
+
+                if let Some(mid) = parsed.as_ref().and_then(|p| p.msg_id) {
+                    if seen_envelope_msg_ids.contains(mid) {
+                        suppress = true;
+                        if let Some(pos) = pending_envelopes
+                            .iter()
+                            .position(|e| e.msg_id.as_deref() == Some(mid))
+                        {
+                            pending_envelopes.remove(pos);
+                        }
+                    }
+                }
+
+                if !suppress && (src_sid.is_some() || parsed.is_some()) {
+                    let cand_body = parsed
+                        .as_ref()
+                        .map(|p| p.body)
+                        .unwrap_or_else(|| text.trim());
+                    let cand_sid = src_sid.or_else(|| parsed.as_ref().and_then(|p| p.from_session));
+                    if let Some(pos) = pending_envelopes.iter().position(|e| {
+                        let body_match = !e.body.is_empty()
+                            && (cand_body == e.body || cand_body.starts_with(&e.body));
+                        let sid_match =
+                            cand_sid.is_some() && e.from_session_id.as_deref() == cand_sid;
+                        let label_match = !source.label.is_empty() && e.from_label == source.label;
+                        (sid_match && (body_match || prev_was_envelope_received))
+                            || (parsed.is_some()
+                                && body_match
+                                && (sid_match || label_match || e.from_session_id.is_none()))
+                            || (src_sid.is_some() && prev_was_envelope_received)
+                    }) {
+                        pending_envelopes.remove(pos);
+                        suppress = true;
+                    }
+                }
+
+                prev_was_envelope_received = false;
+                if suppress {
+                    continue;
+                }
+
                 let label = if source.label.is_empty()
                     || source.label == "operator"
                     || source.label == "tui"
@@ -141,38 +339,39 @@ pub fn build_wrapped_timeline(
                 blocks.push(BlockItem::UserPrompt {
                     label,
                     time: ts,
-                    text: text.clone(),
+                    text: clean_standalone_envelope_prompt(text),
                     is_steer: *mode == PromptMode::Steer,
                 });
             }
-            EventKind::MessageDelta { channel, text, .. } => match channel {
-                DeltaChannel::Reasoning => {
-                    if let Some(BlockItem::Reasoning { text: prev }) = blocks.last_mut() {
-                        prev.push_str(text);
-                    } else {
-                        blocks.push(BlockItem::Reasoning { text: text.clone() });
+            EventKind::MessageDelta { channel, text, .. } => {
+                prev_was_envelope_received = false;
+                match channel {
+                    DeltaChannel::Reasoning => {
+                        if let Some(BlockItem::Reasoning { text: prev }) = blocks.last_mut() {
+                            prev.push_str(text);
+                        } else {
+                            blocks.push(BlockItem::Reasoning { text: text.clone() });
+                        }
+                    }
+                    DeltaChannel::Assistant => {
+                        if let Some(BlockItem::Assistant { text: prev, .. }) = blocks.last_mut() {
+                            prev.push_str(text);
+                        } else {
+                            blocks.push(BlockItem::Assistant {
+                                driver: session.driver.clone(),
+                                time: ts,
+                                text: text.clone(),
+                                usage: None,
+                            });
+                        }
                     }
                 }
-                DeltaChannel::Assistant => {
-                    if let Some(BlockItem::Assistant { text: prev, .. }) = blocks.last_mut() {
-                        prev.push_str(text);
-                    } else {
-                        blocks.push(BlockItem::Assistant {
-                            driver: session.driver.clone(),
-                            time: ts,
-                            text: text.clone(),
-                            usage: None,
-                        });
-                    }
-                }
-            },
+            }
             EventKind::TurnCompleted {
                 usage, stop_reason, ..
             } => {
                 if let Some(u) = usage {
-                    if let Some(BlockItem::Assistant {
-                        usage: slot, ..
-                    }) = blocks
+                    if let Some(BlockItem::Assistant { usage: slot, .. }) = blocks
                         .iter_mut()
                         .rev()
                         .find(|b| matches!(b, BlockItem::Assistant { .. }))
@@ -183,7 +382,7 @@ pub fn build_wrapped_timeline(
                 if stop_reason == "interrupted" {
                     blocks.push(BlockItem::System {
                         text: "Turn interrupted".into(),
-                        style: Style::default().fg(Color::Yellow),
+                        tone: SystemTone::Warn,
                     });
                 }
             }
@@ -192,6 +391,7 @@ pub fn build_wrapped_timeline(
                 name,
                 input,
             } => {
+                prev_was_envelope_received = false;
                 let idx = blocks.len();
                 tool_index.insert(call_id.clone(), idx);
                 blocks.push(BlockItem::ToolCall {
@@ -232,7 +432,7 @@ pub fn build_wrapped_timeline(
             EventKind::ApprovalRequested { tool, summary, .. } => {
                 blocks.push(BlockItem::System {
                     text: format!("▲ Approval requested · {tool} — {summary}"),
-                    style: Style::default().fg(Color::Yellow),
+                    tone: SystemTone::Warn,
                 });
             }
             EventKind::ApprovalResolved {
@@ -240,22 +440,22 @@ pub fn build_wrapped_timeline(
                 resolved_by,
                 ..
             } => {
-                let (dec_str, color) = match decision {
-                    ApprovalDecision::AllowOnce => ("allowed once", Color::Green),
-                    ApprovalDecision::AllowSession => ("allowed for session", Color::Green),
-                    ApprovalDecision::Deny { reason } => (
-                        if reason.is_some() { "denied" } else { "denied" },
-                        Color::Red,
-                    ),
+                let (dec_str, tone) = match decision {
+                    ApprovalDecision::AllowOnce => ("allowed once", SystemTone::Ok),
+                    ApprovalDecision::AllowSession => ("allowed for session", SystemTone::Ok),
+                    ApprovalDecision::Deny { .. } => ("denied", SystemTone::Danger),
                 };
                 blocks.push(BlockItem::System {
                     text: format!("✓ Approval {dec_str} ({resolved_by})"),
-                    style: Style::default().fg(color),
+                    tone,
                 });
             }
             EventKind::EnvelopeSent { envelope } => {
+                prev_was_envelope_received = false;
                 let peer = match &envelope.to {
-                    wisp_proto::TargetRef::Session { session_id } => session_id.clone(),
+                    wisp_proto::TargetRef::Session { session_id } => {
+                        resolve_peer_label(sessions, Some(session_id.as_str()), session_id)
+                    }
                     wisp_proto::TargetRef::Role { driver, alias, .. } => {
                         alias.clone().unwrap_or_else(|| driver.clone())
                     }
@@ -263,29 +463,50 @@ pub fn build_wrapped_timeline(
                 blocks.push(BlockItem::Envelope {
                     direction: "→ Sent to",
                     peer,
+                    time: ts,
                     body: envelope.body.clone(),
                     has_diff: envelope.workspace_ref.is_some(),
                 });
             }
             EventKind::EnvelopeReceived { envelope } => {
+                if !envelope.msg_id.is_empty() {
+                    seen_envelope_msg_ids.insert(envelope.msg_id.clone());
+                }
+                pending_envelopes.push(PendingEnvelopeRecord {
+                    msg_id: if envelope.msg_id.is_empty() {
+                        None
+                    } else {
+                        Some(envelope.msg_id.clone())
+                    },
+                    from_session_id: envelope.from.session_id.clone(),
+                    from_label: envelope.from.label.clone(),
+                    body: envelope.body.trim().to_string(),
+                });
+                let peer = resolve_peer_label(
+                    sessions,
+                    envelope.from.session_id.as_deref(),
+                    &envelope.from.label,
+                );
                 blocks.push(BlockItem::Envelope {
-                    direction: "← Message from",
-                    peer: envelope.from.label.clone(),
+                    direction: "← From",
+                    peer,
+                    time: ts,
                     body: envelope.body.clone(),
                     has_diff: envelope.workspace_ref.is_some(),
                 });
+                prev_was_envelope_received = true;
             }
             EventKind::ArtifactPublished { name, bytes, .. } => {
                 blocks.push(BlockItem::System {
                     text: format!("Shared file · {name} ({bytes} B)"),
-                    style: Style::default().fg(Color::Magenta),
+                    tone: SystemTone::Violet,
                 });
             }
             EventKind::PortExposed { port, label, .. } => {
                 let lbl = label.as_deref().unwrap_or("dev server");
                 blocks.push(BlockItem::System {
                     text: format!("Port :{port} exposed ({lbl}) — press [o] to forward"),
-                    style: Style::default().fg(Color::Cyan),
+                    tone: SystemTone::Accent,
                 });
             }
             EventKind::SessionMigrated {
@@ -295,27 +516,25 @@ pub fn build_wrapped_timeline(
             } => {
                 blocks.push(BlockItem::System {
                     text: format!("Moved {from_node} → {to_node} (gen {new_generation})"),
-                    style: Style::default().fg(Color::Magenta),
+                    tone: SystemTone::Violet,
                 });
             }
             EventKind::MigrationNote { text } => {
                 blocks.push(BlockItem::System {
                     text: text.clone(),
-                    style: theme::dim(),
+                    tone: SystemTone::Muted,
                 });
             }
             EventKind::ThreadBudgetReached { limit, .. } => {
                 blocks.push(BlockItem::System {
                     text: format!("Thread message budget reached (limit {limit})"),
-                    style: Style::default().fg(Color::Yellow),
+                    tone: SystemTone::Warn,
                 });
             }
             EventKind::Error { message } => {
                 blocks.push(BlockItem::System {
                     text: format!("✗ {message}"),
-                    style: Style::default()
-                        .fg(Color::Red)
-                        .add_modifier(Modifier::BOLD),
+                    tone: SystemTone::Danger,
                 });
             }
             // Intentionally suppress noisy SessionStateChanged & NativeSessionBound chatter
@@ -323,8 +542,8 @@ pub fn build_wrapped_timeline(
         }
     }
 
-    // 2. Render blocks into exact-width pre-wrapped Lines (folding consecutive read-only explore bursts when compact).
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    // 2. Render blocks into exact-width pre-wrapped Lines (folding consecutive read-only explore bursts).
+    let mut lines: Vec<Line<'static>> = vec![Line::from("")];
     let mut b_idx = 0usize;
     while b_idx < blocks.len() {
         if !expand_tools {
@@ -355,20 +574,26 @@ pub fn build_wrapped_timeline(
                         let any_running = blocks[b_idx..end].iter().any(|b| {
                             matches!(b, BlockItem::ToolCall { completed: false, .. })
                         });
+                        let rail = if any_running { th.warn } else { th.hairline };
                         let sym = if any_running {
                             Span::styled(
                                 format!("{} ", theme::spinner(tick)),
-                                Style::default().fg(Color::Cyan),
+                                Style::default().fg(th.warn).bg(th.card),
                             )
                         } else {
-                            Span::styled("▸ ", theme::dim())
+                            Span::styled("▸ ", th.muted_on(th.card))
                         };
-                        lines.push(Line::from(vec![
-                            Span::raw("  "),
-                            sym,
-                            Span::styled(summary, theme::dim()),
-                            Span::styled(" ([e] expand)", theme::italic_dim()),
-                        ]));
+                        lines.push(card_line(
+                            th,
+                            th.card,
+                            rail,
+                            vec![
+                                sym,
+                                Span::styled(summary, th.secondary_on(th.card)),
+                                Span::styled("  [e] expand", th.italic_muted_on(th.card)),
+                            ],
+                            card_w,
+                        ));
                         b_idx = end;
                         continue;
                     }
@@ -385,25 +610,32 @@ pub fn build_wrapped_timeline(
                 text,
                 is_steer,
             } => {
-                if !lines.is_empty() {
+                if lines.len() > 1 {
                     lines.push(Line::from(""));
                 }
-                let mut hdr = vec![
-                    Span::styled("▎ ", Style::default().fg(Color::Cyan)),
-                    Span::styled(label.clone(), theme::accent_bold()),
-                ];
+                let rail = if *is_steer { th.warn } else { th.accent };
+                let mut hdr = vec![Span::styled(
+                    label.clone(),
+                    Style::default()
+                        .fg(rail)
+                        .bg(th.user_bubble)
+                        .add_modifier(Modifier::BOLD),
+                )];
                 if *is_steer {
-                    hdr.push(Span::styled(" [steer]", Style::default().fg(Color::Yellow)));
+                    hdr.push(Span::styled("  steer", Style::default().fg(th.warn).bg(th.user_bubble)));
                 }
                 if !time.is_empty() {
-                    hdr.push(Span::styled(format!(" · {time}"), theme::dim()));
+                    hdr.push(Span::styled(format!(" · {time}"), th.muted_on(th.user_bubble)));
                 }
-                lines.push(Line::from(hdr));
-                for wrapped in wrap_plain(text, inner_w.saturating_sub(3)) {
-                    lines.push(Line::from(vec![
-                        Span::styled("▎ ", Style::default().fg(Color::Cyan)),
-                        Span::styled(wrapped, theme::primary()),
-                    ]));
+                lines.push(card_line(th, th.user_bubble, rail, hdr, card_w));
+                for wrapped in wrap_plain(text, card_text_w) {
+                    lines.push(card_line(
+                        th,
+                        th.user_bubble,
+                        rail,
+                        vec![Span::styled(wrapped, th.text_on(th.user_bubble))],
+                        card_w,
+                    ));
                 }
             }
             BlockItem::Reasoning { text } => {
@@ -417,26 +649,30 @@ pub fn build_wrapped_timeline(
                         .lines()
                         .find(|l| !l.trim().is_empty())
                         .unwrap_or("");
-                    let max_p = inner_w.saturating_sub(28).max(12);
+                    let max_p = card_text_w.saturating_sub(24).max(12);
                     lines.push(Line::from(vec![
-                        Span::styled("  ┆ ", theme::dim()),
+                        Span::raw("  "),
+                        Span::styled("▎ ", th.hairline_on(th.canvas)),
                         Span::styled(
-                            format!(
-                                "Thinking ({line_count}L · [t]): {}",
-                                theme::truncate_chars(preview.trim(), max_p)
-                            ),
-                            theme::italic_dim(),
+                            format!("◌ Thought ({line_count}L · [t])  "),
+                            th.italic_muted(),
+                        ),
+                        Span::styled(
+                            theme::truncate_chars(preview.trim(), max_p),
+                            th.italic_muted(),
                         ),
                     ]));
                 } else {
                     lines.push(Line::from(vec![
-                        Span::styled("  ┆ ", theme::dim()),
-                        Span::styled("Thinking ([t] collapse)", theme::italic_dim()),
+                        Span::raw("  "),
+                        Span::styled("▎ ", th.hairline_on(th.canvas)),
+                        Span::styled("◌ Thought ([t] collapse)", th.italic_muted()),
                     ]));
-                    for wl in wrap_plain(cleaned, inner_w.saturating_sub(5)) {
+                    for wl in wrap_plain(cleaned, card_text_w) {
                         lines.push(Line::from(vec![
-                            Span::styled("  ┆ ", theme::dim()),
-                            Span::styled(wl, theme::italic_dim()),
+                            Span::raw("  "),
+                            Span::styled("▎ ", th.hairline_on(th.canvas)),
+                            Span::styled(wl, th.italic_muted()),
                         ]));
                     }
                 }
@@ -447,15 +683,19 @@ pub fn build_wrapped_timeline(
                 text,
                 usage,
             } => {
-                if !lines.is_empty() {
+                if lines.len() > 1 {
                     lines.push(Line::from(""));
                 }
-                let mut hdr = vec![Span::styled(format!("  {driver}"), theme::bold())];
+                let mut hdr = vec![
+                    Span::raw("  "),
+                    Span::styled("◆ ", th.accent()),
+                    Span::styled(driver.clone(), th.bold()),
+                ];
                 if !time.is_empty() {
-                    hdr.push(Span::styled(format!(" · {time}"), theme::dim()));
+                    hdr.push(Span::styled(format!(" · {time}"), th.muted()));
                 }
                 lines.push(Line::from(hdr));
-                render_markdown_lines(text, inner_w.saturating_sub(2), "  ", &mut lines);
+                render_markdown_lines(text, inner_w.saturating_sub(4), "  ", card_w, th, &mut lines);
                 if let Some(u) = usage {
                     let mut stats = format!(
                         "  {} in · {} out",
@@ -467,7 +707,7 @@ pub fn build_wrapped_timeline(
                             stats.push_str(&format!(" · ${cost:.3}"));
                         }
                     }
-                    lines.push(Line::from(Span::styled(stats, theme::dim())));
+                    lines.push(Line::from(Span::styled(stats, th.muted())));
                 }
             }
             BlockItem::ToolCall {
@@ -483,44 +723,68 @@ pub fn build_wrapped_timeline(
                     output.as_ref(),
                     *is_error,
                     *completed,
-                    inner_w,
+                    card_w,
                     tick,
                     expand_tools,
+                    th,
                     &mut lines,
                 );
             }
             BlockItem::Envelope {
                 direction,
                 peer,
+                time,
                 body,
                 has_diff,
             } => {
-                lines.push(Line::from(""));
-                let mut hdr = vec![
-                    Span::styled("  ✉ ", Style::default().fg(Color::Blue)),
-                    Span::styled(
-                        format!("{direction} {peer}"),
-                        Style::default()
-                            .fg(Color::Blue)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ];
-                if *has_diff {
-                    hdr.push(Span::styled(" [+git diff]", Style::default().fg(Color::Magenta)));
+                if lines.len() > 1 {
+                    lines.push(Line::from(""));
                 }
-                lines.push(Line::from(hdr));
-                for wl in wrap_plain(body, inner_w.saturating_sub(5)) {
-                    lines.push(Line::from(vec![
-                        Span::styled("  │ ", Style::default().fg(Color::Blue)),
-                        Span::styled(wl, theme::primary()),
-                    ]));
+                let mut hdr = vec![Span::styled(
+                    format!("{direction} {peer}"),
+                    Style::default()
+                        .fg(th.accent)
+                        .bg(th.envelope_bg)
+                        .add_modifier(Modifier::BOLD),
+                )];
+                if *has_diff {
+                    hdr.push(Span::styled(
+                        "  +git diff",
+                        Style::default().fg(th.violet).bg(th.envelope_bg),
+                    ));
+                }
+                if !time.is_empty() {
+                    hdr.push(Span::styled(
+                        format!(" · {time}"),
+                        th.muted_on(th.envelope_bg),
+                    ));
+                }
+                lines.push(card_line(th, th.envelope_bg, th.accent, hdr, card_w));
+                for wl in wrap_plain(body, card_text_w) {
+                    lines.push(card_line(
+                        th,
+                        th.envelope_bg,
+                        th.accent,
+                        vec![Span::styled(wl, th.text_on(th.envelope_bg))],
+                        card_w,
+                    ));
                 }
             }
-            BlockItem::System { text, style } => {
-                for wl in wrap_plain(text, inner_w.saturating_sub(4)) {
+            BlockItem::System { text, tone } => {
+                let st = match tone {
+                    SystemTone::Muted => th.muted(),
+                    SystemTone::Accent => th.accent(),
+                    SystemTone::Ok => Style::default().fg(th.ok),
+                    SystemTone::Warn => Style::default().fg(th.warn),
+                    SystemTone::Danger => Style::default()
+                        .fg(th.danger)
+                        .add_modifier(Modifier::BOLD),
+                    SystemTone::Violet => Style::default().fg(th.violet),
+                };
+                for wl in wrap_plain(text, inner_w.saturating_sub(6)) {
                     lines.push(Line::from(vec![
-                        Span::styled("  · ", theme::dim()),
-                        Span::styled(wl, *style),
+                        Span::styled("  · ", th.muted()),
+                        Span::styled(wl, st),
                     ]));
                 }
             }
@@ -532,11 +796,12 @@ pub fn build_wrapped_timeline(
         lines.push(Line::from(vec![
             Span::styled(
                 format!("  {} ", theme::spinner(tick)),
-                Style::default().fg(Color::Green),
+                Style::default().fg(th.ok),
             ),
-            Span::styled(format!("{} is working…", session.driver), theme::dim()),
+            Span::styled(format!("{} is working…", session.driver), th.muted()),
         ]));
     }
+    lines.push(Line::from(""));
 
     lines
 }
@@ -650,22 +915,27 @@ pub fn build_edit_diff_lines(input: &Value, max_lines: usize) -> Option<Vec<(cha
 }
 
 /// Build scrollable rich lines for the Approval Inspector modal (`[I]` / `Enter`).
-pub fn build_approval_inspect_lines(apr: &PendingApproval, width: usize) -> Vec<Line<'static>> {
+pub fn build_approval_inspect_lines(
+    apr: &PendingApproval,
+    width: usize,
+    th: &Theme,
+) -> Vec<Line<'static>> {
     let w = width.max(20);
+    let bg = th.modal_bg;
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(vec![
-        Span::styled(" Tool: ", theme::dim()),
-        Span::styled(apr.tool.clone(), theme::bold()),
+        Span::styled(" Tool  ", th.muted_on(bg)),
+        Span::styled(apr.tool.clone(), th.bold_on(bg)),
     ]));
     if !apr.summary.trim().is_empty() {
         for wl in wrap_plain(&apr.summary, w.saturating_sub(2)) {
-            lines.push(Line::from(Span::styled(format!(" {wl}"), theme::primary())));
+            lines.push(Line::from(Span::styled(format!(" {wl}"), th.text_on(bg))));
         }
     }
     if let Some(cwd) = apr.args.get("cwd").and_then(Value::as_str) {
         lines.push(Line::from(vec![
-            Span::styled(" Cwd:  ", theme::dim()),
-            Span::styled(cwd.to_string(), theme::accent()),
+            Span::styled(" Cwd   ", th.muted_on(bg)),
+            Span::styled(cwd.to_string(), th.accent_on(bg)),
         ]));
     }
     if let Some(fp) = apr
@@ -675,11 +945,14 @@ pub fn build_approval_inspect_lines(apr: &PendingApproval, width: usize) -> Vec<
         .and_then(Value::as_str)
     {
         lines.push(Line::from(vec![
-            Span::styled(" File: ", theme::dim()),
-            Span::styled(fp.to_string(), theme::accent()),
+            Span::styled(" File  ", th.muted_on(bg)),
+            Span::styled(fp.to_string(), th.accent_on(bg)),
         ]));
     }
-    lines.push(Line::from(Span::styled("─".repeat(w), theme::dim())));
+    lines.push(Line::from(Span::styled(
+        "─".repeat(w),
+        th.hairline_on(bg),
+    )));
 
     if let Some(cmd) = apr
         .args
@@ -690,27 +963,28 @@ pub fn build_approval_inspect_lines(apr: &PendingApproval, width: usize) -> Vec<
         for raw in cmd.lines() {
             for wl in wrap_plain(raw, w.saturating_sub(4)) {
                 lines.push(Line::from(vec![
-                    Span::styled(" $ ", theme::accent_bold()),
-                    Span::styled(wl, theme::primary()),
+                    Span::styled(" $ ", th.accent_bold_on(th.code_bg)),
+                    Span::styled(wl, th.text_on(th.code_bg)),
                 ]));
             }
         }
     } else if let Some(diff_lines) = build_edit_diff_lines(&apr.args, 400) {
         for (sign, text) in diff_lines {
             let style = match sign {
-                '+' => Style::default().fg(Color::Green),
-                '-' => Style::default().fg(Color::Red),
-                _ => theme::dim(),
+                '+' => Style::default().fg(th.ok).bg(th.diff_add_bg),
+                '-' => Style::default().fg(th.danger).bg(th.diff_del_bg),
+                _ => th.muted_on(bg),
             };
             for wl in wrap_plain(&text, w.saturating_sub(4)) {
                 lines.push(Line::from(Span::styled(format!(" {sign} {wl}"), style)));
             }
         }
     } else {
-        let pretty = serde_json::to_string_pretty(&apr.args).unwrap_or_else(|_| apr.args.to_string());
+        let pretty =
+            serde_json::to_string_pretty(&apr.args).unwrap_or_else(|_| apr.args.to_string());
         for raw in pretty.lines() {
             for wl in wrap_plain(raw, w.saturating_sub(2)) {
-                lines.push(Line::from(Span::styled(format!(" {wl}"), theme::primary())));
+                lines.push(Line::from(Span::styled(format!(" {wl}"), th.text_on(bg))));
             }
         }
     }
@@ -725,63 +999,62 @@ fn render_tool_block(
     output: Option<&Value>,
     is_error: bool,
     completed: bool,
-    width: usize,
+    card_w: usize,
     tick: u64,
     expand_tools: bool,
+    th: &Theme,
     out: &mut Vec<Line<'static>>,
 ) {
     let summary = summarize_tool_input(name, input);
-    let (status_sym, status_style) = if !completed {
-        (theme::spinner(tick), Style::default().fg(Color::Cyan))
+    let (status_sym, rail_col) = if !completed {
+        (theme::spinner(tick), th.warn)
     } else if is_error {
-        ("✗", Style::default().fg(Color::Red))
+        ("✗", th.danger)
     } else {
-        ("✓", Style::default().fg(Color::Green))
+        ("✓", th.ok)
     };
 
-    let rail_style = if is_error {
-        Style::default().fg(Color::Red)
-    } else {
-        Style::default().fg(Color::Blue)
-    };
-
-    let header_max = width.saturating_sub(name.len() + 12).max(12);
+    let header_max = card_w.saturating_sub(name.chars().count() + 8).max(12);
     let mut header_spans = vec![
-        Span::styled("  ╭─ ", rail_style),
-        Span::styled(status_sym.to_string(), status_style),
-        Span::raw(" "),
         Span::styled(
-            name.to_string(),
+            format!("{status_sym} "),
             Style::default()
-                .fg(Color::Blue)
+                .fg(rail_col)
+                .bg(th.card)
                 .add_modifier(Modifier::BOLD),
         ),
+        Span::styled(name.to_string(), th.bold_on(th.card)),
     ];
     if !summary.is_empty() {
+        header_spans.push(Span::styled("  ", Style::default().bg(th.card)));
         header_spans.push(Span::styled(
-            format!(" · {}", theme::truncate_chars(&summary, header_max)),
-            theme::dim(),
+            theme::truncate_chars(&summary, header_max),
+            th.secondary_on(th.card),
         ));
     }
-    out.push(Line::from(header_spans));
+    out.push(card_line(th, th.card, rail_col, header_spans, card_w));
 
-    let body_w = width.saturating_sub(6).max(16);
+    let body_w = card_w.saturating_sub(5).max(14);
 
     // Inline colored diff preview for Edit/Write tools
     if let Some(diff_preview) = build_edit_diff_lines(input, if expand_tools { 64 } else { 6 }) {
         for (sign, text) in diff_preview {
-            let st = if sign == '+' {
-                Style::default().fg(Color::Green)
+            let (bg_d, fg_d) = if sign == '+' {
+                (th.diff_add_bg, th.ok)
             } else {
-                Style::default().fg(Color::Red)
+                (th.diff_del_bg, th.danger)
             };
-            out.push(Line::from(vec![
-                Span::styled("  │ ", rail_style),
-                Span::styled(
-                    format!("{sign} {}", theme::truncate_chars(&text, body_w.saturating_sub(2))),
-                    st,
-                ),
-            ]));
+            let line_txt = format!(
+                "  {sign} {}",
+                theme::truncate_chars(&text, body_w.saturating_sub(2))
+            );
+            out.push(card_line(
+                th,
+                bg_d,
+                fg_d,
+                vec![Span::styled(line_txt, Style::default().fg(fg_d).bg(bg_d))],
+                card_w,
+            ));
         }
     }
 
@@ -789,41 +1062,49 @@ fn render_tool_block(
         let preview_text = extract_tool_output_text(val);
         let raw_lines: Vec<&str> = preview_text.lines().collect();
         if !raw_lines.is_empty() {
-            // Lifted 32-line ceiling: expanded mode shows up to 256 lines for full tracebacks & compiler errors
-            let max_show = if expand_tools { 256 } else { 4 };
+            let max_show = if expand_tools { 256 } else { 3 };
             let mut shown = 0usize;
             for l in raw_lines.iter().take(max_show) {
                 for wl in wrap_plain(l, body_w) {
                     if shown >= max_show && !expand_tools {
                         break;
                     }
-                    out.push(Line::from(vec![
-                        Span::styled("  │ ", rail_style),
-                        Span::styled(
-                            wl,
-                            if is_error {
-                                Style::default().fg(Color::Red)
-                            } else {
-                                theme::dim()
-                            },
-                        ),
-                    ]));
+                    let txt_style = if is_error {
+                        Style::default().fg(th.danger).bg(th.card)
+                    } else {
+                        th.muted_on(th.card)
+                    };
+                    out.push(card_line(
+                        th,
+                        th.card,
+                        rail_col,
+                        vec![
+                            Span::styled("  ", Style::default().bg(th.card)),
+                            Span::styled(wl, txt_style),
+                        ],
+                        card_w,
+                    ));
                     shown += 1;
                 }
             }
             if raw_lines.len() > max_show {
                 let more = raw_lines.len() - max_show;
-                out.push(Line::from(vec![
-                    Span::styled("  │ ", rail_style),
-                    Span::styled(
-                        format!("… {more} more lines ([e] to toggle expand)"),
-                        theme::italic_dim(),
-                    ),
-                ]));
+                out.push(card_line(
+                    th,
+                    th.card,
+                    rail_col,
+                    vec![
+                        Span::styled("  ", Style::default().bg(th.card)),
+                        Span::styled(
+                            format!("… {more} more lines ([e] expand)"),
+                            th.italic_muted_on(th.card),
+                        ),
+                    ],
+                    card_w,
+                ));
             }
         }
     }
-    out.push(Line::from(Span::styled("  ╰───", rail_style)));
 }
 
 pub fn summarize_tool_input(name: &str, input: &Value) -> String {
@@ -847,7 +1128,9 @@ pub fn summarize_tool_input(name: &str, input: &Value) -> String {
     if let Some(target) = input.get("target_session").and_then(Value::as_str) {
         return format!("→ {target}");
     }
-    if input.is_null() || (input.is_object() && input.as_object().map(|o| o.is_empty()).unwrap_or(false)) {
+    if input.is_null()
+        || (input.is_object() && input.as_object().map(|o| o.is_empty()).unwrap_or(false))
+    {
         return String::new();
     }
     let compact = input.to_string();
@@ -900,11 +1183,19 @@ pub fn extract_tool_output_text(val: &Value) -> String {
     }
 }
 
-/// Lightweight terminal markdown renderer: headings, fenced code blocks, tables,
-/// blockquotes, bullets, inline **bold**, *italic*, and `code`.
-fn render_markdown_lines(text: &str, width: usize, indent: &str, out: &mut Vec<Line<'static>>) {
+/// Editorial terminal markdown renderer: headings, shaded fenced code blocks,
+/// tables, blockquotes, bullets, inline **bold**, *italic*, and shaded `code` chips.
+fn render_markdown_lines(
+    text: &str,
+    width: usize,
+    indent: &str,
+    card_w: usize,
+    th: &Theme,
+    out: &mut Vec<Line<'static>>,
+) {
     let mut in_code = false;
     let body_w = width.max(16);
+    let code_w = card_w.saturating_sub(3).max(14);
     let raw_lines: Vec<&str> = text.lines().collect();
     let mut i = 0usize;
 
@@ -915,25 +1206,28 @@ fn render_markdown_lines(text: &str, width: usize, indent: &str, out: &mut Vec<L
             in_code = !in_code;
             if in_code {
                 let tag = lang.trim();
-                let hdr = if tag.is_empty() {
-                    format!("{indent}┌─ code")
-                } else {
-                    format!("{indent}┌─ {tag}")
-                };
-                out.push(Line::from(Span::styled(hdr, theme::dim())));
-            } else {
-                out.push(Line::from(Span::styled(format!("{indent}└─"), theme::dim())));
+                let label = if tag.is_empty() { "code" } else { tag };
+                out.push(card_line(
+                    th,
+                    th.code_bg,
+                    th.hairline,
+                    vec![Span::styled(label.to_string(), th.muted_on(th.code_bg))],
+                    card_w,
+                ));
             }
             i += 1;
             continue;
         }
 
         if in_code {
-            for wl in wrap_plain(raw, body_w.saturating_sub(2)) {
-                out.push(Line::from(vec![
-                    Span::styled(format!("{indent}│ "), theme::dim()),
-                    Span::styled(wl, Style::default().fg(Color::Cyan)),
-                ]));
+            for wl in wrap_plain(raw, code_w) {
+                out.push(card_line(
+                    th,
+                    th.code_bg,
+                    th.hairline,
+                    vec![Span::styled(wl, th.text_on(th.code_bg))],
+                    card_w,
+                ));
             }
             i += 1;
             continue;
@@ -961,7 +1255,7 @@ fn render_markdown_lines(text: &str, width: usize, indent: &str, out: &mut Vec<L
                 body_rows.push(split_md_table_row(row_t));
                 i += 1;
             }
-            render_md_table(&headers, &body_rows, body_w, indent, out);
+            render_md_table(&headers, &body_rows, body_w, indent, th, out);
             continue;
         }
 
@@ -974,7 +1268,7 @@ fn render_markdown_lines(text: &str, width: usize, indent: &str, out: &mut Vec<L
             for wl in wrap_plain(h, body_w) {
                 out.push(Line::from(vec![
                     Span::raw(indent.to_string()),
-                    Span::styled(wl, theme::bold()),
+                    Span::styled(wl, th.bold()),
                 ]));
             }
             i += 1;
@@ -982,11 +1276,20 @@ fn render_markdown_lines(text: &str, width: usize, indent: &str, out: &mut Vec<L
         }
 
         // Blockquotes (> ...)
-        if let Some(bq) = trimmed.strip_prefix("> ").or_else(|| trimmed.strip_prefix('>')) {
+        if let Some(bq) = trimmed
+            .strip_prefix("> ")
+            .or_else(|| trimmed.strip_prefix('>'))
+        {
             for wl in wrap_plain(bq.trim_start(), body_w.saturating_sub(3)) {
-                let mut spans = vec![Span::styled(format!("{indent}┃ "), theme::dim())];
-                for sp in parse_inline_md(&wl) {
-                    spans.push(Span::styled(sp.content, sp.style.add_modifier(Modifier::ITALIC)));
+                let mut spans = vec![Span::styled(
+                    format!("{indent}▎ "),
+                    Style::default().fg(th.hairline_focus),
+                )];
+                for sp in parse_inline_md(&wl, th) {
+                    spans.push(Span::styled(
+                        sp.content,
+                        sp.style.fg(th.ink_2).add_modifier(Modifier::ITALIC),
+                    ));
                 }
                 out.push(Line::from(spans));
             }
@@ -1011,9 +1314,9 @@ fn render_markdown_lines(text: &str, width: usize, indent: &str, out: &mut Vec<L
                     } else {
                         cont_prefix.clone()
                     },
-                    Style::default().fg(Color::Cyan),
+                    th.accent(),
                 )];
-                spans.extend(parse_inline_md(&wl));
+                spans.extend(parse_inline_md(&wl, th));
                 out.push(Line::from(spans));
             }
             i += 1;
@@ -1023,7 +1326,7 @@ fn render_markdown_lines(text: &str, width: usize, indent: &str, out: &mut Vec<L
         // Regular paragraph line
         for wl in wrap_plain(raw, body_w) {
             let mut spans = vec![Span::raw(indent.to_string())];
-            spans.extend(parse_inline_md(&wl));
+            spans.extend(parse_inline_md(&wl, th));
             out.push(Line::from(spans));
         }
         i += 1;
@@ -1053,6 +1356,7 @@ fn render_md_table(
     rows: &[Vec<String>],
     max_w: usize,
     indent: &str,
+    th: &Theme,
     out: &mut Vec<Line<'static>>,
 ) {
     let ncols = headers.len().max(1);
@@ -1062,7 +1366,6 @@ fn render_md_table(
             widths[ci] = widths[ci].max(cell.chars().count());
         }
     }
-    // Cap column widths to fit terminal cleanly
     let budget = max_w.saturating_sub(ncols * 3 + 1).max(ncols * 4);
     let sum: usize = widths.iter().sum();
     if sum > budget && sum > 0 {
@@ -1072,7 +1375,10 @@ fn render_md_table(
     }
 
     let make_row = |cells: &[String], bold_cells: bool| -> Line<'static> {
-        let mut spans = vec![Span::styled(format!("{indent}│ "), theme::dim())];
+        let mut spans = vec![Span::styled(
+            format!("{indent}│ "),
+            th.hairline_on(th.canvas),
+        )];
         for (ci, &cw) in widths.iter().enumerate() {
             let raw = cells.get(ci).map(String::as_str).unwrap_or("");
             let trunc = theme::truncate_chars(raw, cw);
@@ -1080,9 +1386,9 @@ fn render_md_table(
             let padded = format!("{trunc}{}", " ".repeat(pad));
             spans.push(Span::styled(
                 padded,
-                if bold_cells { theme::bold() } else { theme::primary() },
+                if bold_cells { th.bold() } else { th.text() },
             ));
-            spans.push(Span::styled(" │ ", theme::dim()));
+            spans.push(Span::styled(" │ ", th.hairline_on(th.canvas)));
         }
         Line::from(spans)
     };
@@ -1093,13 +1399,16 @@ fn render_md_table(
         .collect::<Vec<_>>()
         .join("┼");
     out.push(make_row(headers, true));
-    out.push(Line::from(Span::styled(format!("{indent}├{sep}┤"), theme::dim())));
+    out.push(Line::from(Span::styled(
+        format!("{indent}├{sep}┤"),
+        th.hairline_on(th.canvas),
+    )));
     for r in rows {
         out.push(make_row(r, false));
     }
 }
 
-fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
+fn parse_inline_md(s: &str, th: &Theme) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut buf = String::new();
     let chars: Vec<char> = s.chars().collect();
@@ -1107,7 +1416,7 @@ fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
 
     let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>| {
         if !buf.is_empty() {
-            spans.push(Span::styled(std::mem::take(buf), theme::primary()));
+            spans.push(Span::styled(std::mem::take(buf), th.text()));
         }
     };
 
@@ -1117,7 +1426,7 @@ fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
             if let Some(end) = chars[i + 1..].iter().position(|&c| c == '`') {
                 flush(&mut buf, &mut spans);
                 let code: String = chars[i + 1..i + 1 + end].iter().collect();
-                spans.push(Span::styled(code, Style::default().fg(Color::Cyan)));
+                spans.push(Span::styled(code, th.inline_code()));
                 i += end + 2;
                 continue;
             }
@@ -1128,7 +1437,7 @@ fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
             if let Some(end) = rest.windows(2).position(|w| w == ['*', '*']) {
                 flush(&mut buf, &mut spans);
                 let bold_text: String = rest[..end].iter().collect();
-                spans.push(Span::styled(bold_text, theme::bold()));
+                spans.push(Span::styled(bold_text, th.bold()));
                 i += end + 4;
                 continue;
             }
@@ -1139,7 +1448,7 @@ fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
                 if end > 0 && chars[i + end] != ' ' {
                     flush(&mut buf, &mut spans);
                     let italic_text: String = chars[i + 1..i + 1 + end].iter().collect();
-                    spans.push(Span::styled(italic_text, theme::italic()));
+                    spans.push(Span::styled(italic_text, th.italic()));
                     i += end + 2;
                     continue;
                 }
@@ -1196,7 +1505,8 @@ pub fn wrap_plain(text: &str, max_width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wisp_proto::ActorRef;
+    use crate::theme::ThemeMode;
+    use wisp_proto::{ActorRef, AgentEnvelope, DeliveryPriority, TargetRef};
 
     fn sample_session() -> SessionSummary {
         SessionSummary {
@@ -1224,6 +1534,7 @@ mod tests {
     #[test]
     fn pairs_tool_calls_and_wraps_to_width() {
         let s = sample_session();
+        let th = Theme::for_mode(ThemeMode::StudioDark);
         let events = vec![
             EventRecord {
                 session_id: "ses_test".into(),
@@ -1301,16 +1612,127 @@ mod tests {
             },
         ];
 
-        let lines = build_wrapped_timeline(&s, &events, 48, 0, false, false);
+        let lines = build_wrapped_timeline(&s, &events, &[], 56, 0, false, false, &th);
         let joined: String = lines
             .iter()
             .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(joined.contains("Bash · $ cargo test --workspace"));
+        assert!(joined.contains("Bash  $ cargo test --workspace"), "{joined}");
         assert!(joined.contains("43 passed"));
         assert!(joined.contains("43 tests"));
         assert!(joined.contains("1.4k in · 120 out"));
+    }
+
+    #[test]
+    fn deduplicates_injected_prompt_after_envelope_received_and_cleans_standalone() {
+        let s = sample_session();
+        let th = Theme::for_mode(ThemeMode::StudioDark);
+        let peer = SessionSummary {
+            session_id: "ses_sender".into(),
+            title: "Test2".into(),
+            ..sample_session()
+        };
+
+        let events = vec![
+            EventRecord {
+                session_id: "ses_test".into(),
+                seq: 1,
+                generation: 1,
+                thread_id: "thr_test".into(),
+                timestamp_ms: 1_700_000_000_000,
+                kind: EventKind::EnvelopeReceived {
+                    envelope: AgentEnvelope {
+                        msg_id: "msg_abc123".into(),
+                        thread_id: "thr_test".into(),
+                        from: ActorRef {
+                            node: "node_1".into(),
+                            session_id: Some("ses_sender".into()),
+                            label: "Test2@macbook (claude)".into(),
+                        },
+                        to: TargetRef::Session {
+                            session_id: "ses_test".into(),
+                        },
+                        correlation_id: Some("msg_root".into()),
+                        priority: DeliveryPriority::Normal,
+                        body: "Please verify the framing fix.".into(),
+                        workspace_ref: None,
+                        attachments: vec![],
+                        hop_count: 0,
+                        expires_at_ms: 0,
+                    },
+                },
+                raw_payload: None,
+            },
+            // Intervening migration note should not break deduplication
+            EventRecord {
+                session_id: "ses_test".into(),
+                seq: 2,
+                generation: 1,
+                thread_id: "thr_test".into(),
+                timestamp_ms: 1_700_000_000_500,
+                kind: EventKind::MigrationNote {
+                    text: "Workspace delta materialized".into(),
+                },
+                raw_payload: None,
+            },
+            // Redundant PromptAccepted right after EnvelopeReceived -> MUST be suppressed
+            EventRecord {
+                session_id: "ses_test".into(),
+                seq: 3,
+                generation: 1,
+                thread_id: "thr_test".into(),
+                timestamp_ms: 1_700_000_001_000,
+                kind: EventKind::PromptAccepted {
+                    source: ActorRef {
+                        node: "node_1".into(),
+                        session_id: Some("ses_sender".into()),
+                        label: "Test2@macbook (claude)".into(),
+                    },
+                    text: "[Message from Test2@macbook (claude) (msg_id: msg_abc123, from_session: ses_sender, correlation_id: msg_root)]\nPlease verify the framing fix.".into(),
+                    mode: PromptMode::FollowUp,
+                    attachments: vec![],
+                },
+                raw_payload: None,
+            },
+            // Standalone PromptAccepted without preceding EnvelopeReceived -> kept, metadata stripped
+            EventRecord {
+                session_id: "ses_test".into(),
+                seq: 4,
+                generation: 1,
+                thread_id: "thr_test".into(),
+                timestamp_ms: 1_700_000_005_000,
+                kind: EventKind::PromptAccepted {
+                    source: ActorRef {
+                        node: "node_1".into(),
+                        session_id: None,
+                        label: "Test2@macbook (claude)".into(),
+                    },
+                    text: "[Message from Test2@macbook (claude) (msg_id: msg_orphan, from_session: ses_sender, correlation_id: msg_root)]\nStandalone follow-up body.".into(),
+                    mode: PromptMode::FollowUp,
+                    attachments: vec![],
+                },
+                raw_payload: None,
+            },
+        ];
+
+        let lines = build_wrapped_timeline(&s, &events, &[peer], 80, 0, false, false, &th);
+        let joined: String = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Envelope card rendered once with resolved peer name
+        assert!(joined.contains("← From @macbook/Test2"), "{joined}");
+        assert_eq!(joined.matches("Please verify the framing fix.").count(), 1, "{joined}");
+        assert!(!joined.contains("msg_abc123"), "{joined}");
+
+        // Standalone prompt rendered cleanly with metadata noise stripped
+        assert!(joined.contains("[Message from Test2@macbook (claude)]"), "{joined}");
+        assert!(joined.contains("Standalone follow-up body."), "{joined}");
+        assert!(!joined.contains("msg_orphan"), "{joined}");
+        assert!(!joined.contains("correlation_id:"), "{joined}");
     }
 
     #[test]

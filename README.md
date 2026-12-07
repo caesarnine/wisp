@@ -1,8 +1,8 @@
 # wisp
 
-Run Claude Code, Codex, Pi, and OpenCode across your laptop, remote servers, and phone from one browser tab or terminal.
+Claude Code, Codex, Pi, and OpenCode across your machines.
 
-Bring your own subscriptions and local CLIs. Wisp is a single Rust binary backed by a local SQLite WAL event log and direct encrypted Iroh QUIC connections, with no account to create and no API proxy. Each machine runs the coding CLIs you already have installed using your own subscriptions or API keys, and every session gets a scoped stdio MCP bridge so agents can message, spawn, and pass uncommitted diffs across machines.
+Bring your own subscriptions and local CLIs. One Rust binary links your laptop, servers, and phone over encrypted Iroh QUIC: no accounts, no API proxy. Each machine runs the official coding CLIs you already have signed in (Claude Pro/Max, ChatGPT Plus/Pro, or provider API keys), backed by a local SQLite WAL event log and embedded Web UI, native terminal UI (`wisp tui`), and QR-paired mobile approvals.
 
 Website: https://wisp.binal.pub | Agent guide: https://wisp.binal.pub/llms.txt
 
@@ -12,10 +12,10 @@ Website: https://wisp.binal.pub | Agent guide: https://wisp.binal.pub/llms.txt
   <img alt="Wisp Web UI showing paired machines, a Claude Code session awaiting approval, and a git diff review pane" src="docs/img/desktop-light.png" />
 </picture>
 
-- **Bring your own subscriptions:** Drives the local `claude`, `codex`, `pi`, and `opencode` binaries already signed in on each machine (Claude Pro/Max, ChatGPT Plus/Pro, or provider API keys). Zero API proxy.
-- **Zero accounts, direct P2P:** Pair machines over SSH, one-time tickets, or 6-digit LAN SAS codes over mutual-Ed25519 Iroh QUIC, with no port forwarding (`--local-only` for strict LAN).
-- **Agents talk across machines:** Every session receives a scoped stdio MCP bridge to spawn peers on remote nodes, attach uncommitted git diffs, and share BLAKE3 artifacts.
-- **Web UI, TUI, and Phone:** Embedded browser studio, native `wisp tui`, and QR-paired mobile approvals over Wi-Fi or Tailscale.
+- **Bring your own subscriptions:** Runs your local `claude`, `codex`, `pi`, and `opencode` binaries directly on each machine using your existing Claude Pro/Max, ChatGPT Plus/Pro, or API credentials. Zero API proxy.
+- **Different harnesses, any machine:** Every managed session gets a scoped stdio MCP bridge so Codex, Claude Code, Pi, and OpenCode can message and spawn each other natively, locally or across paired machines.
+- **Manage every machine from one place:** Audit versions (`wisp agents --check-updates`), run native upgrades (`wisp upgrade all --node all`), pair servers over SSH (`wisp add-node`), and move active sessions before closing your laptop (`wisp drain`).
+- **Web UI, TUI, and Phone:** Embedded browser studio on `127.0.0.1:7420`, native `wisp tui` with live theme switching (`T` / `/theme`), and QR-paired phone approvals over Wi-Fi or Tailscale.
 
 ## Install
 
@@ -41,9 +41,68 @@ wisp setup
 
 `wisp doctor` checks which coding CLIs are installed, authenticated, and up to date, and prints reachable Wi-Fi or Tailscale URLs for phone access.
 
-## Supported agents
+## Different harnesses, any machine
 
-Wisp executes each agent's official CLI on the machine where the session runs, using the subscriptions or API keys you already use locally.
+Most multi-agent setups stay confined inside a single harness's subagent tree. Wisp injects a scoped local stdio MCP server (`wisp mcp-bridge`) into every managed Claude Code, Codex, Pi, and OpenCode session so different agent harnesses can discover, spawn, and message each other natively.
+
+The same `wisp_send` and `wisp_reply` calls work identically whether both sessions run on your laptop or span a MacBook and a remote Linux server. Delivery runs over mutual-Ed25519 Iroh QUIC into a durable SQLite inbox, wakes hibernated sessions automatically, attaches uncommitted git diffs and untracked files (`attach_workspace: true`), shares files via the BLAKE3 blob store, and prevents runaway loops with per-thread hop budgets.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/agents-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/img/agents-light.png" />
+  <img alt="Wisp cross-harness thread showing Codex on a remote server messaging Claude Code on a MacBook and receiving its correlated reply live" src="docs/img/agents-light.png" />
+</picture>
+
+Scoped MCP tools per session: `wisp_list_peers`, `wisp_spawn`, `wisp_send`, `wisp_reply`, `wisp_share_artifact`, `wisp_expose_port`, and `wisp_thread_status`.
+
+## Manage every machine from one place
+
+Inspect health and upgrades across every paired machine, install or sign in to agents remotely, pair a Linux or GPU server over SSH, and hand off live sessions before shutting your laptop:
+
+```sh
+# Check agent versions across all paired machines and upgrade natively
+wisp agents --check-updates
+wisp upgrade all --node all
+
+# Install, upgrade, or sign in to an agent on a paired server
+wisp setup codex --node gpu-box
+
+# Pair a remote server over SSH (installs wisp if missing, starts daemon, pairs over Iroh QUIC)
+wisp add-node ubuntu@gpu-box
+
+# Move running sessions with native driver state and uncommitted git diffs intact
+wisp drain gpu-box
+
+# Apply a remote or worktree diff to your local repo, or preview a remote dev port
+wisp pull <session>
+wisp forward gpu-box 5173
+```
+
+If you do not have SSH access to a machine, run `wisp pair` for a one-time `wisp join <ticket>` command (plus a single-line bootstrap command for fresh hosts), or pair nearby machines on the same Wi-Fi using a 6-digit SAS code (`wisp pair --approve <code>`).
+
+## Terminal UI (`wisp tui`)
+
+Run `wisp tui` for a full-screen terminal client backed by the same local daemon, with live light/dark theme switching (`T` or `/theme`), a `Ctrl+K` fuzzy session switcher, and live `/` slash and `@file` autocomplete.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/tui-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/img/tui-light.png" />
+  <img alt="Wisp Terminal UI showing paired machines, collapsed reasoning, structured tool calls, model and review controls, and an approval prompt" src="docs/img/tui-dark.png" />
+</picture>
+
+Key shortcuts: `Ctrl+K` fuzzy session switcher, `i` compose prompt (`/` slash and `@file` autocomplete), `a`/`s`/`d` allow once / allow session / deny approval, `!` jump to next approval/failure/unread completion, `c` model/effort/review picker, `v` git diff view, `T` (or `/theme`) toggle light/dark theme, `n` new session, `m` move session, `F` machines and agents, `?` help.
+
+## Approve from your phone
+
+1. Click **Phone** in the Web UI (or start with `wisp up --remote`).
+2. Scan the QR code over Wi-Fi or Tailscale.
+3. Add it to your home screen for a compact mobile composer and inline diff review: inspect edits, allow or deny shell commands, change model or review settings, and send follow-up prompts away from your desk.
+
+`127.0.0.1` stays passwordless on your machine by default (pass `--require-auth` to require a token locally too), while remote browsers authenticate via an `HttpOnly` signed cookie or `0600` bearer token.
+
+## Supported agents and your own subscriptions
+
+Wisp executes each agent's official CLI directly on the machine where the session runs, using the subscriptions or provider API keys you already use locally.
 
 | Agent | CLI | Auth | Protocol | Session transfer |
 | --- | --- | --- | --- | --- |
@@ -52,110 +111,14 @@ Wisp executes each agent's official CLI on the machine where the session runs, u
 | Pi | `pi` | Local provider config | `--mode rpc` | Native session + git diff |
 | OpenCode / ACP | `opencode acp` | Local provider config | ACP JSON-RPC | Transcript + git diff |
 
-You can switch models, reasoning effort, and review modes (`ask`, `accept_edits`, `auto`, `bypass`, `plan`) live inside any session, and run native agent upgrades across paired machines with `wisp upgrade all --node all`.
-
-## Connecting machines and phones
-
-### Remote server over SSH
-
-Install `wisp` on the server (if missing), start the daemon, and pair it over Iroh QUIC:
-
-```sh
-wisp add-node ubuntu@gpu-box
-```
-
-If you do not have direct SSH access, run `wisp pair` to print a one-time `wisp join <ticket>` command (plus a single-line install-and-join command for fresh hosts).
-
-### Another computer on the same Wi-Fi
-
-Start `wisp` on both machines. They discover each other on the local network automatically:
-
-1. Open **+ Connect -> Machines** in the Web UI.
-2. Click **Pair** next to the other machine.
-3. Confirm the matching 6-digit SAS code on the second screen (or run `wisp pair --approve <code>`).
-
-### Your phone
-
-1. Click **Phone** in the bottom-left of the Web UI (or start with `wisp up --remote`).
-2. Turn on phone access and scan the QR code over Wi-Fi or Tailscale.
-3. Add the page to your home screen for a compact mobile view to inspect diffs, approve or deny tool calls, switch review modes, and send follow-ups away from your desk.
-
-## Workflows
-
-### Agent-to-agent messaging across machines
-
-Every managed Claude, Codex, Pi, or ACP session automatically receives a scoped local stdio MCP server (`wisp mcp-bridge`). One agent can spawn or message another session on any paired machine, attach its uncommitted git diff and untracked files (`attach_workspace: true`), publish files into the BLAKE3 blob store, or expose a loopback dev port over Iroh.
-
-```json
-// Claude on @macbook hands uncommitted changes to Codex on @gpu-box
-wisp_send({
-  "target_session": "ses_gpu_codex",
-  "message": "Run the test suite against this patch and send back results.json.",
-  "attach_workspace": true
-})
-
-// Codex wakes on @gpu-box, applies the diff, and replies with a content-addressed artifact
-wisp_share_artifact({ "path": "bench/results.json" })
-wisp_reply({
-  "target_session": "ses_mac_claude",
-  "correlation_id": "msg_01jq8f",
-  "message": "Suite passed on @gpu-box. Attached bench/results.json."
-})
-```
-
-Delivery runs over mutual-Ed25519 Iroh QUIC into a durable SQLite inbox and wakes hibernated sessions automatically. Per-thread hop budgets prevent runaway loops, a live participants strip shows active peers in each thread, and you can jump into any session yourself with `@machine/session` from the Web UI or `wisp tui`.
-
-Injected MCP tools: `wisp_list_peers`, `wisp_thread_status`, `wisp_spawn`, `wisp_send`, `wisp_reply`, `wisp_share_artifact`, and `wisp_expose_port`.
-
-### Move sessions before closing your laptop
-
-Hand off a single session or every local session to a paired server with native driver state and uncommitted git diffs attached:
-
-```sh
-wisp move <session> --to gpu-box
-wisp drain gpu-box
-```
-
-### Diff review, worktrees, commits, and local pull
-
-Start isolated sessions on separate git branches with `--worktree`. In the Web UI, switch between uncommitted edits and full branch diffs in unified or split view, click any line to attach an inline comment chip straight to the composer, revert single files, commit, push, or open a PR. Across machines, a 4-state attention inbox surfaces sessions needing approval, failed runs, and finished unread completions (`Alt+A` in Web UI, `!` in `wisp tui`).
-
-```sh
-wisp spawn --driver claude --worktree
-wisp spawn --node gpu-box --driver codex --mode auto
-wisp diff <session>
-wisp commit <session> -m "Fix framing length check"
-wisp pull <session>
-```
-
-### Live config, port previews, upgrades, and background service
-
-```sh
-wisp config <session> --model opus --effort high --mode ask
-wisp forward gpu-box 5173
-wisp agents --check-updates
-wisp upgrade all --node all
-wisp service install
-```
-
-### Terminal UI (`wisp tui`)
-
-Run `wisp tui` for a full-screen terminal client backed by the same daemon, using adaptive ANSI colors that follow your terminal theme.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/tui-dark.png" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/img/tui-light.png" />
-  <img alt="Wisp Terminal UI showing paired machines, collapsed reasoning, tool calls, model and review controls, and an approval prompt" src="docs/img/tui-dark.png" />
-</picture>
-
-Key shortcuts: `Ctrl+K` fuzzy session switcher, `i` compose prompt (with live `/` slash and `@file` autocomplete), `a`/`s`/`d` allow once / allow session / deny approval, `!` jump to next approval/failure/unread completion, `c` model/effort/review picker, `v` git diff view, `n` new session, `m` move session, `F` machines and agents, `?` help.
+Switch models, reasoning effort, and review modes (`ask`, `accept_edits`, `auto`, `bypass`, `plan`) live inside any session (`wisp config <session> --model opus --effort high --mode ask`). Review unified or split diffs across uncommitted edits or full branch scopes, attach inline line comments directly to the composer, or run parallel sessions in isolated branches with `wisp spawn --driver claude --worktree`.
 
 ## Architecture and security model
 
-- **No API proxy:** Wisp never handles model API keys or proxies LLM requests. Each machine executes its own local `claude`, `codex`, `pi`, or `opencode` binary directly using your existing credentials.
-- **Peer transport:** Machines connect over Iroh 1.6 QUIC with mutual Ed25519 peer authentication. Iroh uses a relay fallback for NAT traversal when direct UDP hole-punching is unavailable; pass `--local-only` to disable relays and restrict traffic to your LAN.
+- **No API proxy:** Wisp never handles model API keys or proxies LLM traffic. Each machine executes its own local `claude`, `codex`, `pi`, or `opencode` binary directly using your existing credentials.
+- **Peer transport:** Machines connect over Iroh 1.6 QUIC with mutual Ed25519 peer authentication. Relay fallback handles NAT traversal when direct UDP hole-punching is unavailable; pass `--local-only` to disable relays and stay strictly on LAN.
 - **HTTP and remote auth:** The daemon binds `127.0.0.1:7420` by default (passwordless on loopback; pass `--require-auth` to require bearer auth locally too). Enabling `--remote` binds a reachable interface and enforces a `0600` bearer token or BLAKE3-signed `HttpOnly` QR cookie for all non-loopback clients.
-- **Persistence:** Session timelines, approvals, inter-agent inboxes, and peer records live in a local SQLite WAL database per machine so sessions survive restarts and reconnects cleanly.
+- **Persistence:** Session timelines, approvals, inter-agent inboxes, and peer metadata live in a local SQLite WAL database per machine so sessions survive restarts and reconnects cleanly. Install as a background service with `wisp service install`.
 
 <details>
 <summary>Building from source and workspace layout</summary>

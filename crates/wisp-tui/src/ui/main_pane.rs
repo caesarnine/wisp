@@ -3,7 +3,7 @@ use crate::theme;
 use crate::timeline::{build_wrapped_timeline, wrap_plain};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
@@ -12,42 +12,46 @@ use serde_json::Value;
 use wisp_proto::{PendingApproval, PromptMode, SessionState, SessionSummary};
 
 pub fn draw_main_pane(f: &mut Frame, app: &mut App, area: Rect) {
+    let th = app.theme();
+    f.render_widget(Block::default().style(th.surface(th.canvas)), area);
+
     let Some(session) = app.active_session().cloned() else {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(theme::border_unfocused());
         let text = vec![
             Line::from(""),
-            Line::from(Span::styled("  No session selected", theme::bold())),
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled("◆ ", th.accent()),
+                Span::styled("No session selected", th.bold()),
+            ]),
             Line::from(""),
             Line::from(Span::styled(
-                "  Press [n] to start a new session, [F] to inspect agents, or [?] for help.",
-                theme::dim(),
+                "  Press [n] to start a new session, [F] to inspect machines, or [?] for help.",
+                th.muted(),
             )),
         ];
-        f.render_widget(Paragraph::new(text).block(block), area);
+        f.render_widget(Paragraph::new(text).style(th.surface(th.canvas)), area);
         return;
     };
 
     let approvals = app.active_approvals().to_vec();
-    let approval_h: u16 = if approvals.is_empty() { 0 } else { 6 };
+    // 4-row tonal approval card + 1-row canvas spacer above composer
+    let approval_h: u16 = if approvals.is_empty() { 0 } else { 5 };
     let thread_peers_len = app.thread_peers(&session).len();
     let thread_h: u16 = if thread_peers_len >= 2 { 1 } else { 0 };
 
-    // Auto-grow composer 1..=5 visual lines (+ 2 border rows)
-    let composer_inner_w = area.width.saturating_sub(6).max(12) as usize;
+    // Auto-growing borderless OpenCode-style composer card (1..=5 text rows + integrated footer)
+    let composer_inner_w = area.width.saturating_sub(10).max(12) as usize;
     let comp_visual_rows = app.composer.visual_lines(composer_inner_w).len().clamp(1, 5) as u16;
-    let composer_h = comp_visual_rows + 2;
+    let composer_h = comp_visual_rows.max(2) + 1;
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),          // 2-row context header + bottom rule
-            Constraint::Length(thread_h),   // optional thread participants bar
-            Constraint::Min(5),             // timeline or diff view
-            Constraint::Length(approval_h), // approval dock when pending
-            Constraint::Length(composer_h), // auto-growing composer
+            Constraint::Length(3),          // 2-row editorial header + hairline
+            Constraint::Length(thread_h),   // optional tinted thread participants strip
+            Constraint::Min(5),             // borderless timeline or diff workbench
+            Constraint::Length(approval_h), // borderless warm amber approval card
+            Constraint::Length(composer_h), // integrated composer card
         ])
         .split(area);
 
@@ -77,109 +81,128 @@ pub fn draw_main_pane(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_thread_strip(f: &mut Frame, app: &mut App, active: &SessionSummary, area: Rect) {
+    let th = app.theme();
+    let bg = th.sidebar;
     let peers: Vec<SessionSummary> = app.thread_peers(active).into_iter().cloned().collect();
     if peers.len() < 2 {
         return;
     }
-    let mut spans: Vec<Span<'static>> = vec![
-        Span::styled(" Thread ", theme::dim()),
-    ];
-    let mut cur_x = area.x + 8;
+
+    f.render_widget(Block::default().style(th.surface(bg)), area);
+
+    let prefix = "  Thread  ";
+    let mut spans: Vec<Span<'static>> = vec![Span::styled(prefix, th.muted_on(bg))];
+    let mut cur_x = area.x + prefix.chars().count() as u16;
+    let right_limit = area.right().saturating_sub(2);
+    let sep_total = (peers.len().saturating_sub(1)) * 3;
+    let avail_total = (area.width as usize).saturating_sub(prefix.chars().count() + 2 + sep_total);
+    let per_peer_budget = (avail_total / peers.len().max(1)).max(12);
 
     for (idx, p) in peers.iter().enumerate() {
+        if cur_x + 8 >= right_limit {
+            break;
+        }
         if idx > 0 {
-            spans.push(Span::styled(" ↔ ", theme::dim()));
+            spans.push(Span::styled(" ↔ ", th.muted_on(bg)));
             cur_x = cur_x.saturating_add(3);
         }
+
         let is_act = p.session_id == active.session_id;
         let is_unread = app.is_session_unread_done(p);
+        let pill_bg = if is_act { th.pill_accent_bg } else { th.chip_bg };
         let (sym, sym_style) = if is_unread {
-            ("●", theme::unread_dot())
+            ("●", th.unread_dot(pill_bg))
         } else {
-            theme::state_indicator(p.state, app.tick)
+            th.state_indicator(p.state, app.tick, pill_bg)
         };
         let owner = if p.owner_name.is_empty() {
             "local"
         } else {
             p.owner_name.as_str()
         };
-        let budget = ((area.width as usize).saturating_sub(12) / peers.len().max(1))
-            .saturating_sub(owner.len() + p.driver.len() + 9)
-            .clamp(8, 18);
-        let short_t = theme::truncate_chars(&p.title, budget);
-        let label = format!(" {sym} @{owner}/{short_t} [{}] ", p.driver);
-        let seg_w = label.chars().count() as u16;
-        if cur_x < area.right() {
-            let hit_w = seg_w.min(area.right().saturating_sub(cur_x));
+
+        let remaining = right_limit.saturating_sub(cur_x) as usize;
+        let this_budget = per_peer_budget.min(remaining);
+        // Fixed chars inside pill: " {sym} @{owner}/" (5 + owner) + trailing " " (1) = 6 + owner
+        let fixed_w = 6 + owner.chars().count();
+        let title_budget = this_budget.saturating_sub(fixed_w).clamp(5, 22);
+        let short_t = theme::truncate_chars(&p.title, title_budget);
+        let text_body = format!("@{owner}/{short_t} ");
+        let seg_w = (3 + text_body.chars().count()) as u16;
+
+        let hit_w = seg_w.min(right_limit.saturating_sub(cur_x));
+        if hit_w > 0 {
             app.regions
                 .thread_peer_pills
                 .push((Rect::new(cur_x, area.y, hit_w, 1), p.session_id.clone()));
         }
         cur_x = cur_x.saturating_add(seg_w);
 
-        if is_act {
-            spans.push(Span::styled(label, theme::pill_subtle().add_modifier(Modifier::REVERSED)));
+        let text_style = if is_act {
+            Style::default()
+                .fg(th.accent)
+                .bg(pill_bg)
+                .add_modifier(Modifier::BOLD)
         } else {
-            spans.push(Span::styled(format!(" {sym} "), sym_style));
-            spans.push(Span::styled(
-                format!("@{owner}/{short_t} [{}] ", p.driver),
-                theme::dim(),
-            ));
-        }
+            th.secondary_on(pill_bg)
+        };
+
+        spans.push(Span::styled(format!(" {sym} "), sym_style));
+        spans.push(Span::styled(text_body, text_style));
     }
 
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    f.render_widget(Paragraph::new(Line::from(spans)).style(th.surface(bg)), area);
 }
 
 fn draw_session_header(f: &mut Frame, app: &mut App, s: &SessionSummary, area: Rect) {
-    let (st_sym, st_style) = theme::state_indicator(s.state, app.tick);
+    let th = app.theme();
+    let bg = th.canvas;
     let owner = if s.owner_name.is_empty() {
         "local"
     } else {
         s.owner_name.as_str()
     };
     let ws = theme::short_workspace(&s.workspace_path);
+    let (pill_txt, pill_style) = th.state_pill(s.state, app.tick);
+
+    // Line 1: Bold title + sleek state pill on left, quiet `@owner · driver · …/wisp` right-aligned
+    let meta_right = format!("@{owner} · {} · {ws}  ", s.driver);
+    let max_title = (area.width as usize)
+        .saturating_sub(pill_txt.chars().count() + meta_right.chars().count() + 6)
+        .max(12);
+    let title_str = theme::truncate_chars(&s.title, max_title);
+    let left1_w = 2 + title_str.chars().count() + 2 + pill_txt.chars().count();
+    let pad1 = (area.width as usize).saturating_sub(left1_w + meta_right.chars().count());
 
     let line1 = Line::from(vec![
-        Span::raw(" "),
-        Span::styled(s.title.clone(), theme::bold()),
-        Span::raw("  "),
-        Span::styled(format!("{st_sym} {}", theme::state_label(s.state)), st_style),
-        Span::styled(format!("  · @{owner} · {} · {ws}", s.driver), theme::dim()),
+        Span::styled("  ", th.surface(bg)),
+        Span::styled(title_str, th.bold_on(bg)),
+        Span::styled("  ", th.surface(bg)),
+        Span::styled(pill_txt, pill_style),
+        Span::styled(" ".repeat(pad1.max(1)), th.surface(bg)),
+        Span::styled(meta_right, th.muted_on(bg)),
     ]);
 
+    // Line 2: Tonal config chips + diff stat pill on left, right-aligned token/cost readout
     let desc = app.driver_desc_for(&s.owner_node, &s.driver);
     let model_lbl = theme::format_model_label(desc.as_ref(), s.model.as_deref());
     let effort_lbl = theme::format_effort(s.effort.as_deref());
     let mode_lbl = theme::format_permission_mode(s.permission_mode.as_deref());
-    let mode_style = match s.permission_mode.as_deref() {
-        Some("bypass") => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        Some("auto") => Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        _ => theme::dim(),
+    let mode_fg = match s.permission_mode.as_deref() {
+        Some("bypass") => th.danger,
+        Some("auto") => th.accent,
+        _ => th.ink_2,
     };
 
-    let diff_badge = app.diffs.get(&s.session_id).map(|d| {
-        if d.files.is_empty() {
-            ("clean".to_string(), theme::dim())
-        } else {
-            let adds: u32 = d.files.iter().map(|f| f.insertions).sum();
-            let dels: u32 = d.files.iter().map(|f| f.deletions).sum();
-            (
-                format!("{} files +{adds} -{dels}", d.files.len()),
-                Style::default().fg(Color::Yellow),
-            )
-        }
-    });
-
     let mut line2 = vec![
-        Span::raw(" "),
-        Span::styled(format!("[{model_lbl}]"), Style::default().fg(Color::Magenta)),
-        Span::raw(" "),
-        Span::styled(format!("[{effort_lbl}]"), theme::dim()),
-        Span::raw(" "),
-        Span::styled(format!("[{mode_lbl}]"), mode_style),
-        Span::styled(" [c]", theme::key_hint()),
-        Span::styled("   ", theme::dim()),
+        Span::styled("  ", th.surface(bg)),
+        Span::styled(format!(" {model_lbl} "), th.chip(th.violet)),
+        Span::styled(" ", th.surface(bg)),
+        Span::styled(format!(" {effort_lbl} "), th.chip(th.ink_2)),
+        Span::styled(" ", th.surface(bg)),
+        Span::styled(format!(" {mode_lbl} "), th.chip(mode_fg)),
+        Span::styled(" c", th.muted_on(bg)),
+        Span::styled("  ", th.surface(bg)),
     ];
 
     let cfg_w = line2
@@ -190,65 +213,75 @@ fn draw_session_header(f: &mut Frame, app: &mut App, s: &SessionSummary, area: R
 
     let diff_x = area.x + cfg_w;
     if app.main_view == MainView::Diff {
-        line2.push(Span::styled(" Changes ", theme::pill_brand()));
-        line2.push(Span::styled(" [v] chat", theme::key_hint()));
-    } else if let Some((badge, style)) = diff_badge {
-        line2.push(Span::styled(badge, style));
-        line2.push(Span::styled(" [v]", theme::key_hint()));
+        line2.push(Span::styled(" Changes ", th.pill_accent()));
+        line2.push(Span::styled(" v", th.muted_on(bg)));
+    } else if let Some(d) = app.diffs.get(&s.session_id) {
+        if d.files.is_empty() {
+            line2.push(Span::styled(" clean ", th.chip(th.muted)));
+            line2.push(Span::styled(" v", th.muted_on(bg)));
+        } else {
+            let adds: u32 = d.files.iter().map(|f| f.insertions).sum();
+            let dels: u32 = d.files.iter().map(|f| f.deletions).sum();
+            line2.push(Span::styled(format!(" +{adds}"), th.chip(th.ok)));
+            line2.push(Span::styled(format!(" -{dels}"), th.chip(th.danger)));
+            line2.push(Span::styled(
+                format!(" · {} files ", d.files.len()),
+                th.chip(th.ink_2),
+            ));
+            line2.push(Span::styled(" v", th.muted_on(bg)));
+        }
     } else {
-        line2.push(Span::styled("diff", theme::dim()));
-        line2.push(Span::styled(" [v]", theme::key_hint()));
-    }
-    if diff_x < area.right() {
-        let diff_seg_w = line2
-            .iter()
-            .map(|sp| sp.content.chars().count())
-            .sum::<usize>() as u16;
-        app.regions.header_diff_pill =
-            Rect::new(diff_x, area.y + 1, diff_seg_w.saturating_sub(cfg_w).max(8).min(area.right().saturating_sub(diff_x)), 1);
+        line2.push(Span::styled(" diff ", th.chip(th.muted)));
+        line2.push(Span::styled(" v", th.muted_on(bg)));
     }
 
-    // Subtle cumulative session token & cost readout
+    let after_diff_w = line2
+        .iter()
+        .map(|sp| sp.content.chars().count())
+        .sum::<usize>() as u16;
+    if diff_x < area.right() {
+        app.regions.header_diff_pill = Rect::new(
+            diff_x,
+            area.y + 1,
+            after_diff_w
+                .saturating_sub(cfg_w)
+                .max(6)
+                .min(area.right().saturating_sub(diff_x)),
+            1,
+        );
+    }
+
     let (tot_in, tot_out, tot_cost, has_usage) = app.session_usage_totals(&s.session_id);
     if has_usage {
-        let mut usage_str = format!("  · {} tok", theme::format_tokens(tot_in + tot_out));
+        let mut usage_str = format!("{} tok", theme::format_tokens(tot_in + tot_out));
         if tot_cost > 0.0 {
             usage_str.push_str(&format!(" · ${tot_cost:.3}"));
         }
-        line2.push(Span::styled(usage_str, theme::dim()));
+        usage_str.push_str("  ");
+        let pad2 = (area.width as usize)
+            .saturating_sub(after_diff_w as usize + usage_str.chars().count());
+        if pad2 >= 2 {
+            line2.push(Span::styled(" ".repeat(pad2), th.surface(bg)));
+            line2.push(Span::styled(usage_str, th.muted_on(bg)));
+        }
     }
 
     let rule = "─".repeat(area.width as usize);
-    let lines = vec![line1, Line::from(line2), Line::from(Span::styled(rule, theme::dim()))];
-    f.render_widget(Paragraph::new(lines), area);
+    let lines = vec![
+        line1,
+        Line::from(line2),
+        Line::from(Span::styled(rule, th.hairline_on(bg))),
+    ];
+    f.render_widget(Paragraph::new(lines).style(th.surface(bg)), area);
 }
 
 fn draw_timeline(f: &mut Frame, app: &mut App, session: &SessionSummary, area: Rect) {
     app.regions.timeline = area;
-    let focused = app.focus == Focus::Timeline;
-    let border_style = if focused {
-        theme::border_focused()
-    } else {
-        theme::border_unfocused()
-    };
+    let th = app.theme();
+    let bg = th.canvas;
+    f.render_widget(Block::default().style(th.surface(bg)), area);
 
-    let title = if app.unseen_below && !app.auto_follow {
-        Span::styled(" ↓ New output · press [G] ", theme::pill_brand())
-    } else if !app.auto_follow {
-        Span::styled(" Scrolled · [G] bottom ", theme::dim())
-    } else {
-        Span::styled("", theme::dim())
-    };
-
-    let block = Block::default()
-        .title_bottom(title)
-        .borders(Borders::LEFT | Borders::RIGHT)
-        .border_type(BorderType::Rounded)
-        .border_style(border_style);
-
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    if inner.height == 0 || inner.width < 10 {
+    if area.height == 0 || area.width < 12 {
         return;
     }
 
@@ -258,19 +291,21 @@ fn draw_timeline(f: &mut Frame, app: &mut App, session: &SessionSummary, area: R
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    // Reserve 1 column on right for scrollbar when scrollable.
-    let text_w = inner.width.saturating_sub(1) as usize;
+    // Reserve 1 column on right edge for subtle scrollbar when scrollable
+    let text_w = area.width.saturating_sub(1) as usize;
     let lines = build_wrapped_timeline(
         session,
         events,
+        &app.sessions,
         text_w,
         app.tick,
         app.expand_thinking,
         app.expand_tools,
+        &th,
     );
 
     let total = lines.len();
-    let view_h = inner.height as usize;
+    let view_h = area.height as usize;
     let max_scroll = total.saturating_sub(view_h) as u16;
     app.last_max_scroll = max_scroll;
 
@@ -283,21 +318,44 @@ fn draw_timeline(f: &mut Frame, app: &mut App, session: &SessionSummary, area: R
         app.unseen_below = false;
     }
 
-    let para = Paragraph::new(lines).scroll((app.scroll_offset, 0));
-    let content_rect = Rect::new(inner.x, inner.y, inner.width.saturating_sub(1), inner.height);
+    let para = Paragraph::new(lines)
+        .style(th.surface(bg))
+        .scroll((app.scroll_offset, 0));
+    let content_rect = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
     f.render_widget(para, content_rect);
 
     if max_scroll > 0 {
         let mut sb_state = ScrollbarState::new(max_scroll as usize + 1)
             .position(app.scroll_offset as usize);
+        let thumb_col = if app.focus == Focus::Timeline {
+            th.muted
+        } else {
+            th.hairline
+        };
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
             .end_symbol(None)
-            .thumb_symbol("┃")
-            .track_symbol(Some("│"))
-            .thumb_style(if focused { theme::accent() } else { theme::dim() })
-            .track_style(theme::dim());
-        f.render_stateful_widget(scrollbar, inner, &mut sb_state);
+            .thumb_symbol("│")
+            .track_symbol(Some(" "))
+            .thumb_style(Style::default().fg(thumb_col).bg(bg))
+            .track_style(Style::default().bg(bg));
+        f.render_stateful_widget(scrollbar, area, &mut sb_state);
+    }
+
+    // Subtle floating scroll-to-bottom pill when user scrolled up
+    if !app.auto_follow && area.height >= 2 {
+        let (pill_txt, pill_st) = if app.unseen_below {
+            (" ↓ New output · G ", th.pill_accent())
+        } else {
+            (" Scrolled · G bottom ", th.chip(th.muted))
+        };
+        let pw = (pill_txt.chars().count() as u16).min(area.width.saturating_sub(4));
+        let px = area.right().saturating_sub(pw + 2);
+        let py = area.bottom().saturating_sub(1);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(pill_txt, pill_st))),
+            Rect::new(px, py, pw, 1),
+        );
     }
 }
 
@@ -328,26 +386,42 @@ fn parse_hunk_starts(header: &str) -> Option<(u32, u32)> {
 
 fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: Rect) {
     app.regions.timeline = area;
-    let scope_lbl = app.diff_scope.label();
-    let wrap_lbl = if app.diff_wrap { "on" } else { "off" };
-    let block = Block::default()
-        .title(Span::styled(
-            format!(" Git Changes ({scope_lbl}) · [s] scope  [w] wrap:{wrap_lbl}  [n/N] hunk  [C] commit  [v] chat "),
-            theme::accent_bold(),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused());
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    if inner.height < 3 || inner.width < 20 {
+    let th = app.theme();
+    let bg = th.canvas;
+    f.render_widget(Block::default().style(th.surface(bg)), area);
+
+    if area.height < 4 || area.width < 20 {
         return;
     }
 
+    let scope_lbl = app.diff_scope.label();
+    let wrap_lbl = if app.diff_wrap { "on" } else { "off" };
+
+    // Borderless tonal diff toolbar
+    let toolbar_split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(3)])
+        .split(area);
+
+    let bar_bg = th.sidebar;
+    let bar = Line::from(vec![
+        Span::styled("  Git Changes  ", th.bold_on(bar_bg)),
+        Span::styled(format!(" {scope_lbl} "), th.pill_accent()),
+        Span::styled(
+            format!("   [s] scope · [w] wrap:{wrap_lbl} · [n/N] hunk · [C] commit · [v] chat"),
+            th.muted_on(bar_bg),
+        ),
+    ]);
+    f.render_widget(
+        Paragraph::new(bar).style(th.surface(bar_bg)),
+        toolbar_split[0],
+    );
+
+    let inner = toolbar_split[1];
     let Some(diff) = app.diffs.get(&session.session_id).cloned() else {
         f.render_widget(
-            Paragraph::new(format!("  {} Loading git status…", theme::spinner(app.tick)))
-                .style(theme::dim()),
+            Paragraph::new(format!("\n  {} Loading git status…", theme::spinner(app.tick)))
+                .style(th.muted_on(bg)),
             inner,
         );
         return;
@@ -355,7 +429,8 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
 
     if !diff.is_git {
         f.render_widget(
-            Paragraph::new("  This session's workspace is not a git repository.").style(theme::dim()),
+            Paragraph::new("\n  This session's workspace is not a git repository.")
+                .style(th.muted_on(bg)),
             inner,
         );
         return;
@@ -364,17 +439,17 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
     if diff.files.is_empty() {
         let br = diff.branch.as_deref().unwrap_or("detached");
         let hint = if app.diff_scope == crate::state::DiffScope::Working {
-            format!("  Working tree clean on `{br}`. Press [s] to inspect full Branch diff.")
+            format!("\n  Working tree clean on `{br}`. Press [s] to inspect full Branch diff.")
         } else {
             format!(
-                "  No branch changes on `{br}`{}. Press [s] for Uncommitted.",
+                "\n  No branch changes on `{br}`{}. Press [s] for Uncommitted.",
                 diff.base_ref
                     .as_deref()
                     .map(|b| format!(" vs `{b}`"))
                     .unwrap_or_default()
             )
         };
-        f.render_widget(Paragraph::new(hint).style(theme::dim()), inner);
+        f.render_widget(Paragraph::new(hint).style(th.muted_on(bg)), inner);
         return;
     }
 
@@ -390,13 +465,16 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
         app.diff_file_scroll = sel_idx + 1 - visible_files;
     }
 
-    let file_rows = visible_files as u16 + 1;
+    let file_rows = visible_files as u16 + 2; // branch row + files + hairline
     let panes = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(file_rows), Constraint::Min(3)])
         .split(inner);
 
-    // Scrollable File List with clickable mouse regions
+    // Scrollable file list on subtle card surface
+    let fbg = th.card;
+    f.render_widget(Block::default().style(th.surface(fbg)), panes[0]);
+
     let mut flines = Vec::new();
     let br = diff.branch.as_deref().unwrap_or("detached");
     let base_note = diff
@@ -410,54 +488,101 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
         "  ([Tab] next file)".to_string()
     };
     flines.push(Line::from(vec![
-        Span::styled(format!("  ⎇ {br}{base_note}"), Style::default().fg(Color::Magenta)),
-        Span::styled(format!(" · {total_files} file(s)"), theme::dim()),
-        Span::styled(scroll_note, theme::dim()),
+        Span::styled(
+            format!("  ⎇ {br}{base_note}"),
+            Style::default().fg(th.violet).bg(fbg),
+        ),
+        Span::styled(format!(" · {total_files} file(s)"), th.muted_on(fbg)),
+        Span::styled(scroll_note, th.muted_on(fbg)),
     ]));
 
-    for (vis_i, idx) in (app.diff_file_scroll..(app.diff_file_scroll + visible_files).min(total_files)).enumerate() {
+    let pw = panes[0].width as usize;
+    for (vis_i, idx) in
+        (app.diff_file_scroll..(app.diff_file_scroll + visible_files).min(total_files)).enumerate()
+    {
         let file = &diff.files[idx];
         let sel = idx == sel_idx;
+        let rbg = if sel { th.selected } else { fbg };
         let st_color = match file.status.as_str() {
-            "added" | "untracked" => Color::Green,
-            "deleted" => Color::Red,
-            _ => Color::Yellow,
-        };
-        let row_style = if sel {
-            theme::selected_focused()
-        } else {
-            theme::primary()
+            "added" | "untracked" => th.ok,
+            "deleted" => th.danger,
+            _ => th.warn,
         };
         let row_y = panes[0].y + 1 + vis_i as u16;
         app.regions
             .diff_file_rows
             .push((Rect::new(panes[0].x, row_y, panes[0].width, 1), idx));
 
-        let max_path_w = (panes[0].width as usize).saturating_sub(26).max(12);
+        let stat_str = format!("  +{} -{}", file.insertions, file.deletions);
+        let max_path_w = pw.saturating_sub(15 + stat_str.chars().count()).max(12);
+        let path_trunc = theme::truncate_chars(&file.path, max_path_w);
+        let used = 13 + path_trunc.chars().count() + stat_str.chars().count();
+        let pad = pw.saturating_sub(used);
+
         flines.push(Line::from(vec![
-            Span::raw(if sel { " ▸ " } else { "   " }),
-            Span::styled(format!("{:<9} ", file.status), Style::default().fg(st_color)),
-            Span::styled(theme::truncate_chars(&file.path, max_path_w), row_style),
-            Span::styled(format!("  +{}", file.insertions), Style::default().fg(Color::Green)),
-            Span::styled(format!(" -{}", file.deletions), Style::default().fg(Color::Red)),
+            if sel {
+                Span::styled("▎ ", Style::default().fg(th.accent).bg(rbg))
+            } else {
+                Span::styled("  ", Style::default().bg(rbg))
+            },
+            Span::styled(
+                format!("{:<9} ", file.status),
+                Style::default().fg(st_color).bg(rbg),
+            ),
+            Span::styled(
+                path_trunc,
+                if sel {
+                    th.selected_text(true)
+                } else {
+                    th.text_on(rbg)
+                },
+            ),
+            Span::styled(" ".repeat(pad), Style::default().bg(rbg)),
+            Span::styled(
+                format!(" +{}", file.insertions),
+                Style::default().fg(th.ok).bg(rbg),
+            ),
+            Span::styled(
+                format!(" -{} ", file.deletions),
+                Style::default().fg(th.danger).bg(rbg),
+            ),
         ]));
     }
-    f.render_widget(Paragraph::new(flines), panes[0]);
+    flines.push(Line::from(Span::styled(
+        "─".repeat(pw),
+        th.hairline_on(bg),
+    )));
+    f.render_widget(Paragraph::new(flines).style(th.surface(fbg)), panes[0]);
 
-    // Clean 2-col line-number gutter diff body (stripping raw diff --git / index / --- / +++ plumbing)
+    // Clean 2-col gutter unified diff on canvas with full-row tinted add/del backgrounds
     let selected_path = diff.files.get(sel_idx).map(|f| f.path.as_str());
     let mut dlines: Vec<Line<'static>> = Vec::new();
     let mut hunk_offsets: Vec<u16> = Vec::new();
+    let diff_w = panes[1].width.saturating_sub(1) as usize;
+    let code_w = diff_w.saturating_sub(15).max(12);
 
-    let hdr_file = selected_path.unwrap_or("all files");
-    let rule_len = (panes[1].width as usize).saturating_sub(hdr_file.chars().count() + 6);
-    dlines.push(Line::from(vec![
-        Span::styled("── ", theme::dim()),
-        Span::styled(hdr_file.to_string(), theme::bold()),
-        Span::styled(format!(" {}", "─".repeat(rule_len)), theme::dim()),
-    ]));
+    let pad_diff_line = |gutter: String,
+                         sign: &str,
+                         body: &str,
+                         fg: ratatui::style::Color,
+                         row_bg: ratatui::style::Color|
+     -> Line<'static> {
+        let used = gutter.chars().count() + sign.chars().count() + body.chars().count();
+        let pad = diff_w.saturating_sub(used);
+        Line::from(vec![
+            Span::styled(gutter, th.muted_on(row_bg)),
+            Span::styled(
+                sign.to_string(),
+                Style::default()
+                    .fg(fg)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(body.to_string(), Style::default().fg(fg).bg(row_bg)),
+            Span::styled(" ".repeat(pad), Style::default().bg(row_bg)),
+        ])
+    };
 
-    let code_w = (panes[1].width as usize).saturating_sub(14).max(12);
     let mut include_section = selected_path.is_none();
     let mut matched_any = false;
     let mut old_ln: u32 = 0;
@@ -479,7 +604,6 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
         if !include_section {
             continue;
         }
-        // Strip raw git plumbing noise
         if raw.starts_with("index ")
             || raw.starts_with("--- ")
             || raw.starts_with("+++ ")
@@ -500,28 +624,30 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
                 new_ln = n;
             }
             hunk_offsets.push(dlines.len() as u16);
-            dlines.push(Line::from(Span::styled(
-                format!(" {raw}"),
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            )));
+            let txt = format!("  {raw}");
+            let pad = diff_w.saturating_sub(txt.chars().count());
+            dlines.push(Line::from(vec![
+                Span::styled(txt, th.accent_on(th.chip_bg)),
+                Span::styled(" ".repeat(pad), Style::default().bg(th.chip_bg)),
+            ]));
             continue;
         }
 
-        let (gutter, sign, body, style) = if let Some(rest) = raw.strip_prefix('+') {
+        let (gutter, sign, body, fg, row_bg) = if let Some(rest) = raw.strip_prefix('+') {
             let g = format!("     {:>4} │ ", new_ln);
             new_ln = new_ln.saturating_add(1);
-            (g, "+", rest, Style::default().fg(Color::Green))
+            (g, "+", rest, th.ok, th.diff_add_bg)
         } else if let Some(rest) = raw.strip_prefix('-') {
             let g = format!(" {:>4}     │ ", old_ln);
             old_ln = old_ln.saturating_add(1);
-            (g, "−", rest, Style::default().fg(Color::Red))
+            (g, "−", rest, th.danger, th.diff_del_bg)
         } else if let Some(rest) = raw.strip_prefix(' ') {
             let g = format!(" {:>4} {:>4} │ ", old_ln, new_ln);
             old_ln = old_ln.saturating_add(1);
             new_ln = new_ln.saturating_add(1);
-            (g, " ", rest, theme::primary())
+            (g, " ", rest, th.ink, bg)
         } else {
-            ("          │ ".to_string(), " ", raw, theme::dim())
+            ("          │ ".to_string(), " ", raw, th.muted, bg)
         };
 
         if app.diff_wrap {
@@ -533,23 +659,17 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
                     "          │ ".to_string()
                 };
                 let s_str = if wi == 0 { sign } else { " " };
-                dlines.push(Line::from(vec![
-                    Span::styled(g_str, theme::dim()),
-                    Span::styled(format!("{s_str}{seg}"), style),
-                ]));
+                dlines.push(pad_diff_line(g_str, s_str, &seg, fg, row_bg));
             }
         } else {
-            dlines.push(Line::from(vec![
-                Span::styled(gutter, theme::dim()),
-                Span::styled(format!("{sign}{body}"), style),
-            ]));
+            dlines.push(pad_diff_line(gutter, sign, body, fg, row_bg));
         }
     }
 
-    if dlines.len() == 1 {
+    if dlines.is_empty() {
         dlines.push(Line::from(Span::styled(
-            " (no unified diff preview — binary or empty file)",
-            theme::dim(),
+            "  (no unified diff preview — binary or empty file)",
+            th.muted_on(bg),
         )));
     }
 
@@ -565,7 +685,12 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
         panes[1].width.saturating_sub(1),
         panes[1].height,
     );
-    f.render_widget(Paragraph::new(dlines).scroll((app.diff_scroll, 0)), content_rect);
+    f.render_widget(
+        Paragraph::new(dlines)
+            .style(th.surface(bg))
+            .scroll((app.diff_scroll, 0)),
+        content_rect,
+    );
 
     if max_scroll > 0 {
         let mut sb_state = ScrollbarState::new(max_scroll as usize + 1)
@@ -573,10 +698,10 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
             .end_symbol(None)
-            .thumb_symbol("┃")
-            .track_symbol(Some("│"))
-            .thumb_style(theme::accent())
-            .track_style(theme::dim());
+            .thumb_symbol("│")
+            .track_symbol(Some(" "))
+            .thumb_style(Style::default().fg(th.muted).bg(bg))
+            .track_style(Style::default().bg(bg));
         f.render_stateful_widget(scrollbar, panes[1], &mut sb_state);
     }
 }
@@ -588,30 +713,47 @@ fn draw_approval_banner(
     total_count: usize,
     area: Rect,
 ) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Yellow));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    if inner.height < 2 || inner.width < 20 {
+    let th = app.theme();
+    if area.height < 3 || area.width < 24 {
         return;
     }
 
-    let w = inner.width as usize;
+    // Borderless warm amber card aligned with timeline `▎` rails + 1-row bottom canvas gap
+    let card_h = area.height.saturating_sub(1).max(3);
+    let card = Rect::new(
+        area.x + 2,
+        area.y,
+        area.width.saturating_sub(4),
+        card_h,
+    );
+    let bg = th.approval_bg;
+    f.render_widget(Block::default().style(th.surface(bg)), card);
+
+    let w = card.width as usize;
+    let rail = Span::styled("▎ ", Style::default().fg(th.warn).bg(bg));
+
     let badge = if total_count > 1 {
-        format!(" APPROVAL 1/{total_count} ")
+        format!("APPROVAL 1/{total_count}")
     } else {
-        " APPROVAL ".to_string()
+        "APPROVAL".to_string()
     };
 
+    let sum_budget = w.saturating_sub(badge.len() + apr.tool.len() + 10).max(8);
     let line1 = Line::from(vec![
-        Span::styled(badge, theme::pill_warn()),
-        Span::raw(" "),
-        Span::styled(apr.tool.clone(), theme::bold()),
+        rail.clone(),
         Span::styled(
-            format!(" — {}", theme::truncate_chars(&apr.summary, w.saturating_sub(apr.tool.len() + 18))),
-            theme::primary(),
+            badge,
+            Style::default()
+                .fg(th.warn)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" · ", th.muted_on(bg)),
+        Span::styled(apr.tool.clone(), th.bold_on(bg)),
+        Span::styled("  ", Style::default().bg(bg)),
+        Span::styled(
+            theme::truncate_chars(&apr.summary, sum_budget),
+            th.secondary_on(bg),
         ),
     ]);
 
@@ -630,166 +772,247 @@ fn draw_approval_banner(
         first_line.to_string()
     };
 
-    let line2 = Line::from(Span::styled(
-        format!(" {}", theme::truncate_chars(&preview_str, w.saturating_sub(2))),
-        theme::dim(),
-    ));
+    let cmd_w = w.saturating_sub(6).max(10);
+    let cmd_trunc = theme::truncate_chars(&preview_str, cmd_w);
+    let cmd_pad = cmd_w.saturating_sub(cmd_trunc.chars().count());
+    let line2 = Line::from(vec![
+        rail.clone(),
+        Span::styled(" ", Style::default().bg(th.code_bg)),
+        Span::styled(cmd_trunc, th.text_on(th.code_bg)),
+        Span::styled(" ".repeat(cmd_pad + 1), Style::default().bg(th.code_bg)),
+    ]);
 
-    let btn_y = inner.y + inner.height.saturating_sub(1);
+    let btn_y = card.y + card.height.saturating_sub(1);
     let b1 = " [a] Allow Once ";
     let b2 = " [s] Allow Session ";
     let b3 = " [d] Deny ";
     let b4 = " [I] Inspect ";
 
     let mut line3_spans = vec![
-        Span::raw(" "),
-        Span::styled(b1, theme::pill_ok()),
-        Span::raw("  "),
-        Span::styled(b2, theme::pill_brand()),
-        Span::raw("  "),
-        Span::styled(b3, theme::pill_danger()),
-        Span::raw("  "),
-        Span::styled(b4, theme::pill_subtle()),
+        rail.clone(),
+        Span::styled(b1, th.btn_primary_ok()),
+        Span::styled("  ", Style::default().bg(bg)),
+        Span::styled(b2, th.btn_secondary_accent()),
+        Span::styled("  ", Style::default().bg(bg)),
+        Span::styled(b3, th.btn_secondary_danger()),
+        Span::styled("  ", Style::default().bg(bg)),
+        Span::styled(b4, th.btn_neutral()),
     ];
     if w >= 72 {
-        line3_spans.push(Span::styled("  [D] note", theme::dim()));
+        line3_spans.push(Span::styled("  [D] Note", th.muted_on(bg)));
     }
     let line3 = Line::from(line3_spans);
 
-    let x1 = inner.x + 1;
+    // Exact mouse click regions for each approval button
+    let x1 = card.x + 2;
     let x2 = x1 + b1.len() as u16 + 2;
     let x3 = x2 + b2.len() as u16 + 2;
     let x4 = x3 + b3.len() as u16 + 2;
     app.regions.approve_once_btn = Rect::new(x1, btn_y, b1.len() as u16, 1);
     app.regions.approve_session_btn = Rect::new(x2, btn_y, b2.len() as u16, 1);
     app.regions.approve_deny_btn = Rect::new(x3, btn_y, b3.len() as u16, 1);
-    if x4 < inner.right() {
-        app.regions.approve_inspect_btn =
-            Rect::new(x4, btn_y, (b4.len() as u16).min(inner.right().saturating_sub(x4)), 1);
+    if x4 < card.right() {
+        app.regions.approve_inspect_btn = Rect::new(
+            x4,
+            btn_y,
+            (b4.len() as u16).min(card.right().saturating_sub(x4)),
+            1,
+        );
     }
 
     let mut rows = vec![line1];
-    if inner.height >= 4 {
+    if card.height >= 4 {
         rows.push(line2);
-        rows.push(Line::from(""));
-    } else if inner.height == 3 {
+        rows.push(Line::from(rail));
+    } else if card.height == 3 {
         rows.push(line2);
     }
     rows.push(line3);
-    f.render_widget(Paragraph::new(rows), inner);
+    f.render_widget(Paragraph::new(rows).style(th.surface(bg)), card);
 }
 
 fn draw_composer(f: &mut Frame, app: &mut App, session: &SessionSummary, area: Rect) {
     app.regions.composer = area;
-    let editing = app.input_mode == InputMode::Insert;
-    let focused = editing || app.focus == Focus::Composer;
-    let is_running = session.state == SessionState::Running;
-
-    let title = if editing {
-        if is_running && app.prompt_mode == PromptMode::Steer {
-            Span::styled(" Steer running turn · [Tab] follow-up ", theme::pill_warn())
-        } else if is_running {
-            Span::styled(" Follow-Up · [Tab] steer ", theme::accent_bold())
-        } else {
-            Span::styled(" Prompt · /model /mode /diff · @node/session ", theme::accent_bold())
-        }
-    } else {
-        Span::styled(" Press [i] to type · /help ", theme::dim())
-    };
-
-    let border_style = if editing {
-        Style::default().fg(Color::Green)
-    } else if focused {
-        theme::border_focused()
-    } else {
-        theme::border_unfocused()
-    };
-
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(border_style);
-
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    if inner.height == 0 || inner.width < 4 {
+    let th = app.theme();
+    if area.height < 2 || area.width < 12 {
         return;
     }
 
-    let text_w = inner.width.saturating_sub(3).max(1) as usize;
+    let editing = app.input_mode == InputMode::Insert;
+    let is_running = session.state == SessionState::Running;
+    let bg = th.card;
+
+    // Borderless OpenCode / Codex composer card aligned with timeline `▎` rails
+    let card = Rect::new(
+        area.x + 2,
+        area.y,
+        area.width.saturating_sub(4),
+        area.height,
+    );
+    f.render_widget(Block::default().style(th.surface(bg)), card);
+
+    let rail_col = if editing && is_running && app.prompt_mode == PromptMode::Steer {
+        th.warn
+    } else if editing {
+        th.ok
+    } else {
+        th.accent
+    };
+    let rail = Span::styled("▎ ", Style::default().fg(rail_col).bg(bg));
+
+    let text_rows_h = card.height.saturating_sub(1) as usize;
+    let text_w = card.width.saturating_sub(6).max(8) as usize;
+
+    let mut lines: Vec<Line> = Vec::with_capacity(card.height as usize);
+    let mut cursor_pos: Option<(u16, u16)> = None;
+
     if app.composer.is_empty() {
         let placeholder = format!(
-            "Ask {} (or /model, /mode, /diff, @node/session)…",
+            "Ask {}, /command, or @file / @session…",
             session.driver
         );
-        let line = Line::from(vec![
-            Span::styled(" ❯ ", if editing { Style::default().fg(Color::Green) } else { theme::dim() }),
-            Span::styled(theme::truncate_chars(&placeholder, text_w), theme::dim()),
-        ]);
-        f.render_widget(Paragraph::new(line), inner);
-        if editing {
-            f.set_cursor_position((inner.x + 3, inner.y));
+        lines.push(Line::from(vec![
+            rail.clone(),
+            Span::styled(
+                "› ",
+                Style::default()
+                    .fg(rail_col)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                theme::truncate_chars(&placeholder, text_w),
+                th.muted_on(bg),
+            ),
+        ]));
+        for _ in 1..text_rows_h {
+            lines.push(Line::from(rail.clone()));
         }
-        return;
-    }
+        if editing {
+            cursor_pos = Some((card.x + 4, card.y));
+        }
+    } else {
+        let vlines = app.composer.visual_lines(text_w);
+        let (cur_row, cur_col) = app.composer.visual_cursor_pos(text_w);
+        let start_row = cur_row.saturating_sub(text_rows_h.saturating_sub(1));
 
-    let vlines = app.composer.visual_lines(text_w);
-    let (cur_row, cur_col) = app.composer.visual_cursor_pos(text_w);
-    let view_h = inner.height as usize;
-    let start_row = cur_row.saturating_sub(view_h.saturating_sub(1));
-
-    let rendered: Vec<Line> = vlines
-        .iter()
-        .enumerate()
-        .skip(start_row)
-        .take(view_h)
-        .map(|(i, l)| {
-            let pfx = if i == 0 { " ❯ " } else { "   " };
-            Line::from(vec![
+        for (vis_i, (i, l)) in vlines
+            .iter()
+            .enumerate()
+            .skip(start_row)
+            .take(text_rows_h)
+            .enumerate()
+        {
+            let pfx = if i == 0 { "› " } else { "  " };
+            lines.push(Line::from(vec![
+                rail.clone(),
                 Span::styled(
                     pfx,
-                    if editing {
-                        Style::default().fg(Color::Green)
-                    } else {
-                        theme::dim()
-                    },
+                    Style::default()
+                        .fg(rail_col)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(l.clone(), theme::primary()),
-            ])
-        })
-        .collect();
-    f.render_widget(Paragraph::new(rendered), inner);
+                Span::styled(l.clone(), th.text_on(bg)),
+            ]));
+            let _ = vis_i;
+        }
+        while lines.len() < text_rows_h {
+            lines.push(Line::from(rail.clone()));
+        }
+        if editing {
+            let cx = card.x + 4 + (cur_col as u16).min(card.width.saturating_sub(5));
+            let cy = card.y
+                + (cur_row.saturating_sub(start_row) as u16)
+                    .min(text_rows_h.saturating_sub(1) as u16);
+            cursor_pos = Some((cx, cy));
+        }
+    }
 
-    if editing {
-        let cx = inner.x + 3 + (cur_col as u16).min(inner.width.saturating_sub(4));
-        let cy = inner.y + (cur_row.saturating_sub(start_row) as u16).min(inner.height.saturating_sub(1));
+    // Integrated bottom bar inside the composer card
+    let desc = app.driver_desc_for(&session.owner_node, &session.driver);
+    let model_lbl = theme::format_model_label(desc.as_ref(), session.model.as_deref());
+    let effort_lbl = theme::format_effort(session.effort.as_deref());
+    let mode_lbl = theme::format_permission_mode(session.permission_mode.as_deref());
+
+    let (left_tag, left_style, right_hint) = if editing && is_running && app.prompt_mode == PromptMode::Steer {
+        (
+            "STEER · Tab follow-up".to_string(),
+            Style::default()
+                .fg(th.warn)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+            "Enter steer · ^J newline · Esc normal ",
+        )
+    } else if editing && is_running {
+        (
+            "FOLLOW-UP · Tab steer".to_string(),
+            th.accent_bold_on(bg),
+            "Enter queue · ^J newline · Esc normal ",
+        )
+    } else if editing {
+        (
+            format!("{model_lbl} · {effort_lbl} · {mode_lbl}"),
+            th.secondary_on(bg),
+            "Enter send · ^J newline · / cmd · @ ref ",
+        )
+    } else {
+        (
+            format!("{model_lbl} · {effort_lbl} · {mode_lbl}"),
+            th.muted_on(bg),
+            "[i] type · Shift+Tab mode · /help ",
+        )
+    };
+
+    let w = card.width as usize;
+    let right_len = right_hint.chars().count();
+    let left_budget = w.saturating_sub(right_len + 4).max(8);
+    let left_trunc = theme::truncate_chars(&left_tag, left_budget);
+    let pad = w.saturating_sub(2 + left_trunc.chars().count() + right_len);
+
+    let mut footer_spans = vec![rail, Span::styled(left_trunc, left_style)];
+    if pad >= 1 {
+        footer_spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
+        footer_spans.push(Span::styled(right_hint, th.muted_on(bg)));
+    }
+    lines.push(Line::from(footer_spans));
+
+    f.render_widget(Paragraph::new(lines).style(th.surface(bg)), card);
+
+    if let Some((cx, cy)) = cursor_pos {
         f.set_cursor_position((cx, cy));
     }
 }
 
 fn draw_completion_popover(f: &mut Frame, app: &App, composer_rect: Rect, bounds: Rect) {
+    let th = app.theme();
+    let bg = th.card;
     let items = &app.completion.items;
     if items.is_empty() || composer_rect.y <= bounds.y + 3 {
         return;
     }
     let visible = items.len().min(8);
     let pop_h = (visible as u16 + 2).min(composer_rect.y.saturating_sub(bounds.y));
-    let pop_w = composer_rect.width.min(72).max(28.min(composer_rect.width));
+    let pop_w = composer_rect
+        .width
+        .saturating_sub(4)
+        .min(72)
+        .max(28.min(composer_rect.width));
     let pop_y = composer_rect.y.saturating_sub(pop_h);
-    let pop_rect = Rect::new(composer_rect.x, pop_y, pop_w, pop_h);
+    let pop_rect = Rect::new(composer_rect.x + 2, pop_y, pop_w, pop_h);
 
     f.render_widget(Clear, pop_rect);
     let header_label = match items.first().map(|i| &i.kind) {
-        Some(CompletionKind::Slash) => " Commands · [Tab/↵] accept  [Esc] close ",
-        Some(CompletionKind::File) => " Workspace Files · [Tab/↵] insert  [Esc] close ",
-        _ => " Sessions & Files · [Tab/↵] accept  [Esc] close ",
+        Some(CompletionKind::Slash) => " Commands · Tab/↵ accept · Esc close ",
+        Some(CompletionKind::File) => " Workspace Files · Tab/↵ insert · Esc close ",
+        _ => " Sessions & Files · Tab/↵ accept · Esc close ",
     };
     let block = Block::default()
-        .title(Span::styled(header_label, theme::accent_bold()))
+        .style(th.surface(bg))
+        .title(Span::styled(header_label, th.accent_bold_on(bg)))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused());
+        .border_style(th.modal_border(None));
     let inner = block.inner(pop_rect);
     f.render_widget(block, pop_rect);
     if inner.height == 0 || inner.width < 10 {
@@ -807,29 +1030,41 @@ fn draw_completion_popover(f: &mut Frame, app: &App, composer_rect: Rect, bounds
         .take(inner.height as usize)
         .map(|(idx, item)| {
             let is_sel = idx == sel;
+            let rbg = if is_sel { th.selected } else { bg };
             let tag = match item.kind {
                 CompletionKind::Slash => "cmd ",
                 CompletionKind::Session => "ses ",
                 CompletionKind::File => "file",
             };
             let max_lbl = (w / 2).max(12);
-            let max_det = w.saturating_sub(max_lbl + 9).max(6);
+            let max_det = w.saturating_sub(max_lbl + 10).max(6);
+            let lbl = theme::truncate_chars(&item.label, max_lbl);
+            let det = theme::truncate_chars(&item.detail, max_det);
+            let tag_s = format!(" {tag} ");
+            let used = 2 + lbl.chars().count() + 2 + det.chars().count() + tag_s.chars().count();
+            let pad = w.saturating_sub(used);
+
             Line::from(vec![
-                Span::raw(if is_sel { " ▸ " } else { "   " }),
+                if is_sel {
+                    Span::styled("▎ ", Style::default().fg(th.accent).bg(rbg))
+                } else {
+                    Span::styled("  ", Style::default().bg(rbg))
+                },
                 Span::styled(
-                    theme::truncate_chars(&item.label, max_lbl),
+                    lbl,
                     if is_sel {
-                        theme::selected_focused()
+                        th.selected_text(true)
                     } else {
-                        theme::bold()
+                        th.bold_on(rbg)
                     },
                 ),
-                Span::raw("  "),
-                Span::styled(theme::truncate_chars(&item.detail, max_det), theme::dim()),
-                Span::styled(format!(" [{tag}]"), theme::dim()),
+                Span::styled("  ", Style::default().bg(rbg)),
+                Span::styled(det, th.muted_on(rbg)),
+                Span::styled(" ".repeat(pad), Style::default().bg(rbg)),
+                Span::styled(tag_s, th.muted_on(rbg)),
             ])
         })
         .collect();
 
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(Paragraph::new(lines).style(th.surface(bg)), inner);
 }

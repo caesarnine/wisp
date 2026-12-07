@@ -654,7 +654,9 @@ mod tests {
 
     fn export_demo_tui_html(out_dir: &str) {
         use ratatui::style::{Color, Modifier};
-        use wisp_proto::{WorkspaceDiffStatus, WorkspaceFileChange};
+        use wisp_proto::{
+            AgentEnvelope, DeliveryPriority, TargetRef, WorkspaceDiffStatus, WorkspaceFileChange,
+        };
 
         let mut app = App::new("http://127.0.0.1:7420".into());
         app.connected = true;
@@ -683,7 +685,13 @@ mod tests {
                 is_default: true,
             }],
             effort_levels: vec!["low".into(), "medium".into(), "high".into()],
-            permission_modes: vec!["ask".into(), "accept_edits".into(), "auto".into(), "bypass".into(), "plan".into()],
+            permission_modes: vec![
+                "ask".into(),
+                "accept_edits".into(),
+                "auto".into(),
+                "bypass".into(),
+                "plan".into(),
+            ],
             supports_custom_model: true,
         };
         let codex_drv = DriverDescriptor {
@@ -760,7 +768,7 @@ mod tests {
             repo_url: None,
             state: SessionState::WaitingApproval,
             moved_to_endpoint: None,
-            last_seq: 6,
+            last_seq: 8,
             pending_approvals: 1,
             updated_at_ms: 1_765_100_060_000,
         });
@@ -883,6 +891,54 @@ mod tests {
                     seq: 2,
                     generation: 1,
                     thread_id: "thr_1".into(),
+                    timestamp_ms: 1_765_100_005_000,
+                    kind: EventKind::EnvelopeReceived {
+                        envelope: AgentEnvelope {
+                            msg_id: "msg_bench_1".into(),
+                            thread_id: "thr_1".into(),
+                            from: ActorRef {
+                                node: "node_gpu".into(),
+                                session_id: Some("ses_gpu_2".into()),
+                                label: "Bench Iroh blob sync@gpu-box (claude)".into(),
+                            },
+                            to: TargetRef::Session {
+                                session_id: "ses_mac_1".into(),
+                            },
+                            correlation_id: None,
+                            priority: DeliveryPriority::Normal,
+                            body: "Confirmed 8MB blob stall after stream EOF — partial header blocks.".into(),
+                            workspace_ref: None,
+                            attachments: vec![],
+                            hop_count: 0,
+                            expires_at_ms: 0,
+                        },
+                    },
+                    raw_payload: None,
+                },
+                // Paired injected PromptAccepted is automatically deduplicated by timeline.rs
+                EventRecord {
+                    session_id: "ses_mac_1".into(),
+                    seq: 3,
+                    generation: 1,
+                    thread_id: "thr_1".into(),
+                    timestamp_ms: 1_765_100_006_000,
+                    kind: EventKind::PromptAccepted {
+                        source: ActorRef {
+                            node: "node_mac".into(),
+                            session_id: Some("ses_gpu_2".into()),
+                            label: "Bench Iroh blob sync@gpu-box (claude)".into(),
+                        },
+                        text: "[Message from Bench Iroh blob sync@gpu-box (claude) (msg_id: msg_bench_1, from_session: ses_gpu_2)]\nConfirmed 8MB blob stall after stream EOF — partial header blocks.".into(),
+                        mode: PromptMode::FollowUp,
+                        attachments: vec![],
+                    },
+                    raw_payload: None,
+                },
+                EventRecord {
+                    session_id: "ses_mac_1".into(),
+                    seq: 4,
+                    generation: 1,
+                    thread_id: "thr_1".into(),
                     timestamp_ms: 1_765_100_010_000,
                     kind: EventKind::MessageDelta {
                         turn_id: "t1".into(),
@@ -893,7 +949,7 @@ mod tests {
                 },
                 EventRecord {
                     session_id: "ses_mac_1".into(),
-                    seq: 3,
+                    seq: 5,
                     generation: 1,
                     thread_id: "thr_1".into(),
                     timestamp_ms: 1_765_100_020_000,
@@ -906,33 +962,33 @@ mod tests {
                 },
                 EventRecord {
                     session_id: "ses_mac_1".into(),
-                    seq: 4,
+                    seq: 6,
                     generation: 1,
                     thread_id: "thr_1".into(),
                     timestamp_ms: 1_765_100_030_000,
                     kind: EventKind::ToolCallOutput {
                         call_id: "c1".into(),
-                        output: serde_json::json!({ "stdout": "Updated read_frame() to validate header length before allocation (+18 -6)" }),
+                        output: serde_json::json!({ "stdout": "Validated header length cap before allocation in read_frame() (+18 -6)" }),
                         is_error: false,
                     },
                     raw_payload: None,
                 },
                 EventRecord {
                     session_id: "ses_mac_1".into(),
-                    seq: 5,
+                    seq: 7,
                     generation: 1,
                     thread_id: "thr_1".into(),
                     timestamp_ms: 1_765_100_040_000,
                     kind: EventKind::MessageDelta {
                         turn_id: "t1".into(),
                         channel: DeltaChannel::Assistant,
-                        text: "Found it in `crates/wisp-net/src/framing.rs`:\n- **Bounded header read** prevents partial length prefixes from blocking on reconnect\n- Added a unit test covering truncated frame recovery\n\nRunning the workspace tests to verify.".into(),
+                        text: "Fixed in `crates/wisp-net/src/framing.rs`:\n- **Bounded header read** prevents partial length stalls on reconnect\n- Added a regression test covering truncated frame recovery".into(),
                     },
                     raw_payload: None,
                 },
                 EventRecord {
                     session_id: "ses_mac_1".into(),
-                    seq: 6,
+                    seq: 8,
                     generation: 1,
                     thread_id: "thr_1".into(),
                     timestamp_ms: 1_765_100_050_000,
@@ -958,32 +1014,46 @@ mod tests {
                 tool: "Bash".into(),
                 summary: "Run cargo test across the workspace".into(),
                 args: serde_json::json!({ "command": "cargo test --workspace" }),
-                event_seq: 6,
+                event_seq: 8,
                 created_at_ms: 1_765_100_060_000,
             }],
         );
 
-        let backend = TestBackend::new(112, 31);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
-        let buf = terminal.backend().buffer().clone();
+        let mut render_html = |mode: theme::ThemeMode| -> String {
+            app.theme_mode = mode;
+            let backend = TestBackend::new(112, 31);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+            let buf = terminal.backend().buffer().clone();
 
-        let render_html = |dark: bool| -> String {
-            let (bg_page, fg_default, dim_col, cyan, green, yellow, red, blue, magenta, black, white) =
-                if dark {
-                    (
-                        "#0d0e11", "#e6e9f0", "#6f778a", "#5ec2e6", "#4ade80", "#facc15",
-                        "#f87171", "#60a5fa", "#c084fc", "#0d0e11", "#ffffff",
-                    )
-                } else {
-                    (
-                        "#ffffff", "#17191f", "#7a8194", "#0284c7", "#15803d", "#ca8a04",
-                        "#dc2626", "#2563eb", "#7c3aed", "#17191f", "#ffffff",
-                    )
-                };
+            let dark = mode != theme::ThemeMode::StudioLight;
+            let (
+                bg_page,
+                fg_default,
+                dim_col,
+                cyan,
+                green,
+                yellow,
+                red,
+                blue,
+                magenta,
+                black,
+                white,
+            ) = if dark {
+                (
+                    "#0d0f14", "#e8ecf4", "#5c6478", "#60a5fa", "#4ade80", "#fbbf24", "#f87171",
+                    "#60a5fa", "#a78bfa", "#0d0f14", "#ffffff",
+                )
+            } else {
+                (
+                    "#fcfcfb", "#14171f", "#868ea0", "#2563eb", "#15803d", "#b45309", "#dc2626",
+                    "#2563eb", "#7c3aed", "#14171f", "#ffffff",
+                )
+            };
 
             let map_col = |c: Color, fallback: &str| -> String {
                 match c {
+                    Color::Rgb(r, g, b) => format!("rgb({r},{g},{b})"),
                     Color::Reset => fallback.to_string(),
                     Color::Black => black.to_string(),
                     Color::White => white.to_string(),
@@ -995,6 +1065,18 @@ mod tests {
                     Color::Magenta => magenta.to_string(),
                     Color::Gray | Color::DarkGray => dim_col.to_string(),
                     _ => fallback.to_string(),
+                }
+            };
+
+            let resolve_bg = |x: u16, y: u16| -> String {
+                let cell = &buf[(x, y)];
+                let m = cell.modifier;
+                if m.contains(Modifier::REVERSED) {
+                    map_col(cell.fg, fg_default)
+                } else if cell.bg == Color::Reset {
+                    String::new()
+                } else {
+                    map_col(cell.bg, bg_page)
                 }
             };
 
@@ -1020,6 +1102,9 @@ mod tests {
                     let mut style = format!("color:{fg};");
                     if !bg.is_empty() {
                         style.push_str(&format!("background:{bg};"));
+                        if x + 1 < buf.area.width && resolve_bg(x + 1, y) == bg {
+                            style.push_str(&format!("box-shadow:0.6px 0 0 {bg};"));
+                        }
                     }
                     if m.contains(Modifier::BOLD) {
                         style.push_str("font-weight:700;");
@@ -1051,8 +1136,16 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
         };
 
         let _ = std::fs::create_dir_all(out_dir);
-        std::fs::write(format!("{out_dir}/tui-dark.html"), render_html(true)).unwrap();
-        std::fs::write(format!("{out_dir}/tui-light.html"), render_html(false)).unwrap();
+        std::fs::write(
+            format!("{out_dir}/tui-dark.html"),
+            render_html(theme::ThemeMode::StudioDark),
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{out_dir}/tui-light.html"),
+            render_html(theme::ThemeMode::StudioLight),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1197,5 +1290,31 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
             selected: 0,
         }));
         terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+    }
+
+    #[test]
+    fn cycles_theme_via_key_and_slash_command() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut app = App::new("http://127.0.0.1:7420".into());
+        app.theme_mode = theme::ThemeMode::StudioDark;
+        let client = ApiClient::new(app.base_url.clone(), None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = InputCtx { api: &client, tx: &tx };
+
+        let press_t = KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT);
+        assert!(!input::handle_key(&mut app, press_t, &ctx));
+        assert_eq!(app.theme_mode, theme::ThemeMode::StudioLight);
+
+        assert!(!input::handle_key(&mut app, press_t, &ctx));
+        assert_eq!(app.theme_mode, theme::ThemeMode::Ansi);
+
+        // Switch explicitly via `/theme dark`
+        app.input_mode = InputMode::Insert;
+        app.composer = state::TextInput::new("/theme dark");
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!input::handle_key(&mut app, enter, &ctx));
+        assert_eq!(app.theme_mode, theme::ThemeMode::StudioDark);
+        assert_eq!(app.input_mode, InputMode::Normal);
     }
 }

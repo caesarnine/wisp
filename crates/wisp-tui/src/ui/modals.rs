@@ -2,7 +2,7 @@ use crate::state::{
     App, ConfigModal, ConfigSection, FleetModal, ForkModal, Modal, MoveModal, NewSessionField,
     NewSessionModal, QuickSwitcherModal,
 };
-use crate::theme;
+use crate::theme::{self, Theme};
 use crate::timeline::build_approval_inspect_lines;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -25,16 +25,63 @@ pub fn centered_rect(w: u16, h: u16, area: Rect) -> Rect {
     }
 }
 
+fn modal_block<'a>(th: &Theme, title: String, accent: Option<Color>) -> Block<'a> {
+    let fg = accent.unwrap_or(th.accent);
+    Block::default()
+        .style(th.surface(th.modal_bg))
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(fg)
+                .bg(th.modal_bg)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(th.modal_border(accent))
+}
+
+fn pad_modal_row(
+    th: &Theme,
+    selected: bool,
+    width: usize,
+    content: Vec<Span<'static>>,
+) -> Line<'static> {
+    let bg = if selected { th.selected } else { th.modal_bg };
+    let mut spans = Vec::with_capacity(content.len() + 3);
+    if selected {
+        spans.push(Span::styled("▎ ", Style::default().fg(th.accent).bg(bg)));
+    } else {
+        spans.push(Span::styled("  ", Style::default().bg(bg)));
+    }
+    let mut used = 2usize;
+    for sp in content {
+        used += sp.content.chars().count();
+        let st = if sp.style.bg.is_none() {
+            sp.style.bg(bg)
+        } else {
+            sp.style
+        };
+        spans.push(Span::styled(sp.content, st));
+    }
+    if used < width {
+        spans.push(Span::styled(" ".repeat(width - used), Style::default().bg(bg)));
+    }
+    Line::from(spans)
+}
+
 pub fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
     let Some(ref modal) = app.modal else {
         return;
     };
+    let th = app.theme();
     match modal {
-        Modal::Help { scroll } => draw_help(f, area, *scroll),
-        Modal::Config(m) => draw_config(f, area, m),
-        Modal::NewSession(m) => draw_new_session(f, area, m),
+        Modal::Help { scroll } => draw_help(f, &th, area, *scroll),
+        Modal::Config(m) => draw_config(f, &th, area, m),
+        Modal::NewSession(m) => draw_new_session(f, &th, area, m),
         Modal::Rename { input, .. } => draw_text_prompt(
             f,
+            &th,
             area,
             " Rename Session ",
             "New session title:",
@@ -42,6 +89,7 @@ pub fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
         ),
         Modal::Commit { input, .. } => draw_text_prompt(
             f,
+            &th,
             area,
             " Commit Workspace Changes ",
             "Commit message:",
@@ -49,14 +97,16 @@ pub fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
         ),
         Modal::DeleteConfirm { title, .. } => draw_confirm(
             f,
+            &th,
             area,
             " Delete Session ",
             &format!("Delete \"{title}\" and its local event history?"),
             "[Enter/y] Delete   [Esc/n] Cancel",
-            Color::Red,
+            th.danger,
         ),
         Modal::RevertConfirm { path, .. } => draw_confirm(
             f,
+            &th,
             area,
             " Revert Uncommitted Changes ",
             &format!(
@@ -64,37 +114,38 @@ pub fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
                 path.as_deref().unwrap_or("all files")
             ),
             "[Enter/y] Revert   [Esc/n] Cancel",
-            Color::Yellow,
+            th.warn,
         ),
-        Modal::Fork(m) => draw_fork(f, area, m),
-        Modal::Move(m) => draw_move(f, area, m),
-        Modal::Fleet(m) => draw_fleet(f, app, area, m),
+        Modal::Fork(m) => draw_fork(f, &th, area, m),
+        Modal::Move(m) => draw_move(f, &th, area, m),
+        Modal::Fleet(m) => draw_fleet(f, app, &th, area, m),
         Modal::ApprovalInspect { approval, scroll } => {
-            draw_approval_inspect(f, area, approval, *scroll)
+            draw_approval_inspect(f, &th, area, approval, *scroll)
         }
         Modal::DenyReason { tool, input, .. } => draw_text_prompt(
             f,
+            &th,
             area,
             &format!(" Deny {tool} With Reason "),
             "Tell the agent why you rejected this (optional):",
             input,
         ),
-        Modal::QuickSwitcher(m) => draw_quick_switcher(f, app, area, m),
+        Modal::QuickSwitcher(m) => draw_quick_switcher(f, app, &th, area, m),
     }
 }
 
-fn draw_config(f: &mut Frame, area: Rect, m: &ConfigModal) {
+fn draw_config(f: &mut Frame, th: &Theme, area: Rect, m: &ConfigModal) {
     let popup = centered_rect(72, 22, area);
     f.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .title(Span::styled(
-            format!(" Session Config ({}) · [Tab] section  [j/k] pick  [Enter] apply ", m.driver_name),
-            theme::accent_bold(),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused());
+    let block = modal_block(
+        th,
+        format!(
+            " Session Config ({}) · Tab section · j/k pick · Enter apply ",
+            m.driver_name
+        ),
+        None,
+    );
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
@@ -103,24 +154,31 @@ fn draw_config(f: &mut Frame, area: Rect, m: &ConfigModal) {
         .constraints([Constraint::Length(2), Constraint::Min(6)])
         .split(inner);
 
-    // Tab header
+    let bg = th.modal_bg;
     let tab = |sec: ConfigSection, label: &str| {
         if m.section == sec {
-            Span::styled(format!(" {label} "), theme::pill_brand())
+            Span::styled(format!(" {label} "), th.pill_accent())
         } else {
-            Span::styled(format!(" {label} "), theme::dim())
+            Span::styled(format!(" {label} "), th.muted_on(bg))
         }
     };
-    let tabs = Line::from(vec![
-        Span::raw(" "),
-        tab(ConfigSection::Model, "1 Model"),
-        Span::raw("  "),
-        tab(ConfigSection::Effort, "2 Effort"),
-        Span::raw("  "),
-        tab(ConfigSection::Mode, "3 Review Mode"),
-    ]);
-    f.render_widget(Paragraph::new(tabs), rows[0]);
+    let tabs = vec![
+        Line::from(vec![
+            Span::styled(" ", Style::default().bg(bg)),
+            tab(ConfigSection::Model, "1 Model"),
+            Span::styled("  ", Style::default().bg(bg)),
+            tab(ConfigSection::Effort, "2 Effort"),
+            Span::styled("  ", Style::default().bg(bg)),
+            tab(ConfigSection::Mode, "3 Review Mode"),
+        ]),
+        Line::from(Span::styled(
+            "─".repeat(rows[0].width as usize),
+            th.hairline_on(bg),
+        )),
+    ];
+    f.render_widget(Paragraph::new(tabs).style(th.surface(bg)), rows[0]);
 
+    let w = rows[1].width as usize;
     let mut lines: Vec<Line> = Vec::new();
     match m.section {
         ConfigSection::Model => {
@@ -129,98 +187,106 @@ fn draw_config(f: &mut Frame, area: Rect, m: &ConfigModal) {
                 let (vis, cur_col) = m.custom_model_input.visible_slice_single_line(max_w);
                 lines.push(Line::from(Span::styled(
                     " Enter custom model ID (e.g. claude-sonnet-4-6, gpt-5.4):",
-                    theme::dim(),
+                    th.muted_on(bg),
                 )));
                 lines.push(Line::from(""));
                 lines.push(Line::from(vec![
-                    Span::styled(" ❯ ", theme::accent_bold()),
-                    Span::styled(vis, theme::primary()),
+                    Span::styled(" › ", th.accent_bold_on(th.code_bg)),
+                    Span::styled(vis, th.text_on(th.code_bg)),
                 ]));
-                f.render_widget(Paragraph::new(lines), rows[1]);
+                f.render_widget(Paragraph::new(lines).style(th.surface(bg)), rows[1]);
                 let cx = rows[1].x + 3 + cur_col as u16;
                 f.set_cursor_position((cx.min(rows[1].right().saturating_sub(1)), rows[1].y + 2));
                 return;
             }
             for (idx, (_, label, desc)) in m.model_options.iter().enumerate() {
                 let sel = idx == m.model_idx;
-                let mut sp = vec![
-                    Span::raw(if sel { " ▸ " } else { "   " }),
-                    Span::styled(
-                        label.clone(),
-                        if sel {
-                            theme::selected_focused()
-                        } else {
-                            theme::primary()
-                        },
-                    ),
-                ];
+                let rbg = if sel { th.selected } else { bg };
+                let mut sp = vec![Span::styled(
+                    label.clone(),
+                    if sel {
+                        th.selected_text(true)
+                    } else {
+                        th.text_on(rbg)
+                    },
+                )];
                 if let Some(d) = desc {
-                    sp.push(Span::styled(format!("  {d}"), theme::dim()));
+                    sp.push(Span::styled(format!("  {d}"), th.muted_on(rbg)));
                 }
-                lines.push(Line::from(sp));
+                lines.push(pad_modal_row(th, sel, w, sp));
             }
         }
         ConfigSection::Effort => {
             for (idx, (_, label)) in m.effort_options.iter().enumerate() {
                 let sel = idx == m.effort_idx;
-                lines.push(Line::from(vec![
-                    Span::raw(if sel { " ▸ " } else { "   " }),
-                    Span::styled(
+                let rbg = if sel { th.selected } else { bg };
+                lines.push(pad_modal_row(
+                    th,
+                    sel,
+                    w,
+                    vec![Span::styled(
                         label.clone(),
                         if sel {
-                            theme::selected_focused()
+                            th.selected_text(true)
                         } else {
-                            theme::primary()
+                            th.text_on(rbg)
                         },
-                    ),
-                ]));
+                    )],
+                ));
             }
         }
         ConfigSection::Mode => {
             if m.mode_options.len() <= 1 {
                 lines.push(Line::from(Span::styled(
-                    " This agent does not expose configurable review modes.",
-                    theme::dim(),
+                    "  This agent does not expose configurable review modes.",
+                    th.muted_on(bg),
                 )));
             } else {
                 for (idx, (id, label, desc)) in m.mode_options.iter().enumerate() {
                     let sel = idx == m.mode_idx;
+                    let rbg = if sel { th.selected } else { bg };
                     let lbl_style = if sel {
-                        theme::selected_focused()
+                        th.selected_text(true)
                     } else if id.as_deref() == Some("bypass") {
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(th.danger)
+                            .bg(rbg)
+                            .add_modifier(Modifier::BOLD)
                     } else if id.as_deref() == Some("auto") {
-                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                        th.accent_bold_on(rbg)
                     } else {
-                        theme::primary()
+                        th.text_on(rbg)
                     };
-                    lines.push(Line::from(vec![
-                        Span::raw(if sel { " ▸ " } else { "   " }),
-                        Span::styled(format!("{label:<16}"), lbl_style),
-                        Span::styled(format!(" {desc}"), theme::dim()),
-                    ]));
+                    lines.push(pad_modal_row(
+                        th,
+                        sel,
+                        w,
+                        vec![
+                            Span::styled(format!("{label:<16}"), lbl_style),
+                            Span::styled(format!(" {desc}"), th.muted_on(rbg)),
+                        ],
+                    ));
                 }
             }
         }
     }
-    f.render_widget(Paragraph::new(lines), rows[1]);
+    f.render_widget(Paragraph::new(lines).style(th.surface(bg)), rows[1]);
 }
 
-fn draw_new_session(f: &mut Frame, area: Rect, m: &NewSessionModal) {
+fn draw_new_session(f: &mut Frame, th: &Theme, area: Rect, m: &NewSessionModal) {
     let popup = centered_rect(68, 21, area);
     f.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .title(Span::styled(
-            " New Session · [↑↓/Tab] field  [←→/Space] change  [Enter] start ",
-            theme::accent_bold(),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused());
+    let block = modal_block(
+        th,
+        " New Session · ↑↓/Tab field · ←→/Space change · Enter start ".into(),
+        None,
+    );
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
+    let bg = th.modal_bg;
+    let w = inner.width as usize;
     let peer_label = m
         .peers
         .get(m.peer_idx)
@@ -240,7 +306,7 @@ fn draw_new_session(f: &mut Frame, area: Rect, m: &NewSessionModal) {
         .drivers
         .get(m.driver_idx)
         .map(|d| {
-            let (sym, _, status) = theme::health_indicator(d.health);
+            let (sym, _, status) = th.health_indicator(d.health, bg);
             format!("{} ({sym} {status})", d.name)
         })
         .unwrap_or_else(|| "mock".into());
@@ -281,6 +347,7 @@ fn draw_new_session(f: &mut Frame, area: Rect, m: &NewSessionModal) {
     let text_max_w = inner.width.saturating_sub(18).max(8) as usize;
     for (i, (field, label, val, is_text)) in rows_spec.into_iter().enumerate() {
         let active = m.field == field;
+        let rbg = if active { th.selected } else { bg };
         let row_y = inner.y + 1 + i as u16;
         let (display_val, cur_col) = if is_text && val.is_empty() {
             let ph = match field {
@@ -303,58 +370,63 @@ fn draw_new_session(f: &mut Frame, area: Rect, m: &NewSessionModal) {
             (theme::truncate_chars(&val, text_max_w), 0usize)
         };
         let val_style = if is_text && val.is_empty() {
-            theme::dim()
-        } else if active && !is_text {
-            theme::selected_focused()
+            th.muted_on(rbg)
         } else if active {
-            theme::bold()
+            th.selected_text(true)
         } else {
-            theme::primary()
+            th.text_on(rbg)
         };
 
-        lines.push(Line::from(vec![
-            Span::styled(
-                if active { " ▸ " } else { "   " },
-                if active { theme::accent_bold() } else { theme::dim() },
-            ),
-            Span::styled(format!("{label:<13}"), if active { theme::accent_bold() } else { theme::dim() }),
-            Span::raw(" "),
-            Span::styled(display_val, val_style),
-        ]));
+        lines.push(pad_modal_row(
+            th,
+            active,
+            w,
+            vec![
+                Span::styled(
+                    format!("{label:<13}"),
+                    if active {
+                        th.accent_bold_on(rbg)
+                    } else {
+                        th.muted_on(rbg)
+                    },
+                ),
+                Span::styled(" ", Style::default().bg(rbg)),
+                Span::styled(display_val, val_style),
+            ],
+        ));
 
         if active && is_text && row_y < inner.bottom() {
-            let cx = inner.x + 17 + cur_col as u16;
+            let cx = inner.x + 16 + cur_col as u16;
             cursor_pos = Some((cx.min(inner.right().saturating_sub(1)), row_y));
         }
     }
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "   Press [Enter] anytime to start session · [Esc] cancel",
-        theme::dim(),
+        "  Press [Enter] anytime to start session · [Esc] cancel",
+        th.muted_on(bg),
     )));
 
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(Paragraph::new(lines).style(th.surface(bg)), inner);
     if let Some((cx, cy)) = cursor_pos {
         f.set_cursor_position((cx, cy));
     }
 }
 
-fn draw_fork(f: &mut Frame, area: Rect, m: &ForkModal) {
+fn draw_fork(f: &mut Frame, th: &Theme, area: Rect, m: &ForkModal) {
     let popup = centered_rect(64, 13, area);
     f.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .title(Span::styled(
-            " Fork Session · [↑↓/Tab] field  [←→] change  [Enter] fork ",
-            theme::accent_bold(),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused());
+    let block = modal_block(
+        th,
+        " Fork Session · ↑↓/Tab field · ←→ change · Enter fork ".into(),
+        None,
+    );
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
+    let bg = th.modal_bg;
+    let w = inner.width as usize;
     let drv = m
         .drivers
         .get(m.driver_idx)
@@ -381,41 +453,47 @@ fn draw_fork(f: &mut Frame, area: Rect, m: &ForkModal) {
     ];
 
     let mut lines = vec![Line::from("")];
-    for (idx, lbl, val, is_text) in items {
+    for (idx, lbl, val, _is_text) in items {
         let active = m.field == idx;
-        lines.push(Line::from(vec![
-            Span::styled(
-                if active { " ▸ " } else { "   " },
-                if active { theme::accent_bold() } else { theme::dim() },
-            ),
-            Span::styled(
-                format!("{lbl:<13}"),
-                if active { theme::accent_bold() } else { theme::dim() },
-            ),
-            Span::raw(" "),
-            Span::styled(
-                val,
-                if active && !is_text {
-                    theme::selected_focused()
-                } else {
-                    theme::primary()
-                },
-            ),
-        ]));
+        let rbg = if active { th.selected } else { bg };
+        lines.push(pad_modal_row(
+            th,
+            active,
+            w,
+            vec![
+                Span::styled(
+                    format!("{lbl:<13}"),
+                    if active {
+                        th.accent_bold_on(rbg)
+                    } else {
+                        th.muted_on(rbg)
+                    },
+                ),
+                Span::styled(" ", Style::default().bg(rbg)),
+                Span::styled(
+                    val,
+                    if active {
+                        th.selected_text(true)
+                    } else {
+                        th.text_on(rbg)
+                    },
+                ),
+            ],
+        ));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "   [Enter] create fork · [Esc] cancel",
-        theme::dim(),
+        "  [Enter] create fork · [Esc] cancel",
+        th.muted_on(bg),
     )));
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(Paragraph::new(lines).style(th.surface(bg)), inner);
     if m.field == 3 {
-        let cx = inner.x + 17 + title_cur as u16;
+        let cx = inner.x + 16 + title_cur as u16;
         f.set_cursor_position((cx.min(inner.right().saturating_sub(1)), inner.y + 4));
     }
 }
 
-fn draw_move(f: &mut Frame, area: Rect, m: &MoveModal) {
+fn draw_move(f: &mut Frame, th: &Theme, area: Rect, m: &MoveModal) {
     let popup = centered_rect(58, (m.peers.len() as u16 + 7).clamp(8, 18), area);
     f.render_widget(Clear, popup);
 
@@ -424,28 +502,27 @@ fn draw_move(f: &mut Frame, area: Rect, m: &MoveModal) {
     } else {
         " Move Session To… "
     };
-    let block = Block::default()
-        .title(Span::styled(title, theme::accent_bold()))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused());
+    let block = modal_block(th, title.into(), None);
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
+    let bg = th.modal_bg;
+    let w = inner.width as usize;
     let mut lines = vec![Line::from("")];
     if m.peers.is_empty() {
         lines.push(Line::from(Span::styled(
             "  No remote machines paired yet. Run `wisp add-node user@host`.",
-            theme::dim(),
+            th.muted_on(bg),
         )));
     } else {
         for (idx, p) in m.peers.iter().enumerate() {
             let sel = idx == m.selected;
+            let rbg = if sel { th.selected } else { bg };
             let status = if p.online { "online" } else { "offline" };
             let dot_style = if p.online {
-                Style::default().fg(Color::Green)
+                Style::default().fg(th.ok).bg(rbg)
             } else {
-                theme::dim()
+                th.muted_on(rbg)
             };
             let agents: Vec<&str> = p
                 .drivers
@@ -453,47 +530,51 @@ fn draw_move(f: &mut Frame, area: Rect, m: &MoveModal) {
                 .filter(|d| d.available && d.name != "mock")
                 .map(|d| d.name.as_str())
                 .collect();
-            lines.push(Line::from(vec![
-                Span::raw(if sel { " ▸ " } else { "   " }),
-                Span::styled("● ", dot_style),
-                Span::styled(
-                    format!("@{} ({status})", p.label),
-                    if sel {
-                        theme::selected_focused()
-                    } else {
-                        theme::primary()
-                    },
-                ),
-                Span::styled(format!("  {}", agents.join(", ")), theme::dim()),
-            ]));
+            lines.push(pad_modal_row(
+                th,
+                sel,
+                w,
+                vec![
+                    Span::styled("● ", dot_style),
+                    Span::styled(
+                        format!("@{} ({status})", p.label),
+                        if sel {
+                            th.selected_text(true)
+                        } else {
+                            th.text_on(rbg)
+                        },
+                    ),
+                    Span::styled(format!("  {}", agents.join(", ")), th.muted_on(rbg)),
+                ],
+            ));
         }
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "   [j/k] select · [Enter] confirm · [Esc] cancel",
-        theme::dim(),
+        "  [j/k] select · [Enter] confirm · [Esc] cancel",
+        th.muted_on(bg),
     )));
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(Paragraph::new(lines).style(th.surface(bg)), inner);
 }
 
-fn draw_fleet(f: &mut Frame, app: &App, area: Rect, m: &FleetModal) {
+fn draw_fleet(f: &mut Frame, app: &App, th: &Theme, area: Rect, m: &FleetModal) {
     let popup = centered_rect(78, 26, area);
     f.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .title(Span::styled(
-            " Machines, Agents & Tunnels · [r] refresh  [u] check updates  [Esc] close ",
-            theme::accent_bold(),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused());
+    let block = modal_block(
+        th,
+        " Machines, Agents & Tunnels · r refresh · u check updates · Esc close ".into(),
+        None,
+    );
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
+    let bg = th.modal_bg;
+    let w = inner.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     for (idx, p) in app.peers.iter().enumerate() {
         let sel = idx == m.selected_node;
+        let rbg = if sel { th.selected } else { bg };
         let tag = if p.is_local {
             "local"
         } else if p.online {
@@ -502,28 +583,32 @@ fn draw_fleet(f: &mut Frame, app: &App, area: Rect, m: &FleetModal) {
             "offline"
         };
         let dot_style = if p.is_local || p.online {
-            Style::default().fg(Color::Green)
+            Style::default().fg(th.ok).bg(rbg)
         } else {
-            theme::dim()
+            th.muted_on(rbg)
         };
-        lines.push(Line::from(vec![
-            Span::raw(if sel { " ▸ " } else { "   " }),
-            Span::styled("● ", dot_style),
-            Span::styled(
-                format!("@{} ({tag})", p.label),
-                if sel {
-                    theme::selected_focused()
-                } else {
-                    theme::bold()
-                },
-            ),
-            Span::styled(
-                format!("  {}", &p.endpoint_id[..p.endpoint_id.len().min(12)]),
-                theme::dim(),
-            ),
-        ]));
+        lines.push(pad_modal_row(
+            th,
+            sel,
+            w,
+            vec![
+                Span::styled("● ", dot_style),
+                Span::styled(
+                    format!("@{} ({tag})", p.label),
+                    if sel {
+                        th.selected_text(true)
+                    } else {
+                        th.bold_on(rbg)
+                    },
+                ),
+                Span::styled(
+                    format!("  {}", &p.endpoint_id[..p.endpoint_id.len().min(12)]),
+                    th.muted_on(rbg),
+                ),
+            ],
+        ));
         for d in p.drivers.iter().filter(|d| d.name != "mock") {
-            let (sym, st, lbl) = theme::health_indicator(d.health);
+            let (sym, st, lbl) = th.health_indicator(d.health, bg);
             let ver = d.version.as_deref().unwrap_or("-");
             let latest_note = m
                 .updates
@@ -533,22 +618,28 @@ fn draw_fleet(f: &mut Frame, app: &App, area: Rect, m: &FleetModal) {
                 .map(|lat| format!(" (latest: {lat})"))
                 .unwrap_or_default();
             lines.push(Line::from(vec![
-                Span::raw("     "),
-                Span::styled(format!("{:<7}", d.name), theme::primary()),
+                Span::styled("    ", Style::default().bg(bg)),
+                Span::styled(format!("{:<7}", d.name), th.text_on(bg)),
                 Span::styled(format!("{sym} {lbl:<13} "), st),
-                Span::styled(format!("{ver}{latest_note}"), theme::dim()),
+                Span::styled(format!("{ver}{latest_note}"), th.muted_on(bg)),
             ]));
         }
     }
 
     if !m.tunnels.is_empty() {
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("  Active Port Forwards", theme::bold())));
+        lines.push(Line::from(Span::styled(
+            "  Active Port Forwards",
+            th.bold_on(bg),
+        )));
         for t in &m.tunnels {
             lines.push(Line::from(vec![
-                Span::raw("    "),
-                Span::styled(t.local_url.clone(), theme::accent()),
-                Span::styled(format!(" → @{}:{}", t.node_name, t.remote_port), theme::dim()),
+                Span::styled("    ", Style::default().bg(bg)),
+                Span::styled(t.local_url.clone(), th.accent_on(bg)),
+                Span::styled(
+                    format!(" → @{}:{}", t.node_name, t.remote_port),
+                    th.muted_on(bg),
+                ),
             ]));
         }
     }
@@ -557,12 +648,18 @@ fn draw_fleet(f: &mut Frame, app: &App, area: Rect, m: &FleetModal) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "  Pending LAN Pair Requests (press [y] to approve first)",
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(th.warn)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
         )));
         for req in &m.lan_pending {
             lines.push(Line::from(vec![
-                Span::raw("    "),
-                Span::styled(format!("@{}  code {}", req.remote_name, req.sas_code), theme::bold()),
+                Span::styled("    ", Style::default().bg(bg)),
+                Span::styled(
+                    format!("@{}  code {}", req.remote_name, req.sas_code),
+                    th.bold_on(bg),
+                ),
             ]));
         }
     }
@@ -571,15 +668,21 @@ fn draw_fleet(f: &mut Frame, app: &App, area: Rect, m: &FleetModal) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!("  {} Checking upstream registries…", theme::spinner(app.tick)),
-            theme::dim(),
+            th.muted_on(bg),
         )));
     }
 
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    f.render_widget(
+        Paragraph::new(lines)
+            .style(th.surface(bg))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 fn draw_text_prompt(
     f: &mut Frame,
+    th: &Theme,
     area: Rect,
     title: &str,
     label: &str,
@@ -588,61 +691,74 @@ fn draw_text_prompt(
     let popup = centered_rect(58, 7, area);
     f.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .title(Span::styled(title, theme::accent_bold()))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused());
+    let block = modal_block(th, title.into(), None);
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
+    let bg = th.modal_bg;
     let max_w = inner.width.saturating_sub(4) as usize;
     let (vis, cur_col) = input.visible_slice_single_line(max_w);
+    let pad = max_w.saturating_sub(vis.chars().count());
     let lines = vec![
-        Line::from(Span::styled(format!(" {label}"), theme::dim())),
+        Line::from(Span::styled(format!(" {label}"), th.muted_on(bg))),
         Line::from(vec![
-            Span::styled(" ❯ ", theme::accent_bold()),
-            Span::styled(vis, theme::primary()),
+            Span::styled(" › ", th.accent_bold_on(th.code_bg)),
+            Span::styled(vis, th.text_on(th.code_bg)),
+            Span::styled(" ".repeat(pad), Style::default().bg(th.code_bg)),
         ]),
         Line::from(""),
-        Line::from(Span::styled(" [Enter] confirm · [Esc] cancel", theme::dim())),
+        Line::from(Span::styled(
+            " [Enter] confirm · [Esc] cancel",
+            th.muted_on(bg),
+        )),
     ];
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(Paragraph::new(lines).style(th.surface(bg)), inner);
     let cx = inner.x + 3 + cur_col as u16;
     f.set_cursor_position((cx.min(inner.right().saturating_sub(1)), inner.y + 1));
 }
 
-fn draw_approval_inspect(f: &mut Frame, area: Rect, apr: &PendingApproval, scroll: u16) {
+fn draw_approval_inspect(
+    f: &mut Frame,
+    th: &Theme,
+    area: Rect,
+    apr: &PendingApproval,
+    scroll: u16,
+) {
     let popup = centered_rect(86, 26, area);
     f.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .title(Span::styled(
-            format!(" Inspect Approval · {} · [j/k] scroll  [Esc] close ", apr.tool),
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Yellow));
+    let block = modal_block(
+        th,
+        format!(" Inspect Approval · {} · j/k scroll · Esc close ", apr.tool),
+        Some(th.warn),
+    );
     let inner = block.inner(popup);
     f.render_widget(block, popup);
     if inner.height < 3 || inner.width < 20 {
         return;
     }
 
+    let bg = th.modal_bg;
     let panes = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(2), Constraint::Length(2)])
         .split(inner);
 
     let body_w = panes[0].width.saturating_sub(1) as usize;
-    let lines = build_approval_inspect_lines(apr, body_w);
+    let lines = build_approval_inspect_lines(apr, body_w, th);
     let max_scroll = lines.len().saturating_sub(panes[0].height as usize) as u16;
     let clamped = scroll.min(max_scroll);
 
     f.render_widget(
-        Paragraph::new(lines).scroll((clamped, 0)),
-        Rect::new(panes[0].x, panes[0].y, panes[0].width.saturating_sub(1), panes[0].height),
+        Paragraph::new(lines)
+            .style(th.surface(bg))
+            .scroll((clamped, 0)),
+        Rect::new(
+            panes[0].x,
+            panes[0].y,
+            panes[0].width.saturating_sub(1),
+            panes[0].height,
+        ),
     );
     if max_scroll > 0 {
         let mut sb = ScrollbarState::new(max_scroll as usize + 1).position(clamped as usize);
@@ -650,29 +766,32 @@ fn draw_approval_inspect(f: &mut Frame, area: Rect, apr: &PendingApproval, scrol
             Scrollbar::new(ScrollbarOrientation::VerticalRight)
                 .begin_symbol(None)
                 .end_symbol(None)
-                .thumb_symbol("┃")
-                .track_symbol(Some("│"))
-                .thumb_style(Style::default().fg(Color::Yellow))
-                .track_style(theme::dim()),
+                .thumb_symbol("│")
+                .track_symbol(Some(" "))
+                .thumb_style(Style::default().fg(th.warn).bg(bg))
+                .track_style(Style::default().bg(bg)),
             panes[0],
             &mut sb,
         );
     }
 
     let footer = vec![
-        Line::from(Span::styled("─".repeat(panes[1].width as usize), theme::dim())),
+        Line::from(Span::styled(
+            "─".repeat(panes[1].width as usize),
+            th.hairline_on(bg),
+        )),
         Line::from(vec![
-            Span::raw(" "),
-            Span::styled(" [a] Allow Once ", theme::pill_ok()),
-            Span::raw("  "),
-            Span::styled(" [s] Allow Session ", theme::pill_brand()),
-            Span::raw("  "),
-            Span::styled(" [d] Deny ", theme::pill_danger()),
-            Span::raw("  "),
-            Span::styled("[D] Deny w/ reason", theme::key_hint()),
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(" [a] Allow Once ", th.btn_primary_ok()),
+            Span::styled("  ", Style::default().bg(bg)),
+            Span::styled(" [s] Allow Session ", th.btn_secondary_accent()),
+            Span::styled("  ", Style::default().bg(bg)),
+            Span::styled(" [d] Deny ", th.btn_secondary_danger()),
+            Span::styled("  ", Style::default().bg(bg)),
+            Span::styled("[D] Deny w/ reason", th.muted_on(bg)),
         ]),
     ];
-    f.render_widget(Paragraph::new(footer), panes[1]);
+    f.render_widget(Paragraph::new(footer).style(th.surface(bg)), panes[1]);
 }
 
 #[derive(Debug, Clone)]
@@ -686,6 +805,7 @@ pub enum SwitcherAction {
     DrainLaptop,
     YankReply,
     ToggleMouse,
+    CycleTheme,
 }
 
 #[derive(Debug, Clone)]
@@ -728,13 +848,54 @@ pub fn build_quick_switcher_items(app: &App, query: &str) -> Vec<SwitcherItem> {
     }
 
     let actions = [
-        ("New session…", "create", "new start spawn session worktree", SwitcherAction::NewSession),
-        ("Toggle Git Changes diff", "diff", "git diff changes branch", SwitcherAction::ToggleDiff),
-        ("Configure model / effort / review mode", "config", "model effort review mode permission", SwitcherAction::OpenConfig),
-        ("Machines, agents & tunnels (Fleet)", "fleet", "machines nodes peers agents fleet", SwitcherAction::OpenFleet),
-        ("Push branch to remote", "git push", "push origin git branch", SwitcherAction::PushBranch),
-        ("Drain local sessions to server", "drain", "drain move laptop handoff", SwitcherAction::DrainLaptop),
-        ("Copy last reply (OSC 52)", "yank", "copy yank clipboard osc52", SwitcherAction::YankReply),
+        (
+            "New session…",
+            "create",
+            "new start spawn session worktree",
+            SwitcherAction::NewSession,
+        ),
+        (
+            "Toggle Git Changes diff",
+            "diff",
+            "git diff changes branch",
+            SwitcherAction::ToggleDiff,
+        ),
+        (
+            "Configure model / effort / review mode",
+            "config",
+            "model effort review mode permission",
+            SwitcherAction::OpenConfig,
+        ),
+        (
+            "Machines, agents & tunnels (Fleet)",
+            "fleet",
+            "machines nodes peers agents fleet",
+            SwitcherAction::OpenFleet,
+        ),
+        (
+            "Cycle theme (Dark / Light / ANSI)",
+            "theme",
+            "theme dark light ansi color appearance",
+            SwitcherAction::CycleTheme,
+        ),
+        (
+            "Push branch to remote",
+            "git push",
+            "push origin git branch",
+            SwitcherAction::PushBranch,
+        ),
+        (
+            "Drain local sessions to server",
+            "drain",
+            "drain move laptop handoff",
+            SwitcherAction::DrainLaptop,
+        ),
+        (
+            "Copy last reply (OSC 52)",
+            "yank",
+            "copy yank clipboard osc52",
+            SwitcherAction::YankReply,
+        ),
         (
             if app.mouse_captured {
                 "Disable mouse capture (drag-select text)"
@@ -763,24 +924,28 @@ pub fn build_quick_switcher_items(app: &App, query: &str) -> Vec<SwitcherItem> {
     out
 }
 
-fn draw_quick_switcher(f: &mut Frame, app: &App, area: Rect, m: &QuickSwitcherModal) {
+fn draw_quick_switcher(
+    f: &mut Frame,
+    app: &App,
+    th: &Theme,
+    area: Rect,
+    m: &QuickSwitcherModal,
+) {
     let popup = centered_rect(68, 18, area);
     f.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .title(Span::styled(
-            " Quick Switcher (Ctrl+K) · [↑↓] select  [Enter] run  [Esc] close ",
-            theme::accent_bold(),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused());
+    let block = modal_block(
+        th,
+        " Quick Switcher (Ctrl+K) · ↑↓ select · Enter run · Esc close ".into(),
+        None,
+    );
     let inner = block.inner(popup);
     f.render_widget(block, popup);
     if inner.height < 4 || inner.width < 16 {
         return;
     }
 
+    let bg = th.modal_bg;
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(2), Constraint::Min(2)])
@@ -790,21 +955,24 @@ fn draw_quick_switcher(f: &mut Frame, app: &App, area: Rect, m: &QuickSwitcherMo
     let (vis_q, cur_col) = m.query.visible_slice_single_line(max_q);
     let q_lines = vec![
         Line::from(vec![
-            Span::styled(" ❯ ", theme::accent_bold()),
+            Span::styled(" › ", th.accent_bold_on(bg)),
             if m.query.is_empty() {
-                Span::styled("Jump to session or run action…", theme::dim())
+                Span::styled("Jump to session or run action…", th.muted_on(bg))
             } else {
-                Span::styled(vis_q, theme::primary())
+                Span::styled(vis_q, th.text_on(bg))
             },
         ]),
-        Line::from(Span::styled("─".repeat(rows[0].width as usize), theme::dim())),
+        Line::from(Span::styled(
+            "─".repeat(rows[0].width as usize),
+            th.hairline_on(bg),
+        )),
     ];
-    f.render_widget(Paragraph::new(q_lines), rows[0]);
+    f.render_widget(Paragraph::new(q_lines).style(th.surface(bg)), rows[0]);
 
     let items = build_quick_switcher_items(app, &m.query.text);
     if items.is_empty() {
         f.render_widget(
-            Paragraph::new("  No matching sessions or commands.").style(theme::dim()),
+            Paragraph::new("  No matching sessions or commands.").style(th.muted_on(bg)),
             rows[1],
         );
     } else {
@@ -818,22 +986,30 @@ fn draw_quick_switcher(f: &mut Frame, app: &App, area: Rect, m: &QuickSwitcherMo
             .take(rows[1].height as usize)
             .map(|(idx, item)| {
                 let is_sel = idx == sel;
-                let max_l = w.saturating_sub(item.detail.chars().count() + 7).max(12);
-                Line::from(vec![
-                    Span::raw(if is_sel { " ▸ " } else { "   " }),
-                    Span::styled(
-                        theme::truncate_chars(&item.label, max_l),
-                        if is_sel {
-                            theme::selected_focused()
-                        } else {
-                            theme::primary()
-                        },
-                    ),
-                    Span::styled(format!("  {}", item.detail), theme::dim()),
-                ])
+                let rbg = if is_sel { th.selected } else { bg };
+                let max_l = w.saturating_sub(item.detail.chars().count() + 6).max(12);
+                let lbl = theme::truncate_chars(&item.label, max_l);
+                let pad = w.saturating_sub(2 + lbl.chars().count() + item.detail.chars().count() + 1);
+                pad_modal_row(
+                    th,
+                    is_sel,
+                    w,
+                    vec![
+                        Span::styled(
+                            lbl,
+                            if is_sel {
+                                th.selected_text(true)
+                            } else {
+                                th.text_on(rbg)
+                            },
+                        ),
+                        Span::styled(" ".repeat(pad.max(2)), Style::default().bg(rbg)),
+                        Span::styled(format!("{} ", item.detail), th.muted_on(rbg)),
+                    ],
+                )
             })
             .collect();
-        f.render_widget(Paragraph::new(lines), rows[1]);
+        f.render_widget(Paragraph::new(lines).style(th.surface(bg)), rows[1]);
     }
 
     let cx = rows[0].x + 3 + cur_col as u16;
@@ -842,6 +1018,7 @@ fn draw_quick_switcher(f: &mut Frame, app: &App, area: Rect, m: &QuickSwitcherMo
 
 fn draw_confirm(
     f: &mut Frame,
+    th: &Theme,
     area: Rect,
     title: &str,
     prompt: &str,
@@ -851,48 +1028,45 @@ fn draw_confirm(
     let popup = centered_rect(58, 7, area);
     f.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .title(Span::styled(
-            title,
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(color));
+    let block = modal_block(th, title.into(), Some(color));
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
+    let bg = th.modal_bg;
     let lines = vec![
         Line::from(""),
-        Line::from(Span::styled(format!(" {prompt}"), theme::bold())),
+        Line::from(Span::styled(format!(" {prompt}"), th.bold_on(bg))),
         Line::from(""),
-        Line::from(Span::styled(format!(" {footer}"), theme::dim())),
+        Line::from(Span::styled(format!(" {footer}"), th.muted_on(bg))),
     ];
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    f.render_widget(
+        Paragraph::new(lines)
+            .style(th.surface(bg))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
-fn draw_help(f: &mut Frame, area: Rect, scroll: u16) {
+fn draw_help(f: &mut Frame, th: &Theme, area: Rect, scroll: u16) {
     let popup = centered_rect(76, 26, area);
     f.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .title(Span::styled(
-            " wisp tui shortcuts · [j/k] scroll  [Esc/?] close ",
-            theme::accent_bold(),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_focused());
+    let block = modal_block(
+        th,
+        " wisp tui shortcuts · j/k scroll · Esc/? close ".into(),
+        None,
+    );
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
+    let bg = th.modal_bg;
     let row = |k: &'static str, d: &'static str| {
         Line::from(vec![
-            Span::styled(format!("  {k:<15}"), theme::key_hint()),
-            Span::styled(d, theme::primary()),
+            Span::styled(format!("  {k:<15}"), th.accent_bold_on(bg)),
+            Span::styled(d, th.text_on(bg)),
         ])
     };
-    let head = |t: &'static str| Line::from(Span::styled(format!(" {t}"), theme::bold()));
+    let head = |t: &'static str| Line::from(Span::styled(format!(" {t}"), th.bold_on(bg)));
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -909,7 +1083,7 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: u16) {
         row("b", "Toggle sidebar / narrow drawer"),
         row("g / /", "Group mode / filter sessions"),
         row("!", "Jump: approval → failed → done"),
-        row("y / M", "Yank reply (OSC52) / toggle mouse"),
+        row("y / M / T", "Yank / toggle mouse / cycle theme"),
         Line::from(""),
         head("Approvals & Diff View"),
         row("a / s / d / D", "Allow once/sess / deny / +note"),
@@ -934,10 +1108,18 @@ fn draw_help(f: &mut Frame, area: Rect, scroll: u16) {
         row("↑ / ↓", "Multi-line nav & prompt history"),
         row("^W / ^U / ^K", "Delete word / to start / to EOL"),
         row("Alt+← / Alt+→", "Jump word left / right"),
-        row("/ / @", "Live slash, @session & @file popup"),
+        row("/ / @", "Live slash (/theme), @ses & @file"),
         row("Ctrl+C", "Close → clear → stop → quit (2×)"),
     ];
 
-    f.render_widget(Paragraph::new(left).scroll((scroll, 0)), cols[0]);
-    f.render_widget(Paragraph::new(right).scroll((scroll, 0)), cols[1]);
+    f.render_widget(
+        Paragraph::new(left).style(th.surface(bg)).scroll((scroll, 0)),
+        cols[0],
+    );
+    f.render_widget(
+        Paragraph::new(right)
+            .style(th.surface(bg))
+            .scroll((scroll, 0)),
+        cols[1],
+    );
 }

@@ -1,8 +1,8 @@
 # wisp
 
-> Run Claude Code, Codex, Pi, and OpenCode across your laptop, remote servers, and phone from one browser tab or terminal.
+> Claude Code, Codex, Pi, and OpenCode across your machines.
 
-Wisp is a single Rust binary backed by a local SQLite WAL event log and direct peer-to-peer Iroh QUIC connections authenticated with mutual Ed25519 keys (relay fallback for NAT traversal, or `--local-only` to stay strictly on LAN). Bring your own subscriptions and local CLIs (Claude Pro/Max, ChatGPT Plus/Pro, or provider API keys): there is no account to sign up for, no port forwarding, and Wisp never proxies your API keys or model traffic.
+Bring your own subscriptions and local CLIs. Wisp is a single Rust binary backed by a local SQLite WAL event log and direct encrypted Iroh QUIC connections authenticated with mutual Ed25519 keys (relay fallback for NAT traversal, or `--local-only` to stay strictly on LAN). There is no account to sign up for, no port forwarding, and Wisp never proxies your API keys or model traffic.
 
 ## Install
 
@@ -42,18 +42,19 @@ cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
 ## Interfaces and Review Loop
 
 - Embedded Web UI (`127.0.0.1:7420`): sidebar grouped by machine or inter-agent thread (with live participants strip), 4-state attention inbox (needs approval, failed, done unread, idle; `Alt+A` jumps to next item), unified and split git diff viewer with uncommitted and branch diff scopes, clickable inline diff comments attached as composer chips, commit/push/PR actions, remote terminal, and dev-server previews.
-- Terminal UI (`wisp tui`): adaptive ANSI palette, `Ctrl+K` fuzzy session switcher, live `/` slash and `@file` autocomplete, inline git diffs (`v`), single-keystroke approvals (`a`/`s`/`d`), and `!` next-attention jump.
+- Terminal UI (`wisp tui`): live light/dark theme toggle (`T` or `/theme`), `Ctrl+K` fuzzy session switcher, live `/` slash and `@file` autocomplete, inline git diffs (`v`), single-keystroke approvals (`a`/`s`/`d`), and `!` next-attention jump.
 - Mobile companion: QR-paired PWA over Wi-Fi or Tailscale for reviewing diffs, approving or denying tool calls, switching model/effort/review settings, and sending follow-ups away from your desk.
 
-## Core Commands
+## Multi-Machine Commands
 
 - `wisp`: start (or attach to) the daemon and open the Web UI
-- `wisp tui`: interactive terminal client (`Ctrl+K` switcher, `/` and `@file` autocomplete)
+- `wisp tui`: interactive terminal client (`T`/`/theme`, `Ctrl+K` switcher, `/` and `@file` autocomplete)
 - `wisp up [--no-open] [--remote] [--local-only] [--require-auth]`: run daemon directly with network/auth flags
 - `wisp doctor`: inspect agent installs, auth status, and reachable phone URLs
 - `wisp agents [--check-updates] [--refresh]`: inspect agent health and versions across paired machines
 - `wisp upgrade [claude|codex|pi|acp|all] [--node <machine|all>]`: run native agent upgrades across paired machines over P2P
 - `wisp setup [claude|codex|pi|acp] [--node <machine>]`: install, upgrade, or sign in to an agent locally or remotely
+- `wisp add-node user@host`: install, start, and pair a remote server over SSH
 - `wisp spawn [--node <machine>] [--driver claude|codex|pi|acp] [--model <id>] [--effort <level>] [--mode ask|accept_edits|auto|bypass|plan] [--worktree]`: start a session
 - `wisp config <session_id> [--model <id|default>] [--effort <level|default>] [--mode <mode|default>]`: update model, effort, or review mode live
 - `wisp diff <session_id>` / `wisp commit <session_id> -m "..."` / `wisp pull <session_id>`: inspect, commit, or pull uncommitted workspace changes
@@ -62,9 +63,9 @@ cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
 - `wisp forward <machine> <port>`: preview a remote dev server locally or in the Web UI
 - `wisp service install`: install wisp as a LaunchAgent (macOS) or systemd user unit (Linux)
 
-## Agent-to-Agent MCP Tools
+## Cross-Harness and Location-Transparent MCP Tools
 
-Every managed Claude, Codex, Pi, or ACP session receives a scoped stdio MCP bridge (`wisp mcp-bridge`). Delivery goes over mutual-Ed25519 Iroh QUIC into a durable SQLite inbox with automatic wake-on-message for hibernated sessions and per-thread hop budgets to prevent runaway loops:
+Every managed Claude Code, Codex, Pi, or OpenCode session receives a scoped local stdio MCP bridge (`wisp mcp-bridge`). Different harnesses can discover and message each other natively using the same `wisp_send` / `wisp_reply` tools whether both sessions live on your laptop or span paired machines. Delivery runs over mutual-Ed25519 Iroh QUIC into a durable SQLite inbox with automatic wake-on-message for hibernated sessions and per-thread hop budgets to prevent runaway loops:
 - `wisp_list_peers` (read-only): list paired nodes, online status, drivers, and active sessions
 - `wisp_thread_status` (read-only): inspect peer sessions in the current thread and remaining hop budget
 - `wisp_spawn`: start a peer session on any paired machine, with optional `model`, `effort`, `permission_mode`, and `attach_workspace: true` (transfers uncommitted git diff + untracked files)

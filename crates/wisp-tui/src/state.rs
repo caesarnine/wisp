@@ -632,6 +632,7 @@ pub struct App {
     pub last_terminal_width: u16,
 
     pub connected: bool,
+    pub theme_mode: crate::theme::ThemeMode,
     pub tick: u64,
     pub busy_ops: usize,
     pub toast: Option<Toast>,
@@ -691,6 +692,7 @@ impl App {
             pending_osc52: None,
             last_terminal_width: 120,
             connected: false,
+            theme_mode: crate::theme::ThemeMode::detect(),
             tick: 0,
             busy_ops: 0,
             toast: None,
@@ -699,6 +701,10 @@ impl App {
             loaded_sessions: HashSet::new(),
             regions: UiRegions::default(),
         }
+    }
+
+    pub fn theme(&self) -> crate::theme::Theme {
+        crate::theme::Theme::for_mode(self.theme_mode)
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {

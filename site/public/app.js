@@ -11,8 +11,8 @@
   };
 
   const SHOT_CAPTIONS = {
-    web: "Embedded browser studio: machines and unread completions in the sidebar, unified and split git diffs with inline comments, live model and review controls, and inline tool approvals.",
-    tui: "Native terminal UI (wisp tui): adaptive ANSI palette, Ctrl+K fuzzy session switcher, live / and @file autocomplete, inline git diffs, and single-keystroke approvals.",
+    web: "Embedded browser studio: paired machines in the sidebar, unified and split git diffs with inline comments, live model and review controls, and inline tool approvals.",
+    tui: "Native terminal UI (wisp tui): live light/dark theme toggle (T or /theme), Ctrl+K fuzzy session switcher, live / and @file autocomplete, inline git diffs, and single-keystroke approvals.",
   };
 
   const AGENT_PROMPT = [
@@ -57,13 +57,24 @@
     }
   }
 
-  function bindTabArrows(tabs, activate) {
+  function bindTabKeys(tabs, activate, vertical) {
     tabs.forEach((tab, idx) => {
       tab.addEventListener("keydown", (ev) => {
-        if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+        const nextKey = vertical ? "ArrowDown" : "ArrowRight";
+        const prevKey = vertical ? "ArrowUp" : "ArrowLeft";
+        let targetIdx = null;
+        if (ev.key === nextKey || (!vertical && ev.key === "ArrowDown") || (vertical && ev.key === "ArrowRight")) {
+          targetIdx = (idx + 1) % tabs.length;
+        } else if (ev.key === prevKey || (!vertical && ev.key === "ArrowUp") || (vertical && ev.key === "ArrowLeft")) {
+          targetIdx = (idx - 1 + tabs.length) % tabs.length;
+        } else if (ev.key === "Home") {
+          targetIdx = 0;
+        } else if (ev.key === "End") {
+          targetIdx = tabs.length - 1;
+        }
+        if (targetIdx === null) return;
         ev.preventDefault();
-        const delta = ev.key === "ArrowRight" ? 1 : -1;
-        const next = tabs[(idx + delta + tabs.length) % tabs.length];
+        const next = tabs[targetIdx];
         if (!next) return;
         next.focus();
         activate(next);
@@ -71,12 +82,33 @@
     });
   }
 
-  // Install method toggle (curl | cargo)
+  // Primary CTA: Onboard your agent (copies llms.txt setup prompt)
+  const onboardBtn = document.getElementById("btn-onboard-agent");
+  const onboardLabel = document.getElementById("onboard-label");
+  let onboardTimer = null;
+
+  if (onboardBtn) {
+    onboardBtn.addEventListener("click", async () => {
+      if (!(await copyText(AGENT_PROMPT))) return;
+      onboardBtn.classList.add("is-copied");
+      if (onboardLabel) onboardLabel.textContent = "Copied";
+      showToast("Agent setup prompt copied");
+      clearTimeout(onboardTimer);
+      onboardTimer = setTimeout(() => {
+        onboardBtn.classList.remove("is-copied");
+        if (onboardLabel) onboardLabel.textContent = "Onboard your agent";
+      }, 1700);
+    });
+  }
+
+  // Inline install pill + curl/cargo toggle
   const installCmdEl = document.getElementById("install-cmd");
   const installNoteEl = document.getElementById("install-note");
-  const copyInstallBtn = document.getElementById("btn-copy-install");
+  const installPillBtn = document.getElementById("btn-copy-install");
+  const installStateEl = document.getElementById("install-copy-state");
   const installTabs = Array.from(document.querySelectorAll("[data-install]"));
   let activeMethod = "curl";
+  let installTimer = null;
 
   function activateInstall(tab) {
     const key = tab.getAttribute("data-install");
@@ -94,29 +126,20 @@
   installTabs.forEach((tab) => {
     tab.addEventListener("click", () => activateInstall(tab));
   });
-  bindTabArrows(installTabs, activateInstall);
+  bindTabKeys(installTabs, activateInstall, false);
 
-  if (copyInstallBtn) {
-    copyInstallBtn.addEventListener("click", async () => {
+  if (installPillBtn) {
+    installPillBtn.addEventListener("click", async () => {
       const ok = await copyText(INSTALL_METHODS[activeMethod].cmd);
       if (!ok) return;
-      copyInstallBtn.textContent = "Copied";
-      copyInstallBtn.classList.add("is-copied");
+      installPillBtn.classList.add("is-copied");
+      if (installStateEl) installStateEl.textContent = "Copied";
       showToast("Install command copied");
-      setTimeout(() => {
-        copyInstallBtn.textContent = "Copy";
-        copyInstallBtn.classList.remove("is-copied");
+      clearTimeout(installTimer);
+      installTimer = setTimeout(() => {
+        installPillBtn.classList.remove("is-copied");
+        if (installStateEl) installStateEl.textContent = "Copy";
       }, 1500);
-    });
-  }
-
-  // Copy agent setup prompt
-  const agentPromptBtn = document.getElementById("btn-copy-agent-prompt");
-  if (agentPromptBtn) {
-    agentPromptBtn.addEventListener("click", async () => {
-      if (await copyText(AGENT_PROMPT)) {
-        showToast("Setup prompt copied");
-      }
     });
   }
 
@@ -150,22 +173,52 @@
   shotTabs.forEach((btn) => {
     btn.addEventListener("click", () => activateShot(btn));
   });
-  bindTabArrows(shotTabs, activateShot);
+  bindTabKeys(shotTabs, activateShot, false);
 
-  // Click-to-copy command rows
-  document.querySelectorAll(".cmd-row[data-copy]").forEach((row) => {
-    row.addEventListener("click", async () => {
-      const cmd = row.getAttribute("data-copy");
-      if (!cmd) return;
-      if (!(await copyText(cmd))) return;
-      const state = row.querySelector(".cmd-state");
-      row.classList.add("is-copied");
-      if (state) state.textContent = "Copied";
-      showToast(`Copied: ${cmd}`);
-      setTimeout(() => {
-        row.classList.remove("is-copied");
-        if (state) state.textContent = "Copy";
-      }, 1400);
+  // Interactive 4-step CLI walkthrough
+  const stepTabs = Array.from(document.querySelectorAll(".step-btn[data-step]"));
+  const terminalCmdLabel = document.getElementById("terminal-cmd-label");
+  const terminalCopyBtn = document.getElementById("btn-copy-terminal");
+  let activeStepCmd = stepTabs[0]?.getAttribute("data-cmd") || "";
+  let terminalCopyTimer = null;
+
+  function activateStep(btn) {
+    const stepId = btn.getAttribute("data-step");
+    if (!stepId) return;
+    activeStepCmd = btn.getAttribute("data-cmd") || "";
+    stepTabs.forEach((el) => {
+      const active = el === btn;
+      el.classList.toggle("is-active", active);
+      el.setAttribute("aria-selected", String(active));
+      const panelId = el.getAttribute("aria-controls");
+      const panel = panelId ? document.getElementById(panelId) : null;
+      if (panel) {
+        panel.hidden = !active;
+        panel.classList.toggle("is-active", active);
+      }
     });
+    if (terminalCmdLabel) {
+      terminalCmdLabel.textContent = activeStepCmd;
+    }
+  }
+
+  stepTabs.forEach((btn) => {
+    btn.addEventListener("click", () => activateStep(btn));
   });
+  bindTabKeys(stepTabs, activateStep, true);
+
+  if (terminalCopyBtn) {
+    terminalCopyBtn.addEventListener("click", async () => {
+      if (!activeStepCmd) return;
+      if (!(await copyText(activeStepCmd))) return;
+      terminalCopyBtn.textContent = "Copied";
+      terminalCopyBtn.classList.add("is-copied");
+      showToast("Command copied");
+      clearTimeout(terminalCopyTimer);
+      terminalCopyTimer = setTimeout(() => {
+        terminalCopyBtn.textContent = "Copy";
+        terminalCopyBtn.classList.remove("is-copied");
+      }, 1500);
+    });
+  }
 })();

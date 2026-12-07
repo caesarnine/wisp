@@ -28,6 +28,7 @@ const SLASH_SPECS: &[(&str, &str)] = &[
     ("/fleet", "Inspect machines, agents & tunnels"),
     ("/pause", "Pause (hibernate) session"),
     ("/stop", "Interrupt running turn"),
+    ("/theme", "Switch theme (dark / light / ansi)"),
     ("/help", "Open shortcuts reference"),
 ];
 
@@ -494,6 +495,10 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
                 },
                 false,
             );
+        }
+        KeyCode::Char('T') => {
+            app.theme_mode = app.theme_mode.next();
+            app.set_toast(format!("Theme: {}", app.theme_mode.label()), false);
         }
         KeyCode::Char('e') => {
             app.expand_tools = !app.expand_tools;
@@ -1006,7 +1011,7 @@ fn accept_completion(app: &mut App, execute_if_slash: bool, ctx: &InputCtx<'_>) 
     if item.kind == CompletionKind::Slash && execute_if_slash {
         let no_arg = matches!(
             item.label.as_str(),
-            "/diff" | "/push" | "/new" | "/fork" | "/move" | "/drain" | "/fleet" | "/pause" | "/stop" | "/help" | "/model" | "/effort" | "/mode"
+            "/diff" | "/push" | "/new" | "/fork" | "/move" | "/drain" | "/fleet" | "/pause" | "/stop" | "/theme" | "/help" | "/model" | "/effort" | "/mode"
         );
         if no_arg {
             app.composer.clear();
@@ -1187,6 +1192,23 @@ fn handle_slash_command(app: &mut App, raw: &str, ctx: &InputCtx<'_>) {
             if let Some(sid) = app.active_session_id.clone() {
                 app.busy_ops += 1;
                 api::spawn_interrupt(ctx.api.clone(), ctx.tx.clone(), sid);
+            }
+        }
+        "/theme" => {
+            app.input_mode = InputMode::Normal;
+            match arg {
+                None => {
+                    app.theme_mode = app.theme_mode.next();
+                    app.set_toast(format!("Theme: {}", app.theme_mode.label()), false);
+                }
+                Some(val) => {
+                    if let Some(mode) = theme::ThemeMode::from_arg(val) {
+                        app.theme_mode = mode;
+                        app.set_toast(format!("Theme: {}", app.theme_mode.label()), false);
+                    } else {
+                        app.set_toast("Usage: /theme dark | light | ansi", true);
+                    }
+                }
             }
         }
         "/help" => {
@@ -1867,6 +1889,10 @@ fn handle_modal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) {
                                     },
                                     false,
                                 );
+                            }
+                            SwitcherAction::CycleTheme => {
+                                app.theme_mode = app.theme_mode.next();
+                                app.set_toast(format!("Theme: {}", app.theme_mode.label()), false);
                             }
                         }
                     }

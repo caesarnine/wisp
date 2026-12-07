@@ -253,12 +253,46 @@ function formatLifecycleLine(ev) {
   }
 }
 
+function parseInjectedEnvelopePrompt(text) {
+  const s = String(text || "");
+  if (!s.startsWith("[Message from ")) return null;
+  const nl = s.indexOf("\n");
+  const firstLine = nl === -1 ? s : s.slice(0, nl);
+  if (!firstLine.endsWith("]")) return null;
+  const body = nl === -1 ? "" : s.slice(nl + 1);
+  const msgIdMatch = firstLine.match(/\bmsg_id:\s*([^,)\]]+)/);
+  const fromSessionMatch = firstLine.match(/\bfrom_session:\s*([^,)\]]+)/);
+  return {
+    firstLine,
+    body: body.trim(),
+    msgId: msgIdMatch ? msgIdMatch[1].trim() : null,
+    fromSessionId: fromSessionMatch ? fromSessionMatch[1].trim() : null,
+  };
+}
+
+function cleanStandaloneEnvelopePrompt(text) {
+  const s = String(text || "");
+  if (!s.startsWith("[Message from ")) return s;
+  const nl = s.indexOf("\n");
+  const firstLine = nl === -1 ? s : s.slice(0, nl);
+  if (!firstLine.endsWith("]")) return s;
+  const cleanedHeader = firstLine.replace(
+    /\s*\((?:msg_id|from_session|correlation_id):[^)]*\)(?=\]$)/,
+    ""
+  );
+  if (nl === -1) return cleanedHeader;
+  return `${cleanedHeader}\n${s.slice(nl + 1)}`;
+}
+
 function buildTimelineBlocks(events, activeSession) {
   const blocks = [];
   const blocksByTurn = new Map();
   const toolBlocks = new Map();
+  const seenEnvelopeMsgIds = new Set();
+  const pendingEnvelopes = [];
   let currentAssistant = null;
   let lastSignificant = null;
+  let prevSignificantType = null;
 
   for (const ev of events) {
     const k = ev.kind;
@@ -288,6 +322,7 @@ function buildTimelineBlocks(events, activeSession) {
         if (k.channel === "reasoning") block.reasoning += k.text;
         else block.assistant += k.text;
         lastSignificant = "assistant";
+        prevSignificantType = "message_delta";
         break;
       }
       case "turn_completed": {
@@ -324,6 +359,7 @@ function buildTimelineBlocks(events, activeSession) {
         toolBlocks.set(k.call_id, tb);
         blocks.push(tb);
         lastSignificant = "tool";
+        prevSignificantType = "tool_call_started";
         break;
       }
       case "tool_call_output": {
@@ -347,10 +383,64 @@ function buildTimelineBlocks(events, activeSession) {
               events: [ev],
             });
           }
+        } else if (k.type === "envelope_received") {
+          currentAssistant = null;
+          const env = k.envelope || {};
+          if (env.msg_id) seenEnvelopeMsgIds.add(env.msg_id);
+          pendingEnvelopes.push({
+            msgId: env.msg_id || null,
+            fromSessionId: (env.from && env.from.session_id) || null,
+            fromLabel: (env.from && env.from.label) || "",
+            body: String(env.body || "").trim(),
+          });
+          blocks.push({ key: `ev:${ev.seq}`, kind: "event", ev });
+          lastSignificant = "prompt";
+          prevSignificantType = "envelope_received";
+        } else if (k.type === "prompt_accepted") {
+          const parsedEnv = parseInjectedEnvelopePrompt(k.text);
+          const srcSessionId = (k.source && k.source.session_id) || null;
+          const srcLabel = (k.source && k.source.label) || "";
+          const rawTrim = String(k.text || "").trim();
+
+          let suppressDuplicate = false;
+          if (parsedEnv && parsedEnv.msgId && seenEnvelopeMsgIds.has(parsedEnv.msgId)) {
+            suppressDuplicate = true;
+            const idx = pendingEnvelopes.findIndex((e) => e.msgId === parsedEnv.msgId);
+            if (idx !== -1) pendingEnvelopes.splice(idx, 1);
+          } else if (srcSessionId || parsedEnv) {
+            const candidateBody = parsedEnv ? parsedEnv.body : rawTrim;
+            const candidateFromSid =
+              srcSessionId || (parsedEnv && parsedEnv.fromSessionId) || null;
+            const matchIdx = pendingEnvelopes.findIndex((e) => {
+              const bodyMatch =
+                e.body.length > 0 &&
+                (candidateBody === e.body || candidateBody.startsWith(e.body));
+              const sidMatch = Boolean(candidateFromSid && e.fromSessionId === candidateFromSid);
+              const labelMatch = Boolean(srcLabel && e.fromLabel === srcLabel);
+              return (
+                (sidMatch && (bodyMatch || prevSignificantType === "envelope_received")) ||
+                (Boolean(parsedEnv) && bodyMatch && (sidMatch || labelMatch || !e.fromSessionId)) ||
+                (Boolean(srcSessionId) && prevSignificantType === "envelope_received")
+              );
+            });
+            if (matchIdx !== -1) {
+              suppressDuplicate = true;
+              pendingEnvelopes.splice(matchIdx, 1);
+            }
+          }
+
+          currentAssistant = null;
+          lastSignificant = "prompt";
+          prevSignificantType = "prompt_accepted";
+          if (!suppressDuplicate) {
+            blocks.push({ key: `ev:${ev.seq}`, kind: "event", ev });
+          }
         } else {
           currentAssistant = null;
           blocks.push({ key: `ev:${ev.seq}`, kind: "event", ev });
-          if (k.type === "prompt_accepted") lastSignificant = "prompt";
+          if (k.type !== "migration_note") {
+            prevSignificantType = k.type;
+          }
         }
       }
     }
@@ -616,13 +706,14 @@ function renderEventEntry(wrap, ev) {
   const k = ev.kind;
   if (k.type === "prompt_accepted") {
     const modeLabel = k.mode === "steer" ? " · steer" : "";
+    const displayText = cleanStandaloneEnvelopePrompt(k.text);
     wrap.innerHTML = `
       <article class="entry-prompt">
         <div class="entry-meta">
           <span class="entry-role">${escapeHtml(k.source.label === "operator" ? "you" : k.source.label)}${modeLabel}</span>
           <span>${formatTime(ev.timestamp_ms)}</span>
         </div>
-        <div class="entry-text">${escapeHtml(k.text)}</div>
+        <div class="entry-text">${escapeHtml(displayText)}</div>
       </article>
     `;
     return;

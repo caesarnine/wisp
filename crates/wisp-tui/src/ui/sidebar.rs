@@ -2,87 +2,152 @@ use crate::state::{App, Focus, InputMode, SidebarRow};
 use crate::theme;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
+use wisp_proto::SessionState;
 
 pub fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     app.regions.sidebar = area;
-    let focused = app.focus == Focus::Sidebar || app.input_mode == InputMode::Filter;
-    let border_style = if focused {
-        theme::border_focused()
-    } else {
-        theme::border_unfocused()
-    };
+    let th = app.theme();
+    let bg = th.sidebar;
 
-    let title = format!(
-        " Sessions ({}) · {} ",
-        app.sessions.len(),
-        app.sort_mode.label()
-    );
-    let block = Block::default()
-        .title(Span::styled(
-            title,
-            if focused { theme::accent_bold() } else { theme::dim() },
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(border_style);
-
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    if inner.height == 0 || inner.width < 6 {
+    // Fill entire sidebar surface cleanly — zero outer box border
+    f.render_widget(Block::default().style(th.surface(bg)), area);
+    if area.height < 2 || area.width < 10 {
         return;
     }
 
-    let show_filter = app.input_mode == InputMode::Filter || !app.sidebar_filter.is_empty();
-    let list_area = if show_filter && inner.height > 2 {
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(1)])
-            .split(inner);
-        let prefix = if app.input_mode == InputMode::Filter {
-            Span::styled("/ ", theme::accent_bold())
-        } else {
-            Span::styled("/ ", theme::dim())
-        };
-        let filter_line = Line::from(vec![
-            prefix,
-            Span::styled(app.sidebar_filter.text.clone(), theme::primary()),
-        ]);
-        f.render_widget(Paragraph::new(filter_line), split[0]);
-        if app.input_mode == InputMode::Filter {
-            let cx = split[0].x + 2 + app.sidebar_filter.text[..app.sidebar_filter.cursor].chars().count() as u16;
-            f.set_cursor_position((cx.min(split[0].right().saturating_sub(1)), split[0].y));
-        }
-        split[1]
+    // Paint subtle 1-column right hairline separating sidebar from canvas
+    let hairline_col = if app.sidebar_overlay {
+        th.hairline_focus
     } else {
-        inner
+        th.hairline
     };
+    let rail_style = Style::default().fg(hairline_col).bg(bg);
+    let right_x = area.right().saturating_sub(1);
+    let rail_lines: Vec<Line> = (0..area.height)
+        .map(|_| Line::from(Span::styled("│", rail_style)))
+        .collect();
+    f.render_widget(
+        Paragraph::new(rail_lines),
+        Rect::new(right_x, area.y, 1, area.height),
+    );
+
+    let inner = Rect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
+    let focused = app.focus == Focus::Sidebar || app.input_mode == InputMode::Filter;
+
+    // Always 3 rows (header + filter bar + aligned hairline) so the sidebar hairline
+    // meets the main pane's header hairline seamlessly with zero layout jump on `/`.
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1)])
+        .split(inner);
+
+    // Row 0: Sleek sidebar section header
+    let left_hdr = format!("  Sessions · {}", app.sessions.len());
+    let right_hdr = format!("{} ", app.sort_mode.label());
+    let hdr_pad = (inner.width as usize).saturating_sub(
+        left_hdr.chars().count() + right_hdr.chars().count(),
+    );
+    let hdr_title_style = if focused {
+        th.accent_bold_on(bg)
+    } else {
+        th.secondary_on(bg).add_modifier(Modifier::BOLD)
+    };
+    let hdr_line = Line::from(vec![
+        Span::styled(left_hdr, hdr_title_style),
+        Span::styled(" ".repeat(hdr_pad), th.surface(bg)),
+        Span::styled(right_hdr, th.muted_on(bg)),
+    ]);
+
+    // Row 1: Recessed filter bar (shows placeholder when idle, live cursor when filtering)
+    let is_filtering = app.input_mode == InputMode::Filter;
+    let f_bg = if is_filtering || !app.sidebar_filter.is_empty() {
+        th.card
+    } else {
+        th.code_bg
+    };
+    let max_q = inner.width.saturating_sub(7).max(4) as usize;
+    let filter_row = if is_filtering || !app.sidebar_filter.is_empty() {
+        let (vis_q, cur_col) = app.sidebar_filter.visible_slice_single_line(max_q);
+        let used = 5 + vis_q.chars().count();
+        let pad = (inner.width as usize).saturating_sub(used + 1);
+        if is_filtering {
+            let cx = sections[0].x + 5 + cur_col as u16;
+            f.set_cursor_position((cx.min(sections[0].right().saturating_sub(2)), sections[0].y + 1));
+        }
+        Line::from(vec![
+            Span::styled("  ", th.surface(bg)),
+            Span::styled(
+                " / ",
+                if is_filtering {
+                    th.accent_bold_on(f_bg)
+                } else {
+                    th.muted_on(f_bg)
+                },
+            ),
+            Span::styled(vis_q, th.text_on(f_bg)),
+            Span::styled(" ".repeat(pad), Style::default().bg(f_bg)),
+            Span::styled(" ", th.surface(bg)),
+        ])
+    } else {
+        let ph = theme::truncate_chars("filter sessions…", max_q);
+        let used = 5 + ph.chars().count();
+        let pad = (inner.width as usize).saturating_sub(used + 1);
+        Line::from(vec![
+            Span::styled("  ", th.surface(bg)),
+            Span::styled(" / ", th.muted_on(f_bg)),
+            Span::styled(ph, th.muted_on(f_bg)),
+            Span::styled(" ".repeat(pad), Style::default().bg(f_bg)),
+            Span::styled(" ", th.surface(bg)),
+        ])
+    };
+
+    // Row 2: Horizontal hairline aligned with main pane header hairline
+    let hdr_rows = vec![
+        hdr_line,
+        filter_row,
+        Line::from(Span::styled(
+            "─".repeat(inner.width as usize),
+            th.hairline_on(bg),
+        )),
+    ];
+    f.render_widget(Paragraph::new(hdr_rows).style(th.surface(bg)), sections[0]);
+
+    let list_area = sections[1];
+    if list_area.height == 0 {
+        return;
+    }
 
     let rows = app.build_sidebar_rows();
     if rows.is_empty() {
         let msg = if app.sidebar_filter.is_empty() {
-            "No sessions yet.\nPress [n] to start one."
+            "\n  No sessions yet.\n  Press [n] to start one."
         } else {
-            "No matching sessions.\nPress [Esc] to clear."
+            "\n  No matching sessions.\n  Press [Esc] to clear."
         };
-        f.render_widget(Paragraph::new(msg).style(theme::dim()), list_area);
+        f.render_widget(
+            Paragraph::new(msg).style(th.muted_on(bg)),
+            list_area,
+        );
         return;
     }
 
-    // Build flat rendered slots with exact y coordinates so scrolling follows the active session
-    // and mouse clicks map directly to SessionIds.
     let mut y = list_area.y;
     let max_y = list_area.bottom();
     let w = list_area.width as usize;
 
-    // Determine scroll window so active session is always visible.
+    // Determine scroll window so active session stays visible
     let mut active_row_idx = 0usize;
     let mut row_heights: Vec<u16> = Vec::with_capacity(rows.len());
     for (idx, row) in rows.iter().enumerate() {
         match row {
-            SidebarRow::GroupHeader { .. } => row_heights.push(1),
+            SidebarRow::GroupHeader { .. } => {
+                // Add 1-row visual breather before subsequent machine/thread groups
+                let h = if idx == 0 { 1 } else { 2 };
+                row_heights.push(h);
+            }
             SidebarRow::Session { session_id } => {
                 if app.active_session_id.as_deref() == Some(session_id.as_str()) {
                     active_row_idx = idx;
@@ -102,7 +167,6 @@ pub fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     while start_idx < active_row_idx && height_up_to(start_idx, active_row_idx) > avail_h {
         start_idx += 1;
     }
-    // Include preceding group header when active item is right under it.
     if start_idx > 0
         && matches!(rows[start_idx - 1], SidebarRow::GroupHeader { .. })
         && height_up_to(start_idx - 1, active_row_idx) <= avail_h
@@ -110,7 +174,7 @@ pub fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         start_idx -= 1;
     }
 
-    for row in rows.iter().skip(start_idx) {
+    for (vis_idx, row) in rows.iter().skip(start_idx).enumerate() {
         if y >= max_y {
             break;
         }
@@ -120,24 +184,43 @@ pub fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                 meta,
                 online,
             } => {
+                if vis_idx > 0 && y + 1 < max_y {
+                    y += 1; // airy group spacing
+                }
                 let dot = if *online {
-                    Span::styled("●", Style::default().fg(Color::Green))
+                    Span::styled("●", Style::default().fg(th.ok).bg(bg))
                 } else {
-                    Span::styled("○", theme::dim())
+                    Span::styled("○", th.muted_on(bg))
                 };
-                let max_lbl = w.saturating_sub(meta.len() + 6).max(6);
+                // Clean compact header: `@macbook · 2` or `@gpu-box · 2`
+                let clean_lbl = label
+                    .trim_end_matches(" (local)")
+                    .trim_end_matches(" (online)");
+                let right_meta = if meta.is_empty() {
+                    String::new()
+                } else {
+                    format!("{meta} ")
+                };
+                let max_lbl = w.saturating_sub(right_meta.chars().count() + 6).max(6);
+                let trunc_lbl = theme::truncate_chars(clean_lbl, max_lbl);
+                let used = 4 + trunc_lbl.chars().count() + right_meta.chars().count();
+                let pad = w.saturating_sub(used);
+
                 let line = Line::from(vec![
-                    Span::styled("▾ ", theme::dim()),
-                    Span::styled(theme::truncate_chars(label, max_lbl), theme::dim()),
-                    Span::raw(" "),
+                    Span::styled("  ", th.surface(bg)),
                     dot,
-                    if meta.is_empty() {
-                        Span::raw("")
-                    } else {
-                        Span::styled(format!(" {meta}"), theme::dim())
-                    },
+                    Span::styled(" ", th.surface(bg)),
+                    Span::styled(
+                        trunc_lbl,
+                        th.secondary_on(bg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" ".repeat(pad), th.surface(bg)),
+                    Span::styled(right_meta, th.muted_on(bg)),
                 ]);
-                f.render_widget(Paragraph::new(line), Rect::new(list_area.x, y, list_area.width, 1));
+                f.render_widget(
+                    Paragraph::new(line).style(th.surface(bg)),
+                    Rect::new(list_area.x, y, list_area.width, 1),
+                );
                 y += 1;
             }
             SidebarRow::Session { session_id } => {
@@ -150,45 +233,67 @@ pub fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                 let row_rect = Rect::new(list_area.x, y, list_area.width, row_h);
                 app.regions.sidebar_rows.push((row_rect, session_id.clone()));
 
-                let (icon, icon_style) = if is_unread {
-                    ("●", theme::unread_dot())
-                } else {
-                    theme::state_indicator(s.state, app.tick)
+                let row_bg = if is_active { th.selected } else { bg };
+                let rail_color = match s.state {
+                    SessionState::WaitingApproval => th.warn,
+                    SessionState::Failed => th.danger,
+                    _ => th.accent,
                 };
-                let badge_len = if s.pending_approvals > 0 {
-                    format!(" !{} ", s.pending_approvals).len() + 1
-                } else if is_unread {
-                    5 // " done"
+                let rail_span = if is_active {
+                    Span::styled("▎", Style::default().fg(rail_color).bg(row_bg))
                 } else {
-                    0
+                    Span::styled(" ", Style::default().bg(row_bg))
                 };
-                let max_title = w.saturating_sub(badge_len + 5).max(8);
-                let prefix = if is_active { "▸ " } else { "  " };
 
-                let title_style = if is_active && focused {
-                    theme::selected_focused()
-                } else if is_active || is_unread {
-                    theme::selected_unfocused()
+                let (icon, icon_style) = if is_unread {
+                    ("●", th.unread_dot(row_bg))
                 } else {
-                    theme::primary()
+                    th.state_indicator(s.state, app.tick, row_bg)
                 };
+
+                let badge: Option<(String, Style)> = if s.pending_approvals > 0 {
+                    Some((format!(" !{} ", s.pending_approvals), th.pill_warn()))
+                } else if is_unread {
+                    Some((" done ".to_string(), th.pill_accent()))
+                } else if s.state == SessionState::Failed {
+                    Some((" err ".to_string(), th.pill_danger()))
+                } else {
+                    None
+                };
+
+                let badge_w = badge
+                    .as_ref()
+                    .map(|(t, _)| t.chars().count() + 2)
+                    .unwrap_or(1);
+                let max_title = w.saturating_sub(4 + badge_w).max(6);
+                let trunc_title = theme::truncate_chars(&s.title, max_title);
+
+                let title_style = if is_active {
+                    th.selected_text(focused)
+                } else if is_unread {
+                    th.bold_on(row_bg)
+                } else {
+                    th.text_on(row_bg)
+                };
+
+                let used1 = 4 + trunc_title.chars().count() + badge_w;
+                let pad1 = w.saturating_sub(used1);
 
                 let mut line1_spans = vec![
-                    Span::styled(prefix, if is_active { theme::accent_bold() } else { theme::dim() }),
+                    rail_span.clone(),
+                    Span::styled(" ", Style::default().bg(row_bg)),
                     Span::styled(format!("{icon} "), icon_style),
-                    Span::styled(theme::truncate_chars(&s.title, max_title), title_style),
+                    Span::styled(trunc_title, title_style),
+                    Span::styled(" ".repeat(pad1), Style::default().bg(row_bg)),
                 ];
-                if s.pending_approvals > 0 {
-                    line1_spans.push(Span::raw(" "));
-                    line1_spans.push(Span::styled(
-                        format!(" !{} ", s.pending_approvals),
-                        theme::pill_warn(),
-                    ));
-                } else if is_unread {
-                    line1_spans.push(Span::styled(" done", theme::unread_dot()));
+                if let Some((b_txt, b_st)) = badge {
+                    line1_spans.push(Span::styled(" ", Style::default().bg(row_bg)));
+                    line1_spans.push(Span::styled(b_txt, b_st));
                 }
+                line1_spans.push(Span::styled(" ", Style::default().bg(row_bg)));
 
                 let mut lines = vec![Line::from(line1_spans)];
+
                 if row_h == 2 {
                     let mut sub_bits = vec![s.driver.clone()];
                     if let Some(ref m) = s.model {
@@ -196,22 +301,61 @@ pub fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                     } else {
                         sub_bits.push(theme::state_label(s.state).to_string());
                     }
-                    if let Some(ref pm) = s.permission_mode {
-                        sub_bits.push(theme::format_permission_mode(Some(pm)));
-                    }
-                    let sub_text = theme::truncate_chars(&sub_bits.join(" · "), w.saturating_sub(5));
-                    let sub_style = if is_active && focused {
-                        Style::default().fg(Color::Cyan)
+
+                    // Show compact diff stat (`+18 -6`) if session has local changes, else permission mode
+                    let diff_stat = app.diffs.get(&s.session_id).and_then(|d| {
+                        if d.files.is_empty() {
+                            None
+                        } else {
+                            let adds: u32 = d.files.iter().map(|f| f.insertions).sum();
+                            let dels: u32 = d.files.iter().map(|f| f.deletions).sum();
+                            Some((adds, dels))
+                        }
+                    });
+
+                    let mut line2_spans = vec![
+                        rail_span,
+                        Span::styled("   ", Style::default().bg(row_bg)),
+                    ];
+
+                    let sub_style = if is_active {
+                        th.secondary_on(row_bg)
                     } else {
-                        theme::dim()
+                        th.muted_on(row_bg)
                     };
-                    lines.push(Line::from(vec![
-                        Span::raw("    "),
-                        Span::styled(sub_text, sub_style),
-                    ]));
+
+                    if let Some((adds, dels)) = diff_stat {
+                        let stat_w = format!(" +{adds} -{dels}").chars().count();
+                        let left_budget = w.saturating_sub(5 + stat_w).max(6);
+                        let left_str = theme::truncate_chars(&sub_bits.join(" · "), left_budget);
+                        let used2 = 4 + left_str.chars().count() + stat_w + 1;
+                        let pad2 = w.saturating_sub(used2);
+                        line2_spans.push(Span::styled(left_str, sub_style));
+                        line2_spans.push(Span::styled(" ".repeat(pad2), Style::default().bg(row_bg)));
+                        line2_spans.push(Span::styled(
+                            format!(" +{adds}"),
+                            Style::default().fg(th.ok).bg(row_bg),
+                        ));
+                        line2_spans.push(Span::styled(
+                            format!(" -{dels}"),
+                            Style::default().fg(th.danger).bg(row_bg),
+                        ));
+                        line2_spans.push(Span::styled(" ", Style::default().bg(row_bg)));
+                    } else {
+                        if let Some(ref pm) = s.permission_mode {
+                            sub_bits.push(theme::format_permission_mode(Some(pm)));
+                        }
+                        let sub_text = theme::truncate_chars(&sub_bits.join(" · "), w.saturating_sub(5));
+                        let used2 = 4 + sub_text.chars().count();
+                        let pad2 = w.saturating_sub(used2);
+                        line2_spans.push(Span::styled(sub_text, sub_style));
+                        line2_spans.push(Span::styled(" ".repeat(pad2), Style::default().bg(row_bg)));
+                    }
+
+                    lines.push(Line::from(line2_spans));
                 }
 
-                f.render_widget(Paragraph::new(lines), row_rect);
+                f.render_widget(Paragraph::new(lines).style(th.surface(row_bg)), row_rect);
                 y += row_h;
             }
         }
