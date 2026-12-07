@@ -393,6 +393,7 @@ impl AgentDriver for ClaudeCodeDriver {
 
     fn diagnose(&self) -> DriverDiagnostic {
         let install_cmd = Some("curl -fsSL https://claude.ai/install.sh | bash".to_string());
+        let upgrade_cmd = Some("claude update || curl -fsSL https://claude.ai/install.sh | bash".to_string());
         let login_cmd = Some("claude auth login".to_string());
         let catalog = self.build_catalog();
         let bin = self.resolved_binary();
@@ -404,6 +405,7 @@ impl AgentDriver for ClaudeCodeDriver {
                 binary_path: None,
                 status_detail: Some("Claude Code CLI not found on PATH or ~/.local/bin".into()),
                 install_command: install_cmd,
+                upgrade_command: upgrade_cmd,
                 login_command: login_cmd,
                 catalog,
             };
@@ -417,6 +419,7 @@ impl AgentDriver for ClaudeCodeDriver {
                 binary_path: Some(path_str),
                 status_detail: Some("`claude --version` timed out or could not execute".into()),
                 install_command: install_cmd,
+                upgrade_command: upgrade_cmd,
                 login_command: login_cmd,
                 catalog,
             };
@@ -434,6 +437,7 @@ impl AgentDriver for ClaudeCodeDriver {
                     err.lines().next().unwrap_or(&err).to_string()
                 }),
                 install_command: install_cmd,
+                upgrade_command: upgrade_cmd,
                 login_command: login_cmd,
                 catalog,
             };
@@ -502,6 +506,7 @@ impl AgentDriver for ClaudeCodeDriver {
             binary_path: Some(path_str),
             status_detail: Some(detail),
             install_command: install_cmd,
+            upgrade_command: upgrade_cmd,
             login_command: login_cmd,
             catalog,
         }

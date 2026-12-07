@@ -357,7 +357,8 @@ impl AgentDriver for PiDriver {
     }
 
     fn diagnose(&self) -> DriverDiagnostic {
-        let install_cmd = Some("npm install -g @mariozechner/pi-coding-agent".to_string());
+        let install_cmd = Some("npm install -g @mariozechner/pi-coding-agent@latest".to_string());
+        let upgrade_cmd = Some("npm install -g @mariozechner/pi-coding-agent@latest".to_string());
         let login_cmd = Some("pi".to_string());
         let Some(path) = resolve_binary_path(&self.binary) else {
             return DriverDiagnostic {
@@ -367,6 +368,7 @@ impl AgentDriver for PiDriver {
                 binary_path: None,
                 status_detail: Some("Pi CLI not found on PATH".into()),
                 install_command: install_cmd,
+                upgrade_command: upgrade_cmd,
                 login_command: login_cmd,
                 catalog: self.build_catalog(),
             };
@@ -392,6 +394,7 @@ impl AgentDriver for PiDriver {
                 binary_path: Some(path_str),
                 status_detail: Some("`pi --version` failed".into()),
                 install_command: install_cmd,
+                upgrade_command: upgrade_cmd,
                 login_command: login_cmd,
                 catalog: self.build_catalog(),
             };
@@ -416,6 +419,7 @@ impl AgentDriver for PiDriver {
                 "Installed — run `pi` to configure provider auth".into()
             }),
             install_command: install_cmd,
+            upgrade_command: upgrade_cmd,
             login_command: login_cmd,
             catalog,
         }

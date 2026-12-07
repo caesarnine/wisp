@@ -57,6 +57,17 @@ pub trait RpcHandler: Send + Sync + 'static {
     ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
         bail!("interactive PTY is not enabled on this node")
     }
+
+    async fn open_local_setup_pty(
+        &self,
+        _remote_id: &str,
+        _driver: &str,
+        _action: &str,
+        _cols: u16,
+        _rows: u16,
+    ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+        bail!("remote agent setup PTY is not enabled on this node")
+    }
 }
 
 /// Load a persisted 32-byte Ed25519 SecretKey or generate & save a new one.
@@ -394,9 +405,14 @@ impl ProtocolHandler for WispTunnelProtocol {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PtyOpenRequest {
+    #[serde(default)]
     session_id: String,
+    #[serde(default)]
+    setup_driver: Option<String>,
+    #[serde(default)]
+    setup_action: Option<String>,
     cols: u16,
     rows: u16,
 }
@@ -435,6 +451,7 @@ impl ProtocolHandler for WispPtyProtocol {
                 )
                 .await;
                 let _ = send.finish();
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(200), send.stopped()).await;
             }
             return Ok(());
         }
@@ -445,15 +462,24 @@ impl ProtocolHandler for WispPtyProtocol {
                 Err(_) => break,
             };
             let handler = Arc::clone(&self.handler);
+            let remote_for_task = remote_id.clone();
             tokio::spawn(async move {
                 let req: PtyOpenRequest = match read_frame(&mut recv).await {
                     Ok(r) => r,
                     Err(_) => return,
                 };
-                let (pty_tx, mut pty_rx) = match handler
-                    .open_local_pty(&req.session_id, req.cols, req.rows)
-                    .await
+                let pty_res = if let (Some(drv), Some(act)) =
+                    (req.setup_driver.as_deref(), req.setup_action.as_deref())
                 {
+                    handler
+                        .open_local_setup_pty(&remote_for_task, drv, act, req.cols, req.rows)
+                        .await
+                } else {
+                    handler
+                        .open_local_pty(&req.session_id, req.cols, req.rows)
+                        .await
+                };
+                let (pty_tx, mut pty_rx) = match pty_res {
                     Ok(pair) => pair,
                     Err(err) => {
                         let _ = write_frame(
@@ -791,26 +817,62 @@ impl NetNode {
         cols: u16,
         rows: u16,
     ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+        self.open_remote_pty_req(
+            endpoint_id,
+            addr_json,
+            PtyOpenRequest {
+                session_id: session_id.to_string(),
+                setup_driver: None,
+                setup_action: None,
+                cols,
+                rows,
+            },
+        )
+        .await
+    }
+
+    /// Open an authenticated allowlisted agent setup/upgrade PTY on a paired remote peer over `/wisp/pty/1`.
+    pub async fn open_remote_setup_pty(
+        &self,
+        endpoint_id: &str,
+        addr_json: Option<&str>,
+        driver: &str,
+        action: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+        self.open_remote_pty_req(
+            endpoint_id,
+            addr_json,
+            PtyOpenRequest {
+                session_id: String::new(),
+                setup_driver: Some(driver.to_string()),
+                setup_action: Some(action.to_string()),
+                cols,
+                rows,
+            },
+        )
+        .await
+    }
+
+    async fn open_remote_pty_req(
+        &self,
+        endpoint_id: &str,
+        addr_json: Option<&str>,
+        req: PtyOpenRequest,
+    ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
         let addr = self.resolve_target_addr(endpoint_id, addr_json)?;
         let id = addr.id;
         let conn = self.get_or_connect_alpn(addr.clone(), WISP_PTY_ALPN).await?;
 
         let open_on = |c: Connection| {
-            let sid = session_id.to_string();
+            let req_cloned = req.clone();
             async move {
                 let (mut send, mut recv) = c
                     .open_bi()
                     .await
                     .context("opening QUIC bi-stream for remote PTY")?;
-                write_frame(
-                    &mut send,
-                    &PtyOpenRequest {
-                        session_id: sid,
-                        cols,
-                        rows,
-                    },
-                )
-                .await?;
+                write_frame(&mut send, &req_cloned).await?;
                 let ack: PtyOpenResponse = read_frame(&mut recv).await?;
                 match ack {
                     PtyOpenResponse::Ok => Ok((send, recv)),

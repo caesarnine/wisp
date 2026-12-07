@@ -479,6 +479,8 @@ pub struct DriverDescriptor {
     #[serde(default)]
     pub install_command: Option<String>,
     #[serde(default)]
+    pub upgrade_command: Option<String>,
+    #[serde(default)]
     pub login_command: Option<String>,
     #[serde(default)]
     pub models: Vec<ModelOption>,
@@ -486,6 +488,15 @@ pub struct DriverDescriptor {
     pub effort_levels: Vec<String>,
     #[serde(default)]
     pub supports_custom_model: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriverUpdateInfo {
+    pub driver: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -838,6 +849,7 @@ pub enum RpcRequest {
         drivers: Vec<DriverDescriptor>,
     },
     NodeStatus,
+    RefreshDrivers,
     ListSessions,
     SpawnSession {
         #[serde(default)]
@@ -976,6 +988,9 @@ pub enum RpcResponse {
     NodeStatus {
         info: NodeInfo,
         sessions: Vec<SessionSummary>,
+    },
+    Drivers {
+        drivers: Vec<DriverDescriptor>,
     },
     Sessions {
         sessions: Vec<SessionSummary>,

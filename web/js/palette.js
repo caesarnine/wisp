@@ -98,10 +98,20 @@ export function buildPaletteItems(rawQuery) {
       run: () => hooks.openConnectModal("nodes"),
     },
     {
-      title: "Setup coding agents (Claude, Codex, Pi)",
+      title: "Manage & upgrade coding agents (Claude, Codex, Pi)",
       sub: "agents",
-      keywords: "agents harnesses drivers claude codex pi acp install setup doctor auth login",
+      keywords:
+        "agents harnesses drivers claude codex pi acp install upgrade update setup doctor auth login",
       run: () => hooks.openConnectModal("harnesses"),
+    },
+    {
+      title: "Check for coding agent updates",
+      sub: "updates",
+      keywords: "check updates upgrade latest version claude codex pi acp",
+      run: async () => {
+        await hooks.openConnectModal("harnesses");
+        await hooks.checkDriverUpdates({ force: true, toast: true });
+      },
     },
     {
       title: "Toggle Sidebar",

@@ -21,6 +21,7 @@ export const hooks = {
   renderActiveHeader: () => {},
   renderEmptyState: () => {},
   renderHarnessesPanel: () => {},
+  checkDriverUpdates: async () => {},
   renderLanPeers: () => {},
   renderLanPendingRequests: () => {},
   renderAttentionInbox: () => {},
@@ -122,6 +123,10 @@ export const state = {
 
   // Unified Connect & Setup Modal State
   connectTab: "nodes",
+  selectedAgentNodeId: null,
+  driverUpdates: new Map(),
+  driverUpdatesChecked: false,
+  driverUpdatesLoading: false,
   lanPeers: [],
   lanPendingRequests: [],
   selectedOrigin: null,
@@ -403,6 +408,65 @@ export function getSortedPeers() {
     if (a.online !== b.online) return a.online ? -1 : 1;
     return a.label.localeCompare(b.label);
   });
+}
+
+export function parseSemver(raw) {
+  if (!raw) return null;
+  const tokens = String(raw).split(/\s+/);
+  for (const token of tokens) {
+    const cleaned = token.replace(/^[([{"',;:]+|[)\]}"',;:]+$/g, "");
+    const stripped = cleaned.replace(/^[vV]/, "").split("+")[0];
+    const dashIdx = stripped.indexOf("-");
+    const core = dashIdx >= 0 ? stripped.slice(0, dashIdx) : stripped;
+    const preRaw = dashIdx >= 0 ? stripped.slice(dashIdx + 1) : "";
+    const parts = core.split(".");
+    if (parts.length !== 3) continue;
+    if (!parts.every((p) => /^\d+$/.test(p))) continue;
+    const major = Number(parts[0]);
+    const minor = Number(parts[1]);
+    const patch = Number(parts[2]);
+    const pre = preRaw
+      ? preRaw
+          .split(".")
+          .filter(Boolean)
+          .map((seg) => (/^\d+$/.test(seg) ? Number(seg) : seg))
+      : [];
+    return { major, minor, patch, pre };
+  }
+  return null;
+}
+
+export function extractSemverStr(raw) {
+  const p = parseSemver(raw);
+  if (!p) return null;
+  const base = `${p.major}.${p.minor}.${p.patch}`;
+  return p.pre.length > 0 ? `${base}-${p.pre.join(".")}` : base;
+}
+
+export function isNewerVersion(installed, latest) {
+  const cur = parseSemver(installed);
+  const lat = parseSemver(latest);
+  if (!cur || !lat) return false;
+  if (lat.major !== cur.major) return lat.major > cur.major;
+  if (lat.minor !== cur.minor) return lat.minor > cur.minor;
+  if (lat.patch !== cur.patch) return lat.patch > cur.patch;
+  if (cur.pre.length === 0 && lat.pre.length === 0) return false;
+  if (cur.pre.length === 0) return false;
+  if (lat.pre.length === 0) return true;
+  const len = Math.max(cur.pre.length, lat.pre.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= cur.pre.length) return true;
+    if (i >= lat.pre.length) return false;
+    const a = cur.pre[i];
+    const b = lat.pre[i];
+    if (a === b) continue;
+    const aNum = typeof a === "number";
+    const bNum = typeof b === "number";
+    if (aNum && bNum) return b > a;
+    if (aNum !== bNum) return !bNum; // numeric < non-numeric per SemVer 2.0
+    return String(b) > String(a);
+  }
+  return false;
 }
 
 export function getPeerDrivers(endpointId) {

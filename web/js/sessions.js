@@ -327,16 +327,26 @@ function updateNewDriverWarning() {
     !nodeSel || !state.info || !nodeSel.value || nodeSel.value === state.info.node_id;
   if (chosen && chosen.health === "needs_auth") {
     box.classList.remove("hidden");
-    box.innerHTML = `<span>${escapeHtml(chosen.name)} needs sign-in before it can reply.</span>`;
-    if (isLocal && chosen.login_command) {
+    const targetNodeId = nodeSel && nodeSel.value ? nodeSel.value : state.info?.node_id || null;
+    const peerObj = targetNodeId ? state.peers.get(targetNodeId) : null;
+    const nodeSuffix = !isLocal && peerObj ? ` on @${peerObj.label}` : "";
+    box.innerHTML = `<span>${escapeHtml(chosen.name)} needs sign-in${escapeHtml(nodeSuffix)} before it can reply.</span>`;
+    const canSignIn = chosen.login_command && (isLocal || !peerObj || peerObj.online);
+    if (canSignIn) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn btn-primary btn-xs";
       btn.textContent = "Sign in now";
       btn.onclick = async () => {
         el("modal-new")?.close();
+        if (targetNodeId) state.selectedAgentNodeId = targetNodeId;
         await hooks.openConnectModal("harnesses");
-        openSetupTerminal(chosen.name, "login", `Sign in to ${chosen.name}`);
+        openSetupTerminal(
+          chosen.name,
+          "login",
+          `Sign in to ${chosen.name}`,
+          isLocal ? null : targetNodeId
+        );
       };
       box.appendChild(btn);
     }
@@ -532,10 +542,20 @@ export function renderPeers() {
             <span class="dot-state ${dotClass}"></span>
             <span>@${escapeHtml(p.label)}</span>
           </span>
-          <span class="mono-subtle">${statusText} · ${escapeHtml(p.endpoint_id.slice(0, 12))}</span>
+          <span style="display:inline-flex;align-items:center;gap:8px;">
+            <span class="mono-subtle">${statusText} · ${escapeHtml(p.endpoint_id.slice(0, 12))}</span>
+            <button type="button" class="btn btn-ghost btn-xs" data-manage-agents="${escapeHtml(p.endpoint_id)}">Agents</button>
+          </span>
         </div>
         <div class="peer-drivers-row">${driversHtml}</div>
       `;
+      const manageBtn = card.querySelector("[data-manage-agents]");
+      if (manageBtn) {
+        manageBtn.onclick = () => {
+          state.selectedAgentNodeId = p.endpoint_id;
+          hooks.openConnectModal("harnesses");
+        };
+      }
       peersList.appendChild(card);
     }
   }

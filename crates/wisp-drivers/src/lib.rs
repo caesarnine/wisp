@@ -34,6 +34,7 @@ pub struct DriverDiagnostic {
     pub binary_path: Option<String>,
     pub status_detail: Option<String>,
     pub install_command: Option<String>,
+    pub upgrade_command: Option<String>,
     pub login_command: Option<String>,
     pub catalog: DriverModelCatalog,
 }
@@ -167,6 +168,7 @@ pub trait AgentDriver: Send + Sync {
             binary_path: None,
             status_detail: None,
             install_command: None,
+            upgrade_command: None,
             login_command: None,
             catalog: DriverModelCatalog::default(),
         }
@@ -298,6 +300,7 @@ impl DriverRegistry {
                     binary_path: diag.binary_path,
                     status_detail: diag.status_detail,
                     install_command: diag.install_command,
+                    upgrade_command: diag.upgrade_command,
                     login_command: diag.login_command,
                     models: diag.catalog.models,
                     effort_levels: diag.catalog.effort_levels,
@@ -308,7 +311,7 @@ impl DriverRegistry {
     }
 }
 
-/// Strictly allowlisted install & sign-in commands executed inside the interactive setup PTY.
+/// Strictly allowlisted install, upgrade & sign-in commands executed inside the interactive setup PTY.
 /// Returns `(human_label, shell_command)` for recognized `(driver, action)` pairs.
 pub fn setup_command_for(driver: &str, action: &str) -> Option<(&'static str, &'static str)> {
     match (driver, action) {
@@ -316,17 +319,180 @@ pub fn setup_command_for(driver: &str, action: &str) -> Option<(&'static str, &'
             "Install Claude Code",
             "curl -fsSL https://claude.ai/install.sh | bash",
         )),
-        ("claude", "login") => Some(("Sign in to Claude Code", "claude auth login")),
-        ("codex", "install") => Some(("Install / Repair Codex CLI", "npm install -g @openai/codex")),
+        ("claude", "upgrade") => Some((
+            "Upgrade Claude Code",
+            "export PATH=\"$HOME/.local/bin:$PATH\"; (command -v claude >/dev/null 2>&1 && claude update) || curl -fsSL https://claude.ai/install.sh | bash",
+        )),
+        ("claude", "login") => Some((
+            "Sign in to Claude Code",
+            "export PATH=\"$HOME/.local/bin:$PATH\"; claude auth login",
+        )),
+        ("codex", "install") => Some((
+            "Install / Repair Codex CLI",
+            "npm install -g @openai/codex@latest",
+        )),
+        ("codex", "upgrade") => Some(("Upgrade Codex CLI", "npm install -g @openai/codex@latest")),
         ("codex", "login") => Some(("Sign in to Codex", "codex login")),
         ("pi", "install") => Some((
             "Install Pi Coding Agent",
-            "npm install -g @mariozechner/pi-coding-agent",
+            "npm install -g @mariozechner/pi-coding-agent@latest",
+        )),
+        ("pi", "upgrade") => Some((
+            "Upgrade Pi Coding Agent",
+            "npm install -g @mariozechner/pi-coding-agent@latest",
         )),
         ("pi", "login") => Some(("Configure Pi Coding Agent", "pi")),
-        ("acp", "install") => Some(("Install OpenCode (ACP)", "npm install -g opencode-ai")),
+        ("acp", "install") => Some(("Install OpenCode (ACP)", "npm install -g opencode-ai@latest")),
+        ("acp", "upgrade") => Some(("Upgrade OpenCode (ACP)", "npm install -g opencode-ai@latest")),
+        ("all", "upgrade") => Some((
+            "Upgrade All Installed Agents",
+            concat!(
+                "export PATH=\"$HOME/.local/bin:$PATH\"; ",
+                "status=0; found=0; ",
+                "if command -v claude >/dev/null 2>&1; then found=1; echo '==> Upgrading Claude Code...'; (claude update || curl -fsSL https://claude.ai/install.sh | bash) || status=1; fi; ",
+                "if command -v codex >/dev/null 2>&1; then found=1; echo '==> Upgrading Codex CLI...'; npm install -g @openai/codex@latest || status=1; fi; ",
+                "if command -v pi >/dev/null 2>&1; then found=1; echo '==> Upgrading Pi Coding Agent...'; npm install -g @mariozechner/pi-coding-agent@latest || status=1; fi; ",
+                "if command -v opencode >/dev/null 2>&1; then found=1; echo '==> Upgrading OpenCode (ACP)...'; npm install -g opencode-ai@latest || status=1; fi; ",
+                "if [ \"$found\" -eq 0 ]; then echo 'No upgradable coding agents found on PATH.'; fi; ",
+                "exit \"$status\""
+            ),
+        )),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<PreIdent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreIdent {
+    Num(u64),
+    Alpha(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (PreIdent::Num(a), PreIdent::Num(b)) => a.cmp(b),
+            (PreIdent::Num(_), PreIdent::Alpha(_)) => std::cmp::Ordering::Less,
+            (PreIdent::Alpha(_), PreIdent::Num(_)) => std::cmp::Ordering::Greater,
+            (PreIdent::Alpha(a), PreIdent::Alpha(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ParsedSemver {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            })
+    }
+}
+
+impl PartialOrd for ParsedSemver {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Extract a normalized semver token (e.g. `"0.173.0-alpha.4.1"` or `"2.1.108"`) from raw CLI
+/// `--version` output such as `"codex-cli 0.118.0"` or `"2.1.108 (Claude Code)"`.
+pub fn extract_semver_str(raw: &str) -> Option<String> {
+    let parsed = parse_semver(raw)?;
+    if parsed.pre.is_empty() {
+        Some(format!("{}.{}.{}", parsed.major, parsed.minor, parsed.patch))
+    } else {
+        let pre = parsed
+            .pre
+            .iter()
+            .map(|p| match p {
+                PreIdent::Num(n) => n.to_string(),
+                PreIdent::Alpha(s) => s.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+        Some(format!(
+            "{}.{}.{}-{}",
+            parsed.major, parsed.minor, parsed.patch, pre
+        ))
+    }
+}
+
+/// Returns `true` strictly when `latest` parses to a higher SemVer than `installed`.
+pub fn is_newer_version(installed: &str, latest: &str) -> bool {
+    match (parse_semver(installed), parse_semver(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedSemver> {
+    for token in raw.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| {
+            matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':' | '"' | '\'')
+        });
+        let candidate = cleaned
+            .strip_prefix('v')
+            .or_else(|| cleaned.strip_prefix('V'))
+            .unwrap_or(cleaned);
+        // Strip optional `+build` metadata
+        let without_build = candidate.split('+').next().unwrap_or(candidate);
+        let (core, pre_str) = match without_build.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (without_build, None),
+        };
+        let mut parts = core.split('.');
+        let (Some(maj), Some(min), Some(pat), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(major), Ok(minor), Ok(patch)) = (
+            maj.parse::<u64>(),
+            min.parse::<u64>(),
+            pat.parse::<u64>(),
+        ) else {
+            continue;
+        };
+        let pre = pre_str
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                p.split('.')
+                    .filter(|seg| !seg.is_empty())
+                    .map(|seg| {
+                        if let Ok(n) = seg.parse::<u64>() {
+                            PreIdent::Num(n)
+                        } else {
+                            PreIdent::Alpha(seg.to_string())
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Some(ParsedSemver {
+            major,
+            minor,
+            patch,
+            pre,
+        });
+    }
+    None
 }
 
 pub(crate) fn resolve_binary_path(bin: &str) -> Option<PathBuf> {
@@ -382,15 +548,49 @@ mod tests {
     #[test]
     fn setup_command_allowlist_blocks_arbitrary_commands() {
         assert!(setup_command_for("claude", "install").is_some());
+        assert!(setup_command_for("claude", "upgrade").is_some());
         assert!(setup_command_for("claude", "login").is_some());
         assert!(setup_command_for("codex", "install").is_some());
+        assert!(setup_command_for("codex", "upgrade").is_some());
         assert!(setup_command_for("codex", "login").is_some());
         assert!(setup_command_for("pi", "install").is_some());
+        assert!(setup_command_for("pi", "upgrade").is_some());
         assert!(setup_command_for("acp", "install").is_some());
+        assert!(setup_command_for("acp", "upgrade").is_some());
+        assert!(setup_command_for("all", "upgrade").is_some());
 
+        assert!(setup_command_for("all", "install").is_none());
         assert!(setup_command_for("claude", "rm -rf /").is_none());
         assert!(setup_command_for("bash", "install").is_none());
         assert!(setup_command_for("mock", "install").is_none());
+        assert!(setup_command_for("mock", "upgrade").is_none());
+    }
+
+    #[test]
+    fn semver_parsing_and_comparison_handle_real_cli_outputs() {
+        assert_eq!(
+            extract_semver_str("2.1.108 (Claude Code)").as_deref(),
+            Some("2.1.108")
+        );
+        assert_eq!(
+            extract_semver_str("codex-cli 0.118.0").as_deref(),
+            Some("0.118.0")
+        );
+        assert_eq!(
+            extract_semver_str("codex-cli 0.173.0-alpha.4.1").as_deref(),
+            Some("0.173.0-alpha.4.1")
+        );
+        assert_eq!(extract_semver_str("v0.55.3+abc123").as_deref(), Some("0.55.3"));
+
+        // Numeric patch ordering (2.1.108 > 2.1.9)
+        assert!(is_newer_version("2.1.9 (Claude Code)", "2.1.108"));
+        assert!(!is_newer_version("2.1.108 (Claude Code)", "2.1.9"));
+        assert!(!is_newer_version("2.1.108 (Claude Code)", "2.1.108"));
+
+        // Pre-release handling: newer alpha should NOT trigger downgrade to older stable
+        assert!(!is_newer_version("codex-cli 0.173.0-alpha.4.1", "0.118.0"));
+        assert!(is_newer_version("codex-cli 0.118.0-alpha.1", "0.118.0"));
+        assert!(is_newer_version("codex-cli 0.118.0", "0.119.0"));
     }
 
     #[test]

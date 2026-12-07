@@ -1,10 +1,14 @@
 use crate::client::DaemonClient;
 use anyhow::{Context, Result, anyhow};
+use futures_util::{SinkExt, StreamExt};
+use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::process::Stdio;
 use std::time::Duration;
-use wisp_drivers::DriverRegistry;
-use wisp_proto::{DriverHealth, PeerInfo};
+use tokio::io::AsyncReadExt;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use wisp_drivers::{DriverRegistry, extract_semver_str, is_newer_version};
+use wisp_proto::{DriverHealth, DriverUpdateInfo, PeerInfo};
 
 pub fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
@@ -138,7 +142,389 @@ fn run_shell_interactive(label: &str, shell_cmd: &str) -> Result<bool> {
     Ok(status.success())
 }
 
-pub async fn run_setup(driver: Option<String>, action: Option<String>) -> Result<()> {
+fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Stream an allowlisted setup/upgrade/login PTY through the daemon's `/ws/setup-shell`
+/// endpoint (locally or over Iroh P2P to a paired remote node). Returns the child exit code.
+pub async fn run_setup_ws(
+    client: &DaemonClient,
+    node: Option<&str>,
+    driver: &str,
+    action: &str,
+) -> Result<i32> {
+    let mut path = format!(
+        "/ws/setup-shell?driver={}&action={}&cols=120&rows=36",
+        url_encode_query(driver),
+        url_encode_query(action)
+    );
+    if let Some(n) = node.map(str::trim).filter(|s| !s.is_empty()) {
+        path.push_str("&node=");
+        path.push_str(&url_encode_query(n));
+    }
+
+    let ws = client.connect_ws(&path).await?;
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    // Forward interactive stdin when running from a terminal (useful for `login` prompts).
+    let stdin_task = if std::io::stdin().is_terminal() {
+        let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<String>(32);
+        let reader = tokio::spawn(async move {
+            let mut stdin = tokio::io::stdin();
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = stdin.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if in_tx.send(text).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let writer = tokio::spawn(async move {
+            while let Some(data) = in_rx.recv().await {
+                let frame = serde_json::json!({ "type": "input", "data": data }).to_string();
+                if ws_tx.send(WsMessage::Text(frame.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Some((reader, writer))
+    } else {
+        None
+    };
+
+    let mut exit_code: Option<i32> = None;
+    let mut stream_err: Option<String> = None;
+
+    while let Some(frame) = ws_rx.next().await {
+        match frame {
+            Ok(WsMessage::Text(txt)) => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                    match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                        "output" => {
+                            if let Some(data) = v.get("data").and_then(|d| d.as_str()) {
+                                let _ = std::io::stdout().write_all(data.as_bytes());
+                                let _ = std::io::stdout().flush();
+                            }
+                        }
+                        "exited" => {
+                            exit_code = Some(
+                                v.get("code")
+                                    .and_then(|c| c.as_i64())
+                                    .unwrap_or(0) as i32,
+                            );
+                            break;
+                        }
+                        "error" => {
+                            stream_err = Some(
+                                v.get("message")
+                                    .and_then(|m| m.as_str())
+                                    .unwrap_or("remote setup failed")
+                                    .to_string(),
+                            );
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(WsMessage::Close(_)) => break,
+            Err(e) => {
+                stream_err = Some(e.to_string());
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if let Some((r, w)) = stdin_task {
+        r.abort();
+        w.abort();
+    }
+
+    if let Some(msg) = stream_err {
+        return Err(anyhow!("{msg}"));
+    }
+    Ok(exit_code.unwrap_or(0))
+}
+
+pub async fn run_agents(client: &DaemonClient, check_updates: bool, refresh: bool) -> Result<()> {
+    let mut peers: Vec<PeerInfo> = client.get_json("/api/peers").await?;
+
+    if refresh {
+        for p in &peers {
+            if p.is_local || p.online {
+                let _ = client
+                    .post_json::<_, serde_json::Value>(
+                        "/api/drivers/refresh",
+                        &serde_json::json!({ "node_id": p.endpoint_id }),
+                    )
+                    .await;
+            }
+        }
+        peers = client.get_json("/api/peers").await?;
+    }
+
+    let updates_map: HashMap<String, String> = if check_updates {
+        let updates: Vec<DriverUpdateInfo> = client
+            .post_empty_json("/api/drivers/updates")
+            .await
+            .unwrap_or_default();
+        updates
+            .into_iter()
+            .filter_map(|u| u.latest_version.map(|v| (u.driver, v)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    if check_updates {
+        println!(
+            "{:<18} {:<8} {:<15} {:<20} {:<24} {}",
+            "MACHINE", "AGENT", "STATUS", "VERSION", "UPDATE", "MODELS"
+        );
+    } else {
+        println!(
+            "{:<18} {:<8} {:<15} {:<22} {}",
+            "MACHINE", "AGENT", "STATUS", "VERSION", "MODELS"
+        );
+    }
+
+    let mut updates_available = 0usize;
+    let mut attention_needed = 0usize;
+
+    for peer in &peers {
+        let machine_tag = if peer.is_local {
+            format!("@{} (local)", peer.label)
+        } else if peer.online {
+            format!("@{}", peer.label)
+        } else {
+            format!("@{} (offline)", peer.label)
+        };
+
+        let real_drivers: Vec<_> = peer.drivers.iter().filter(|d| d.name != "mock").collect();
+        if real_drivers.is_empty() {
+            println!("{:<18} -", machine_tag);
+            continue;
+        }
+
+        for (idx, d) in real_drivers.iter().enumerate() {
+            let machine_col = if idx == 0 { machine_tag.as_str() } else { "" };
+            let status = match d.health {
+                DriverHealth::Ready => "✓ ready",
+                DriverHealth::NeedsAuth => {
+                    attention_needed += 1;
+                    "! needs login"
+                }
+                DriverHealth::Broken => {
+                    attention_needed += 1;
+                    "✗ broken"
+                }
+                DriverHealth::NotInstalled => "– not installed",
+            };
+            let ver = d
+                .version
+                .as_deref()
+                .map(|v| extract_semver_str(v).unwrap_or_else(|| v.to_string()))
+                .unwrap_or_else(|| "-".into());
+            let models = if d.models.is_empty() {
+                if d.supports_custom_model {
+                    "custom".into()
+                } else {
+                    "-".into()
+                }
+            } else {
+                format!("{}", d.models.len())
+            };
+
+            if check_updates {
+                let update_col = match (d.version.as_deref(), updates_map.get(&d.name)) {
+                    (Some(cur), Some(latest)) if is_newer_version(cur, latest) => {
+                        updates_available += 1;
+                        format!("↑ {latest} (available)")
+                    }
+                    (Some(_), Some(_)) => "✓ up to date".into(),
+                    (None, Some(latest)) => format!("latest {latest}"),
+                    _ => "-".into(),
+                };
+                println!(
+                    "{:<18} {:<8} {:<15} {:<20} {:<24} {}",
+                    machine_col, d.name, status, ver, update_col, models
+                );
+            } else {
+                println!(
+                    "{:<18} {:<8} {:<15} {:<22} {}",
+                    machine_col, d.name, status, ver, models
+                );
+            }
+        }
+    }
+
+    println!();
+    if check_updates {
+        if updates_available > 0 {
+            println!(
+                "{updates_available} update(s) available. Run `wisp upgrade all --node all` to update across all online machines."
+            );
+        } else {
+            println!("All installed coding agents are up to date.");
+        }
+    } else {
+        println!(
+            "Tip: run `wisp agents --check-updates` to check latest versions, or `wisp upgrade all --node all`."
+        );
+    }
+    if attention_needed > 0 {
+        println!("Run `wisp setup <agent> [--node <machine>]` to fix agents that need sign-in or repair.");
+    }
+    Ok(())
+}
+
+pub async fn run_upgrade(
+    client: &DaemonClient,
+    driver: &str,
+    node: Option<&str>,
+) -> Result<()> {
+    let target_driver = driver.trim().to_lowercase();
+    let Some((label, shell_cmd)) = wisp_drivers::setup_command_for(&target_driver, "upgrade")
+    else {
+        return Err(anyhow!(
+            "unknown agent '{target_driver}' (try: claude, codex, pi, acp, or all)"
+        ));
+    };
+
+    let node_arg = node.map(str::trim).filter(|s| !s.is_empty());
+
+    // Fleet-wide upgrade across every online paired machine
+    if node_arg.map(|n| n.eq_ignore_ascii_case("all")).unwrap_or(false) {
+        let peers: Vec<PeerInfo> = client.get_json("/api/peers").await?;
+        let mut failed: Vec<String> = Vec::new();
+        for peer in &peers {
+            if !peer.is_local && !peer.online {
+                println!("\n==> Skipping @{} (offline)", peer.label);
+                continue;
+            }
+            println!("\n==> {} on @{}", label, peer.label);
+            let target_id = if peer.is_local {
+                None
+            } else {
+                Some(peer.endpoint_id.as_str())
+            };
+            match run_setup_ws(client, target_id, &target_driver, "upgrade").await {
+                Ok(0) => println!("✓ @{} upgraded cleanly.", peer.label),
+                Ok(code) => {
+                    eprintln!("✗ @{} exited with code {code}", peer.label);
+                    failed.push(peer.label.clone());
+                }
+                Err(err) => {
+                    eprintln!("✗ @{} failed: {err}", peer.label);
+                    failed.push(peer.label.clone());
+                }
+            }
+        }
+        if !failed.is_empty() {
+            return Err(anyhow!(
+                "upgrade failed on: {}",
+                failed.join(", ")
+            ));
+        }
+        return Ok(());
+    }
+
+    // Specific remote node or local running daemon -> stream through `/ws/setup-shell`
+    let daemon_running = client.probe_info(None).await.is_some();
+    if node_arg.is_some() || daemon_running {
+        let code = run_setup_ws(client, node_arg, &target_driver, "upgrade").await?;
+        if code != 0 {
+            return Err(anyhow!("{label} exited with status {code}"));
+        }
+        return Ok(());
+    }
+
+    // Offline local fallback when daemon isn't running
+    let ok = run_shell_interactive(label, shell_cmd)?;
+    if !ok {
+        return Err(anyhow!("{label} exited with a non-zero status"));
+    }
+    Ok(())
+}
+
+pub async fn run_setup(
+    client: &DaemonClient,
+    driver: Option<String>,
+    action: Option<String>,
+    node: Option<&str>,
+) -> Result<()> {
+    let node_arg = node.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(remote_node) = node_arg {
+        let target_driver = driver
+            .map(|d| d.trim().to_lowercase())
+            .filter(|d| !d.is_empty())
+            .ok_or_else(|| {
+                anyhow!("specify an agent when using `--node`, e.g.: `wisp setup claude --node {remote_node}`")
+            })?;
+
+        let resolved_action = if let Some(a) = action {
+            a.trim().to_lowercase()
+        } else {
+            let peers: Vec<PeerInfo> = client.get_json("/api/peers").await?;
+            let peer = peers
+                .iter()
+                .find(|p| {
+                    p.label.eq_ignore_ascii_case(remote_node)
+                        || p.endpoint_id == remote_node
+                        || p.endpoint_id.starts_with(remote_node)
+                })
+                .ok_or_else(|| anyhow!("unknown machine '{remote_node}'"))?;
+            let diag = peer
+                .drivers
+                .iter()
+                .find(|d| d.name == target_driver)
+                .ok_or_else(|| anyhow!("unknown agent '{target_driver}' on @{}", peer.label))?;
+            match diag.health {
+                DriverHealth::Ready => {
+                    println!(
+                        "✓ {} is already ready on @{} ({}).",
+                        diag.name,
+                        peer.label,
+                        diag.version.as_deref().unwrap_or("ok")
+                    );
+                    println!(
+                        "  Pass `--action upgrade` to update or `--action login` to re-authenticate."
+                    );
+                    return Ok(());
+                }
+                DriverHealth::NeedsAuth => "login".into(),
+                DriverHealth::NotInstalled | DriverHealth::Broken => "install".into(),
+            }
+        };
+
+        if wisp_drivers::setup_command_for(&target_driver, &resolved_action).is_none() {
+            return Err(anyhow!(
+                "unsupported setup action '{target_driver}/{resolved_action}' (use --action install, upgrade, or login)"
+            ));
+        }
+
+        let code = run_setup_ws(client, Some(remote_node), &target_driver, &resolved_action).await?;
+        if code != 0 {
+            return Err(anyhow!(
+                "remote setup '{target_driver}/{resolved_action}' on {remote_node} exited with status {code}"
+            ));
+        }
+        return Ok(());
+    }
+
     let drivers = tokio::task::spawn_blocking(|| DriverRegistry::default().refresh_diagnostics())
         .await
         .context("agent diagnostics failed")?;
@@ -146,7 +532,7 @@ pub async fn run_setup(driver: Option<String>, action: Option<String>) -> Result
     let target_driver = match driver {
         Some(d) => d.trim().to_lowercase(),
         None => {
-            println!("Select a coding agent to install, repair, or sign in to:\n");
+            println!("Select a coding agent to install, upgrade, repair, or sign in to:\n");
             let choices: Vec<_> = drivers.iter().filter(|d| d.name != "mock").collect();
             for (idx, d) in choices.iter().enumerate() {
                 let status = match d.health {
@@ -192,7 +578,7 @@ pub async fn run_setup(driver: Option<String>, action: Option<String>) -> Result
     if let Some(explicit_action) = action {
         let (label, cmd) = wisp_drivers::setup_command_for(&target_driver, &explicit_action)
             .ok_or_else(|| {
-                anyhow!("unsupported setup action '{target_driver}/{explicit_action}' (use --action install or --action login)")
+                anyhow!("unsupported setup action '{target_driver}/{explicit_action}' (use --action install, upgrade, or login)")
             })?;
         let ok = run_shell_interactive(label, cmd)?;
         if !ok {
@@ -214,7 +600,7 @@ pub async fn run_setup(driver: Option<String>, action: Option<String>) -> Result
                     diag.version.as_deref().unwrap_or("ok")
                 );
                 println!(
-                    "  Pass `--action install` to reinstall or `--action login` to re-authenticate."
+                    "  Pass `--action upgrade` to update, `--action install` to reinstall, or `--action login` to re-authenticate."
                 );
                 return Ok(());
             }
@@ -267,6 +653,12 @@ pub async fn run_setup(driver: Option<String>, action: Option<String>) -> Result
         if let Some(detail) = &d.status_detail {
             println!("  {detail}");
         }
+    }
+    // Notify local daemon (if running) so Web UI and paired peers refresh immediately.
+    if client.probe_info(None).await.is_some() {
+        let _ = client
+            .post_empty_json::<serde_json::Value>("/api/drivers/refresh")
+            .await;
     }
     Ok(())
 }

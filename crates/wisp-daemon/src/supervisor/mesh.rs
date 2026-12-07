@@ -220,6 +220,7 @@ impl Supervisor {
 
                         let (tx, mut rx) = mpsc::channel::<WsServerMessage>(256);
                         let sup_fwd = Arc::clone(&sup);
+                        let peer_id_fwd = peer_id.clone();
                         let fwd_task = tokio::spawn(async move {
                             while let Some(msg) = rx.recv().await {
                                 match &msg {
@@ -232,6 +233,18 @@ impl Supervisor {
                                     WsServerMessage::SessionDeleted { session_id } => {
                                         let _ = sup_fwd.store.delete_session(session_id);
                                         let _ = sup_fwd.bus.send(msg);
+                                    }
+                                    WsServerMessage::DriversUpdated { drivers } => {
+                                        if let Ok(Some(mut p)) = sup_fwd.store.get_peer(&peer_id_fwd)
+                                        {
+                                            p.drivers = drivers.clone();
+                                            p.online = true;
+                                            p.last_seen_ms = Some(now_ms());
+                                            let _ = sup_fwd.store.upsert_peer(&p);
+                                            let _ = sup_fwd
+                                                .bus
+                                                .send(WsServerMessage::PeerUpdated { peer: p });
+                                        }
                                     }
                                     WsServerMessage::Event { .. } => {
                                         let _ = sup_fwd.bus.send(msg);

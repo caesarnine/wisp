@@ -1408,11 +1408,30 @@
 
         <!-- Tab 3: Agents -->
         <section id="connect-panel-harnesses" class="connect-panel hidden">
-          <div class="modal-section-title">
-            <span>Coding Agents on This Machine</span>
-            <button id="btn-drivers-refresh" type="button" class="btn btn-secondary btn-xs">
-              Re-check
-            </button>
+          <div id="harnesses-node-pills" class="origin-pills hidden"></div>
+          <div class="modal-section-title harnesses-toolbar">
+            <span id="harnesses-heading">Coding Agents</span>
+            <div class="harnesses-toolbar-actions">
+              <button
+                id="btn-drivers-check-updates"
+                type="button"
+                class="btn btn-ghost btn-xs"
+                title="Check latest published versions"
+              >
+                Check Updates
+              </button>
+              <button
+                id="btn-drivers-upgrade-all"
+                type="button"
+                class="btn btn-secondary btn-xs"
+                title="Upgrade all installed coding agents on this machine"
+              >
+                Upgrade All
+              </button>
+              <button id="btn-drivers-refresh" type="button" class="btn btn-secondary btn-xs">
+                Re-check
+              </button>
+            </div>
           </div>
           <div id="harnesses-list" class="connect-list"></div>
 

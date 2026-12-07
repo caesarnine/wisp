@@ -121,7 +121,7 @@ async fn bridge_ws_pty(
     mut ws_rx: SplitStream<WebSocket>,
     pty_tx: mpsc::Sender<PtyFrame>,
     mut pty_rx: mpsc::Receiver<PtyFrame>,
-    refresh_on_exit: Option<Arc<Supervisor>>,
+    refresh_on_exit: Option<(Arc<Supervisor>, Option<String>)>,
 ) {
     let ws_to_pty = async {
         while let Some(Ok(msg)) = ws_rx.next().await {
@@ -183,8 +183,8 @@ async fn bridge_ws_pty(
                 break;
             }
             if done {
-                if let Some(ref sup) = refresh_on_exit {
-                    let _ = sup.refresh_drivers().await;
+                if let Some((ref sup, ref node)) = refresh_on_exit {
+                    let _ = sup.refresh_drivers_on(node.as_deref()).await;
                 }
                 break;
             }
@@ -233,6 +233,8 @@ async fn handle_ws_terminal(
 pub(super) struct SetupShellQuery {
     driver: String,
     action: String,
+    #[serde(default)]
+    node: Option<String>,
     #[serde(default = "default_term_cols")]
     cols: u16,
     #[serde(default = "default_term_rows")]
@@ -249,26 +251,11 @@ pub(super) async fn ws_setup_shell_handler(
 
 async fn handle_ws_setup_shell(socket: WebSocket, sup: Arc<Supervisor>, q: SetupShellQuery) {
     let (mut ws_tx, ws_rx) = socket.split();
-    let Some((label, shell_cmd)) = wisp_drivers::setup_command_for(&q.driver, &q.action) else {
-        let msg = serde_json::json!({
-            "type": "error",
-            "message": format!("unsupported setup action '{}/{}'", q.driver, q.action),
-        })
-        .to_string();
-        let _ = ws_tx.send(Message::Text(msg.into())).await;
-        return;
-    };
-
-    let banner = serde_json::json!({
-        "type": "output",
-        "data": format!("\x1b[90m# {label}: {shell_cmd}\x1b[0m\r\n"),
-    })
-    .to_string();
-    let _ = ws_tx.send(Message::Text(banner.into())).await;
-
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let (pty_tx, pty_rx) = match crate::pty::spawn_command_pty(&cwd, shell_cmd, q.cols, q.rows) {
-        Ok(pair) => pair,
+    let (target_node_name, label, shell_cmd, pty_tx, pty_rx) = match sup
+        .open_setup_pty(q.node.as_deref(), &q.driver, &q.action, q.cols, q.rows)
+        .await
+    {
+        Ok(tuple) => tuple,
         Err(err) => {
             let msg = serde_json::json!({
                 "type": "error",
@@ -280,5 +267,17 @@ async fn handle_ws_setup_shell(socket: WebSocket, sup: Arc<Supervisor>, q: Setup
         }
     };
 
-    bridge_ws_pty(ws_tx, ws_rx, pty_tx, pty_rx, Some(sup)).await;
+    let banner_text = if q.driver == "all" {
+        format!("\x1b[90m# [@{target_node_name}] {label}\x1b[0m\r\n")
+    } else {
+        format!("\x1b[90m# [@{target_node_name}] {label}: {shell_cmd}\x1b[0m\r\n")
+    };
+    let banner = serde_json::json!({
+        "type": "output",
+        "data": banner_text,
+    })
+    .to_string();
+    let _ = ws_tx.send(Message::Text(banner.into())).await;
+
+    bridge_ws_pty(ws_tx, ws_rx, pty_tx, pty_rx, Some((sup, q.node))).await;
 }

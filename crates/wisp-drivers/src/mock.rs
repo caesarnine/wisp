@@ -111,6 +111,7 @@ impl AgentDriver for MockDriver {
             binary_path: Some("built-in".into()),
             status_detail: Some("Always ready (zero-cost simulator)".into()),
             install_command: None,
+            upgrade_command: None,
             login_command: None,
             catalog: DriverModelCatalog {
                 models: vec![

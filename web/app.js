@@ -35,6 +35,7 @@ import {
   wireWorkbenchEvents,
 } from "./js/workbench.js";
 import {
+  checkDriverUpdates,
   flashClientPairedBanner,
   generateMobilePairQr,
   openConnectModal,
@@ -95,6 +96,7 @@ Object.assign(hooks, {
   renderActiveHeader,
   renderEmptyState,
   renderHarnessesPanel,
+  checkDriverUpdates,
   renderLanPeers,
   renderLanPendingRequests,
   renderAttentionInbox,

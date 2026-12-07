@@ -22,6 +22,19 @@ impl RpcHandler for SupervisorRpc {
         self.0.open_local_pty(session_id, cols, rows).await
     }
 
+    async fn open_local_setup_pty(
+        &self,
+        remote_id: &str,
+        driver: &str,
+        action: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+        self.0
+            .open_local_setup_pty_for_peer(remote_id, driver, action, cols, rows)
+            .await
+    }
+
     async fn handle_rpc(&self, remote_id: String, req: RpcRequest) -> RpcResponse {
         match self.dispatch_rpc(remote_id, req).await {
             Ok(resp) => resp,
@@ -342,6 +355,9 @@ impl SupervisorRpc {
                             delta: sup.export_session_workspace_delta(&session_id).await?,
                         })
                     }
+                    RpcRequest::RefreshDrivers => Ok(RpcResponse::Drivers {
+                        drivers: sup.refresh_drivers().await,
+                    }),
                     RpcRequest::Subscribe
                     | RpcRequest::Pair { .. }
                     | RpcRequest::LanPairPropose { .. }

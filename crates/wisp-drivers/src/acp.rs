@@ -1,6 +1,6 @@
 use crate::{
     AgentDriver, DriverCapabilities, DriverDiagnostic, DriverEvent, DriverHandle,
-    DriverModelCatalog, DriverStartContext, binary_in_path, resolve_binary_path,
+    DriverModelCatalog, DriverStartContext, binary_in_path, resolve_binary_path, run_probe_cmd,
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -286,7 +286,8 @@ impl AgentDriver for AcpDriver {
     }
 
     fn diagnose(&self) -> DriverDiagnostic {
-        let install_cmd = Some("npm install -g opencode-ai".to_string());
+        let install_cmd = Some("npm install -g opencode-ai@latest".to_string());
+        let upgrade_cmd = Some("npm install -g opencode-ai@latest".to_string());
         let catalog = DriverModelCatalog {
             models: Vec::new(),
             effort_levels: vec!["low".into(), "medium".into(), "high".into()],
@@ -296,6 +297,19 @@ impl AgentDriver for AcpDriver {
             let resolved = resolve_binary_path(&bin)
                 .map(|p| p.display().to_string())
                 .unwrap_or(bin.clone());
+            let version = if bin == "opencode" {
+                run_probe_cmd(&resolved, &["--version"], 1500)
+                    .filter(|o| o.status.success())
+                    .and_then(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .next()
+                            .map(|s| s.trim().to_string())
+                    })
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
             let detail = if args.is_empty() {
                 format!("Using `{bin}`")
             } else {
@@ -304,10 +318,11 @@ impl AgentDriver for AcpDriver {
             DriverDiagnostic {
                 available: true,
                 health: DriverHealth::Ready,
-                version: None,
+                version,
                 binary_path: Some(resolved),
                 status_detail: Some(detail),
                 install_command: install_cmd,
+                upgrade_command: upgrade_cmd,
                 login_command: None,
                 catalog,
             }
@@ -321,6 +336,7 @@ impl AgentDriver for AcpDriver {
                     "No ACP CLI found (install `opencode` or set `WISP_ACP_CMD`)".into(),
                 ),
                 install_command: install_cmd,
+                upgrade_command: upgrade_cmd,
                 login_command: None,
                 catalog,
             }

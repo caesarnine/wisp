@@ -59,6 +59,10 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
         )
         .route("/api/info", get(api::get_info))
         .route("/api/drivers/refresh", post(api::refresh_drivers))
+        .route(
+            "/api/drivers/updates",
+            get(api::get_driver_updates).post(api::check_driver_updates),
+        )
         .route("/api/peers", get(api::list_peers))
         .route("/api/pair", post(api::create_pair_ticket))
         .route("/api/join", post(api::join_pair_ticket))

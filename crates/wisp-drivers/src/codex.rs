@@ -589,7 +589,8 @@ impl AgentDriver for CodexDriver {
     }
 
     fn diagnose(&self) -> DriverDiagnostic {
-        let install_cmd = Some("npm install -g @openai/codex".to_string());
+        let install_cmd = Some("npm install -g @openai/codex@latest".to_string());
+        let upgrade_cmd = Some("npm install -g @openai/codex@latest".to_string());
         let login_cmd = Some("codex login".to_string());
         let catalog = self.build_catalog();
         let bin = self.resolved_binary();
@@ -601,6 +602,7 @@ impl AgentDriver for CodexDriver {
                 binary_path: None,
                 status_detail: Some("Codex CLI not found on PATH".into()),
                 install_command: install_cmd,
+                upgrade_command: upgrade_cmd,
                 login_command: login_cmd,
                 catalog,
             };
@@ -614,6 +616,7 @@ impl AgentDriver for CodexDriver {
                 binary_path: Some(path_str),
                 status_detail: Some("`codex --version` timed out or could not execute".into()),
                 install_command: install_cmd,
+                upgrade_command: upgrade_cmd,
                 login_command: login_cmd,
                 catalog,
             };
@@ -631,6 +634,7 @@ impl AgentDriver for CodexDriver {
                     err.lines().next().unwrap_or(&err).to_string()
                 }),
                 install_command: install_cmd,
+                upgrade_command: upgrade_cmd,
                 login_command: login_cmd,
                 catalog,
             };
@@ -672,6 +676,7 @@ impl AgentDriver for CodexDriver {
             binary_path: Some(path_str),
             status_detail: Some(detail),
             install_command: install_cmd,
+            upgrade_command: upgrade_cmd,
             login_command: login_cmd,
             catalog,
         }

@@ -3,6 +3,7 @@ use anyhow::{Context, Result, anyhow};
 use clap::Subcommand;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::process::Stdio;
 
 #[derive(Subcommand)]

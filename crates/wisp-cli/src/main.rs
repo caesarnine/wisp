@@ -115,13 +115,34 @@ enum Commands {
     },
     /// Check installed coding agents (Claude, Codex, Pi, ACP), sign-in state, and phone reachability.
     Doctor,
-    /// Install, repair, or sign in to a coding agent (`claude`, `codex`, `pi`, `acp`).
+    /// Show coding agent health and versions across all connected machines.
+    Agents {
+        /// Check latest published versions from upstream registries.
+        #[arg(long)]
+        check_updates: bool,
+        /// Re-probe coding agents on all online machines before printing.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Upgrade one or all coding agents locally, on a remote machine, or across the whole fleet.
+    Upgrade {
+        /// Agent to upgrade (`claude`, `codex`, `pi`, `acp`, or `all`).
+        #[arg(default_value = "all")]
+        driver: String,
+        /// Target machine name, `local`, or `all` to upgrade every online machine.
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Install, upgrade, repair, or sign in to a coding agent (`claude`, `codex`, `pi`, `acp`).
     Setup {
         /// Agent name (`claude`, `codex`, `pi`, `acp`). Omit for interactive menu.
         driver: Option<String>,
-        /// Explicit action (`install` or `login`). Auto-selected when omitted.
+        /// Explicit action (`install`, `upgrade`, or `login`). Auto-selected when omitted.
         #[arg(long)]
         action: Option<String>,
+        /// Optional remote machine name to run setup on (over Iroh P2P, no SSH needed).
+        #[arg(long)]
+        node: Option<String>,
     },
     /// Connect a remote server over SSH (installs wisp if needed, starts it, and pairs).
     AddNode {
@@ -380,7 +401,18 @@ async fn main() -> Result<()> {
             wisp_daemon::run_daemon_blocking(cfg).await?;
         }
         Commands::Doctor => onboarding::run_doctor(&client).await?,
-        Commands::Setup { driver, action } => onboarding::run_setup(driver, action).await?,
+        Commands::Agents {
+            check_updates,
+            refresh,
+        } => onboarding::run_agents(&client, check_updates, refresh).await?,
+        Commands::Upgrade { driver, node } => {
+            onboarding::run_upgrade(&client, &driver, node.as_deref()).await?
+        }
+        Commands::Setup {
+            driver,
+            action,
+            node,
+        } => onboarding::run_setup(&client, driver, action, node.as_deref()).await?,
         Commands::AddNode {
             target,
             node_name,

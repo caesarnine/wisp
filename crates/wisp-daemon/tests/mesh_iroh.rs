@@ -352,3 +352,110 @@ async fn lan_pair_sas_handshake_mutually_authorizes_peers() -> Result<()> {
     let _ = studio_net.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn iroh_remote_driver_refresh_and_setup_pty_security() -> Result<()> {
+    let (laptop, laptop_store, laptop_net) = spawn_test_node("laptop").await?;
+    let (server, _server_store, server_net) = spawn_test_node("server").await?;
+    let (viewer, _viewer_store, viewer_net) = spawn_test_node("viewer").await?;
+    let (_stranger, _stranger_store, stranger_net) = spawn_test_node("stranger").await?;
+
+    // Pair server (Server role) with laptop, and pair viewer (Viewer role) with server
+    let (ticket_s, _) = laptop.create_pairing_ticket(PeerRole::Server, 300).await?;
+    server.join_pairing_ticket(&ticket_s).await?;
+
+    let (ticket_v, _) = server.create_pairing_ticket(PeerRole::Viewer, 300).await?;
+    viewer.join_pairing_ticket(&ticket_v).await?;
+
+    let paired_ok = wait_until(
+        || laptop_store.is_peer_authorized(&server.node_id).unwrap_or(false),
+        3000,
+    )
+    .await;
+    assert!(paired_ok);
+
+    // 1. Remote RefreshDrivers RPC from laptop -> server
+    let remote_drivers = laptop.refresh_drivers_on(Some("server")).await?;
+    assert!(
+        remote_drivers.iter().any(|d| d.name == "mock"),
+        "expected mock driver in remote descriptors"
+    );
+    let claude_desc = remote_drivers
+        .iter()
+        .find(|d| d.name == "claude")
+        .expect("claude descriptor present");
+    assert!(
+        claude_desc.upgrade_command.is_some(),
+        "claude descriptor should carry upgrade_command"
+    );
+
+    // 2. Live DriversUpdated propagation when server refreshes locally
+    let mut laptop_bus = laptop.subscribe_bus();
+    let _ = server.refresh_drivers().await;
+    let saw_peer_update = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(msg) = laptop_bus.recv().await {
+            if let WsServerMessage::PeerUpdated { peer } = msg {
+                if peer.endpoint_id == server.node_id && !peer.drivers.is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        saw_peer_update,
+        "laptop should receive live PeerUpdated when server broadcasts DriversUpdated"
+    );
+
+    // 3. Disallowed setup action is rejected locally & remotely
+    let bad_action = laptop
+        .open_setup_pty(Some("server"), "claude", "rm -rf /", 80, 24)
+        .await;
+    assert!(bad_action.is_err(), "arbitrary setup action must be rejected");
+
+    // 4. Viewer peer is blocked from opening a remote setup/upgrade PTY on server
+    let viewer_attempt = viewer_net
+        .open_remote_setup_pty(
+            &server.node_id,
+            Some(&server_net.addr_json()?),
+            "codex",
+            "upgrade",
+            80,
+            24,
+        )
+        .await;
+    match viewer_attempt {
+        Err(err) => assert!(
+            err.to_string().contains("viewer peers cannot run"),
+            "expected viewer rejection, got: {err}"
+        ),
+        Ok(_) => panic!("viewer peer must not be allowed to run remote setup PTY"),
+    }
+
+    // 5. Unpaired stranger is blocked from opening a remote setup PTY on server
+    let stranger_attempt = stranger_net
+        .open_remote_setup_pty(
+            &server.node_id,
+            Some(&server_net.addr_json()?),
+            "codex",
+            "upgrade",
+            80,
+            24,
+        )
+        .await;
+    match stranger_attempt {
+        Err(err) => assert!(
+            err.to_string().contains("unauthorized"),
+            "expected unauthorized rejection, got: {err}"
+        ),
+        Ok(_) => panic!("unpaired peer must not be allowed to run remote setup PTY"),
+    }
+
+    let _ = laptop_net.shutdown().await;
+    let _ = server_net.shutdown().await;
+    let _ = viewer_net.shutdown().await;
+    let _ = stranger_net.shutdown().await;
+    Ok(())
+}

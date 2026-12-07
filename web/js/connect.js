@@ -4,8 +4,11 @@ import {
   copyText,
   el,
   escapeHtml,
+  extractSemverStr,
   formatTime,
+  getSortedPeers,
   hooks,
+  isNewerVersion,
   showToast,
   state,
 } from "./state.js";
@@ -17,6 +20,7 @@ import {
 import { createTerminalController } from "./terminal.js";
 
 let setupTerm = null;
+let activeSetupNodeId = null;
 
 function ensureSetupTerm() {
   if (setupTerm) return setupTerm;
@@ -24,10 +28,11 @@ function ensureSetupTerm() {
     screenEl: el("setup-term-screen"),
     inputEl: el("setup-term-input"),
     clearOnOpen: false,
+    linkifyUrls: true,
     defaultCols: 90,
     defaultRows: 18,
     onExit: (code) => {
-      refreshDriversStatus();
+      refreshDriversStatus({ nodeId: activeSetupNodeId });
       return code === 0
         ? `\n\x1b[32m[done — re-checking agent status…]\x1b[0m\n`
         : `\n\x1b[31m[exited with code ${code}]\x1b[0m\n`;
@@ -397,63 +402,241 @@ export function driverHealthMeta(d) {
   }
 }
 
+function getSelectedAgentPeer() {
+  const peers = getSortedPeers();
+  if (state.selectedAgentNodeId) {
+    const hit = peers.find((p) => p.endpoint_id === state.selectedAgentNodeId);
+    if (hit) return hit;
+  }
+  const local = peers.find((p) => p.is_local) || peers[0];
+  if (local) {
+    state.selectedAgentNodeId = local.endpoint_id;
+    return local;
+  }
+  if (state.info) {
+    state.selectedAgentNodeId = state.info.node_id;
+    return {
+      endpoint_id: state.info.node_id,
+      label: state.info.node_name || "local",
+      is_local: true,
+      online: true,
+      drivers: state.info.drivers || [],
+    };
+  }
+  return null;
+}
+
+function peerNeedsAttention(peer) {
+  const real = (peer.drivers || []).filter((d) => d.name !== "mock");
+  return real.some((d) => d.health === "needs_auth" || d.health === "broken");
+}
+
+function peerHasUpdates(peer) {
+  const real = (peer.drivers || []).filter((d) => d.name !== "mock");
+  return real.some((d) => {
+    const latest = state.driverUpdates.get(d.name);
+    return Boolean(d.version && latest && isNewerVersion(d.version, latest));
+  });
+}
+
+function countRunningSessionsFor(nodeId, driverName) {
+  let count = 0;
+  for (const s of state.sessions.values()) {
+    if (
+      s.owner_node === nodeId &&
+      s.driver === driverName &&
+      (s.state === "running" || s.state === "waiting_approval")
+    ) {
+      count++;
+    }
+  }
+  return count;
+}
+
 export function updateAgentsBadgeDot() {
   const dot = el("agents-attention-dot");
   if (!dot || !state.info) return;
-  const real = (state.info.drivers || []).filter((d) => d.name !== "mock");
-  const anyReady = real.some((d) => d.health === "ready");
-  const anyNeedsAuth = real.some((d) => d.health === "needs_auth" || d.health === "broken");
-  dot.classList.toggle("hidden", anyReady && !anyNeedsAuth);
+  const localReal = (state.info.drivers || []).filter((d) => d.name !== "mock");
+  const localHasReady = localReal.some((d) => d.health === "ready");
+  const peers = getSortedPeers();
+  const anyAttention =
+    peers.length > 0
+      ? peers.some((p) => (p.is_local || p.online) && peerNeedsAttention(p))
+      : localReal.some((d) => d.health === "needs_auth" || d.health === "broken");
+  dot.classList.toggle("hidden", localHasReady && !anyAttention);
+}
+
+function renderHarnessesNodePills(selectedPeer) {
+  const holder = el("harnesses-node-pills");
+  if (!holder) return;
+  const peers = getSortedPeers();
+  if (peers.length <= 1) {
+    holder.classList.add("hidden");
+    holder.innerHTML = "";
+    return;
+  }
+  holder.classList.remove("hidden");
+  holder.innerHTML = "";
+
+  for (const p of peers) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isActive = selectedPeer && p.endpoint_id === selectedPeer.endpoint_id;
+    btn.className = `origin-pill ${isActive ? "active" : ""}`;
+    const online = p.is_local || p.online;
+    const dotCls = !online
+      ? "dot-offline"
+      : peerNeedsAttention(p)
+        ? "dot-warn"
+        : peerHasUpdates(p)
+          ? "dot-update"
+          : "dot-online";
+    const suffix = p.is_local ? " · local" : !p.online ? " · offline" : "";
+    btn.innerHTML = `<span class="origin-pill-dot ${dotCls}"></span>@${escapeHtml(p.label)}${escapeHtml(suffix)}`;
+    btn.onclick = () => {
+      state.selectedAgentNodeId = p.endpoint_id;
+      renderHarnessesPanel();
+      if (online) {
+        refreshDriversStatus({ nodeId: p.endpoint_id });
+      }
+    };
+    holder.appendChild(btn);
+  }
 }
 
 export function renderHarnessesPanel() {
   updateAgentsBadgeDot();
   const list = el("harnesses-list");
   if (!list) return;
-  const drivers = state.info && Array.isArray(state.info.drivers) ? state.info.drivers : [];
-  list.innerHTML = "";
+  const peer = getSelectedAgentPeer();
+  if (!peer) return;
 
+  renderHarnessesNodePills(peer);
+
+  const peerOnline = Boolean(peer.is_local || peer.online);
+  const drivers = Array.isArray(peer.drivers) ? peer.drivers : [];
   const ordered = [...drivers].sort((a, b) => {
     if (a.name === "mock") return 1;
     if (b.name === "mock") return -1;
     return 0;
   });
 
+  const heading = el("harnesses-heading");
+  if (heading) {
+    heading.textContent = peer.is_local
+      ? `Agents on @${peer.label}`
+      : peerOnline
+        ? `Agents on @${peer.label}`
+        : `Agents on @${peer.label} (offline)`;
+  }
+
+  let installedUpgradable = 0;
+  let outdatedCount = 0;
+  for (const d of ordered) {
+    if (d.name === "mock") continue;
+    const hm = driverHealthMeta(d);
+    if (d.upgrade_command && hm.key !== "not_installed") {
+      installedUpgradable++;
+      const latest = state.driverUpdates.get(d.name);
+      if (d.version && latest && isNewerVersion(d.version, latest)) {
+        outdatedCount++;
+      }
+    }
+  }
+
+  const checkBtn = el("btn-drivers-check-updates");
+  if (checkBtn) {
+    checkBtn.disabled = state.driverUpdatesLoading;
+    checkBtn.textContent = state.driverUpdatesLoading ? "Checking…" : "Check Updates";
+  }
+
+  const upgradeAllBtn = el("btn-drivers-upgrade-all");
+  if (upgradeAllBtn) {
+    upgradeAllBtn.disabled = !peerOnline || installedUpgradable === 0;
+    upgradeAllBtn.className =
+      outdatedCount > 0 ? "btn btn-primary btn-xs" : "btn btn-secondary btn-xs";
+    upgradeAllBtn.textContent =
+      outdatedCount > 0 ? `Upgrade All (${outdatedCount})` : "Upgrade All";
+  }
+
+  const refreshBtn = el("btn-drivers-refresh");
+  if (refreshBtn) {
+    refreshBtn.disabled = !peerOnline;
+  }
+
+  list.innerHTML = "";
+
+  if (!peerOnline) {
+    const notice = document.createElement("div");
+    notice.className = "preflight-box mono-subtle";
+    notice.textContent = `@${peer.label} is currently offline — showing last known agent status. Bring it online to install, upgrade, or sign in remotely.`;
+    list.appendChild(notice);
+  }
+
   for (const d of ordered) {
     const hm = driverHealthMeta(d);
     const card = document.createElement("div");
     card.className = "peer-card";
-    const ver = d.version ? ` <span class="mono-subtle">${escapeHtml(d.version)}</span>` : "";
+    const compactVer = d.version ? extractSemverStr(d.version) || d.version : null;
+    const ver = compactVer
+      ? ` <span class="mono-subtle" title="${escapeHtml(d.version)}">${escapeHtml(compactVer)}</span>`
+      : "";
+    const latest = d.name !== "mock" ? state.driverUpdates.get(d.name) : null;
+    const hasUpdate = Boolean(d.version && latest && isNewerVersion(d.version, latest));
+    const updateBadge = hasUpdate
+      ? ` <span class="tier-badge tier-update" title="Latest published version: ${escapeHtml(latest)}">↑ ${escapeHtml(latest)}</span>`
+      : "";
     const detail = d.status_detail || d.description || "";
     const pathLine = d.binary_path
       ? `<div class="mono-subtle truncate" title="${escapeHtml(d.binary_path)}">${escapeHtml(d.binary_path)}</div>`
       : "";
+    const activeRuns = countRunningSessionsFor(peer.endpoint_id, d.name);
+    const activeNote =
+      activeRuns > 0 && d.name !== "mock"
+        ? `<div class="harness-active-note">${activeRuns} active ${activeRuns === 1 ? "session" : "sessions"} running — safe to upgrade (new turns will use the updated CLI)</div>`
+        : "";
 
     card.innerHTML = `
       <div class="peer-card-top">
         <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
-          <strong style="font-size:13px;">${escapeHtml(d.name)}</strong>${ver}
+          <strong style="font-size:13px;">${escapeHtml(d.name)}</strong>${ver}${updateBadge}
         </span>
         <span class="${hm.cls}">${hm.text}</span>
       </div>
       <div class="mono-subtle" style="line-height:1.45;">${escapeHtml(detail)}</div>
       ${pathLine}
+      ${activeNote}
       <div class="harness-actions" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px;"></div>
     `;
 
     const actions = card.querySelector(".harness-actions");
-    if (d.install_command) {
+    const targetNodeId = peer.is_local ? null : peer.endpoint_id;
+
+    if (d.upgrade_command && hm.key !== "not_installed" && hm.key !== "broken") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = hasUpdate ? "btn btn-primary btn-xs" : "btn btn-ghost btn-xs";
+      btn.disabled = !peerOnline;
+      btn.textContent = hasUpdate ? `Upgrade to ${latest}` : "Upgrade";
+      btn.onclick = () =>
+        openSetupTerminal(d.name, "upgrade", `Upgrade ${d.name}`, targetNodeId);
+      actions.appendChild(btn);
+    }
+
+    if (d.install_command && (hm.key === "not_installed" || hm.key === "broken" || !d.upgrade_command)) {
       const btn = document.createElement("button");
       btn.type = "button";
       const isPrimary = hm.key === "not_installed" || hm.key === "broken";
       btn.className = isPrimary ? "btn btn-primary btn-xs" : "btn btn-ghost btn-xs";
+      btn.disabled = !peerOnline;
       btn.textContent =
         hm.key === "not_installed"
           ? "Install"
           : hm.key === "broken"
             ? "Repair / Reinstall"
             : "Reinstall";
-      btn.onclick = () => openSetupTerminal(d.name, "install", `${btn.textContent} ${d.name}`);
+      btn.onclick = () =>
+        openSetupTerminal(d.name, "install", `${btn.textContent} ${d.name}`, targetNodeId);
       actions.appendChild(btn);
 
       if (isPrimary) {
@@ -465,12 +648,15 @@ export function renderHarnessesPanel() {
         actions.appendChild(copyBtn);
       }
     }
+
     if (d.login_command && hm.key !== "not_installed") {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = hm.key === "needs_auth" ? "btn btn-primary btn-xs" : "btn btn-ghost btn-xs";
+      btn.disabled = !peerOnline;
       btn.textContent = hm.key === "needs_auth" ? "Sign In" : "Re-authenticate";
-      btn.onclick = () => openSetupTerminal(d.name, "login", `Sign in to ${d.name}`);
+      btn.onclick = () =>
+        openSetupTerminal(d.name, "login", `Sign in to ${d.name}`, targetNodeId);
       actions.appendChild(btn);
     }
 
@@ -481,18 +667,65 @@ export function renderHarnessesPanel() {
   }
 }
 
-export async function refreshDriversStatus({ toast = false } = {}) {
+export async function checkDriverUpdates({ force = false, toast = false } = {}) {
+  if (state.driverUpdatesLoading) return;
+  state.driverUpdatesLoading = true;
+  renderHarnessesPanel();
   try {
-    const drivers = await api("/api/drivers/refresh", { method: "POST" });
-    if (state.info && Array.isArray(drivers)) {
-      state.info.drivers = drivers;
-      const localPeer = state.peers.get(state.info.node_id);
-      if (localPeer) localPeer.drivers = drivers;
+    const list = await api("/api/drivers/updates", { method: force ? "POST" : "GET" });
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (item.driver && item.latest_version) {
+          state.driverUpdates.set(item.driver, item.latest_version);
+        }
+      }
+      state.driverUpdatesChecked = true;
+      if (toast) {
+        const peer = getSelectedAgentPeer();
+        const outdated = (peer?.drivers || []).filter((d) => {
+          const latest = state.driverUpdates.get(d.name);
+          return d.name !== "mock" && d.version && latest && isNewerVersion(d.version, latest);
+        });
+        showToast(
+          outdated.length > 0
+            ? `${outdated.length} agent ${outdated.length === 1 ? "update" : "updates"} available on @${peer.label}`
+            : `All installed agents on @${peer?.label || "local"} are up to date`
+        );
+      }
+    }
+  } catch (err) {
+    if (toast) showToast(`Update check failed: ${err.message}`);
+  } finally {
+    state.driverUpdatesLoading = false;
+    renderHarnessesPanel();
+  }
+}
+
+export async function refreshDriversStatus({ nodeId = null, toast = false } = {}) {
+  const peer = nodeId
+    ? state.peers.get(nodeId)
+    : getSelectedAgentPeer();
+  const targetId = peer ? peer.endpoint_id : nodeId || state.info?.node_id || null;
+  const isLocal = !targetId || (state.info && targetId === state.info.node_id);
+
+  try {
+    const drivers = await api("/api/drivers/refresh", {
+      method: "POST",
+      body: JSON.stringify(isLocal ? {} : { node_id: targetId }),
+    });
+    if (Array.isArray(drivers)) {
+      if (isLocal && state.info) {
+        state.info.drivers = drivers;
+      }
+      const existingPeer = targetId ? state.peers.get(targetId) : null;
+      if (existingPeer) existingPeer.drivers = drivers;
       hooks.renderDrivers();
       hooks.renderPeers();
       hooks.renderEmptyState();
       renderHarnessesPanel();
-      if (toast) showToast("Agent status updated");
+      if (toast) {
+        showToast(`Refreshed agents on @${peer?.label || state.info?.node_name || "local"}`);
+      }
     }
   } catch (err) {
     if (toast) showToast(`Refresh failed: ${err.message}`);
@@ -501,22 +734,33 @@ export async function refreshDriversStatus({ toast = false } = {}) {
 
 export function closeSetupTerminal() {
   if (setupTerm) setupTerm.disconnect();
+  activeSetupNodeId = null;
   el("setup-term-wrap")?.classList.add("hidden");
 }
 
-export function openSetupTerminal(driver, action, label) {
+export function openSetupTerminal(driver, action, label, nodeId = null) {
   const wrap = el("setup-term-wrap");
   const title = el("setup-term-title");
   if (!wrap) return;
 
+  const isRemote = Boolean(nodeId && state.info && nodeId !== state.info.node_id);
+  const targetPeer = isRemote ? state.peers.get(nodeId) : null;
+  const fullLabel = targetPeer ? `@${targetPeer.label} · ${label}` : label;
+  activeSetupNodeId = isRemote ? nodeId : state.info?.node_id || null;
+
   const term = ensureSetupTerm();
-  if (title) title.textContent = label;
+  if (title) title.textContent = fullLabel;
   wrap.classList.remove("hidden");
 
   term.connect(
-    ({ proto, host, cols, rows }) =>
-      `${proto}//${host}/ws/setup-shell?driver=${encodeURIComponent(driver)}&action=${encodeURIComponent(action)}&cols=${cols}&rows=${rows}`,
-    `\x1b[90mStarting ${label}…\x1b[0m\n`
+    ({ proto, host, cols, rows }) => {
+      let url = `${proto}//${host}/ws/setup-shell?driver=${encodeURIComponent(driver)}&action=${encodeURIComponent(action)}&cols=${cols}&rows=${rows}`;
+      if (isRemote) {
+        url += `&node=${encodeURIComponent(nodeId)}`;
+      }
+      return url;
+    },
+    `\x1b[90mStarting ${fullLabel}…\x1b[0m\n`
   );
 
   // Scroll setup terminal smoothly into view inside the modal panel
@@ -544,7 +788,14 @@ export async function switchConnectTab(tab) {
     }
   } else if (tab === "harnesses") {
     renderHarnessesPanel();
-    await refreshDriversStatus();
+    const peer = getSelectedAgentPeer();
+    await Promise.all([
+      hooks.refreshPeers().catch(() => {}),
+      peer && (peer.is_local || peer.online)
+        ? refreshDriversStatus({ nodeId: peer.endpoint_id })
+        : Promise.resolve(),
+      checkDriverUpdates({ force: false }),
+    ]);
   }
 }
 
@@ -683,7 +934,26 @@ export function wireConnectEvents() {
   };
 
   if (el("btn-drivers-refresh")) {
-    el("btn-drivers-refresh").onclick = () => refreshDriversStatus({ toast: true });
+    el("btn-drivers-refresh").onclick = () => {
+      const peer = getSelectedAgentPeer();
+      refreshDriversStatus({ nodeId: peer?.endpoint_id || null, toast: true });
+    };
+  }
+  if (el("btn-drivers-check-updates")) {
+    el("btn-drivers-check-updates").onclick = () =>
+      checkDriverUpdates({ force: true, toast: true });
+  }
+  if (el("btn-drivers-upgrade-all")) {
+    el("btn-drivers-upgrade-all").onclick = () => {
+      const peer = getSelectedAgentPeer();
+      if (!peer) return;
+      openSetupTerminal(
+        "all",
+        "upgrade",
+        "Upgrade all agents",
+        peer.is_local ? null : peer.endpoint_id
+      );
+    };
   }
   if (el("btn-setup-ctrlc")) {
     el("btn-setup-ctrlc").onclick = () => ensureSetupTerm().send("\x03");

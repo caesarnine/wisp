@@ -7,15 +7,171 @@ impl Supervisor {
         let refreshed = tokio::task::spawn_blocking(move || drivers.refresh_diagnostics())
             .await
             .unwrap_or_else(|_| self.drivers.descriptors());
-        let _ = self.bus.send(WsServerMessage::DriversUpdated {
+        let msg = WsServerMessage::DriversUpdated {
             drivers: refreshed.clone(),
-        });
+        };
+        let _ = self.bus.send(msg.clone());
+        let _ = self.local_origin_bus.send(msg);
         if let Ok(peers) = self.list_peers().await {
             if let Some(local) = peers.into_iter().find(|p| p.is_local) {
                 let _ = self.bus.send(WsServerMessage::PeerUpdated { peer: local });
             }
         }
         refreshed
+    }
+
+    /// Re-run live driver diagnostics either on this node or on a paired remote peer.
+    pub async fn refresh_drivers_on(&self, node: Option<&str>) -> Result<Vec<DriverDescriptor>> {
+        let target = node.map(str::trim).filter(|s| !s.is_empty());
+        let Some(query) = target else {
+            return Ok(self.refresh_drivers().await);
+        };
+        let Some(mut peer) = self.resolve_peer_query(query).await? else {
+            return Ok(self.refresh_drivers().await);
+        };
+        match self
+            .call_remote(&peer.endpoint_id, RpcRequest::RefreshDrivers)
+            .await?
+        {
+            RpcResponse::Drivers { drivers } => {
+                peer.drivers = drivers.clone();
+                peer.online = true;
+                peer.last_seen_ms = Some(now_ms());
+                let _ = self.store.upsert_peer(&peer);
+                self.online_peers
+                    .write()
+                    .await
+                    .insert(peer.endpoint_id.clone());
+                let _ = self.bus.send(WsServerMessage::PeerUpdated { peer });
+                Ok(drivers)
+            }
+            RpcResponse::Error { message } => bail!("remote driver refresh failed: {message}"),
+            other => bail!("unexpected RefreshDrivers response: {other:?}"),
+        }
+    }
+
+    /// Open an allowlisted setup/upgrade/login PTY locally or on a paired remote node over `/wisp/pty/1`.
+    /// Returns `(target_node_name, human_label, shell_cmd, pty_tx, pty_rx)`.
+    pub async fn open_setup_pty(
+        &self,
+        node: Option<&str>,
+        driver: &str,
+        action: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(
+        String,
+        &'static str,
+        &'static str,
+        mpsc::Sender<PtyFrame>,
+        mpsc::Receiver<PtyFrame>,
+    )> {
+        let Some((label, shell_cmd)) = wisp_drivers::setup_command_for(driver, action) else {
+            bail!("unsupported setup action '{driver}/{action}'");
+        };
+
+        let target = node.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(query) = target {
+            if let Some(peer) = self.resolve_peer_query(query).await? {
+                let net = self
+                    .net
+                    .read()
+                    .await
+                    .clone()
+                    .ok_or_else(|| anyhow!("iroh networking not enabled"))?;
+                let (pty_tx, pty_rx) = net
+                    .open_remote_setup_pty(
+                        &peer.endpoint_id,
+                        peer.addr_json.as_deref(),
+                        driver,
+                        action,
+                        cols,
+                        rows,
+                    )
+                    .await?;
+                return Ok((peer.label, label, shell_cmd, pty_tx, pty_rx));
+            }
+        }
+
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let (pty_tx, pty_rx) = crate::pty::spawn_command_pty(&cwd, shell_cmd, cols, rows)?;
+        Ok((self.node_name.clone(), label, shell_cmd, pty_tx, pty_rx))
+    }
+
+    /// Serve an incoming remote allowlisted setup/upgrade PTY request from an authorized peer.
+    /// Rejects `Viewer` peers and triggers a local driver refresh when the command finishes.
+    pub async fn open_local_setup_pty_for_peer(
+        self: &Arc<Self>,
+        remote_id: &str,
+        driver: &str,
+        action: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+        let Some(peer) = self.store.get_peer(remote_id)? else {
+            bail!("unauthorized peer '{remote_id}'");
+        };
+        if peer.role == PeerRole::Viewer {
+            bail!("viewer peers cannot run agent setup or upgrades on this node");
+        }
+        let Some((_label, shell_cmd)) = wisp_drivers::setup_command_for(driver, action) else {
+            bail!("unsupported setup action '{driver}/{action}'");
+        };
+
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let (pty_tx, mut raw_rx) = crate::pty::spawn_command_pty(&cwd, shell_cmd, cols, rows)?;
+        let (out_tx, out_rx) = mpsc::channel::<PtyFrame>(64);
+        let sup = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some(frame) = raw_rx.recv().await {
+                let exited = matches!(frame, PtyFrame::Exited { .. });
+                let send_ok = out_tx.send(frame).await.is_ok();
+                if exited {
+                    let sup_refresh = Arc::clone(&sup);
+                    tokio::spawn(async move {
+                        let _ = sup_refresh.refresh_drivers().await;
+                    });
+                    break;
+                }
+                if !send_ok {
+                    break;
+                }
+            }
+        });
+        Ok((pty_tx, out_rx))
+    }
+
+    /// Fetch latest published versions for supported coding agent CLIs (15-minute in-memory cache).
+    pub async fn check_driver_updates(&self, force: bool) -> Vec<DriverUpdateInfo> {
+        const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+        if !force {
+            let guard = self.driver_updates_cache.lock().await;
+            if let Some((fetched_at, ref cached)) = *guard {
+                if fetched_at.elapsed() < CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .user_agent(format!("wisp/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        let (claude, codex, pi, acp) = tokio::join!(
+            fetch_claude_latest(&client),
+            fetch_npm_latest(&client, "codex", "@openai/codex"),
+            fetch_npm_latest(&client, "pi", "@mariozechner/pi-coding-agent"),
+            fetch_npm_latest(&client, "acp", "opencode-ai"),
+        );
+
+        let results = vec![claude, codex, pi, acp];
+        if results.iter().any(|r| r.latest_version.is_some()) {
+            let mut guard = self.driver_updates_cache.lock().await;
+            *guard = Some((Instant::now(), results.clone()));
+        }
+        results
     }
 
     /// Detect reachable non-loopback HTTP/HTTPS origins (Public URL, Tailscale, Wi-Fi/LAN) for QR pairing.
@@ -137,5 +293,62 @@ impl Supervisor {
             auth.set_lan_listener_active(false);
         }
         Ok(self.remote_auth_status(true).await)
+    }
+}
+
+async fn fetch_claude_latest(client: &reqwest::Client) -> DriverUpdateInfo {
+    const GCS_LATEST: &str =
+        "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/latest";
+    if let Ok(resp) = client.get(GCS_LATEST).send().await {
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text().await {
+                if let Some(ver) = wisp_drivers::extract_semver_str(text.trim()) {
+                    return DriverUpdateInfo {
+                        driver: "claude".into(),
+                        latest_version: Some(ver),
+                        error: None,
+                    };
+                }
+            }
+        }
+    }
+    fetch_npm_latest(client, "claude", "@anthropic-ai/claude-code").await
+}
+
+async fn fetch_npm_latest(
+    client: &reqwest::Client,
+    driver: &str,
+    package: &str,
+) -> DriverUpdateInfo {
+    let url = format!("https://registry.npmjs.org/{package}/latest");
+    match client.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(val) => {
+                let ver = val
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .and_then(wisp_drivers::extract_semver_str);
+                DriverUpdateInfo {
+                    driver: driver.into(),
+                    latest_version: ver,
+                    error: None,
+                }
+            }
+            Err(e) => DriverUpdateInfo {
+                driver: driver.into(),
+                latest_version: None,
+                error: Some(e.to_string()),
+            },
+        },
+        Ok(resp) => DriverUpdateInfo {
+            driver: driver.into(),
+            latest_version: None,
+            error: Some(format!("HTTP {}", resp.status().as_u16())),
+        },
+        Err(e) => DriverUpdateInfo {
+            driver: driver.into(),
+            latest_version: None,
+            error: Some(e.to_string()),
+        },
     }
 }

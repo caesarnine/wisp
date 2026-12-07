@@ -71,8 +71,35 @@ pub(super) async fn create_pair_ticket(
     }
 }
 
-pub(super) async fn refresh_drivers(State(sup): State<Arc<Supervisor>>) -> impl IntoResponse {
-    Json(sup.refresh_drivers().await)
+#[derive(Deserialize, Default)]
+pub(super) struct RefreshDriversRequest {
+    #[serde(default)]
+    node_id: Option<String>,
+}
+
+pub(super) async fn refresh_drivers(
+    State(sup): State<Arc<Supervisor>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let node_id = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<RefreshDriversRequest>(&body)
+            .ok()
+            .and_then(|r| r.node_id)
+    };
+    match sup.refresh_drivers_on(node_id.as_deref()).await {
+        Ok(drivers) => Json(drivers).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn get_driver_updates(State(sup): State<Arc<Supervisor>>) -> impl IntoResponse {
+    Json(sup.check_driver_updates(false).await)
+}
+
+pub(super) async fn check_driver_updates(State(sup): State<Arc<Supervisor>>) -> impl IntoResponse {
+    Json(sup.check_driver_updates(true).await)
 }
 
 #[derive(Serialize)]

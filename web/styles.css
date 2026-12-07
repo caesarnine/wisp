@@ -3642,6 +3642,70 @@ a {
   outline: none;
 }
 
+.term-link {
+  color: #60a5fa;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.term-link:hover {
+  color: #93c5fd;
+}
+
+.harnesses-toolbar {
+  flex-wrap: wrap;
+}
+
+.harnesses-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.tier-update {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+}
+
+.origin-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.origin-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.origin-pill-dot.dot-online {
+  background: var(--state-running);
+}
+
+.origin-pill-dot.dot-offline {
+  background: var(--text-muted);
+  opacity: 0.6;
+}
+
+.origin-pill-dot.dot-warn {
+  background: var(--state-approval);
+}
+
+.origin-pill-dot.dot-update {
+  background: var(--accent);
+}
+
+.harness-active-note {
+  font-size: 11px;
+  color: var(--state-approval);
+  line-height: 1.4;
+}
+
 /* Keep session header clean on narrow desktop splits */
 @media (max-width: 1060px) {
   .session-header {

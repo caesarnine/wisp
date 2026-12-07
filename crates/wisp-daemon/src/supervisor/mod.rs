@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
@@ -35,7 +35,8 @@ use wisp_drivers::{
 use wisp_net::{NetNode, PtyFrame, RpcHandler};
 use wisp_proto::{
     ActorRef, AgentEnvelope, ApprovalDecision, BlobAttachment, DeliveryPriority, DiscoveredLanPeer,
-    DrainFailure, DrainReport, DriverDescriptor, DriverHealth, EndpointId, EventKind, EventRecord,
+    DrainFailure, DrainReport, DriverDescriptor, DriverHealth, DriverUpdateInfo, EndpointId,
+    EventKind, EventRecord,
     MigrationAck, MigrationBundle, NativeStateRef, NodeInfo, PairedClientInfo, PairingTicket,
     PeerInfo, PeerRole, PendingApproval, PendingLanPairRequest, PortTunnelInfo, PromptMode,
     ReachableOrigin, RemoteAuthStatus, RpcRequest, RpcResponse, SessionId, SessionPolicy,
@@ -113,6 +114,8 @@ pub struct Supervisor {
     lan_peers: RwLock<HashMap<EndpointId, DiscoveredLanPeer>>,
     /// In-flight LAN 6-digit SAS pairing proposals (`scoped_key -> StoredLanPair`).
     pending_lan_pairs: Mutex<HashMap<String, StoredLanPair>>,
+    /// Cached latest published versions for external coding agent CLIs (15-min TTL).
+    driver_updates_cache: Mutex<Option<(Instant, Vec<DriverUpdateInfo>)>>,
     /// Graceful daemon shutdown signal watched by HTTP servers, LAN discovery, and background loops.
     shutdown_tx: watch::Sender<bool>,
 }
@@ -179,6 +182,7 @@ impl Supervisor {
             extra_http_listeners: Mutex::new(Vec::new()),
             lan_peers: RwLock::new(HashMap::new()),
             pending_lan_pairs: Mutex::new(HashMap::new()),
+            driver_updates_cache: Mutex::new(None),
             shutdown_tx,
         });
 

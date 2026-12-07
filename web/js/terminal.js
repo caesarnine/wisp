@@ -1,7 +1,20 @@
 // Unified ANSI SGR renderer & PTY WebSocket controller shared by Workbench & Setup terminals.
 import { escapeHtml, isTouchPrimary } from "./state.js";
 
-export function sanitizeAndRenderAnsi(raw) {
+function linkifyEscapedText(escaped) {
+  return escaped.replace(/https?:\/\/[^\s<>"'`)\]]+/g, (match) => {
+    let url = match;
+    let trail = "";
+    while (url.length > 0 && /[.,;:!?]$/.test(url)) {
+      trail = url.slice(-1) + trail;
+      url = url.slice(0, -1);
+    }
+    if (!url) return match;
+    return `<a class="term-link" href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>${trail}`;
+  });
+}
+
+export function sanitizeAndRenderAnsi(raw, { linkifyUrls = false } = {}) {
   let s = String(raw || "")
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
     .replace(/\x1b\[[0-9;?]*[A-LN-Za-ln-z]/g, "")
@@ -62,11 +75,12 @@ export function sanitizeAndRenderAnsi(raw) {
     }
     if (!part) continue;
     const esc = escapeHtml(part);
+    const body = linkifyUrls ? linkifyEscapedText(esc) : esc;
     const cls = [];
     if (bold) cls.push("ansi-bold");
     if (dim) cls.push("ansi-dim");
     if (fg !== null) cls.push(`ansi-fg-${fg}`);
-    html += cls.length > 0 ? `<span class="${cls.join(" ")}">${esc}</span>` : esc;
+    html += cls.length > 0 ? `<span class="${cls.join(" ")}">${body}</span>` : body;
   }
   return html;
 }
@@ -90,6 +104,7 @@ export function createTerminalController({
   statusDotEl = null,
   inputEl = null,
   clearOnOpen = true,
+  linkifyUrls = false,
   defaultCols = 90,
   defaultRows = 24,
   onExit = null,
@@ -115,7 +130,7 @@ export function createTerminalController({
     const wasNearBottom =
       forceScroll ||
       screenEl.scrollHeight - screenEl.scrollTop - screenEl.clientHeight < 48;
-    screenEl.innerHTML = sanitizeAndRenderAnsi(raw);
+    screenEl.innerHTML = sanitizeAndRenderAnsi(raw, { linkifyUrls });
     if (wasNearBottom) {
       screenEl.scrollTop = screenEl.scrollHeight;
     }
@@ -209,7 +224,10 @@ export function createTerminalController({
   }
 
   if (screenEl) {
-    screenEl.addEventListener("click", () => {
+    screenEl.addEventListener("click", (e) => {
+      if (e.target && e.target.closest && e.target.closest("a.term-link")) {
+        return;
+      }
       if (isTouchPrimary() && inputEl) {
         inputEl.focus();
       }
