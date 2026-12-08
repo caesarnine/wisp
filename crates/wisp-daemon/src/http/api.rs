@@ -10,11 +10,40 @@ use serde_json::Value;
 use std::sync::Arc;
 use wisp_proto::{
     ApprovalDecision, DeliveryPriority, PeerRole, PromptMode, SessionId, SessionPolicy,
-    WorkspaceSpec, deserialize_patch_opt,
+    UserSettings, WorkspaceSpec, deserialize_patch_opt,
 };
 
 pub(super) async fn get_info(State(sup): State<Arc<Supervisor>>) -> impl IntoResponse {
     Json(sup.node_info())
+}
+
+pub(super) async fn get_settings(State(sup): State<Arc<Supervisor>>) -> impl IntoResponse {
+    Json(sup.settings())
+}
+
+#[derive(Deserialize)]
+pub(super) struct UpdateSettingsRequest {
+    #[serde(default)]
+    default_permission_mode: Option<String>,
+    #[serde(default)]
+    default_worktree: Option<bool>,
+}
+
+pub(super) async fn update_settings(
+    State(sup): State<Arc<Supervisor>>,
+    Json(req): Json<UpdateSettingsRequest>,
+) -> Response {
+    let mut current: UserSettings = sup.settings();
+    if let Some(pm) = req.default_permission_mode {
+        current.default_permission_mode = pm;
+    }
+    if let Some(wt) = req.default_worktree {
+        current.default_worktree = wt;
+    }
+    match sup.update_settings(current) {
+        Ok(saved) => Json(saved).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
 }
 
 pub(super) async fn list_peers(State(sup): State<Arc<Supervisor>>) -> Response {
@@ -196,6 +225,8 @@ pub(super) struct SpawnSessionRequest {
     isolate_worktree: bool,
     #[serde(default)]
     branch: Option<String>,
+    #[serde(default)]
+    parent_session_id: Option<SessionId>,
 }
 
 pub(super) async fn create_session(
@@ -203,7 +234,7 @@ pub(super) async fn create_session(
     Json(req): Json<SpawnSessionRequest>,
 ) -> Response {
     match sup
-        .spawn_session_on_opts(
+        .spawn_session_on_opts_with_parent(
             req.node_id,
             req.title,
             req.thread_id,
@@ -217,6 +248,7 @@ pub(super) async fn create_session(
             None,
             req.isolate_worktree,
             req.branch,
+            req.parent_session_id,
         )
         .await
     {
@@ -272,6 +304,63 @@ pub(super) async fn delete_session(
     match sup.delete_session_routed(&id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => api_err(StatusCode::NOT_FOUND, format!("session '{id}' not found")),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ArchiveSessionRequest {
+    #[serde(default = "default_true_archive")]
+    archived: bool,
+}
+
+fn default_true_archive() -> bool {
+    true
+}
+
+pub(super) async fn archive_session(
+    State(sup): State<Arc<Supervisor>>,
+    Path(id): Path<SessionId>,
+    body: axum::body::Bytes,
+) -> Response {
+    let archived = if body.is_empty() {
+        true
+    } else {
+        serde_json::from_slice::<ArchiveSessionRequest>(&body)
+            .map(|r| r.archived)
+            .unwrap_or(true)
+    };
+    match sup.archive_session_routed(&id, archived).await {
+        Ok(summary) => Json(summary).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct OpenEditorRequest {
+    #[serde(default)]
+    editor: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OpenEditorResponse {
+    editor: String,
+}
+
+pub(super) async fn open_session_in_editor(
+    State(sup): State<Arc<Supervisor>>,
+    Path(id): Path<SessionId>,
+    body: axum::body::Bytes,
+) -> Response {
+    let editor = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<OpenEditorRequest>(&body)
+            .ok()
+            .and_then(|r| r.editor)
+    };
+    match sup.open_session_in_editor(&id, editor).await {
+        Ok(launched) => Json(OpenEditorResponse { editor: launched }).into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
 }

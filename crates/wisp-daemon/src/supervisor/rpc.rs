@@ -244,9 +244,10 @@ impl SupervisorRpc {
                         workspace_delta,
                         isolate_worktree,
                         branch,
+                        parent_session_id,
                     } => Ok(RpcResponse::Session {
                         session: sup
-                            .spawn_session_with_opts(
+                            .spawn_session_with_opts_and_parent(
                                 title,
                                 thread_id,
                                 driver,
@@ -259,6 +260,7 @@ impl SupervisorRpc {
                                 workspace_delta,
                                 isolate_worktree,
                                 branch,
+                                parent_session_id,
                             )
                             .await?,
                     }),
@@ -304,6 +306,12 @@ impl SupervisorRpc {
                         sup.delete_session(&session_id).await?;
                         Ok(RpcResponse::Ok)
                     }
+                    RpcRequest::ArchiveSession {
+                        session_id,
+                        archived,
+                    } => Ok(RpcResponse::Session {
+                        session: sup.archive_session(&session_id, archived)?,
+                    }),
                     RpcRequest::ForkSession {
                         source_session_id,
                         at_seq,

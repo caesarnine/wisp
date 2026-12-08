@@ -428,6 +428,14 @@ pub struct SessionSummary {
     pub owner_node: EndpointId,
     #[serde(default)]
     pub owner_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_started_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -507,6 +515,33 @@ pub struct DriverUpdateInfo {
     pub error: Option<String>,
 }
 
+fn default_permission_mode_setting() -> String {
+    "auto".into()
+}
+
+fn default_true_setting() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSettings {
+    /// Global default approval/autonomy mode for new sessions (`auto`, `accept_edits`, `ask`, `plan`, `bypass`).
+    #[serde(default = "default_permission_mode_setting")]
+    pub default_permission_mode: String,
+    /// Whether new sessions default to isolated git worktrees.
+    #[serde(default = "default_true_setting")]
+    pub default_worktree: bool,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            default_permission_mode: default_permission_mode_setting(),
+            default_worktree: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeInfo {
     pub node_id: EndpointId,
@@ -517,6 +552,8 @@ pub struct NodeInfo {
     pub cwd: Option<String>,
     #[serde(default)]
     pub home_dir: Option<String>,
+    #[serde(default)]
+    pub settings: UserSettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -907,6 +944,8 @@ pub enum RpcRequest {
         isolate_worktree: bool,
         #[serde(default)]
         branch: Option<String>,
+        #[serde(default)]
+        parent_session_id: Option<SessionId>,
     },
     ListEvents {
         session_id: SessionId,
@@ -962,6 +1001,10 @@ pub enum RpcRequest {
     },
     DeleteSession {
         session_id: SessionId,
+    },
+    ArchiveSession {
+        session_id: SessionId,
+        archived: bool,
     },
     ForkSession {
         source_session_id: SessionId,
@@ -1123,6 +1166,7 @@ pub enum WsServerMessage {
         peer_label: Option<String>,
     },
     DriversUpdated { drivers: Vec<DriverDescriptor> },
+    SettingsUpdated { settings: UserSettings },
     Pong,
 }
 

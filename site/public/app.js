@@ -11,8 +11,8 @@
   };
 
   const SHOT_CAPTIONS = {
-    web: "Embedded browser studio: paired machines in the sidebar, unified and split git diffs with inline comments, live model and review controls, and inline tool approvals.",
-    tui: "Native terminal UI (wisp tui): live light/dark theme toggle (T or /theme), Ctrl+K fuzzy session switcher, live / and @file autocomplete, inline git diffs, and single-keystroke approvals.",
+    web: "Embedded Neutral Studio web app: async Inbox with nested child agents, editorial timeline, word-level syntax-highlighted diffs with inline comments, integrated xterm terminal, and live model/approval controls.",
+    tui: "Type-First terminal UI (wisp tui, opt-in --vim): 5-bucket Async Inbox with child trees, 3-tier responsive split diffs, Ctrl+K/Ctrl+P palette, Ctrl+X leader chords, Ctrl+G $EDITOR compose, and OSC 11 auto-theming.",
   };
 
   const AGENT_PROMPT = [

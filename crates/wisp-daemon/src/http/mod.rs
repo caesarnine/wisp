@@ -8,7 +8,7 @@ use axum::extract::{ConnectInfo, FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post};
 use axum::{Json, Router};
 use serde::Serialize;
@@ -16,30 +16,14 @@ use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-const INDEX_HTML: &str = include_str!("../../../../web/index.html");
-const STYLES_CSS: &str = include_str!("../../../../web/styles.css");
-const APP_JS: &str = include_str!("../../../../web/app.js");
-const JS_STATE: &str = include_str!("../../../../web/js/state.js");
-const JS_MARKDOWN: &str = include_str!("../../../../web/js/markdown.js");
-const JS_TERMINAL: &str = include_str!("../../../../web/js/terminal.js");
-const JS_TIMELINE: &str = include_str!("../../../../web/js/timeline.js");
-const JS_APPROVALS: &str = include_str!("../../../../web/js/approvals.js");
-const JS_WORKBENCH: &str = include_str!("../../../../web/js/workbench.js");
-const JS_CONNECT: &str = include_str!("../../../../web/js/connect.js");
-const JS_COMPOSER: &str = include_str!("../../../../web/js/composer.js");
-const JS_SESSIONS: &str = include_str!("../../../../web/js/sessions.js");
-const JS_PALETTE: &str = include_str!("../../../../web/js/palette.js");
-const JS_WS: &str = include_str!("../../../../web/js/ws.js");
-const MANIFEST_JSON: &str = include_str!("../../../../web/manifest.webmanifest");
-const SW_JS: &str = include_str!("../../../../web/sw.js");
-const ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#111318"/><circle cx="22" cy="32" r="7" fill="#eceef2"/><circle cx="42" cy="22" r="5" fill="#60a5fa"/><circle cx="42" cy="42" r="5" fill="#34d399"/><path d="M28 29l9-5M28 35l9 5" stroke="#6c7385" stroke-width="2.5" stroke-linecap="round"/></svg>"##;
+mod embedded_web {
+    include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
+}
 
 pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
     Router::new()
         .route("/", get(serve_index))
-        .route("/styles.css", get(serve_css))
-        .route("/app.js", get(serve_js))
-        .route("/js/{file}", get(serve_js_module))
+        .route("/assets/{*path}", get(serve_asset))
         .route("/manifest.webmanifest", get(serve_manifest))
         .route("/sw.js", get(serve_sw))
         .route("/icon.svg", get(serve_icon))
@@ -58,6 +42,10 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
             post(auth::revoke_paired_client),
         )
         .route("/api/info", get(api::get_info))
+        .route(
+            "/api/settings",
+            get(api::get_settings).patch(api::update_settings),
+        )
         .route("/api/drivers/refresh", post(api::refresh_drivers))
         .route(
             "/api/drivers/updates",
@@ -76,6 +64,11 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
             patch(api::rename_session).delete(api::delete_session),
         )
         .route("/api/sessions/{id}/config", patch(api::update_session_config))
+        .route("/api/sessions/{id}/archive", post(api::archive_session))
+        .route(
+            "/api/sessions/{id}/open-editor",
+            post(api::open_session_in_editor),
+        )
         .route("/api/sessions/{id}/events", get(api::list_events))
         .route("/api/sessions/{id}/prompt", post(api::send_prompt))
         .route("/api/sessions/{id}/interrupt", post(api::interrupt_session))
@@ -272,12 +265,10 @@ async fn remote_auth_middleware(
         return api_err(status, msg);
     }
 
-    // Static UI shell, PWA files, auth endpoints, and per-session MCP bridge handle their own auth
+    // Static UI shell, bundled assets, PWA files, auth endpoints, and per-session MCP bridge handle their own auth
     let exempt = matches!(
         path.as_str(),
-        "/" | "/styles.css"
-            | "/app.js"
-            | "/manifest.webmanifest"
+        "/" | "/manifest.webmanifest"
             | "/sw.js"
             | "/icon.svg"
             | "/pair-client"
@@ -285,7 +276,7 @@ async fn remote_auth_middleware(
             | "/api/auth/login"
             | "/api/auth/logout"
             | "/api/mcp/call"
-    ) || path.starts_with("/js/");
+    ) || path.starts_with("/assets/");
 
     if exempt {
         return next.run(req).await;
@@ -310,65 +301,42 @@ async fn remote_auth_middleware(
     next.run(req).await
 }
 
-async fn serve_index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+fn serve_embedded(rel: &str, cache_control: &'static str) -> Response {
+    match embedded_web::get_web_asset(rel) {
+        Some((mime, bytes)) => (
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, cache_control),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
-async fn serve_css() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLES_CSS)
+async fn serve_index() -> Response {
+    serve_embedded("index.html", "no-cache")
 }
 
-async fn serve_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
-        APP_JS,
+async fn serve_asset(Path(path): Path<String>) -> Response {
+    let clean = path.trim_start_matches('/');
+    serve_embedded(
+        &format!("assets/{clean}"),
+        "public, max-age=31536000, immutable",
     )
 }
 
-async fn serve_js_module(Path(file): Path<String>) -> Response {
-    let body = match file.as_str() {
-        "state.js" => JS_STATE,
-        "markdown.js" => JS_MARKDOWN,
-        "terminal.js" => JS_TERMINAL,
-        "timeline.js" => JS_TIMELINE,
-        "approvals.js" => JS_APPROVALS,
-        "workbench.js" => JS_WORKBENCH,
-        "connect.js" => JS_CONNECT,
-        "composer.js" => JS_COMPOSER,
-        "sessions.js" => JS_SESSIONS,
-        "palette.js" => JS_PALETTE,
-        "ws.js" => JS_WS,
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-    (
-        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
-        body,
-    )
-        .into_response()
+async fn serve_manifest() -> Response {
+    serve_embedded("manifest.webmanifest", "no-cache")
 }
 
-async fn serve_manifest() -> impl IntoResponse {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "application/manifest+json; charset=utf-8",
-        )],
-        MANIFEST_JSON,
-    )
+async fn serve_sw() -> Response {
+    serve_embedded("sw.js", "no-cache")
 }
 
-async fn serve_sw() -> impl IntoResponse {
-    (
-        [
-            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        SW_JS,
-    )
-}
-
-async fn serve_icon() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, "image/svg+xml")], ICON_SVG)
+async fn serve_icon() -> Response {
+    serve_embedded("icon.svg", "public, max-age=86400")
 }
 
 #[derive(Serialize)]
@@ -384,4 +352,23 @@ pub(super) fn api_err(status: StatusCode, err: impl std::fmt::Display) -> Respon
         }),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_web_dist_contains_spa_shell_and_pwa_assets() {
+        let (mime, html_bytes) = embedded_web::get_web_asset("index.html")
+            .expect("index.html should be embedded from web/dist");
+        assert_eq!(mime, "text/html; charset=utf-8");
+        let html = std::str::from_utf8(html_bytes).expect("valid utf8 html");
+        assert!(html.contains(r#"<div id="root"></div>"#));
+        assert!(html.contains("/assets/"));
+
+        assert!(embedded_web::get_web_asset("manifest.webmanifest").is_some());
+        assert!(embedded_web::get_web_asset("sw.js").is_some());
+        assert!(embedded_web::get_web_asset("icon.svg").is_some());
+    }
 }

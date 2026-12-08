@@ -2,20 +2,20 @@
 
 Claude Code, Codex, Pi, and OpenCode across your machines.
 
-Bring your own subscriptions and local CLIs. One Rust binary links your laptop, servers, and phone over encrypted Iroh QUIC: no accounts, no API proxy. Each machine runs the official coding CLIs you already have signed in (Claude Pro/Max, ChatGPT Plus/Pro, or provider API keys), backed by a local SQLite WAL event log and embedded Web UI, native terminal UI (`wisp tui`), and QR-paired mobile approvals.
+Bring your own subscriptions and local CLIs. One Rust binary links your laptop, servers, and phone over encrypted Iroh QUIC: no accounts, no API proxy. Each machine runs the official coding CLIs you already have signed in (Claude Pro/Max, ChatGPT Plus/Pro, or provider API keys), backed by a local SQLite WAL event log, an embedded async-first Web UI, a Type-First terminal UI (`wisp tui`), and a QR-paired mobile companion.
 
 Website: https://wisp.binal.pub | Agent guide: https://wisp.binal.pub/llms.txt
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/desktop-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/img/desktop-light.png" />
-  <img alt="Wisp Web UI showing paired machines, a Claude Code session awaiting approval, and a git diff review pane" src="docs/img/desktop-light.png" />
+  <img alt="Wisp Web UI showing the async Inbox sidebar with nested cross-machine child sessions, an editorial Claude Code thread, and a syntax-highlighted git diff drawer" src="docs/img/desktop-light.png" />
 </picture>
 
 - **Bring your own subscriptions:** Runs your local `claude`, `codex`, `pi`, and `opencode` binaries directly on each machine using your existing Claude Pro/Max, ChatGPT Plus/Pro, or API credentials. Zero API proxy.
-- **Different harnesses, any machine:** Every managed session gets a scoped stdio MCP bridge so Codex, Claude Code, Pi, and OpenCode can message and spawn each other natively, locally or across paired machines.
-- **Manage every machine from one place:** Audit versions (`wisp agents --check-updates`), run native upgrades (`wisp upgrade all --node all`), pair servers over SSH (`wisp add-node`), and move active sessions before closing your laptop (`wisp drain`).
-- **Web UI, TUI, and Phone:** Embedded browser studio on `127.0.0.1:7420`, native `wisp tui` with live theme switching (`T` / `/theme`), and QR-paired phone approvals over Wi-Fi or Tailscale.
+- **Different harnesses, any machine:** Every managed session gets a scoped stdio MCP bridge so Codex, Claude Code, Pi, and OpenCode can message and spawn each other natively, locally or across paired machines—with linked child runs visible both under their parent in `Inbox` and under their host server in `Machines`.
+- **Async-first Inbox, built for parallel agents:** Launch sessions in auto-approve worktrees by default, check back asynchronously via `Needs you`, `Ready`, `Working`, and `Open` buckets, archive with undo (`e`), and review word-level syntax-highlighted diffs with inline line comments.
+- **Web UI, TUI, and Phone:** Embedded browser studio on `127.0.0.1:7420`, Type-First `wisp tui` with 3-tier responsive splits and opt-in `--vim` mode, and a QR-paired mobile Inbox PWA over Wi-Fi or Tailscale.
 
 ## Install
 
@@ -50,7 +50,7 @@ The same `wisp_send` and `wisp_reply` calls work identically whether both sessio
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/agents-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/img/agents-light.png" />
-  <img alt="Wisp cross-harness thread showing Codex on a remote server messaging Claude Code on a MacBook and receiving its correlated reply live" src="docs/img/agents-light.png" />
+  <img alt="Wisp Machines view showing a cross-machine Codex session spawned on @gpu-box with parent provenance, verifying a patch from Claude Code on @macbook and replying live over MCP" src="docs/img/agents-light.png" />
 </picture>
 
 Scoped MCP tools per session: `wisp_list_peers`, `wisp_spawn`, `wisp_send`, `wisp_reply`, `wisp_share_artifact`, `wisp_expose_port`, and `wisp_thread_status`.
@@ -82,21 +82,21 @@ If you do not have SSH access to a machine, run `wisp pair` for a one-time `wisp
 
 ## Terminal UI (`wisp tui`)
 
-Run `wisp tui` for a full-screen terminal client backed by the same local daemon, with live light/dark theme switching (`T` or `/theme`), a `Ctrl+K` fuzzy session switcher, and live `/` slash and `@file` autocomplete.
+Run `wisp tui` for a full-screen Type-First terminal client backed by the same local daemon (pass `wisp tui --vim` if you prefer modal Vim-style browsing). It features a 5-bucket Async Inbox (`Needs you`, `Ready`, `Working`, `Open`, `Archived`) with 1-row child trees, 3-tier responsive split panes (thread + diff or child inspector side-by-side on wide terminals), live OSC 11 auto-theming (`T` or `/theme`), Kitty keyboard protocol negotiation, and `$TMUX`-aware OSC 52 clipboard support.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/tui-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/img/tui-light.png" />
-  <img alt="Wisp Terminal UI showing paired machines, collapsed reasoning, structured tool calls, model and review controls, and an approval prompt" src="docs/img/tui-dark.png" />
+  <img alt="Wisp Terminal UI showing the 3-pane responsive layout with Async Inbox, nested child agent row, editorial thread, inline approval dock, live git diff split, and Type-First composer" src="docs/img/tui-dark.png" />
 </picture>
 
-Key shortcuts: `Ctrl+K` fuzzy session switcher, `i` compose prompt (`/` slash and `@file` autocomplete), `a`/`s`/`d` allow once / allow session / deny approval, `!` jump to next approval/failure/unread completion, `c` model/effort/review picker, `v` git diff view, `T` (or `/theme`) toggle light/dark theme, `n` new session, `m` move session, `F` machines and agents, `?` help.
+Key shortcuts: start typing immediately to compose (`Enter` send, `Shift+Enter` or `Ctrl+J` newline, `/` slash and `@file` autocomplete), `Ctrl+K` / `Ctrl+P` fuzzy command & session palette from anywhere, `Ctrl+X` leader chords with a live Which-Key bar (`d` diff split, `i` child inspect, `e` archive, `u` undo archive, `m` move, `f` fleet), `Ctrl+G` edit prompt in `$EDITOR`, `Esc` browse mode (`j`/`k`, `c` inline diff comment, `r` mark file reviewed, `a`/`s`/`d` approval actions, `!` next attention, `T` cycle theme, `?` help).
 
-## Approve from your phone
+## Check in from your phone
 
-1. Click **Phone** in the Web UI (or start with `wisp up --remote`).
+1. Click the **Phone** icon in the Web UI sidebar footer (or start with `wisp up --remote`).
 2. Scan the QR code over Wi-Fi or Tailscale.
-3. Add it to your home screen for a compact mobile composer and inline diff review: inspect edits, allow or deny shell commands, change model or review settings, and send follow-up prompts away from your desk.
+3. Add it to your home screen for an Inbox-first mobile companion: scan `Needs you`, `Ready`, and `Working` cards (with tappable child rows and swipe-to-archive), dispatch new agents by voice or text, review wrapped inline diffs, switch models or approval modes, and handle any exceptions away from your desk.
 
 `127.0.0.1` stays passwordless on your machine by default (pass `--require-auth` to require a token locally too), while remote browsers authenticate via an `HttpOnly` signed cookie or `0600` bearer token.
 
@@ -140,9 +140,10 @@ Workspace crates:
 - `crates/wisp-net`: Iroh QUIC transport (RPC, blobs, port tunnels, PTY)
 - `crates/wisp-drivers`: adapters and diagnostics for Claude Code, Codex, Pi, ACP, and Mock
 - `crates/wisp-mcp`: per-session stdio MCP bridge (`wisp mcp-bridge`)
-- `crates/wisp-daemon`: session supervisor, LAN discovery, remote auth, HTTP/WS API, and embedded `web/` UI
-- `crates/wisp-tui`: `ratatui` terminal client
+- `crates/wisp-daemon`: session supervisor, LAN discovery, remote auth, HTTP/WS API, and embedded React/TypeScript `web/` bundle (`web/dist/` is pre-built in git so `cargo install` needs no Node.js)
+- `crates/wisp-tui`: `ratatui` Type-First terminal client
 - `crates/wisp-cli`: CLI entrypoint
+- `web/`: React + TypeScript + Tailwind v4 frontend (`npm --prefix web run build` updates `web/dist/`)
 
 </details>
 

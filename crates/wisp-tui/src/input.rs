@@ -1,8 +1,9 @@
 use crate::api::{self, ActionResult, ApiClient};
 use crate::state::{
-    App, CompletionItem, CompletionKind, ConfigSection, FleetModal, Focus, InputMode, MainView,
-    Modal, MoveModal, NewSessionField, QuickSwitcherModal, TextInput, build_effort_options,
-    build_simple_mode_options, build_simple_model_options,
+    App, CompletionItem, CompletionKind, ConfigSection, DiffCommentChip, FleetModal, Focus,
+    InputMode, InspectTarget, MainView, Modal, MoveModal, NewSessionField, QuickSwitcherModal,
+    RightSplit, TextInput, build_effort_options, build_simple_mode_options,
+    build_simple_model_options,
 };
 use crate::theme;
 use crate::ui::modals::{SwitcherAction, build_quick_switcher_items};
@@ -18,7 +19,8 @@ const SLASH_SPECS: &[(&str, &str)] = &[
     ("/model", "Switch or configure model"),
     ("/effort", "Switch reasoning effort"),
     ("/mode", "Switch review mode"),
-    ("/diff", "Toggle Git Changes diff view"),
+    ("/diff", "Toggle Git Changes diff split"),
+    ("/archive", "Archive or restore active session"),
     ("/push", "Push current git branch upstream"),
     ("/new", "Start a new session"),
     ("/rename", "Rename active session"),
@@ -43,8 +45,12 @@ pub fn handle_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
         return false;
     }
 
-    // Contextual Ctrl+C: modal → drawer → popover → filter → clear draft → interrupt → double-tap quit
+    // Contextual Ctrl+C: leader → modal → drawer → popover → filter → clear draft → interrupt → double-tap quit
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if app.leader_pending.take().is_some() {
+            app.last_ctrl_c = None;
+            return false;
+        }
         if app.modal.is_some() {
             app.modal = None;
             app.last_ctrl_c = None;
@@ -91,22 +97,35 @@ pub fn handle_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
             return true;
         }
         app.last_ctrl_c = Some(Instant::now());
-        app.set_toast("Press Ctrl+C again to quit (or [q] in Normal mode)", false);
+        app.set_toast("Press Ctrl+C again to quit (or Ctrl+X q)", false);
         return false;
     }
     app.last_ctrl_c = None;
 
     if app.modal.is_some() {
+        app.leader_pending = None;
         handle_modal_key(app, key, ctx);
         return false;
     }
 
-    // Global Ctrl+K Quick Switcher in Normal / Filter modes (usable at any terminal width!)
-    if app.input_mode != InputMode::Insert
-        && key.modifiers.contains(KeyModifiers::CONTROL)
-        && key.code == KeyCode::Char('k')
+    // Active Ctrl+X leader chord dispatch (Which-Key)
+    if app.leader_pending.take().is_some() {
+        return handle_leader_key(app, key, ctx);
+    }
+
+    // Global Ctrl+X Leader chord (works in Type, Browse, and Filter modes)
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
+        app.completion.close();
+        app.leader_pending = Some(Instant::now());
+        return false;
+    }
+
+    // Global Ctrl+K and Ctrl+P Command Palette / Quick Switcher (works EVERYWHERE, including Type mode!)
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('p'))
     {
         app.sidebar_overlay = false;
+        app.completion.close();
         app.modal = Some(Modal::QuickSwitcher(QuickSwitcherModal {
             query: TextInput::default(),
             selected: 0,
@@ -127,12 +146,124 @@ pub fn handle_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
     }
 }
 
+fn handle_leader_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
+    match key.code {
+        KeyCode::Esc => {}
+        KeyCode::Char('q') => return true,
+        KeyCode::Char('d') | KeyCode::Char('v') => toggle_diff_view(app, ctx),
+        KeyCode::Char('a') => trigger_archive_toggle(app, ctx),
+        KeyCode::Char('u') => trigger_undo_archive(app, ctx),
+        KeyCode::Char('n') => {
+            app.modal = Some(Modal::NewSession(app.build_new_session_modal()));
+        }
+        KeyCode::Char('f') => open_fleet_modal(app, ctx),
+        KeyCode::Char('m') | KeyCode::Char('c') => {
+            if let Some(cm) = app.build_config_modal() {
+                app.modal = Some(Modal::Config(cm));
+            } else {
+                app.set_toast("Select a session first", false);
+            }
+        }
+        KeyCode::Char('e') => {
+            app.pending_editor_launch = true;
+        }
+        KeyCode::Char('!') => {
+            if let Some(sid) = app.jump_next_attention() {
+                app.main_view = MainView::Chat;
+                app.sidebar_overlay = false;
+                load_if_needed(app, &sid, ctx);
+            } else {
+                app.set_toast("All caught up — no approvals, failures, or unread sessions", false);
+            }
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            if let Some(sid) = app.select_next_session(1) {
+                load_if_needed(app, &sid, ctx);
+            }
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            if let Some(sid) = app.select_next_session(-1) {
+                load_if_needed(app, &sid, ctx);
+            }
+        }
+        KeyCode::Char('b') => {
+            if app.last_terminal_width < 88 {
+                app.sidebar_overlay = !app.sidebar_overlay;
+            } else {
+                app.sidebar_visible = !app.sidebar_visible;
+            }
+        }
+        KeyCode::Char('g') => {
+            app.sort_mode = app.sort_mode.next();
+            app.sort_sessions();
+            app.set_toast(format!("Grouping: {}", app.sort_mode.label()), false);
+        }
+        KeyCode::Char('y') => trigger_osc52_yank(app),
+        KeyCode::Char('M') => {
+            app.mouse_captured = !app.mouse_captured;
+            app.pending_mouse_toggle = Some(app.mouse_captured);
+            app.set_toast(
+                if app.mouse_captured {
+                    "Mouse capture ON"
+                } else {
+                    "Mouse capture OFF — drag to select text"
+                },
+                false,
+            );
+        }
+        KeyCode::Char('o') => {
+            app.expand_tools = !app.expand_tools;
+            app.set_toast(
+                if app.expand_tools {
+                    "Tool output expanded"
+                } else {
+                    "Tool output compact"
+                },
+                false,
+            );
+        }
+        KeyCode::Char('t') => {
+            app.expand_thinking = !app.expand_thinking;
+            app.set_toast(
+                if app.expand_thinking {
+                    "Thinking expanded"
+                } else {
+                    "Thinking collapsed"
+                },
+                false,
+            );
+        }
+        KeyCode::Char('T') => {
+            app.theme_mode = app.theme_mode.next();
+            app.set_toast(format!("Theme: {}", app.theme_mode.label()), false);
+        }
+        KeyCode::Char('x') => {
+            if let Some(sid) = app.active_session_id.clone() {
+                app.busy_ops += 1;
+                api::spawn_interrupt(ctx.api.clone(), ctx.tx.clone(), sid);
+            }
+        }
+        KeyCode::Char('p') => {
+            if let Some(sid) = app.active_session_id.clone() {
+                app.busy_ops += 1;
+                api::spawn_hibernate(ctx.api.clone(), ctx.tx.clone(), sid);
+            }
+        }
+        KeyCode::Char('?') => {
+            app.modal = Some(Modal::Help { scroll: 0 });
+        }
+        _ => {}
+    }
+    false
+}
+
 pub fn handle_paste(app: &mut App, text: &str) {
     if let Some(ref mut modal) = app.modal {
         match modal {
             Modal::Rename { input, .. }
             | Modal::Commit { input, .. }
-            | Modal::DenyReason { input, .. } => {
+            | Modal::DenyReason { input, .. }
+            | Modal::DiffComment { input, .. } => {
                 input.insert_str(text.trim_end_matches(['\r', '\n']));
             }
             Modal::QuickSwitcher(m) => {
@@ -181,7 +312,7 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent, ctx: &InputCtx<'_>) {
     let pos = (ev.column, ev.row);
     match ev.kind {
         MouseEventKind::ScrollUp => {
-            if app.main_view == MainView::Diff {
+            if rect_contains(app.regions.diff_pane, pos) || app.main_view == MainView::Diff {
                 app.diff_scroll = app.diff_scroll.saturating_sub(3);
             } else {
                 app.auto_follow = false;
@@ -189,8 +320,8 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent, ctx: &InputCtx<'_>) {
             }
         }
         MouseEventKind::ScrollDown => {
-            if app.main_view == MainView::Diff {
-                app.diff_scroll = app.diff_scroll.saturating_add(3).min(app.last_max_scroll);
+            if rect_contains(app.regions.diff_pane, pos) || app.main_view == MainView::Diff {
+                app.diff_scroll = app.diff_scroll.saturating_add(3).min(app.diff_last_max_scroll);
             } else {
                 app.scroll_offset = app.scroll_offset.saturating_add(3).min(app.last_max_scroll);
                 if app.scroll_offset >= app.last_max_scroll {
@@ -251,6 +382,20 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent, ctx: &InputCtx<'_>) {
                 toggle_diff_view(app, ctx);
                 return;
             }
+            if let Some((_, target)) = app
+                .regions
+                .sidebar_child_rows
+                .iter()
+                .find(|(r, _)| rect_contains(*r, pos))
+                .cloned()
+            {
+                if let InspectTarget::Linked(ref child_sid) = target {
+                    load_if_needed(app, child_sid, ctx);
+                }
+                app.right_split = RightSplit::Inspect(target);
+                app.sidebar_overlay = false;
+                return;
+            }
             if let Some((_, sid)) = app
                 .regions
                 .sidebar_rows
@@ -259,7 +404,6 @@ pub fn handle_mouse(app: &mut App, ev: MouseEvent, ctx: &InputCtx<'_>) {
                 .cloned()
             {
                 app.focus = Focus::Sidebar;
-                app.input_mode = InputMode::Normal;
                 app.sidebar_overlay = false;
                 app.select_session_id(sid.clone());
                 load_if_needed(app, &sid, ctx);
@@ -284,14 +428,22 @@ fn rect_contains(r: ratatui::layout::Rect, (x, y): (u16, u16)) -> bool {
 }
 
 fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
-    // Ctrl+D / Ctrl+U half-page scrolling in both Chat & Diff views
+    let diff_open = app.main_view == MainView::Diff || app.right_split == RightSplit::Diff;
+
+    // Ctrl+D / Ctrl+U half-page scrolling in Browse mode
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
             KeyCode::Char('d') => {
-                if app.main_view == MainView::Diff {
-                    app.diff_scroll = app.diff_scroll.saturating_add(12).min(app.last_max_scroll);
+                if diff_open {
+                    app.diff_scroll = app
+                        .diff_scroll
+                        .saturating_add(12)
+                        .min(app.diff_last_max_scroll);
                 } else {
-                    app.scroll_offset = app.scroll_offset.saturating_add(12).min(app.last_max_scroll);
+                    app.scroll_offset = app
+                        .scroll_offset
+                        .saturating_add(12)
+                        .min(app.last_max_scroll);
                     if app.scroll_offset >= app.last_max_scroll {
                         app.auto_follow = true;
                         app.unseen_below = false;
@@ -300,7 +452,7 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
                 return false;
             }
             KeyCode::Char('u') => {
-                if app.main_view == MainView::Diff {
+                if diff_open {
                     app.diff_scroll = app.diff_scroll.saturating_sub(12);
                 } else {
                     app.auto_follow = false;
@@ -317,7 +469,9 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
             app.sidebar_overlay = false;
             app.focus = Focus::Timeline;
         }
-        KeyCode::Char('q') => return true,
+        KeyCode::Esc if app.right_split != RightSplit::None => {
+            app.right_split = RightSplit::None;
+        }
         KeyCode::Char('?') => {
             app.modal = Some(Modal::Help { scroll: 0 });
         }
@@ -341,7 +495,7 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
             app.sidebar_overlay = false;
         }
         KeyCode::Tab => {
-            if app.main_view == MainView::Diff && app.focus != Focus::Sidebar {
+            if diff_open && app.focus != Focus::Sidebar {
                 switch_diff_file(app, 1);
             } else {
                 app.focus = match app.focus {
@@ -355,25 +509,25 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
             }
         }
         KeyCode::BackTab => {
-            if app.main_view == MainView::Diff && app.focus != Focus::Sidebar {
+            if diff_open && app.focus != Focus::Sidebar {
                 switch_diff_file(app, -1);
             } else {
                 cycle_review_mode(app, ctx);
             }
         }
-        KeyCode::Char(']') if app.main_view == MainView::Diff => {
+        KeyCode::Char(']') if diff_open => {
             switch_diff_file(app, 1);
         }
-        KeyCode::Char('[') if app.main_view == MainView::Diff => {
+        KeyCode::Char('[') if diff_open => {
             switch_diff_file(app, -1);
         }
-        KeyCode::Char('n') if app.main_view == MainView::Diff => {
+        KeyCode::Char('n') if diff_open => {
             jump_diff_hunk(app, 1);
         }
-        KeyCode::Char('N') if app.main_view == MainView::Diff => {
+        KeyCode::Char('N') if diff_open => {
             jump_diff_hunk(app, -1);
         }
-        KeyCode::Char('w') if app.main_view == MainView::Diff => {
+        KeyCode::Char('w') if diff_open => {
             app.diff_wrap = !app.diff_wrap;
             app.set_toast(
                 if app.diff_wrap {
@@ -384,7 +538,7 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
                 false,
             );
         }
-        KeyCode::Char('s') if app.main_view == MainView::Diff => {
+        KeyCode::Char('s') if diff_open => {
             app.diff_scope = app.diff_scope.toggle();
             app.diff_selected_file = 0;
             app.diff_file_scroll = 0;
@@ -426,8 +580,8 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
             app.set_toast(format!("Grouping: {}", app.sort_mode.label()), false);
         }
         KeyCode::Char('j') | KeyCode::Down => {
-            if app.main_view == MainView::Diff && app.focus != Focus::Sidebar {
-                app.diff_scroll = app.diff_scroll.saturating_add(1).min(app.last_max_scroll);
+            if diff_open && app.focus != Focus::Sidebar {
+                app.diff_scroll = app.diff_scroll.saturating_add(1).min(app.diff_last_max_scroll);
             } else if app.focus == Focus::Timeline {
                 app.scroll_offset = app.scroll_offset.saturating_add(1).min(app.last_max_scroll);
                 if app.scroll_offset >= app.last_max_scroll {
@@ -439,7 +593,7 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
             }
         }
         KeyCode::Char('k') | KeyCode::Up => {
-            if app.main_view == MainView::Diff && app.focus != Focus::Sidebar {
+            if diff_open && app.focus != Focus::Sidebar {
                 app.diff_scroll = app.diff_scroll.saturating_sub(1);
             } else if app.focus == Focus::Timeline {
                 app.auto_follow = false;
@@ -449,7 +603,7 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
             }
         }
         KeyCode::PageUp => {
-            if app.main_view == MainView::Diff {
+            if diff_open {
                 app.diff_scroll = app.diff_scroll.saturating_sub(12);
             } else {
                 app.auto_follow = false;
@@ -457,8 +611,8 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
             }
         }
         KeyCode::PageDown => {
-            if app.main_view == MainView::Diff {
-                app.diff_scroll = app.diff_scroll.saturating_add(12).min(app.last_max_scroll);
+            if diff_open {
+                app.diff_scroll = app.diff_scroll.saturating_add(12).min(app.diff_last_max_scroll);
             } else {
                 app.scroll_offset = app.scroll_offset.saturating_add(12).min(app.last_max_scroll);
                 if app.scroll_offset >= app.last_max_scroll {
@@ -468,8 +622,8 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
             }
         }
         KeyCode::Char('G') | KeyCode::End => {
-            if app.main_view == MainView::Diff {
-                app.diff_scroll = app.last_max_scroll;
+            if diff_open {
+                app.diff_scroll = app.diff_last_max_scroll;
             } else {
                 app.auto_follow = true;
                 app.unseen_below = false;
@@ -500,7 +654,9 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
             app.theme_mode = app.theme_mode.next();
             app.set_toast(format!("Theme: {}", app.theme_mode.label()), false);
         }
-        KeyCode::Char('e') => {
+        KeyCode::Char('e') => trigger_archive_toggle(app, ctx),
+        KeyCode::Char('u') if !diff_open => trigger_undo_archive(app, ctx),
+        KeyCode::Char('o') => {
             app.expand_tools = !app.expand_tools;
             app.set_toast(
                 if app.expand_tools {
@@ -528,18 +684,55 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
         KeyCode::Enter => {
             if app.focus == Focus::Sidebar {
                 app.sidebar_overlay = false;
-                app.focus = Focus::Timeline;
+                if app.vim_mode {
+                    app.focus = Focus::Timeline;
+                } else {
+                    app.input_mode = InputMode::Insert;
+                    app.focus = Focus::Composer;
+                }
             } else if !app.active_approvals().is_empty() {
                 open_approval_inspector(app);
+            } else if !app.vim_mode && app.active_session().is_some() {
+                app.input_mode = InputMode::Insert;
+                app.focus = Focus::Composer;
             }
         }
         KeyCode::Char('a') => trigger_approval(app, ApprovalDecision::AllowOnce, ctx),
-        KeyCode::Char('s') | KeyCode::Char('A') => {
-            trigger_approval(app, ApprovalDecision::AllowSession, ctx)
+        KeyCode::Char('s') => trigger_approval(app, ApprovalDecision::AllowSession, ctx),
+        KeyCode::Char('A') => {
+            if !app.active_approvals().is_empty() {
+                trigger_approval(app, ApprovalDecision::AllowSession, ctx);
+            } else {
+                app.show_archived_sidebar = !app.show_archived_sidebar;
+                app.set_toast(
+                    if app.show_archived_sidebar {
+                        "Showing archived sessions"
+                    } else {
+                        "Hiding archived sessions"
+                    },
+                    false,
+                );
+            }
         }
         KeyCode::Char('d') => trigger_approval(app, ApprovalDecision::Deny { reason: None }, ctx),
         KeyCode::Char('c') => {
-            if let Some(cm) = app.build_config_modal() {
+            if diff_open {
+                if let Some(sid) = app.active_session_id.clone() {
+                    if let Some(file) = app
+                        .diffs
+                        .get(&sid)
+                        .and_then(|d| d.files.get(app.diff_selected_file))
+                        .map(|f| f.path.clone())
+                    {
+                        app.modal = Some(Modal::DiffComment {
+                            file,
+                            line: app.diff_cursor_line.max(1),
+                            snippet: app.diff_cursor_snippet.clone(),
+                            input: TextInput::default(),
+                        });
+                    }
+                }
+            } else if let Some(cm) = app.build_config_modal() {
                 app.modal = Some(Modal::Config(cm));
             } else {
                 app.set_toast("Select a session first", false);
@@ -549,22 +742,49 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
             app.modal = Some(Modal::NewSession(app.build_new_session_modal()));
         }
         KeyCode::Char('r') => {
-            if app.main_view == MainView::Diff {
+            if diff_open {
                 if let Some(sid) = app.active_session_id.clone() {
-                    app.busy_ops += 1;
-                    api::spawn_load_diff_scoped(
-                        ctx.api.clone(),
-                        ctx.tx.clone(),
-                        sid,
-                        app.diff_scope.as_str(),
-                        false,
-                    );
+                    if let Some(path) = app
+                        .diffs
+                        .get(&sid)
+                        .and_then(|d| d.files.get(app.diff_selected_file))
+                        .map(|f| f.path.clone())
+                    {
+                        let key = format!("{sid}::{path}");
+                        let added = if app.diff_reviewed_files.contains(&key) {
+                            app.diff_reviewed_files.remove(&key);
+                            false
+                        } else {
+                            app.diff_reviewed_files.insert(key);
+                            true
+                        };
+                        app.set_toast(
+                            if added {
+                                format!("Marked {path} reviewed ✓")
+                            } else {
+                                format!("Unmarked {path}")
+                            },
+                            false,
+                        );
+                    }
                 }
             } else if let Some(s) = app.active_session().cloned() {
                 app.modal = Some(Modal::Rename {
                     session_id: s.session_id,
                     input: TextInput::new(s.title),
                 });
+            }
+        }
+        KeyCode::Char('R') if diff_open => {
+            if let Some(sid) = app.active_session_id.clone() {
+                app.busy_ops += 1;
+                api::spawn_load_diff_scoped(
+                    ctx.api.clone(),
+                    ctx.tx.clone(),
+                    sid,
+                    app.diff_scope.as_str(),
+                    false,
+                );
             }
         }
         KeyCode::Delete => {
@@ -595,7 +815,7 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
                 api::spawn_pull_back(ctx.api.clone(), ctx.tx.clone(), sid);
             }
         }
-        KeyCode::Char('u') if app.main_view == MainView::Diff => {
+        KeyCode::Char('u') if diff_open => {
             if let Some(sid) = app.active_session_id.clone() {
                 let path = app
                     .diffs
@@ -606,18 +826,6 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
                     session_id: sid,
                     path,
                 });
-            }
-        }
-        KeyCode::Char('p') => {
-            if let Some(sid) = app.active_session_id.clone() {
-                app.busy_ops += 1;
-                api::spawn_hibernate(ctx.api.clone(), ctx.tx.clone(), sid);
-            }
-        }
-        KeyCode::Char('x') => {
-            if let Some(sid) = app.active_session_id.clone() {
-                app.busy_ops += 1;
-                api::spawn_interrupt(ctx.api.clone(), ctx.tx.clone(), sid);
             }
         }
         KeyCode::Char('m') => open_move_modal(app, false),
@@ -633,19 +841,8 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
                 open_move_modal(app, true);
             }
         }
-        KeyCode::Char('o') => trigger_forward_latest_port(app, ctx),
-        KeyCode::Char('F') => {
-            app.modal = Some(Modal::Fleet(FleetModal {
-                selected_node: 0,
-                updates: Vec::new(),
-                tunnels: Vec::new(),
-                lan_peers: Vec::new(),
-                lan_pending: app.lan_pending.clone(),
-                checking_updates: false,
-            }));
-            app.busy_ops += 1;
-            api::spawn_load_fleet(ctx.api.clone(), ctx.tx.clone(), false);
-        }
+        KeyCode::Char('F') => open_fleet_modal(app, ctx),
+        KeyCode::Char('O') => trigger_forward_latest_port(app, ctx),
         _ => {}
     }
     false
@@ -698,14 +895,24 @@ fn handle_insert_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) {
                 PromptMode::Steer => PromptMode::FollowUp,
             };
         }
+        KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.pending_editor_launch = true;
+        }
+        KeyCode::PageUp => {
+            app.auto_follow = false;
+            app.scroll_offset = app.scroll_offset.saturating_sub(12);
+        }
+        KeyCode::PageDown => {
+            app.scroll_offset = app.scroll_offset.saturating_add(12).min(app.last_max_scroll);
+            if app.scroll_offset >= app.last_max_scroll {
+                app.auto_follow = true;
+                app.unseen_below = false;
+            }
+        }
         KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             // Universal Ctrl+J newline (works even when terminal swallows Shift+Enter!)
             app.composer.insert_char('\n');
             app.completion.close();
-        }
-        KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.composer.delete_to_end();
-            update_completion(app, ctx);
         }
         KeyCode::Enter
             if key.modifiers.contains(KeyModifiers::SHIFT)
@@ -716,7 +923,7 @@ fn handle_insert_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) {
         }
         KeyCode::Enter => {
             let text = app.composer.text.trim().to_string();
-            if text.is_empty() {
+            if text.is_empty() && app.composer_comments.is_empty() {
                 return;
             }
             app.completion.close();
@@ -724,19 +931,44 @@ fn handle_insert_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) {
             app.history_idx = None;
             app.history_draft.clear();
 
-            if text.starts_with('/') {
+            if text.starts_with('/') && app.composer_comments.is_empty() {
                 handle_slash_command(app, &text, ctx);
                 return;
             }
-            match try_send_at_mention(app, &text, ctx) {
+
+            // Prepend attached inline diff comment chips if any
+            let final_text = if app.composer_comments.is_empty() {
+                text.clone()
+            } else {
+                let chips: Vec<String> = app
+                    .composer_comments
+                    .drain(..)
+                    .map(|c| {
+                        if c.snippet.trim().is_empty() {
+                            format!("- `{}:{}`: {}", c.file, c.line, c.note)
+                        } else {
+                            format!("- `{}:{}` (`{}`): {}", c.file, c.line, c.snippet.trim(), c.note)
+                        }
+                    })
+                    .collect();
+                if text.is_empty() {
+                    format!("Review comments:\n{}", chips.join("\n"))
+                } else {
+                    format!("Review comments:\n{}\n\n{text}", chips.join("\n"))
+                }
+            };
+
+            match try_send_at_mention(app, &final_text, ctx) {
                 AtMentionOutcome::Sent => {
-                    record_prompt_history(app, &text);
-                    app.input_mode = InputMode::Normal;
+                    record_prompt_history(app, &final_text);
+                    if app.vim_mode {
+                        app.input_mode = InputMode::Normal;
+                    }
                     return;
                 }
                 AtMentionOutcome::UnresolvedTarget(bad_tok) => {
                     // Prevent silent fallthrough of typoed @target to the active LLM!
-                    app.composer = TextInput::new(text);
+                    app.composer = TextInput::new(final_text);
                     app.set_toast(
                         format!("No session matched '@{bad_tok}' — use @ autocomplete"),
                         true,
@@ -746,12 +978,52 @@ fn handle_insert_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) {
                 AtMentionOutcome::NotAMention => {}
             }
             if let Some(sid) = app.active_session_id.clone() {
-                record_prompt_history(app, &text);
+                let is_running = app
+                    .active_session()
+                    .map(|s| s.state == SessionState::Running)
+                    .unwrap_or(false);
+                if is_running && app.prompt_mode == PromptMode::FollowUp {
+                    app.queued_prompts
+                        .entry(sid.clone())
+                        .or_default()
+                        .push(final_text.clone());
+                }
+                record_prompt_history(app, &final_text);
                 app.auto_follow = true;
                 app.unseen_below = false;
-                api::spawn_send_prompt(ctx.api.clone(), ctx.tx.clone(), sid, text, app.prompt_mode);
-                app.input_mode = InputMode::Normal;
-                app.focus = Focus::Timeline;
+                api::spawn_send_prompt(
+                    ctx.api.clone(),
+                    ctx.tx.clone(),
+                    sid,
+                    final_text,
+                    app.prompt_mode,
+                );
+                // Type-First default stays in Type mode; --vim returns to Normal mode.
+                if app.vim_mode {
+                    app.input_mode = InputMode::Normal;
+                    app.focus = Focus::Timeline;
+                }
+            } else {
+                // Composer-First New Session Canvas: typing & pressing Enter launches a new session!
+                let modal = app.build_new_session_modal();
+                let node_id = modal.peers.get(modal.peer_idx).map(|p| p.endpoint_id.clone());
+                let driver = modal
+                    .drivers
+                    .get(modal.driver_idx)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "claude".into());
+                let title = final_text.chars().take(48).collect::<String>();
+                let payload = json!({
+                    "node_id": node_id,
+                    "title": title,
+                    "driver": driver,
+                    "permission_mode": app.settings.default_permission_mode,
+                    "workspace": { "path": modal.workspace.text.trim() },
+                    "initial_prompt": final_text,
+                    "isolate_worktree": app.settings.default_worktree,
+                });
+                app.busy_ops += 1;
+                api::spawn_create_session(ctx.api.clone(), ctx.tx.clone(), payload);
             }
         }
         KeyCode::Up => {
@@ -1120,11 +1392,21 @@ fn handle_slash_command(app: &mut App, raw: &str, ctx: &InputCtx<'_>) {
             app.input_mode = InputMode::Normal;
         }
         "/diff" | "/changes" => {
-            app.input_mode = InputMode::Normal;
+            if app.vim_mode {
+                app.input_mode = InputMode::Normal;
+            }
             toggle_diff_view(app, ctx);
         }
+        "/archive" => {
+            if app.vim_mode {
+                app.input_mode = InputMode::Normal;
+            }
+            trigger_archive_toggle(app, ctx);
+        }
         "/push" => {
-            app.input_mode = InputMode::Normal;
+            if app.vim_mode {
+                app.input_mode = InputMode::Normal;
+            }
             if let Some(sid) = app.active_session_id.clone() {
                 app.busy_ops += 1;
                 api::spawn_push(ctx.api.clone(), ctx.tx.clone(), sid);
@@ -1195,7 +1477,9 @@ fn handle_slash_command(app: &mut App, raw: &str, ctx: &InputCtx<'_>) {
             }
         }
         "/theme" => {
-            app.input_mode = InputMode::Normal;
+            if app.vim_mode {
+                app.input_mode = InputMode::Normal;
+            }
             match arg {
                 None => {
                     app.theme_mode = app.theme_mode.next();
@@ -1814,6 +2098,32 @@ fn handle_modal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) {
                 true
             }
         },
+        Modal::DiffComment {
+            file,
+            line,
+            snippet,
+            input,
+        } => match key.code {
+            KeyCode::Esc => false,
+            KeyCode::Enter => {
+                let note = input.text.trim().to_string();
+                if !note.is_empty() {
+                    let short = file.rsplit('/').next().unwrap_or(file).to_string();
+                    app.composer_comments.push(DiffCommentChip {
+                        file: file.clone(),
+                        line: *line,
+                        snippet: snippet.clone(),
+                        note,
+                    });
+                    app.set_toast(format!("Added diff comment on {short}:{line}"), false);
+                }
+                false
+            }
+            _ => {
+                edit_single_line(input, key);
+                true
+            }
+        },
         Modal::QuickSwitcher(m) => {
             let items = build_quick_switcher_items(app, &m.query.text);
             match key.code {
@@ -1893,6 +2203,30 @@ fn handle_modal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) {
                             SwitcherAction::CycleTheme => {
                                 app.theme_mode = app.theme_mode.next();
                                 app.set_toast(format!("Theme: {}", app.theme_mode.label()), false);
+                            }
+                            SwitcherAction::ArchiveActive => {
+                                trigger_archive_toggle(app, ctx);
+                            }
+                            SwitcherAction::UndoArchive => {
+                                trigger_undo_archive(app, ctx);
+                            }
+                            SwitcherAction::OpenEditor => {
+                                app.pending_editor_launch = true;
+                            }
+                            SwitcherAction::InspectTarget(target) => {
+                                if let InspectTarget::Linked(ref cid) = target {
+                                    load_if_needed(app, cid, ctx);
+                                }
+                                app.right_split = RightSplit::Inspect(target);
+                            }
+                            SwitcherAction::ToggleDefaultWorktree => {
+                                let next = !app.settings.default_worktree;
+                                app.busy_ops += 1;
+                                api::spawn_update_settings(
+                                    ctx.api.clone(),
+                                    ctx.tx.clone(),
+                                    json!({ "default_worktree": next }),
+                                );
                             }
                         }
                     }
@@ -2138,13 +2472,72 @@ fn trigger_osc52_yank(app: &mut App) {
     }
 }
 
+fn trigger_archive_toggle(app: &mut App, ctx: &InputCtx<'_>) {
+    let Some(s) = app.active_session().cloned() else {
+        app.set_toast("No active session to archive", false);
+        return;
+    };
+    let archived = s.archived_at_ms.is_none();
+    app.busy_ops += 1;
+    api::spawn_archive_session(ctx.api.clone(), ctx.tx.clone(), s.session_id, archived);
+}
+
+fn trigger_undo_archive(app: &mut App, ctx: &InputCtx<'_>) {
+    if let Some((sid, _, _)) = app.last_archived.take() {
+        app.busy_ops += 1;
+        api::spawn_archive_session(ctx.api.clone(), ctx.tx.clone(), sid, false);
+    } else {
+        app.set_toast("Nothing to undo", false);
+    }
+}
+
+fn open_fleet_modal(app: &mut App, ctx: &InputCtx<'_>) {
+    app.modal = Some(Modal::Fleet(FleetModal {
+        selected_node: 0,
+        updates: Vec::new(),
+        tunnels: Vec::new(),
+        lan_peers: Vec::new(),
+        lan_pending: app.lan_pending.clone(),
+        checking_updates: false,
+    }));
+    app.busy_ops += 1;
+    api::spawn_load_fleet(ctx.api.clone(), ctx.tx.clone(), false);
+}
+
 fn toggle_diff_view(app: &mut App, ctx: &InputCtx<'_>) {
+    if app.last_terminal_width >= 108 {
+        // Wide & medium-wide: side-by-side right split!
+        if app.right_split == RightSplit::Diff {
+            app.right_split = RightSplit::None;
+            app.main_view = MainView::Chat;
+            return;
+        }
+        if let Some(sid) = app.active_session_id.clone() {
+            app.main_view = MainView::Chat;
+            app.right_split = RightSplit::Diff;
+            app.diff_selected_file = 0;
+            app.diff_file_scroll = 0;
+            app.diff_scroll = 0;
+            app.busy_ops += 1;
+            api::spawn_load_diff_scoped(
+                ctx.api.clone(),
+                ctx.tx.clone(),
+                sid,
+                app.diff_scope.as_str(),
+                false,
+            );
+        }
+        return;
+    }
+
     if app.main_view == MainView::Diff {
         app.main_view = MainView::Chat;
+        app.right_split = RightSplit::None;
         return;
     }
     if let Some(sid) = app.active_session_id.clone() {
         app.main_view = MainView::Diff;
+        app.right_split = RightSplit::None;
         app.focus = Focus::Timeline;
         app.diff_selected_file = 0;
         app.diff_file_scroll = 0;

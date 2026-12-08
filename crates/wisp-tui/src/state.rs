@@ -2,9 +2,9 @@ use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use wisp_proto::{
-    DiscoveredLanPeer, DriverDescriptor, DriverHealth, DriverUpdateInfo, EventRecord, NodeInfo,
-    PeerInfo, PendingApproval, PendingLanPairRequest, PortTunnelInfo, PromptMode, SessionId,
-    SessionState, SessionSummary, WorkspaceDiffStatus,
+    DiscoveredLanPeer, DriverDescriptor, DriverHealth, DriverUpdateInfo, EventKind, EventRecord,
+    NodeInfo, PeerInfo, PendingApproval, PendingLanPairRequest, PortTunnelInfo, PromptMode,
+    SessionId, SessionState, SessionSummary, UserSettings, WorkspaceDiffStatus,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,27 +89,67 @@ impl CompletionState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectTarget {
+    Linked(SessionId),
+    Subagent { parent_id: SessionId, call_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RightSplit {
+    #[default]
+    None,
+    Diff,
+    Inspect(InspectTarget),
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffCommentChip {
+    pub file: String,
+    pub line: u32,
+    pub snippet: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildStatus {
+    NeedsYou,
+    Working,
+    Done,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeSubagentSummary {
+    pub call_id: String,
+    pub title: String,
+    pub agent_type: String,
+    pub prompt: String,
+    pub output: Option<String>,
+    pub status: ChildStatus,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortMode {
+    Inbox,
     ByNode,
-    ByThread,
     Recent,
 }
 
 impl SortMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::ByNode => "By Machine",
-            Self::ByThread => "By Thread",
+            Self::Inbox => "Inbox",
+            Self::ByNode => "Machines",
             Self::Recent => "Recent",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
-            Self::ByNode => Self::ByThread,
-            Self::ByThread => Self::Recent,
-            Self::Recent => Self::ByNode,
+            Self::Inbox => Self::ByNode,
+            Self::ByNode => Self::Recent,
+            Self::Recent => Self::Inbox,
         }
     }
 }
@@ -411,6 +451,15 @@ pub enum SidebarRow {
     Session {
         session_id: SessionId,
     },
+    Child {
+        target: InspectTarget,
+        title: String,
+        tag: String,
+        status: ChildStatus,
+    },
+    ChildSummary {
+        count: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -563,6 +612,12 @@ pub enum Modal {
         input: TextInput,
     },
     QuickSwitcher(QuickSwitcherModal),
+    DiffComment {
+        file: String,
+        line: u32,
+        snippet: String,
+        input: TextInput,
+    },
 }
 
 /// Interactive hit regions recorded during render for mouse clicks & scrolling.
@@ -570,7 +625,9 @@ pub enum Modal {
 pub struct UiRegions {
     pub sidebar: Rect,
     pub sidebar_rows: Vec<(Rect, SessionId)>,
+    pub sidebar_child_rows: Vec<(Rect, InspectTarget)>,
     pub timeline: Rect,
+    pub diff_pane: Rect,
     pub composer: Rect,
     pub header_config_pill: Rect,
     pub header_diff_pill: Rect,
@@ -586,6 +643,7 @@ pub struct App {
     pub base_url: String,
     pub auth_token: Option<String>,
     pub info: Option<NodeInfo>,
+    pub settings: UserSettings,
     pub peers: Vec<PeerInfo>,
     pub sessions: Vec<SessionSummary>,
     pub active_session_id: Option<SessionId>,
@@ -599,7 +657,14 @@ pub struct App {
     pub diff_file_scroll: usize,
     pub diff_scroll: u16,
     pub diff_hunk_lines: Vec<u16>,
+    pub diff_reviewed_files: HashSet<String>,
+    pub diff_cursor_line: u32,
+    pub diff_cursor_snippet: String,
+    pub diff_last_max_scroll: u16,
 
+    pub vim_mode: bool,
+    pub leader_pending: Option<Instant>,
+    pub right_split: RightSplit,
     pub focus: Focus,
     pub input_mode: InputMode,
     pub main_view: MainView,
@@ -608,8 +673,13 @@ pub struct App {
     pub sidebar_visible: bool,
     pub sidebar_overlay: bool,
     pub sidebar_filter: TextInput,
+    pub show_archived_sidebar: bool,
 
     pub composer: TextInput,
+    pub composer_comments: Vec<DiffCommentChip>,
+    pub queued_prompts: HashMap<SessionId, Vec<String>>,
+    pub last_archived: Option<(SessionId, String, Instant)>,
+    pub pending_editor_launch: bool,
     pub prompt_history: Vec<String>,
     pub history_idx: Option<usize>,
     pub history_draft: String,
@@ -643,7 +713,12 @@ pub struct App {
 }
 
 impl App {
+    #[allow(dead_code)]
     pub fn new(base_url: String) -> Self {
+        Self::new_with_opts(base_url, false)
+    }
+
+    pub fn new_with_opts(base_url: String, vim_mode: bool) -> Self {
         let auth_token = std::env::var("WISP_AUTH_TOKEN")
             .ok()
             .map(|s| s.trim().to_string())
@@ -652,6 +727,7 @@ impl App {
             base_url: base_url.trim_end_matches('/').to_string(),
             auth_token,
             info: None,
+            settings: UserSettings::default(),
             peers: Vec::new(),
             sessions: Vec::new(),
             active_session_id: None,
@@ -664,15 +740,35 @@ impl App {
             diff_file_scroll: 0,
             diff_scroll: 0,
             diff_hunk_lines: Vec::new(),
-            focus: Focus::Sidebar,
-            input_mode: InputMode::Normal,
+            diff_reviewed_files: HashSet::new(),
+            diff_cursor_line: 1,
+            diff_cursor_snippet: String::new(),
+            diff_last_max_scroll: 0,
+            vim_mode,
+            leader_pending: None,
+            right_split: RightSplit::None,
+            focus: if vim_mode {
+                Focus::Sidebar
+            } else {
+                Focus::Composer
+            },
+            input_mode: if vim_mode {
+                InputMode::Normal
+            } else {
+                InputMode::Insert
+            },
             main_view: MainView::Chat,
             prompt_mode: PromptMode::FollowUp,
-            sort_mode: SortMode::ByNode,
+            sort_mode: SortMode::Inbox,
             sidebar_visible: true,
             sidebar_overlay: false,
             sidebar_filter: TextInput::default(),
+            show_archived_sidebar: false,
             composer: TextInput::default(),
+            composer_comments: Vec::new(),
+            queued_prompts: HashMap::new(),
+            last_archived: None,
+            pending_editor_launch: false,
             prompt_history: Vec::new(),
             history_idx: None,
             history_draft: String::new(),
@@ -827,6 +923,10 @@ impl App {
 
     pub fn sort_sessions(&mut self) {
         match self.sort_mode {
+            SortMode::Inbox => {
+                self.sessions
+                    .sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+            }
             SortMode::ByNode => {
                 let local_id = self
                     .info
@@ -843,16 +943,171 @@ impl App {
                         .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
                 });
             }
-            SortMode::ByThread => {
-                self.sessions.sort_by(|a, b| {
-                    a.thread_id
-                        .cmp(&b.thread_id)
-                        .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
-                });
-            }
             SortMode::Recent => {
                 self.sessions
                     .sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+            }
+        }
+    }
+
+    pub fn extract_subagents_for(&self, parent_id: &str) -> Vec<NativeSubagentSummary> {
+        let Some(evs) = self.events.get(parent_id) else {
+            return Vec::new();
+        };
+        let mut by_call: Vec<NativeSubagentSummary> = Vec::new();
+        for ev in evs {
+            match &ev.kind {
+                EventKind::ToolCallStarted {
+                    call_id,
+                    name,
+                    input,
+                } => {
+                    let lower = name.trim().to_ascii_lowercase();
+                    let is_sub = matches!(
+                        lower.as_str(),
+                        "agent" | "task" | "spawn_agent" | "subagent" | "delegate" | "run_subagent"
+                    ) || lower.ends_with("_subagent")
+                        || lower.ends_with(":agent")
+                        || lower.ends_with(":task");
+                    if !is_sub {
+                        continue;
+                    }
+                    let title = input
+                        .get("description")
+                        .or_else(|| input.get("title"))
+                        .or_else(|| input.get("role"))
+                        .or_else(|| input.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(name.as_str())
+                        .trim()
+                        .to_string();
+                    let agent_type = input
+                        .get("subagent_type")
+                        .or_else(|| input.get("agent_type"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("sub")
+                        .to_string();
+                    let prompt = input
+                        .get("prompt")
+                        .or_else(|| input.get("task"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    by_call.push(NativeSubagentSummary {
+                        call_id: call_id.clone(),
+                        title,
+                        agent_type,
+                        prompt,
+                        output: None,
+                        status: ChildStatus::Working,
+                    });
+                }
+                EventKind::ToolCallOutput {
+                    call_id,
+                    output,
+                    is_error,
+                } => {
+                    if let Some(sub) = by_call.iter_mut().find(|s| &s.call_id == call_id) {
+                        sub.status = if *is_error {
+                            ChildStatus::Error
+                        } else {
+                            ChildStatus::Done
+                        };
+                        sub.output = Some(
+                            output
+                                .as_str()
+                                .map(String::from)
+                                .or_else(|| output.get("output").and_then(|v| v.as_str()).map(String::from))
+                                .unwrap_or_else(|| output.to_string()),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        by_call
+    }
+
+    pub fn child_rows_for_parent(&self, parent_id: &str) -> Vec<SidebarRow> {
+        let mut children: Vec<(InspectTarget, String, String, ChildStatus)> = Vec::new();
+        for s in &self.sessions {
+            if s.parent_session_id.as_deref() == Some(parent_id) && s.archived_at_ms.is_none() {
+                let status = if s.pending_approvals > 0 || s.state == SessionState::WaitingApproval {
+                    ChildStatus::NeedsYou
+                } else if s.state == SessionState::Failed {
+                    ChildStatus::Error
+                } else if matches!(s.state, SessionState::Running | SessionState::Migrating) {
+                    ChildStatus::Working
+                } else {
+                    ChildStatus::Done
+                };
+                let short_drv = match s.driver.as_str() {
+                    "claude" => "cld",
+                    "codex" => "cdx",
+                    "pi" => "pi",
+                    "opencode" => "oc",
+                    other => other,
+                };
+                children.push((
+                    InspectTarget::Linked(s.session_id.clone()),
+                    s.title.clone(),
+                    format!("⇄ {short_drv}"),
+                    status,
+                ));
+            }
+        }
+        for sub in self.extract_subagents_for(parent_id) {
+            children.push((
+                InspectTarget::Subagent {
+                    parent_id: parent_id.to_string(),
+                    call_id: sub.call_id,
+                },
+                sub.title,
+                "sub".into(),
+                sub.status,
+            ));
+        }
+
+        if children.is_empty() {
+            return Vec::new();
+        }
+        let is_focused = self.active_session_id.as_deref() == Some(parent_id);
+        let any_active = children
+            .iter()
+            .any(|(_, _, _, st)| matches!(st, ChildStatus::Working | ChildStatus::NeedsYou | ChildStatus::Error));
+        if !is_focused && !any_active {
+            return vec![SidebarRow::ChildSummary {
+                count: children.len(),
+            }];
+        }
+
+        let mut out = Vec::new();
+        let cap = 3usize;
+        for (target, title, tag, status) in children.iter().take(cap) {
+            out.push(SidebarRow::Child {
+                target: target.clone(),
+                title: title.clone(),
+                tag: tag.clone(),
+                status: *status,
+            });
+        }
+        if children.len() > cap {
+            out.push(SidebarRow::ChildSummary {
+                count: children.len() - cap,
+            });
+        }
+        out
+    }
+
+    pub fn clear_expired_undo(&mut self) {
+        if let Some((_, _, exp)) = &self.last_archived {
+            if Instant::now() >= *exp {
+                self.last_archived = None;
+            }
+        }
+        if let Some(arm) = self.leader_pending {
+            if arm.elapsed() >= Duration::from_secs(4) {
+                self.leader_pending = None;
             }
         }
     }
@@ -877,14 +1132,122 @@ impl App {
             .collect()
     }
 
-    /// Build grouped visual rows (with non-selectable machine/thread headers).
+    /// Build grouped visual rows (Async Inbox, Machines, or Recent) with state-driven 1-row child trees.
     pub fn build_sidebar_rows(&self) -> Vec<SidebarRow> {
         let filtered = self.filtered_sessions();
+        let all_ids: HashSet<&str> = self.sessions.iter().map(|s| s.session_id.as_str()).collect();
+        let top_level: Vec<&SessionSummary> = filtered
+            .iter()
+            .copied()
+            .filter(|s| {
+                s.parent_session_id
+                    .as_deref()
+                    .map(|pid| !all_ids.contains(pid))
+                    .unwrap_or(true)
+            })
+            .collect();
+
         let mut rows = Vec::new();
         match self.sort_mode {
+            SortMode::Inbox => {
+                let mut needs_you: Vec<&SessionSummary> = Vec::new();
+                let mut ready: Vec<&SessionSummary> = Vec::new();
+                let mut working: Vec<&SessionSummary> = Vec::new();
+                let mut open: Vec<&SessionSummary> = Vec::new();
+                let mut archived: Vec<&SessionSummary> = Vec::new();
+
+                for s in top_level {
+                    if s.archived_at_ms.is_some() {
+                        archived.push(s);
+                        continue;
+                    }
+                    let children = self.child_rows_for_parent(&s.session_id);
+                    let child_needs = children.iter().any(|r| {
+                        matches!(
+                            r,
+                            SidebarRow::Child {
+                                status: ChildStatus::NeedsYou | ChildStatus::Error,
+                                ..
+                            }
+                        )
+                    });
+                    let child_working = children.iter().any(|r| {
+                        matches!(
+                            r,
+                            SidebarRow::Child {
+                                status: ChildStatus::Working,
+                                ..
+                            }
+                        )
+                    });
+
+                    if s.pending_approvals > 0
+                        || matches!(s.state, SessionState::WaitingApproval | SessionState::Failed)
+                        || child_needs
+                    {
+                        needs_you.push(s);
+                    } else if matches!(s.state, SessionState::Running | SessionState::Migrating)
+                        || child_working
+                    {
+                        working.push(s);
+                    } else if self.is_session_unread_done(s) {
+                        ready.push(s);
+                    } else {
+                        open.push(s);
+                    }
+                }
+
+                let push_bucket = |rows: &mut Vec<SidebarRow>, label: &str, list: Vec<&SessionSummary>, online: bool| {
+                    if list.is_empty() {
+                        return;
+                    }
+                    rows.push(SidebarRow::GroupHeader {
+                        label: label.to_string(),
+                        meta: list.len().to_string(),
+                        online,
+                    });
+                    for s in list {
+                        rows.push(SidebarRow::Session {
+                            session_id: s.session_id.clone(),
+                        });
+                        rows.extend(self.child_rows_for_parent(&s.session_id));
+                    }
+                };
+
+                push_bucket(&mut rows, "NEEDS YOU", needs_you, true);
+                push_bucket(&mut rows, "READY", ready, true);
+                push_bucket(&mut rows, "WORKING", working, true);
+                push_bucket(&mut rows, "OPEN", open, false);
+
+                if !archived.is_empty() {
+                    let hdr = if self.show_archived_sidebar {
+                        "ARCHIVED ▾"
+                    } else {
+                        "ARCHIVED ▸"
+                    };
+                    rows.push(SidebarRow::GroupHeader {
+                        label: hdr.to_string(),
+                        meta: archived.len().to_string(),
+                        online: false,
+                    });
+                    if self.show_archived_sidebar {
+                        for s in archived {
+                            rows.push(SidebarRow::Session {
+                                session_id: s.session_id.clone(),
+                            });
+                        }
+                    }
+                }
+            }
             SortMode::ByNode => {
+                // In Machines view, list EVERY non-archived session directly under its host
+                // machine (including cross-machine spawned linked children) so remote servers
+                // accurately display all agents running on them.
                 let mut grouped: Vec<(String, String, bool, Vec<&SessionSummary>)> = Vec::new();
                 for s in filtered {
+                    if s.archived_at_ms.is_some() {
+                        continue;
+                    }
                     if let Some(g) = grouped.iter_mut().find(|(id, _, _, _)| id == &s.owner_node) {
                         g.3.push(s);
                     } else {
@@ -927,31 +1290,31 @@ impl App {
                         rows.push(SidebarRow::Session {
                             session_id: s.session_id.clone(),
                         });
+                        // Only attach native in-harness subagents here; linked sessions already
+                        // have their own first-class row under their actual host machine.
+                        for sub in self.extract_subagents_for(&s.session_id).into_iter().take(3) {
+                            rows.push(SidebarRow::Child {
+                                target: InspectTarget::Subagent {
+                                    parent_id: s.session_id.clone(),
+                                    call_id: sub.call_id,
+                                },
+                                title: sub.title,
+                                tag: "sub".into(),
+                                status: sub.status,
+                            });
+                        }
                     }
-                }
-            }
-            SortMode::ByThread => {
-                let mut last_tid = String::new();
-                for s in filtered {
-                    if s.thread_id != last_tid {
-                        last_tid = s.thread_id.clone();
-                        let short = &last_tid[..last_tid.len().min(10)];
-                        rows.push(SidebarRow::GroupHeader {
-                            label: format!("thread {short}"),
-                            meta: String::new(),
-                            online: true,
-                        });
-                    }
-                    rows.push(SidebarRow::Session {
-                        session_id: s.session_id.clone(),
-                    });
                 }
             }
             SortMode::Recent => {
-                for s in filtered {
+                for s in top_level {
+                    if s.archived_at_ms.is_some() {
+                        continue;
+                    }
                     rows.push(SidebarRow::Session {
                         session_id: s.session_id.clone(),
                     });
+                    rows.extend(self.child_rows_for_parent(&s.session_id));
                 }
             }
         }
@@ -964,7 +1327,7 @@ impl App {
             .into_iter()
             .filter_map(|r| match r {
                 SidebarRow::Session { session_id } => Some(session_id),
-                SidebarRow::GroupHeader { .. } => None,
+                _ => None,
             })
             .collect();
         if ids.is_empty() {
@@ -1123,6 +1486,10 @@ impl App {
 
     pub fn select_session_id(&mut self, session_id: SessionId) {
         if self.active_session_id.as_deref() != Some(session_id.as_str()) {
+            // Demote the previous session smoothly on switch-away so rows never jump mid-click.
+            if let Some(prev) = self.active_session_id.clone() {
+                self.mark_session_seen(&prev, None);
+            }
             self.active_session_id = Some(session_id.clone());
             self.scroll_offset = 0;
             self.auto_follow = true;
@@ -1131,8 +1498,10 @@ impl App {
             self.diff_file_scroll = 0;
             self.diff_scroll = 0;
             self.completion.close();
+            if matches!(self.right_split, RightSplit::Inspect(_)) {
+                self.right_split = RightSplit::None;
+            }
         }
-        self.mark_session_seen(&session_id, None);
     }
 
     pub fn jump_next_attention(&mut self) -> Option<SessionId> {
@@ -1283,8 +1652,13 @@ impl App {
             .map(String::from)
             .unwrap_or_else(|| ".".into());
 
+        let default_mode_idx = mode_options
+            .iter()
+            .position(|(id, _)| id.as_deref() == Some(self.settings.default_permission_mode.as_str()))
+            .unwrap_or(0);
+
         NewSessionModal {
-            field: NewSessionField::Driver,
+            field: NewSessionField::Prompt,
             peers,
             peer_idx,
             drivers,
@@ -1292,9 +1666,9 @@ impl App {
             model_options,
             model_idx: 0,
             mode_options,
-            mode_idx: 0,
+            mode_idx: default_mode_idx,
             workspace: TextInput::new(cwd),
-            isolate_worktree: false,
+            isolate_worktree: self.settings.default_worktree,
             branch: TextInput::default(),
             title: TextInput::default(),
             prompt: TextInput::default(),

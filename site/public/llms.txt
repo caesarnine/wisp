@@ -41,14 +41,14 @@ cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
 
 ## Interfaces and Review Loop
 
-- Embedded Web UI (`127.0.0.1:7420`): sidebar grouped by machine or inter-agent thread (with live participants strip), 4-state attention inbox (needs approval, failed, done unread, idle; `Alt+A` jumps to next item), unified and split git diff viewer with uncommitted and branch diff scopes, clickable inline diff comments attached as composer chips, commit/push/PR actions, remote terminal, and dev-server previews.
-- Terminal UI (`wisp tui`): live light/dark theme toggle (`T` or `/theme`), `Ctrl+K` fuzzy session switcher, live `/` slash and `@file` autocomplete, inline git diffs (`v`), single-keystroke approvals (`a`/`s`/`d`), and `!` next-attention jump.
-- Mobile companion: QR-paired PWA over Wi-Fi or Tailscale for reviewing diffs, approving or denying tool calls, switching model/effort/review settings, and sending follow-ups away from your desk.
+- Embedded Web UI (`127.0.0.1:7420`): async-first `Inbox` (`Needs you`, `Ready`, `Working`, `Open`, `Archived`) with nested child rows for spawned/subagent runs, `Machines` view showing every session hosted on each server (with parent provenance), auto-approve by default with a dormant approval dock, word-level syntax-highlighted unified/split git diffs with inline comment chips and reviewed marks, commit/push/PR/pull actions, integrated xterm.js terminal, dev-server previews, and `Open in Editor`.
+- Terminal UI (`wisp tui`, opt-in `wisp tui --vim`): Type-First composer (`Enter` send, `Shift+Enter`/`Ctrl+J` newline, `/` and `@file` autocomplete), `Ctrl+K`/`Ctrl+P` palette everywhere, `Ctrl+X` leader chords + live Which-Key bar, `Ctrl+G` `$EDITOR` prompt editing, 5-bucket Async Inbox with child trees, 3-tier responsive split workbench (inline diff comments `c`, reviewed marks `r`), Archive/Undo (`e`/`u`), OSC 11 auto-theme (`T` or `/theme`), Kitty keyboard protocol, and `$TMUX`-aware OSC 52 clipboard.
+- Mobile companion: QR-paired Inbox-first PWA over Wi-Fi or Tailscale with `Inbox | Machines`, swipe-to-archive, tappable child rows, voice-first `+ New` dispatch, wrapped inline diff review, live model/approval settings, and dormant approval actions.
 
 ## Multi-Machine Commands
 
 - `wisp`: start (or attach to) the daemon and open the Web UI
-- `wisp tui`: interactive terminal client (`T`/`/theme`, `Ctrl+K` switcher, `/` and `@file` autocomplete)
+- `wisp tui [--vim]`: Type-First interactive terminal client (`Ctrl+K`/`Ctrl+P` palette, `Ctrl+X` chords, `Ctrl+G` `$EDITOR`, `T`/`/theme`, 3-tier split diffs)
 - `wisp up [--no-open] [--remote] [--local-only] [--require-auth]`: run daemon directly with network/auth flags
 - `wisp doctor`: inspect agent installs, auth status, and reachable phone URLs
 - `wisp agents [--check-updates] [--refresh]`: inspect agent health and versions across paired machines

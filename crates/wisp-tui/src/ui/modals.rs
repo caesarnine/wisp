@@ -1,6 +1,6 @@
 use crate::state::{
-    App, ConfigModal, ConfigSection, FleetModal, ForkModal, Modal, MoveModal, NewSessionField,
-    NewSessionModal, QuickSwitcherModal,
+    App, ConfigModal, ConfigSection, FleetModal, ForkModal, InspectTarget, Modal, MoveModal,
+    NewSessionField, NewSessionModal, QuickSwitcherModal,
 };
 use crate::theme::{self, Theme};
 use crate::timeline::build_approval_inspect_lines;
@@ -131,6 +131,19 @@ pub fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
             input,
         ),
         Modal::QuickSwitcher(m) => draw_quick_switcher(f, app, &th, area, m),
+        Modal::DiffComment {
+            file, line, input, ..
+        } => {
+            let short = file.rsplit('/').next().unwrap_or(file);
+            draw_text_prompt(
+                f,
+                &th,
+                area,
+                &format!(" Inline Diff Comment · {short}:{line} "),
+                "Comment attached to next prompt:",
+                input,
+            )
+        }
     }
 }
 
@@ -797,8 +810,12 @@ fn draw_approval_inspect(
 #[derive(Debug, Clone)]
 pub enum SwitcherAction {
     Session(String),
+    InspectTarget(InspectTarget),
     NewSession,
     ToggleDiff,
+    ArchiveActive,
+    UndoArchive,
+    OpenEditor,
     OpenConfig,
     OpenFleet,
     PushBranch,
@@ -806,6 +823,7 @@ pub enum SwitcherAction {
     YankReply,
     ToggleMouse,
     CycleTheme,
+    ToggleDefaultWorktree,
 }
 
 #[derive(Debug, Clone)]
@@ -847,23 +865,59 @@ pub fn build_quick_switcher_items(app: &App, query: &str) -> Vec<SwitcherItem> {
         }
     }
 
+    // Also include active session's native subagents for quick peek
+    if let Some(active_id) = app.active_session_id.as_deref() {
+        for sub in app.extract_subagents_for(active_id) {
+            let hay = format!("subagent inspect {} {}", sub.title, sub.agent_type);
+            if let Some(score) = theme::fuzzy_score(&hay, query) {
+                out.push(SwitcherItem {
+                    label: format!("↳ Inspect subagent: {}", sub.title),
+                    detail: sub.agent_type,
+                    action: SwitcherAction::InspectTarget(InspectTarget::Subagent {
+                        parent_id: active_id.to_string(),
+                        call_id: sub.call_id,
+                    }),
+                    score: score + 5,
+                });
+            }
+        }
+    }
+
     let actions = [
         (
             "New session…",
-            "create",
+            "^X n",
             "new start spawn session worktree",
             SwitcherAction::NewSession,
         ),
         (
-            "Toggle Git Changes diff",
-            "diff",
-            "git diff changes branch",
+            "Toggle Diff split",
+            "^X d",
+            "git diff changes branch split",
             SwitcherAction::ToggleDiff,
         ),
         (
-            "Configure model / effort / review mode",
-            "config",
-            "model effort review mode permission",
+            "Archive / restore active session",
+            "^X a",
+            "archive done restore hide session",
+            SwitcherAction::ArchiveActive,
+        ),
+        (
+            "Undo last archive",
+            "^X u",
+            "undo restore archive",
+            SwitcherAction::UndoArchive,
+        ),
+        (
+            "Compose draft in $EDITOR",
+            "^G",
+            "editor vim nvim nano compose draft",
+            SwitcherAction::OpenEditor,
+        ),
+        (
+            "Configure model / effort / approvals",
+            "^X m",
+            "model effort approvals mode permission",
             SwitcherAction::OpenConfig,
         ),
         (
@@ -871,6 +925,16 @@ pub fn build_quick_switcher_items(app: &App, query: &str) -> Vec<SwitcherItem> {
             "fleet",
             "machines nodes peers agents fleet",
             SwitcherAction::OpenFleet,
+        ),
+        (
+            if app.settings.default_worktree {
+                "Default new sessions: Worktree ON (toggle)"
+            } else {
+                "Default new sessions: Worktree OFF (toggle)"
+            },
+            "settings",
+            "settings default worktree isolate branch",
+            SwitcherAction::ToggleDefaultWorktree,
         ),
         (
             "Cycle theme (Dark / Light / ANSI)",
@@ -1074,41 +1138,40 @@ fn draw_help(f: &mut Frame, th: &Theme, area: Rect, scroll: u16) {
         .split(inner);
 
     let left = vec![
-        head("Navigation & Triage"),
-        row("Ctrl+K", "Fuzzy Quick Switcher (any width)"),
-        row("j / k / ↑ / ↓", "Switch session / scroll"),
-        row("h / l / Tab", "Focus sidebar / timeline"),
-        row("Ctrl+D / U", "Half-page scroll (or PgUp/Dn)"),
-        row("G / End", "Jump to bottom (auto-follow)"),
-        row("b", "Toggle sidebar / narrow drawer"),
-        row("g / /", "Group mode / filter sessions"),
-        row("!", "Jump: approval → failed → done"),
-        row("y / M / T", "Yank / toggle mouse / cycle theme"),
+        head("Type-First & Leader (^X)"),
+        row("Ctrl+K / ^P", "Command palette & quick switcher"),
+        row("Ctrl+X d", "Toggle side-by-side Diff split"),
+        row("Ctrl+X a / u", "Archive active session / Undo (6s)"),
+        row("Ctrl+X n / f", "New session / Fleet & machines"),
+        row("Ctrl+X m / e", "Model & approvals / $EDITOR"),
+        row("Ctrl+X j / k", "Next / previous session"),
+        row("Ctrl+X ! / b", "Jump attention / toggle sidebar"),
+        row("Ctrl+X g / y", "Group (Inbox/Machine) / Yank"),
+        row("Ctrl+X x / q", "Stop running turn / Quit"),
         Line::from(""),
-        head("Approvals & Diff View"),
-        row("a / s / d / D", "Allow once/sess / deny / +note"),
-        row("I / Enter", "Inspect full approval / diff"),
-        row("v / s / w", "Diff view / scope / line wrap"),
+        head("Diff Review & Inline Comments"),
+        row("v / s / w", "Diff split / scope / line wrap"),
         row("Tab / [/] / n", "Next file / prev-next hunk"),
+        row("c / r", "Inline comment chip / mark viewed"),
         row("C / P / u", "Commit / Pull local / Revert"),
     ];
 
     let right = vec![
-        head("Sessions & Config"),
-        row("i / Shift+Tab", "Insert mode / cycle review mode"),
-        row("c", "Model / Effort / Review Mode"),
-        row("t / e", "Expand thinking / tool output"),
-        row("n / r / f", "New / Rename / Fork session"),
-        row("m / D / Del", "Move / Drain / Delete session"),
-        row("p / x / o", "Pause / Stop / Forward port"),
-        row("F", "Machines, agents & tunnels"),
+        head("Browse Mode (Esc from Type)"),
+        row("i / Enter", "Return to Type mode"),
+        row("j / k / ↑ / ↓", "Navigate sessions or scroll"),
+        row("e / u / A", "Archive / Undo / Show archived"),
+        row("a / s / d / D", "Allow once/sess / deny / +note"),
+        row("c / f / m", "Config / Fork / Move machine"),
+        row("o / t / T", "Expand tools / thinking / theme"),
+        row("y / M", "Yank (tmux OSC 52) / toggle mouse"),
         Line::from(""),
         head("Composer & Autocomplete"),
         row("Enter / ^J", "Send prompt / insert newline"),
-        row("↑ / ↓", "Multi-line nav & prompt history"),
-        row("^W / ^U / ^K", "Delete word / to start / to EOL"),
-        row("Alt+← / Alt+→", "Jump word left / right"),
-        row("/ / @", "Live slash (/theme), @ses & @file"),
+        row("Shift+Enter", "Newline (Kitty protocol aware)"),
+        row("Tab / ^G", "Queue↔Steer / compose in $EDITOR"),
+        row("PgUp / PgDn", "Scroll timeline while typing"),
+        row("/ / @", "Slash commands, @session & @file"),
         row("Ctrl+C", "Close → clear → stop → quit (2×)"),
     ];
 

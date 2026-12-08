@@ -1619,6 +1619,10 @@ mod tests {
             last_seq: 5,
             pending_approvals: 0,
             updated_at_ms: 1_700_000_000_000,
+            parent_session_id: None,
+            archived_at_ms: None,
+            last_summary: None,
+            turn_started_at_ms: None,
         }
     }
 

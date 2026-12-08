@@ -1,4 +1,4 @@
-use crate::state::{App, Focus, InputMode, SidebarRow};
+use crate::state::{App, ChildStatus, Focus, InputMode, SidebarRow, SortMode};
 use crate::theme;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -154,6 +154,9 @@ pub fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                 }
                 row_heights.push(2);
             }
+            SidebarRow::Child { .. } | SidebarRow::ChildSummary { .. } => {
+                row_heights.push(1);
+            }
         }
     }
 
@@ -187,12 +190,46 @@ pub fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                 if vis_idx > 0 && y + 1 < max_y {
                     y += 1; // airy group spacing
                 }
-                let dot = if *online {
-                    Span::styled("●", Style::default().fg(th.ok).bg(bg))
-                } else {
-                    Span::styled("○", th.muted_on(bg))
+                let (dot, hdr_style) = match label.as_str() {
+                    "NEEDS YOU" => (
+                        Span::styled("▲", Style::default().fg(th.warn).bg(bg)),
+                        Style::default()
+                            .fg(th.warn)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    "READY" => (
+                        Span::styled("●", Style::default().fg(th.accent).bg(bg)),
+                        Style::default()
+                            .fg(th.accent)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    "WORKING" => (
+                        Span::styled(theme::spinner(app.tick), Style::default().fg(th.ok).bg(bg)),
+                        Style::default()
+                            .fg(th.ok)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    "OPEN" => (
+                        Span::styled("○", th.muted_on(bg)),
+                        th.muted_on(bg).add_modifier(Modifier::BOLD),
+                    ),
+                    _ if label.starts_with("ARCHIVED") => (
+                        Span::styled("▪", th.muted_on(bg)),
+                        th.muted_on(bg),
+                    ),
+                    _ => {
+                        let d = if *online {
+                            Span::styled("●", Style::default().fg(th.ok).bg(bg))
+                        } else {
+                            Span::styled("○", th.muted_on(bg))
+                        };
+                        (d, th.secondary_on(bg).add_modifier(Modifier::BOLD))
+                    }
                 };
-                // Clean compact header: `@macbook · 2` or `@gpu-box · 2`
+                // Clean compact header: `@macbook · 2` or `NEEDS YOU · 2`
                 let clean_lbl = label
                     .trim_end_matches(" (local)")
                     .trim_end_matches(" (online)");
@@ -210,10 +247,7 @@ pub fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                     Span::styled("  ", th.surface(bg)),
                     dot,
                     Span::styled(" ", th.surface(bg)),
-                    Span::styled(
-                        trunc_lbl,
-                        th.secondary_on(bg).add_modifier(Modifier::BOLD),
-                    ),
+                    Span::styled(trunc_lbl, hdr_style),
                     Span::styled(" ".repeat(pad), th.surface(bg)),
                     Span::styled(right_meta, th.muted_on(bg)),
                 ]);
@@ -295,12 +329,27 @@ pub fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                 let mut lines = vec![Line::from(line1_spans)];
 
                 if row_h == 2 {
-                    let mut sub_bits = vec![s.driver.clone()];
-                    if let Some(ref m) = s.model {
-                        sub_bits.push(m.clone());
+                    let parent_provenance = if app.sort_mode == SortMode::ByNode {
+                        s.parent_session_id.as_deref().and_then(|pid| {
+                            app.sessions
+                                .iter()
+                                .find(|p| p.session_id == pid)
+                                .map(|p| format!("↳ from {}", p.title))
+                        })
                     } else {
-                        sub_bits.push(theme::state_label(s.state).to_string());
-                    }
+                        None
+                    };
+                    let mut sub_bits = if let Some(prov) = parent_provenance {
+                        vec![prov, s.driver.clone()]
+                    } else {
+                        let mut bits = vec![s.driver.clone()];
+                        if let Some(ref m) = s.model {
+                            bits.push(m.clone());
+                        } else {
+                            bits.push(theme::state_label(s.state).to_string());
+                        }
+                        bits
+                    };
 
                     // Show compact diff stat (`+18 -6`) if session has local changes, else permission mode
                     let diff_stat = app.diffs.get(&s.session_id).and_then(|d| {
@@ -357,6 +406,50 @@ pub fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
 
                 f.render_widget(Paragraph::new(lines).style(th.surface(row_bg)), row_rect);
                 y += row_h;
+            }
+            SidebarRow::Child {
+                target,
+                title,
+                tag,
+                status,
+            } => {
+                let row_rect = Rect::new(list_area.x, y, list_area.width, 1);
+                app.regions
+                    .sidebar_child_rows
+                    .push((row_rect, target.clone()));
+                let (glyph, g_style) = match status {
+                    ChildStatus::NeedsYou => ("▲", Style::default().fg(th.warn).bg(bg)),
+                    ChildStatus::Error => ("✕", Style::default().fg(th.danger).bg(bg)),
+                    ChildStatus::Working => (
+                        theme::spinner(app.tick),
+                        Style::default().fg(th.ok).bg(bg),
+                    ),
+                    ChildStatus::Done => ("✓", Style::default().fg(th.ok).bg(bg)),
+                };
+                let tag_s = format!(" {tag} ");
+                let max_t = w.saturating_sub(8 + tag_s.chars().count()).max(5);
+                let trunc_t = theme::truncate_chars(title, max_t);
+                let used = 7 + trunc_t.chars().count() + tag_s.chars().count();
+                let pad = w.saturating_sub(used);
+                let line = Line::from(vec![
+                    Span::styled("   ├─ ", th.muted_on(bg)),
+                    Span::styled(format!("{glyph} "), g_style),
+                    Span::styled(trunc_t, th.secondary_on(bg)),
+                    Span::styled(" ".repeat(pad), th.surface(bg)),
+                    Span::styled(tag_s, th.muted_on(bg)),
+                ]);
+                f.render_widget(Paragraph::new(line).style(th.surface(bg)), row_rect);
+                y += 1;
+            }
+            SidebarRow::ChildSummary { count } => {
+                let row_rect = Rect::new(list_area.x, y, list_area.width, 1);
+                let label = format!("   └─ ↳ {count} done ▸");
+                let line = Line::from(Span::styled(
+                    theme::truncate_chars(&label, w),
+                    th.muted_on(bg),
+                ));
+                f.render_widget(Paragraph::new(line).style(th.surface(bg)), row_rect);
+                y += 1;
             }
         }
     }

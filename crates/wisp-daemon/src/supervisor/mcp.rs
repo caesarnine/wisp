@@ -129,14 +129,14 @@ impl Supervisor {
                 child_policy.can_spawn = false;
 
                 let spawned = self
-                    .spawn_session_on_opts(
+                    .spawn_session_on_opts_with_parent(
                         node,
                         title,
                         Some(caller.summary.thread_id.clone()),
                         driver,
                         model,
                         effort,
-                        permission_mode,
+                        permission_mode.or_else(|| caller.summary.permission_mode.clone()),
                         WorkspaceSpec {
                             path: workspace_path,
                             repo_url: caller.summary.repo_url.clone(),
@@ -146,6 +146,7 @@ impl Supervisor {
                         delta.clone(),
                         false,
                         None,
+                        Some(session_id.to_string()),
                     )
                     .await?;
 

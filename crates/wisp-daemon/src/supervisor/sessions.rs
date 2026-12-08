@@ -154,6 +154,43 @@ impl Supervisor {
         isolate_worktree: bool,
         branch: Option<String>,
     ) -> Result<SessionSummary> {
+        self.spawn_session_on_opts_with_parent(
+            target_node,
+            title,
+            thread_id,
+            driver_name,
+            model,
+            effort,
+            permission_mode,
+            workspace,
+            initial_prompt,
+            policy,
+            workspace_delta,
+            isolate_worktree,
+            branch,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_session_on_opts_with_parent(
+        self: &Arc<Self>,
+        target_node: Option<String>,
+        title: Option<String>,
+        thread_id: Option<ThreadId>,
+        driver_name: String,
+        model: Option<String>,
+        effort: Option<String>,
+        permission_mode: Option<String>,
+        workspace: WorkspaceSpec,
+        initial_prompt: Option<String>,
+        policy: SessionPolicy,
+        workspace_delta: Option<WorkspaceDeltaRef>,
+        isolate_worktree: bool,
+        branch: Option<String>,
+        parent_session_id: Option<SessionId>,
+    ) -> Result<SessionSummary> {
         if let Some(q) = target_node.filter(|s| !s.trim().is_empty()) {
             if let Some(peer) = self.resolve_peer_query(&q).await? {
                 match self
@@ -172,6 +209,7 @@ impl Supervisor {
                             workspace_delta,
                             isolate_worktree,
                             branch,
+                            parent_session_id,
                         },
                     )
                     .await?
@@ -184,7 +222,7 @@ impl Supervisor {
                 }
             }
         }
-        self.spawn_session_with_opts(
+        self.spawn_session_with_opts_and_parent(
             title,
             thread_id,
             driver_name,
@@ -197,6 +235,7 @@ impl Supervisor {
             workspace_delta,
             isolate_worktree,
             branch,
+            parent_session_id,
         )
         .await
     }
@@ -271,6 +310,41 @@ impl Supervisor {
         isolate_worktree: bool,
         branch: Option<String>,
     ) -> Result<SessionSummary> {
+        self.spawn_session_with_opts_and_parent(
+            title,
+            thread_id,
+            driver_name,
+            model,
+            effort,
+            permission_mode,
+            workspace,
+            initial_prompt,
+            policy,
+            workspace_delta,
+            isolate_worktree,
+            branch,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_session_with_opts_and_parent(
+        self: &Arc<Self>,
+        title: Option<String>,
+        thread_id: Option<ThreadId>,
+        driver_name: String,
+        model: Option<String>,
+        effort: Option<String>,
+        permission_mode: Option<String>,
+        workspace: WorkspaceSpec,
+        initial_prompt: Option<String>,
+        policy: SessionPolicy,
+        workspace_delta: Option<WorkspaceDeltaRef>,
+        isolate_worktree: bool,
+        branch: Option<String>,
+        parent_session_id: Option<SessionId>,
+    ) -> Result<SessionSummary> {
         if self.drivers.get(&driver_name).is_none() {
             bail!("unknown driver '{driver_name}'");
         }
@@ -323,7 +397,7 @@ impl Supervisor {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| format!("{driver_name} session"));
 
-        let (summary, created_ev) = self.store.create_session_with_config(
+        let (summary, created_ev) = self.store.create_session_with_parent(
             title,
             thread_id,
             driver_name,
@@ -333,6 +407,7 @@ impl Supervisor {
             ws,
             policy,
             None,
+            parent_session_id,
         )?;
         let tagged = self.tag_local(summary);
         self.emit_local(created_ev, tagged.clone());
@@ -440,6 +515,7 @@ impl Supervisor {
     ) {
         let sup = Arc::clone(self);
         tokio::spawn(async move {
+            let mut turn_assistant_buf = String::new();
             while let Some(ev) = rx.recv().await {
                 match ev {
                     DriverEvent::NativeSessionBound { native_id } => {
@@ -457,6 +533,9 @@ impl Supervisor {
                         text,
                         raw,
                     } => {
+                        if channel == DeltaChannel::Assistant && turn_assistant_buf.len() < 4096 {
+                            turn_assistant_buf.push_str(&text);
+                        }
                         if let Ok((rec, sum)) = sup.store.append_event(
                             &session_id,
                             EventKind::MessageDelta {
@@ -512,6 +591,8 @@ impl Supervisor {
                         args,
                     } => {
                         let approval_id = new_approval_id();
+                        let snippet = format!("Approval: {tool} — {summary}");
+                        let _ = sup.store.set_last_summary(&session_id, Some(&snippet));
                         if let Ok((_pending, rec, sum)) = sup.store.record_approval_request(
                             &session_id,
                             approval_id,
@@ -529,6 +610,10 @@ impl Supervisor {
                         stop_reason,
                         raw,
                     } => {
+                        if let Some(snippet) = extract_summary_snippet(&turn_assistant_buf) {
+                            let _ = sup.store.set_last_summary(&session_id, Some(&snippet));
+                        }
+                        turn_assistant_buf.clear();
                         if let Ok((rec, sum)) = sup.store.append_event(
                             &session_id,
                             EventKind::TurnCompleted {
@@ -574,6 +659,8 @@ impl Supervisor {
                         }
                     }
                     DriverEvent::Error { message } => {
+                        let snippet = format!("Error: {message}");
+                        let _ = sup.store.set_last_summary(&session_id, Some(&snippet));
                         if let Ok((rec, sum)) =
                             sup.store
                                 .append_event(&session_id, EventKind::Error { message }, None)
@@ -900,6 +987,41 @@ impl Supervisor {
         Ok(tagged)
     }
 
+    pub async fn archive_session_routed(
+        self: &Arc<Self>,
+        session_id: &str,
+        archived: bool,
+    ) -> Result<SessionSummary> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => self.archive_session(session_id, archived),
+            SessionOwner::Remote(peer_id) => {
+                match self
+                    .call_remote(
+                        &peer_id,
+                        RpcRequest::ArchiveSession {
+                            session_id: session_id.to_string(),
+                            archived,
+                        },
+                    )
+                    .await?
+                {
+                    RpcResponse::Session { session } => {
+                        self.emit_summary_only(session.clone(), false);
+                        Ok(session)
+                    }
+                    other => bail!("unexpected remote ArchiveSession response: {other:?}"),
+                }
+            }
+        }
+    }
+
+    pub fn archive_session(&self, session_id: &str, archived: bool) -> Result<SessionSummary> {
+        let sum = self.store.set_archived(session_id, archived)?;
+        let tagged = self.tag_local(sum);
+        self.emit_summary_only(tagged.clone(), true);
+        Ok(tagged)
+    }
+
     pub async fn update_session_config_routed(
         self: &Arc<Self>,
         session_id: &str,
@@ -1204,4 +1326,30 @@ impl Supervisor {
         let tail_start = lines.len().saturating_sub(12);
         Ok(lines[tail_start..].join("\n"))
     }
+}
+
+/// Extract a crisp single-line summary snippet from assistant prose for Inbox & Mobile cards.
+fn extract_summary_snippet(raw: &str) -> Option<String> {
+    let mut in_fence = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || t.is_empty() {
+            continue;
+        }
+        let cleaned = t
+            .trim_start_matches('#')
+            .trim_start_matches(['-', '*', '•', '>'])
+            .trim()
+            .replace("**", "")
+            .replace('`', "");
+        if cleaned.len() >= 4 {
+            let truncated: String = cleaned.chars().take(160).collect();
+            return Some(truncated);
+        }
+    }
+    None
 }

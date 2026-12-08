@@ -1,4 +1,4 @@
-use crate::state::{App, CompletionKind, Focus, InputMode, MainView};
+use crate::state::{App, ChildStatus, CompletionKind, Focus, InputMode, InspectTarget, MainView, RightSplit};
 use crate::theme;
 use crate::timeline::{build_wrapped_timeline, wrap_plain};
 use ratatui::Frame;
@@ -16,20 +16,76 @@ pub fn draw_main_pane(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(Block::default().style(th.surface(th.canvas)), area);
 
     let Some(session) = app.active_session().cloned() else {
+        // Composer-First New Session Canvas: ready to type & press Enter immediately!
+        let node_lbl = app
+            .info
+            .as_ref()
+            .map(|i| i.node_name.as_str())
+            .unwrap_or("local");
+        let perm_lbl = theme::format_permission_mode(Some(&app.settings.default_permission_mode));
+        let wt_lbl = if app.settings.default_worktree {
+            "Worktree"
+        } else {
+            "In-place"
+        };
+        let col = if area.width > 96 {
+            let x = area.x + (area.width - 96) / 2;
+            Rect::new(x, area.y, 96, area.height)
+        } else {
+            area
+        };
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(6),
+                Constraint::Length(5),
+                Constraint::Length(2),
+            ])
+            .split(col);
         let text = vec![
             Line::from(""),
             Line::from(vec![
                 Span::raw("  "),
                 Span::styled("◆ ", th.accent()),
-                Span::styled("No session selected", th.bold()),
+                Span::styled("What should an agent work on?", th.bold()),
             ]),
             Line::from(""),
             Line::from(Span::styled(
-                "  Press [n] to start a new session, [F] to inspect machines, or [?] for help.",
+                format!("  @{node_lbl} · {perm_lbl} · {wt_lbl}   ·   ^X n full options · ^K switch · ^X f fleet"),
+                th.muted(),
+            )),
+            Line::from(Span::styled(
+                "  Type below and press Enter to launch immediately.",
                 th.muted(),
             )),
         ];
-        f.render_widget(Paragraph::new(text).style(th.surface(th.canvas)), area);
+        f.render_widget(Paragraph::new(text).style(th.surface(th.canvas)), rows[0]);
+
+        let dummy = SessionSummary {
+            session_id: String::new(),
+            thread_id: String::new(),
+            title: "New session".into(),
+            generation: 0,
+            driver: "agent".into(),
+            native_session_id: None,
+            model: None,
+            effort: None,
+            permission_mode: Some(app.settings.default_permission_mode.clone()),
+            workspace_path: ".".into(),
+            repo_url: None,
+            state: SessionState::Idle,
+            moved_to_endpoint: None,
+            last_seq: 0,
+            pending_approvals: 0,
+            updated_at_ms: 0,
+            owner_node: String::new(),
+            owner_name: node_lbl.into(),
+            parent_session_id: None,
+            archived_at_ms: None,
+            last_summary: None,
+            turn_started_at_ms: None,
+        };
+        draw_composer(f, app, &dummy, rows[1]);
         return;
     };
 
@@ -51,11 +107,22 @@ pub fn draw_main_pane(f: &mut Frame, app: &mut App, area: Rect) {
         }
     };
 
+    let queued_count = app
+        .queued_prompts
+        .get(&session.session_id)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let chips_h: u16 = if queued_count > 0 || !app.composer_comments.is_empty() {
+        1
+    } else {
+        0
+    };
+
     // Auto-growing borderless OpenCode-style composer card (1..=5 text rows + integrated footer)
     let composer_col_w = area.width.min(104);
     let composer_inner_w = composer_col_w.saturating_sub(10).max(12) as usize;
     let comp_visual_rows = app.composer.visual_lines(composer_inner_w).len().clamp(1, 5) as u16;
-    let composer_h = comp_visual_rows.max(2) + 1;
+    let composer_h = comp_visual_rows.max(2) + 1 + chips_h;
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -226,9 +293,9 @@ fn draw_session_header(f: &mut Frame, app: &mut App, s: &SessionSummary, area: R
     app.regions.header_config_pill = Rect::new(area.x, area.y + 1, cfg_w.min(area.width), 1);
 
     let diff_x = area.x + cfg_w;
-    if app.main_view == MainView::Diff {
-        line2.push(Span::styled(" Changes ", th.pill_accent()));
-        line2.push(Span::styled(" v", th.muted_on(bg)));
+    if app.main_view == MainView::Diff || app.right_split == RightSplit::Diff {
+        line2.push(Span::styled(" Diff ", th.pill_accent()));
+        line2.push(Span::styled(" ^Xd", th.muted_on(bg)));
     } else if let Some(d) = app.diffs.get(&s.session_id) {
         if d.files.is_empty() {
             line2.push(Span::styled(" clean ", th.chip(th.muted)));
@@ -402,8 +469,168 @@ fn parse_hunk_starts(header: &str) -> Option<(u32, u32)> {
     Some((old_start, new_start))
 }
 
+pub fn draw_right_split(f: &mut Frame, app: &mut App, area: Rect) {
+    let th = app.theme();
+    let bg = th.canvas;
+    f.render_widget(Block::default().style(th.surface(bg)), area);
+    if area.width < 12 || area.height < 4 {
+        return;
+    }
+
+    // Subtle 1-col left hairline separating chat and workbench
+    let rail_lines: Vec<Line> = (0..area.height)
+        .map(|_| Line::from(Span::styled("│", Style::default().fg(th.hairline).bg(bg))))
+        .collect();
+    f.render_widget(
+        Paragraph::new(rail_lines),
+        Rect::new(area.x, area.y, 1, area.height),
+    );
+    let inner = Rect::new(area.x + 1, area.y, area.width.saturating_sub(1), area.height);
+
+    match app.right_split.clone() {
+        RightSplit::None => {}
+        RightSplit::Diff => {
+            if let Some(session) = app.active_session().cloned() {
+                draw_diff_view(f, app, &session, inner);
+            }
+        }
+        RightSplit::Inspect(target) => {
+            draw_inspect_split(f, app, &target, inner);
+        }
+    }
+}
+
+fn draw_inspect_split(f: &mut Frame, app: &App, target: &InspectTarget, area: Rect) {
+    let th = app.theme();
+    let bg = th.canvas;
+    let bar_bg = th.sidebar;
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(3)])
+        .split(area);
+
+    match target {
+        InspectTarget::Subagent { parent_id, call_id } => {
+            let subs = app.extract_subagents_for(parent_id);
+            let sub = subs.into_iter().find(|s| &s.call_id == call_id);
+            let title = sub
+                .as_ref()
+                .map(|s| s.title.clone())
+                .unwrap_or_else(|| "Subagent".into());
+            let hdr = Line::from(vec![
+                Span::styled("  Inspect  ", th.bold_on(bar_bg)),
+                Span::styled(" subagent · read-only ", th.pill_accent()),
+                Span::styled("   [Esc] close", th.muted_on(bar_bg)),
+            ]);
+            f.render_widget(Paragraph::new(hdr).style(th.surface(bar_bg)), split[0]);
+
+            let mut lines = vec![
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("  ", th.surface(bg)),
+                    Span::styled(title, th.bold_on(bg)),
+                ]),
+                Line::from(Span::styled(
+                    "  In-harness subagent · Steer via parent composer",
+                    th.muted_on(bg),
+                )),
+                Line::from(""),
+            ];
+            let wrap_w = split[1].width.saturating_sub(4).max(16) as usize;
+            if let Some(sub) = sub {
+                if !sub.prompt.is_empty() {
+                    lines.push(Line::from(Span::styled("  TASK", th.accent_bold_on(bg))));
+                    for l in wrap_plain(&sub.prompt, wrap_w) {
+                        lines.push(Line::from(Span::styled(format!("  {l}"), th.secondary_on(bg))));
+                    }
+                    lines.push(Line::from(""));
+                }
+                lines.push(Line::from(Span::styled(
+                    match sub.status {
+                        ChildStatus::Working => "  STATUS (running)",
+                        ChildStatus::Error => "  ERROR",
+                        _ => "  RESULT",
+                    },
+                    th.accent_bold_on(bg),
+                )));
+                let body = sub
+                    .output
+                    .unwrap_or_else(|| "Subagent is running inside the parent harness…".into());
+                for l in wrap_plain(&body, wrap_w) {
+                    lines.push(Line::from(Span::styled(format!("  {l}"), th.text_on(bg))));
+                }
+            }
+            f.render_widget(Paragraph::new(lines).style(th.surface(bg)), split[1]);
+        }
+        InspectTarget::Linked(child_sid) => {
+            let child = app.sessions.iter().find(|s| &s.session_id == child_sid);
+            let title = child
+                .map(|s| s.title.clone())
+                .unwrap_or_else(|| child_sid.clone());
+            let owner = child.map(|s| s.owner_name.as_str()).unwrap_or("local");
+            let drv = child.map(|s| s.driver.as_str()).unwrap_or("agent");
+            let hdr = Line::from(vec![
+                Span::styled("  Inspect  ", th.bold_on(bar_bg)),
+                Span::styled(format!(" ⇄ @{owner} · {drv} "), th.pill_accent()),
+                Span::styled("   [Esc] close", th.muted_on(bar_bg)),
+            ]);
+            f.render_widget(Paragraph::new(hdr).style(th.surface(bar_bg)), split[0]);
+
+            let wrap_w = split[1].width.saturating_sub(4).max(16) as usize;
+            let mut lines = vec![
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("  ", th.surface(bg)),
+                    Span::styled(title, th.bold_on(bg)),
+                ]),
+                Line::from(""),
+            ];
+            if let Some(evs) = app.events.get(child_sid) {
+                for ev in evs {
+                    match &ev.kind {
+                        wisp_proto::EventKind::PromptAccepted { text, .. } => {
+                            lines.push(Line::from(Span::styled("  › Prompt", th.accent_bold_on(bg))));
+                            for l in wrap_plain(text, wrap_w) {
+                                lines.push(Line::from(Span::styled(
+                                    format!("  {l}"),
+                                    th.secondary_on(bg),
+                                )));
+                            }
+                            lines.push(Line::from(""));
+                        }
+                        wisp_proto::EventKind::MessageDelta {
+                            channel: wisp_proto::DeltaChannel::Assistant,
+                            text,
+                            ..
+                        } => {
+                            for l in wrap_plain(text, wrap_w) {
+                                lines.push(Line::from(Span::styled(format!("  {l}"), th.text_on(bg))));
+                            }
+                        }
+                        wisp_proto::EventKind::Error { message } => {
+                            lines.push(Line::from(Span::styled(
+                                format!("  Error: {message}"),
+                                Style::default().fg(th.danger).bg(bg),
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let Some(sum) = child.and_then(|c| c.last_summary.as_deref()) {
+                for l in wrap_plain(sum, wrap_w) {
+                    lines.push(Line::from(Span::styled(format!("  {l}"), th.text_on(bg))));
+                }
+            }
+            f.render_widget(Paragraph::new(lines).style(th.surface(bg)), split[1]);
+        }
+    }
+}
+
 fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: Rect) {
-    app.regions.timeline = area;
+    app.regions.diff_pane = area;
+    if app.main_view == MainView::Diff {
+        app.regions.timeline = area;
+    }
     let th = app.theme();
     let bg = th.canvas;
     f.render_widget(Block::default().style(th.surface(bg)), area);
@@ -423,10 +650,10 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
 
     let bar_bg = th.sidebar;
     let bar = Line::from(vec![
-        Span::styled("  Git Changes  ", th.bold_on(bar_bg)),
+        Span::styled("  Diff  ", th.bold_on(bar_bg)),
         Span::styled(format!(" {scope_lbl} "), th.pill_accent()),
         Span::styled(
-            format!("   [s] scope · [w] wrap:{wrap_lbl} · [n/N] hunk · [C] commit · [v] chat"),
+            format!("  [s] scope · [c] comment · [r] viewed · [w] wrap:{wrap_lbl} · [C] commit"),
             th.muted_on(bar_bg),
         ),
     ]);
@@ -531,10 +758,13 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
             .diff_file_rows
             .push((Rect::new(panes[0].x, row_y, panes[0].width, 1), idx));
 
+        let rev_key = format!("{}::{}", session.session_id, file.path);
+        let is_rev = app.diff_reviewed_files.contains(&rev_key);
+        let rev_tag = if is_rev { "✓ " } else { "  " };
         let stat_str = format!("  +{} -{}", file.insertions, file.deletions);
-        let max_path_w = pw.saturating_sub(15 + stat_str.chars().count()).max(12);
+        let max_path_w = pw.saturating_sub(17 + stat_str.chars().count()).max(10);
         let path_trunc = theme::truncate_chars(&file.path, max_path_w);
-        let used = 13 + path_trunc.chars().count() + stat_str.chars().count();
+        let used = 15 + path_trunc.chars().count() + stat_str.chars().count();
         let pad = pw.saturating_sub(used);
 
         flines.push(Line::from(vec![
@@ -543,6 +773,10 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
             } else {
                 Span::styled("  ", Style::default().bg(rbg))
             },
+            Span::styled(
+                rev_tag,
+                Style::default().fg(th.ok).bg(rbg),
+            ),
             Span::styled(
                 format!("{:<9} ", file.status),
                 Style::default().fg(st_color).bg(rbg),
@@ -572,12 +806,15 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
     )));
     f.render_widget(Paragraph::new(flines).style(th.surface(fbg)), panes[0]);
 
-    // Clean 2-col gutter unified diff on canvas with full-row tinted add/del backgrounds
+    // Adaptive diff gutter: 6-col compact gutter when pane width < 76 cols, 2-col full gutter on wide!
     let selected_path = diff.files.get(sel_idx).map(|f| f.path.as_str());
     let mut dlines: Vec<Line<'static>> = Vec::new();
+    let mut dmeta: Vec<(u32, String)> = Vec::new();
     let mut hunk_offsets: Vec<u16> = Vec::new();
     let diff_w = panes[1].width.saturating_sub(1) as usize;
-    let code_w = diff_w.saturating_sub(15).max(12);
+    let compact_gutter = diff_w < 76;
+    let gutter_cols = if compact_gutter { 8usize } else { 15usize };
+    let code_w = diff_w.saturating_sub(gutter_cols).max(12);
 
     let pad_diff_line = |gutter: String,
                          sign: &str,
@@ -648,24 +885,51 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
                 Span::styled(txt, th.accent_on(th.chip_bg)),
                 Span::styled(" ".repeat(pad), Style::default().bg(th.chip_bg)),
             ]));
+            dmeta.push((new_ln.max(1), raw.to_string()));
             continue;
         }
 
-        let (gutter, sign, body, fg, row_bg) = if let Some(rest) = raw.strip_prefix('+') {
-            let g = format!("     {:>4} │ ", new_ln);
+        let (line_num_meta, gutter, sign, body, fg, row_bg) = if let Some(rest) = raw.strip_prefix('+') {
+            let ln = new_ln;
+            let g = if compact_gutter {
+                format!("{:>4} │", ln)
+            } else {
+                format!("     {:>4} │ ", ln)
+            };
             new_ln = new_ln.saturating_add(1);
-            (g, "+", rest, th.ok, th.diff_add_bg)
+            (ln, g, "+", rest, th.ok, th.diff_add_bg)
         } else if let Some(rest) = raw.strip_prefix('-') {
-            let g = format!(" {:>4}     │ ", old_ln);
+            let ln = old_ln;
+            let g = if compact_gutter {
+                format!("{:>4} │", ln)
+            } else {
+                format!(" {:>4}     │ ", ln)
+            };
             old_ln = old_ln.saturating_add(1);
-            (g, "−", rest, th.danger, th.diff_del_bg)
+            (ln, g, "−", rest, th.danger, th.diff_del_bg)
         } else if let Some(rest) = raw.strip_prefix(' ') {
-            let g = format!(" {:>4} {:>4} │ ", old_ln, new_ln);
+            let ln = new_ln;
+            let g = if compact_gutter {
+                format!("{:>4} │", ln)
+            } else {
+                format!(" {:>4} {:>4} │ ", old_ln, new_ln)
+            };
             old_ln = old_ln.saturating_add(1);
             new_ln = new_ln.saturating_add(1);
-            (g, " ", rest, th.ink, bg)
+            (ln, g, " ", rest, th.ink, bg)
         } else {
-            ("          │ ".to_string(), " ", raw, th.muted, bg)
+            let g = if compact_gutter {
+                "     │".to_string()
+            } else {
+                "          │ ".to_string()
+            };
+            (new_ln.max(1), g, " ", raw, th.muted, bg)
+        };
+
+        let cont_gutter = if compact_gutter {
+            "     │".to_string()
+        } else {
+            "          │ ".to_string()
         };
 
         if app.diff_wrap {
@@ -674,13 +938,15 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
                 let g_str = if wi == 0 {
                     gutter.clone()
                 } else {
-                    "          │ ".to_string()
+                    cont_gutter.clone()
                 };
                 let s_str = if wi == 0 { sign } else { " " };
                 dlines.push(pad_diff_line(g_str, s_str, &seg, fg, row_bg));
+                dmeta.push((line_num_meta.max(1), body.to_string()));
             }
         } else {
             dlines.push(pad_diff_line(gutter, sign, body, fg, row_bg));
+            dmeta.push((line_num_meta.max(1), body.to_string()));
         }
     }
 
@@ -694,8 +960,15 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, session: &SessionSummary, area: 
     app.diff_hunk_lines = hunk_offsets;
     let view_h = panes[1].height as usize;
     let max_scroll = dlines.len().saturating_sub(view_h) as u16;
-    app.last_max_scroll = max_scroll;
+    app.diff_last_max_scroll = max_scroll;
+    if app.main_view == MainView::Diff {
+        app.last_max_scroll = max_scroll;
+    }
     app.diff_scroll = app.diff_scroll.min(max_scroll);
+    if let Some((ln, snip)) = dmeta.get(app.diff_scroll as usize) {
+        app.diff_cursor_line = *ln;
+        app.diff_cursor_snippet = snip.chars().take(80).collect();
+    }
 
     let content_rect = Rect::new(
         panes[1].x,
@@ -860,13 +1133,52 @@ fn draw_composer(f: &mut Frame, app: &mut App, session: &SessionSummary, area: R
     let is_running = session.state == SessionState::Running;
     let bg = th.card;
 
-    // Borderless OpenCode / Codex composer card aligned with timeline `▎` rails
-    let card = Rect::new(
-        area.x + 2,
-        area.y,
-        area.width.saturating_sub(4),
-        area.height,
-    );
+    let queued = app.queued_prompts.get(&session.session_id);
+    let has_strip = queued.map(|v| !v.is_empty()).unwrap_or(false) || !app.composer_comments.is_empty();
+    let card = if has_strip && area.height >= 4 {
+        let strip_rect = Rect::new(area.x + 2, area.y, area.width.saturating_sub(4), 1);
+        let mut strip_spans: Vec<Span<'static>> = Vec::new();
+        if let Some(q) = queued {
+            if let Some(first) = q.first() {
+                strip_spans.push(Span::styled(" Queued ", th.pill_accent()));
+                strip_spans.push(Span::styled(
+                    format!(" {} ", theme::truncate_chars(first, 36)),
+                    th.muted_on(th.canvas),
+                ));
+                if q.len() > 1 {
+                    strip_spans.push(Span::styled(
+                        format!("(+{}) ", q.len() - 1),
+                        th.muted_on(th.canvas),
+                    ));
+                }
+            }
+        }
+        for c in app.composer_comments.iter().take(2) {
+            let short = c.file.rsplit('/').next().unwrap_or(&c.file);
+            strip_spans.push(Span::styled(
+                format!(" {short}:{} ", c.line),
+                th.chip(th.accent),
+            ));
+            strip_spans.push(Span::styled(" ", th.surface(th.canvas)));
+        }
+        f.render_widget(
+            Paragraph::new(Line::from(strip_spans)).style(th.surface(th.canvas)),
+            strip_rect,
+        );
+        Rect::new(
+            area.x + 2,
+            area.y + 1,
+            area.width.saturating_sub(4),
+            area.height.saturating_sub(1),
+        )
+    } else {
+        Rect::new(
+            area.x + 2,
+            area.y,
+            area.width.saturating_sub(4),
+            area.height,
+        )
+    };
     f.render_widget(Block::default().style(th.surface(bg)), card);
 
     let rail_col = if editing && is_running && app.prompt_mode == PromptMode::Steer {
@@ -931,7 +1243,14 @@ fn draw_composer(f: &mut Frame, app: &mut App, session: &SessionSummary, area: R
                         .bg(bg)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(l.clone(), th.text_on(bg)),
+                Span::styled(
+                    l.clone(),
+                    if editing {
+                        th.text_on(bg)
+                    } else {
+                        th.muted_on(bg)
+                    },
+                ),
             ]));
             let _ = vis_i;
         }

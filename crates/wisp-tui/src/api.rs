@@ -10,7 +10,7 @@ use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
 use wisp_proto::{
     ApprovalDecision, DiscoveredLanPeer, DrainReport, DriverDescriptor, DriverUpdateInfo,
     EventRecord, MigrationAck, NodeInfo, PeerInfo, PendingApproval, PendingLanPairRequest,
-    PortTunnelInfo, PromptMode, SessionId, SessionSummary, WorkspaceCommitResult,
+    PortTunnelInfo, PromptMode, SessionId, SessionSummary, UserSettings, WorkspaceCommitResult,
     WorkspaceDiffStatus, WorkspaceFilesResult, WorkspacePullResult, WorkspacePushResult,
     WsClientMessage, WsServerMessage,
 };
@@ -196,6 +196,13 @@ pub enum ActionResult {
     },
     PeerPaired {
         peer: PeerInfo,
+    },
+    SessionArchived {
+        session: SessionSummary,
+        archived: bool,
+    },
+    SettingsUpdated {
+        settings: UserSettings,
     },
     Toast {
         message: String,
@@ -870,6 +877,53 @@ pub fn spawn_refresh_drivers(
     });
 }
 
+pub fn spawn_archive_session(
+    api: ApiClient,
+    tx: mpsc::UnboundedSender<ActionResult>,
+    session_id: SessionId,
+    archived: bool,
+) {
+    tokio::spawn(async move {
+        match api
+            .post_json::<SessionSummary>(
+                &format!("/api/sessions/{session_id}/archive"),
+                &json!({ "archived": archived }),
+            )
+            .await
+        {
+            Ok(session) => {
+                let _ = tx.send(ActionResult::SessionArchived { session, archived });
+            }
+            Err(e) => {
+                let _ = tx.send(ActionResult::Toast {
+                    message: format!("Archive failed: {e}"),
+                    is_error: true,
+                });
+            }
+        }
+    });
+}
+
+pub fn spawn_update_settings(
+    api: ApiClient,
+    tx: mpsc::UnboundedSender<ActionResult>,
+    patch: Value,
+) {
+    tokio::spawn(async move {
+        match api.patch_json::<UserSettings>("/api/settings", &patch).await {
+            Ok(settings) => {
+                let _ = tx.send(ActionResult::SettingsUpdated { settings });
+            }
+            Err(e) => {
+                let _ = tx.send(ActionResult::Toast {
+                    message: format!("Settings update failed: {e}"),
+                    is_error: true,
+                });
+            }
+        }
+    });
+}
+
 pub fn spawn_approve_lan_pair(
     api: ApiClient,
     tx: mpsc::UnboundedSender<ActionResult>,
@@ -923,6 +977,8 @@ pub async fn ws_loop(
         if let Ok((stream, _)) = tokio_tungstenite::connect_async(req).await {
             let _ = tx.send(WsNotice::Connected);
             let (mut write, mut read) = stream.split();
+            let sub_all = serde_json::to_string(&WsClientMessage::SubscribeAll).unwrap_or_default();
+            let _ = write.send(WsMessage::Text(sub_all.into())).await;
             let ping = serde_json::to_string(&WsClientMessage::Ping).unwrap_or_default();
             let _ = write.send(WsMessage::Text(ping.into())).await;
 

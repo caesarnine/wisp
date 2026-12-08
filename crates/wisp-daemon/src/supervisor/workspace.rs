@@ -416,4 +416,68 @@ impl Supervisor {
             .await?
     }
 
+    /// Open a local session's workspace directory in an installed code editor (`cursor`, `zed`, `code`, etc.).
+    pub async fn open_session_in_editor(
+        &self,
+        session_id: &str,
+        preferred: Option<String>,
+    ) -> Result<String> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => {}
+            SessionOwner::Remote(_) => {
+                bail!("open in editor is only supported for sessions on this computer");
+            }
+        }
+        let row = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| anyhow!("session {session_id} not found"))?;
+        let ws = PathBuf::from(&row.summary.workspace_path);
+        if !ws.exists() {
+            bail!("workspace directory does not exist: {}", ws.display());
+        }
+
+        tokio::task::spawn_blocking(move || {
+            let candidates: Vec<&str> = match preferred.as_deref().map(str::trim) {
+                Some("cursor") => vec!["cursor"],
+                Some("zed") => vec!["zed"],
+                Some("code") | Some("vscode") => vec!["code"],
+                Some("windsurf") => vec!["windsurf"],
+                Some("finder") | Some("files") => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        vec!["open"]
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        vec!["xdg-open"]
+                    }
+                }
+                _ => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        vec!["cursor", "zed", "code", "windsurf", "open"]
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        vec!["cursor", "zed", "code", "windsurf", "xdg-open"]
+                    }
+                }
+            };
+
+            for bin in candidates {
+                let mut cmd = std::process::Command::new(bin);
+                cmd.arg(&ws)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                if cmd.spawn().is_ok() {
+                    return Ok(bin.to_string());
+                }
+            }
+            bail!("no supported editor found in PATH (tried cursor, zed, code, windsurf)")
+        })
+        .await?
+    }
+
 }

@@ -167,7 +167,11 @@ enum Commands {
         daemon: DaemonArgs,
     },
     /// Open the terminal UI.
-    Tui,
+    Tui {
+        /// Start in Vim-style Normal/Browse mode instead of Type-First mode.
+        #[arg(long)]
+        vim: bool,
+    },
     /// List this machine and all connected machines.
     Peers,
     /// Print a pairing invite or approve a pending LAN code (`--approve <code>`).
@@ -430,8 +434,8 @@ async fn main() -> Result<()> {
         Commands::Daemon { daemon } => {
             wisp_daemon::run_daemon_blocking(daemon.into_config(false)).await?;
         }
-        Commands::Tui => {
-            wisp_tui::run_tui(client.base).await?;
+        Commands::Tui { vim } => {
+            wisp_tui::run_tui_with_opts(client.base, vim).await?;
         }
         Commands::Peers => commands::cmd_peers(&client).await?,
         Commands::Pair { ttl, approve } => commands::cmd_pair(&client, ttl, approve).await?,

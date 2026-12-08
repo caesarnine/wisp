@@ -11,10 +11,12 @@ use base64::Engine;
 use crossterm::ExecutableCommand;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream,
+    EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    supports_keyboard_enhancement,
 };
 use futures_util::StreamExt;
 use input::InputCtx;
@@ -22,12 +24,15 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use state::{App, InputMode, Modal};
 use std::io::{Write, stdout};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use wisp_proto::{EventKind, SessionState, WsServerMessage};
 
+static KITTY_ENABLED: AtomicBool = AtomicBool::new(false);
+
 /// RAII guard that always restores raw mode, alternate screen, mouse capture,
-/// and bracketed paste on drop (normal exit or error).
+/// bracketed paste, and Kitty keyboard enhancement on drop (normal exit or error).
 struct TerminalGuard;
 
 impl TerminalGuard {
@@ -36,6 +41,15 @@ impl TerminalGuard {
         out.execute(EnterAlternateScreen)?;
         out.execute(EnableMouseCapture)?;
         out.execute(EnableBracketedPaste)?;
+        if supports_keyboard_enhancement().unwrap_or(false)
+            && out
+                .execute(PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
+                ))
+                .is_ok()
+        {
+            KITTY_ENABLED.store(true, Ordering::SeqCst);
+        }
         Ok(Self)
     }
 }
@@ -43,6 +57,9 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut out = stdout();
+        if KITTY_ENABLED.swap(false, Ordering::SeqCst) {
+            let _ = out.execute(PopKeyboardEnhancementFlags);
+        }
         let _ = out.execute(DisableBracketedPaste);
         let _ = out.execute(DisableMouseCapture);
         let _ = out.execute(LeaveAlternateScreen);
@@ -54,6 +71,9 @@ fn install_panic_restore_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let mut out = stdout();
+        if KITTY_ENABLED.swap(false, Ordering::SeqCst) {
+            let _ = out.execute(PopKeyboardEnhancementFlags);
+        }
         let _ = out.execute(DisableBracketedPaste);
         let _ = out.execute(DisableMouseCapture);
         let _ = out.execute(LeaveAlternateScreen);
@@ -62,7 +82,90 @@ fn install_panic_restore_hook() {
     }));
 }
 
+pub fn format_osc52_sequence(text: &str, in_tmux: bool) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let osc = format!("\x1b]52;c;{encoded}\x07");
+    if in_tmux {
+        format!("\x1bPtmux;\x1b{osc}\x1b\\")
+    } else {
+        osc
+    }
+}
+
+fn launch_external_editor(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    app: &mut App,
+) {
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "vi".into());
+    let tmp_path = std::env::temp_dir().join(format!("wisp_draft_{}.md", std::process::id()));
+    let _ = std::fs::write(&tmp_path, &app.composer.text);
+
+    // Cleanly suspend TUI terminal state
+    let mut out = stdout();
+    let had_kitty = KITTY_ENABLED.swap(false, Ordering::SeqCst);
+    if had_kitty {
+        let _ = out.execute(PopKeyboardEnhancementFlags);
+    }
+    let _ = out.execute(DisableBracketedPaste);
+    let _ = out.execute(DisableMouseCapture);
+    let _ = out.execute(LeaveAlternateScreen);
+    let _ = disable_raw_mode();
+
+    let mut parts = editor.split_whitespace();
+    let bin = parts.next().unwrap_or("vi");
+    let args: Vec<&str> = parts.collect();
+    let status = std::process::Command::new(bin)
+        .args(&args)
+        .arg(&tmp_path)
+        .status();
+
+    // Restore TUI terminal state
+    let _ = enable_raw_mode();
+    let _ = out.execute(EnterAlternateScreen);
+    if app.mouse_captured {
+        let _ = out.execute(EnableMouseCapture);
+    }
+    let _ = out.execute(EnableBracketedPaste);
+    if had_kitty
+        && out
+            .execute(PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
+            ))
+            .is_ok()
+    {
+        KITTY_ENABLED.store(true, Ordering::SeqCst);
+    }
+    let _ = terminal.clear();
+
+    match status {
+        Ok(st) if st.success() => {
+            if let Ok(contents) = std::fs::read_to_string(&tmp_path) {
+                let trimmed = contents.trim_end_matches('\n').to_string();
+                app.composer = state::TextInput::new(trimmed);
+                app.input_mode = InputMode::Insert;
+                app.focus = state::Focus::Composer;
+                app.set_toast("Loaded draft from $EDITOR", false);
+            }
+        }
+        Ok(st) => {
+            app.set_toast(format!("Editor exited with status {st}"), true);
+        }
+        Err(e) => {
+            app.set_toast(format!("Failed launching '{editor}': {e}"), true);
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
 pub async fn run_tui(daemon_url: String) -> Result<()> {
+    run_tui_with_opts(daemon_url, false).await
+}
+
+pub async fn run_tui_with_opts(daemon_url: String, vim_mode: bool) -> Result<()> {
     install_panic_restore_hook();
     // Enter raw mode first, probe OSC 11 terminal background color (45ms max)
     // before enabling alternate screen/mouse capture so Ghostty/iTerm2 light/dark
@@ -72,7 +175,7 @@ pub async fn run_tui(daemon_url: String) -> Result<()> {
     let _guard = TerminalGuard::enter_after_raw()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
 
-    let mut app = App::new(daemon_url);
+    let mut app = App::new_with_opts(daemon_url, vim_mode);
     app.theme_mode = detected_theme;
     let client = ApiClient::new(app.base_url.clone(), app.auth_token.clone());
 
@@ -114,6 +217,11 @@ async fn run_event_loop(
 
     loop {
         app.clear_expired_toast();
+        app.clear_expired_undo();
+        if app.pending_editor_launch {
+            app.pending_editor_launch = false;
+            launch_external_editor(terminal, app);
+        }
         if let Some(enable) = app.pending_mouse_toggle.take() {
             let mut out = stdout();
             if enable {
@@ -123,9 +231,10 @@ async fn run_event_loop(
             }
         }
         if let Some(text) = app.pending_osc52.take() {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+            let in_tmux = std::env::var_os("TMUX").is_some();
+            let seq = format_osc52_sequence(&text, in_tmux);
             let mut out = stdout();
-            let _ = write!(out, "\x1b]52;c;{encoded}\x07");
+            let _ = write!(out, "{seq}");
             let _ = out.flush();
         }
         terminal.draw(|f| ui::draw(f, app))?;
@@ -173,6 +282,7 @@ fn handle_action_result(app: &mut App, act: ActionResult, ctx: &InputCtx<'_>) {
             sessions,
             lan_pending,
         } => {
+            app.settings = info.settings.clone();
             app.info = Some(info);
             app.peers = peers;
             app.sort_peers();
@@ -354,6 +464,41 @@ fn handle_action_result(app: &mut App, act: ActionResult, ctx: &InputCtx<'_>) {
             }
             app.set_toast(format!("Paired with @{label}"), false);
         }
+        ActionResult::SessionArchived { session, archived } => {
+            let sid = session.session_id.clone();
+            let title = session.title.clone();
+            app.upsert_session(session);
+            if archived {
+                app.mark_session_seen(&sid, None);
+                app.last_archived = Some((sid.clone(), title.clone(), Instant::now() + Duration::from_secs(6)));
+                if app.active_session_id.as_deref() == Some(sid.as_str()) {
+                    if let Some(next_id) = app
+                        .sessions
+                        .iter()
+                        .find(|s| s.session_id != sid && s.archived_at_ms.is_none() && s.parent_session_id.is_none())
+                        .map(|s| s.session_id.clone())
+                    {
+                        app.select_session_id(next_id.clone());
+                        input::load_if_needed(app, &next_id, ctx);
+                    } else {
+                        app.active_session_id = None;
+                    }
+                }
+                app.set_toast(format!("Archived \"{title}\" · ^X u to undo"), false);
+            } else {
+                app.last_archived = None;
+                app.select_session_id(sid.clone());
+                input::load_if_needed(app, &sid, ctx);
+                app.set_toast(format!("Restored \"{title}\""), false);
+            }
+        }
+        ActionResult::SettingsUpdated { settings } => {
+            app.settings = settings.clone();
+            if let Some(ref mut info) = app.info {
+                info.settings = settings;
+            }
+            app.set_toast("Saved default settings", false);
+        }
         ActionResult::Toast { message, is_error } => {
             app.set_toast(message, is_error);
         }
@@ -382,6 +527,19 @@ fn handle_ws_notice(app: &mut App, notice: WsNotice, ctx: &InputCtx<'_>) {
                     EventKind::ApprovalRequested { .. } | EventKind::ApprovalResolved { .. }
                 );
                 let is_turn_done = matches!(event.kind, EventKind::TurnCompleted { .. });
+                if let EventKind::PromptAccepted { ref text, .. } = event.kind {
+                    if let Some(q) = app.queued_prompts.get_mut(&sid) {
+                        if let Some(idx) = q.iter().position(|t| t.trim() == text.trim()) {
+                            q.remove(idx);
+                        }
+                        if q.is_empty() {
+                            app.queued_prompts.remove(&sid);
+                        }
+                    }
+                }
+                if is_turn_done {
+                    app.queued_prompts.remove(&sid);
+                }
                 let is_active = app.active_session_id.as_deref() == Some(sid.as_str());
                 let entry = app.events.entry(sid.clone()).or_default();
                 if !entry.iter().any(|e| e.seq == ev_seq) {
@@ -453,6 +611,12 @@ fn handle_ws_notice(app: &mut App, notice: WsNotice, ctx: &InputCtx<'_>) {
                 }
                 if let Some(p) = app.peers.iter_mut().find(|p| p.is_local) {
                     p.drivers = drivers;
+                }
+            }
+            WsServerMessage::SettingsUpdated { settings } => {
+                app.settings = settings.clone();
+                if let Some(ref mut info) = app.info {
+                    info.settings = settings;
                 }
             }
             WsServerMessage::LanPairRequested { request } => {
@@ -527,6 +691,7 @@ mod tests {
             cwd: Some("/Users/me/code/wisp".into()),
             home_dir: Some("/Users/me".into()),
             drivers: vec![claude_drv.clone()],
+            settings: wisp_proto::UserSettings::default(),
         });
         app.peers = vec![
             PeerInfo {
@@ -569,6 +734,10 @@ mod tests {
             last_seq: 4,
             pending_approvals: 1,
             updated_at_ms: 1_700_000_000_000,
+            parent_session_id: None,
+            archived_at_ms: None,
+            last_summary: None,
+            turn_started_at_ms: None,
         });
         app.events.insert(
             "ses_1".into(),
@@ -733,6 +902,7 @@ mod tests {
             cwd: Some("/Users/dev/code/wisp".into()),
             home_dir: Some("/Users/dev".into()),
             drivers: vec![claude_drv.clone(), codex_drv.clone()],
+            settings: wisp_proto::UserSettings::default(),
         });
         app.peers = vec![
             PeerInfo {
@@ -776,6 +946,10 @@ mod tests {
             last_seq: 8,
             pending_approvals: 1,
             updated_at_ms: 1_765_100_060_000,
+            parent_session_id: None,
+            archived_at_ms: None,
+            last_summary: None,
+            turn_started_at_ms: None,
         });
         app.upsert_session(SessionSummary {
             session_id: "ses_mac_2".into(),
@@ -796,6 +970,10 @@ mod tests {
             last_seq: 4,
             pending_approvals: 0,
             updated_at_ms: 1_765_099_000_000,
+            parent_session_id: None,
+            archived_at_ms: None,
+            last_summary: None,
+            turn_started_at_ms: None,
         });
         app.upsert_session(SessionSummary {
             session_id: "ses_gpu_1".into(),
@@ -816,18 +994,22 @@ mod tests {
             last_seq: 9,
             pending_approvals: 0,
             updated_at_ms: 1_765_100_050_000,
+            parent_session_id: None,
+            archived_at_ms: None,
+            last_summary: None,
+            turn_started_at_ms: None,
         });
         app.upsert_session(SessionSummary {
             session_id: "ses_gpu_2".into(),
             thread_id: "thr_1".into(),
-            title: "Bench Iroh blob sync".into(),
+            title: "Bench framing patch".into(),
             owner_node: "node_gpu".into(),
             owner_name: "gpu-box".into(),
             generation: 1,
-            driver: "claude".into(),
+            driver: "codex".into(),
             native_session_id: None,
-            model: Some("sonnet".into()),
-            effort: Some("medium".into()),
+            model: Some("gpt-5.4".into()),
+            effort: Some("high".into()),
             permission_mode: Some("auto".into()),
             workspace_path: "/home/ubuntu/code/wisp".into(),
             repo_url: None,
@@ -836,10 +1018,13 @@ mod tests {
             last_seq: 5,
             pending_approvals: 0,
             updated_at_ms: 1_765_099_500_000,
+            parent_session_id: Some("ses_mac_1".into()),
+            archived_at_ms: None,
+            last_summary: Some("All 12 wisp-net tests passed on Linux.".into()),
+            turn_started_at_ms: None,
         });
-        app.last_seen_seq.insert("ses_gpu_2".into(), 2);
-        app.unread_done.insert("ses_gpu_2".into());
         app.select_session_id("ses_mac_1".into());
+        app.right_split = state::RightSplit::Diff;
         app.diffs.insert(
             "ses_mac_1".into(),
             WorkspaceDiffStatus {
@@ -856,8 +1041,8 @@ mod tests {
                         path: "crates/wisp-net/src/framing.rs".into(),
                         status: "modified".into(),
                         staged: false,
-                        insertions: 18,
-                        deletions: 6,
+                        insertions: 10,
+                        deletions: 3,
                     },
                     WorkspaceFileChange {
                         path: "crates/wisp-net/src/lib.rs".into(),
@@ -867,7 +1052,31 @@ mod tests {
                         deletions: 2,
                     },
                 ],
-                diff: String::new(),
+                diff: [
+                    "diff --git a/crates/wisp-net/src/framing.rs b/crates/wisp-net/src/framing.rs",
+                    "@@ -3,11 +3,18 @@ use tokio::io::{AsyncRead, AsyncReadExt};",
+                    " pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;",
+                    " ",
+                    "-pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>> {",
+                    "+pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Vec<u8>>> {",
+                    "     let mut len_buf = [0u8; 4];",
+                    "-    r.read_exact(&mut len_buf).await?;",
+                    "+    match r.read_exact(&mut len_buf).await {",
+                    "+        Ok(_) => {}",
+                    "+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),",
+                    "+        Err(e) => return Err(e.into()),",
+                    "+    }",
+                    "     let len = u32::from_be_bytes(len_buf) as usize;",
+                    "+    if len > MAX_FRAME_BYTES {",
+                    "+        bail!(\"frame size {len} exceeds limit\");",
+                    "+    }",
+                    "     let mut payload = vec![0u8; len];",
+                    "     r.read_exact(&mut payload).await?;",
+                    "-    Ok(payload)",
+                    "+    Ok(Some(payload))",
+                    " }",
+                ]
+                .join("\n"),
             },
         );
         app.events.insert(
@@ -1026,7 +1235,7 @@ mod tests {
 
         let mut render_html = |mode: theme::ThemeMode| -> String {
             app.theme_mode = mode;
-            let backend = TestBackend::new(112, 31);
+            let backend = TestBackend::new(152, 42);
             let mut terminal = Terminal::new(backend).unwrap();
             terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
             let buf = terminal.backend().buffer().clone();
@@ -1133,9 +1342,9 @@ mod tests {
 <html><head><meta charset="utf-8"><style>
 *{{box-sizing:border-box;margin:0;padding:0}}
 html,body{{background:{bg_page};display:flex;align-items:center;justify-content:center;width:100vw;height:100vh;overflow:hidden;}}
-.term{{font-family:"SF Mono","Menlo","JetBrains Mono",ui-monospace,monospace;font-size:13.5px;line-height:19px;padding:18px 22px;background:{bg_page};color:{fg_default};}}
-.r{{display:flex;height:19px;white-space:pre;}}
-.r span{{display:inline-flex;align-items:center;justify-content:center;width:8.6px;height:19px;flex:0 0 8.6px;overflow:visible;}}
+.term{{font-family:"SF Mono","Menlo","JetBrains Mono",ui-monospace,monospace;font-size:14px;line-height:20px;padding:12px 14px;background:{bg_page};color:{fg_default};}}
+.r{{display:flex;height:20px;white-space:pre;}}
+.r span{{display:inline-flex;align-items:center;justify-content:center;width:9.2px;height:20px;flex:0 0 9.2px;overflow:visible;}}
 </style></head><body><div class="term">{rows_html}</div></body></html>"#
             )
         };
@@ -1239,6 +1448,10 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
             last_seq: seq,
             pending_approvals: pending,
             updated_at_ms: 1_700_000_000_000,
+            parent_session_id: None,
+            archived_at_ms: None,
+            last_summary: None,
+            turn_started_at_ms: None,
         };
 
         let mut app = App::new("http://127.0.0.1:7420".into());
@@ -1279,6 +1492,10 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
             last_seq: 1,
             pending_approvals: 0,
             updated_at_ms: 1_700_000_000_000,
+            parent_session_id: None,
+            archived_at_ms: None,
+            last_summary: None,
+            turn_started_at_ms: None,
         });
 
         let backend = TestBackend::new(72, 24);
@@ -1301,11 +1518,17 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
     fn cycles_theme_via_key_and_slash_command() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+        // Default is Type-First; Esc enters Browse mode where `T` cycles theme.
         let mut app = App::new("http://127.0.0.1:7420".into());
+        assert_eq!(app.input_mode, InputMode::Insert);
         app.theme_mode = theme::ThemeMode::StudioDark;
         let client = ApiClient::new(app.base_url.clone(), None);
         let (tx, _rx) = mpsc::unbounded_channel();
         let ctx = InputCtx { api: &client, tx: &tx };
+
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!input::handle_key(&mut app, esc, &ctx));
+        assert_eq!(app.input_mode, InputMode::Normal);
 
         let press_t = KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT);
         assert!(!input::handle_key(&mut app, press_t, &ctx));
@@ -1314,13 +1537,169 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
         assert!(!input::handle_key(&mut app, press_t, &ctx));
         assert_eq!(app.theme_mode, theme::ThemeMode::Ansi);
 
-        // Switch explicitly via `/theme dark`
+        // Switch explicitly via `/theme dark` — stays in Type mode (Type-First!)
         app.input_mode = InputMode::Insert;
         app.composer = state::TextInput::new("/theme dark");
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert!(!input::handle_key(&mut app, enter, &ctx));
         assert_eq!(app.theme_mode, theme::ThemeMode::StudioDark);
-        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.input_mode, InputMode::Insert);
+    }
+
+    #[test]
+    fn type_first_palette_leader_and_vim_opt_in() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut vim_app = App::new_with_opts("http://127.0.0.1:7420".into(), true);
+        assert_eq!(vim_app.input_mode, InputMode::Normal);
+        assert!(vim_app.vim_mode);
+
+        let mut app = App::new("http://127.0.0.1:7420".into());
+        assert_eq!(app.input_mode, InputMode::Insert);
+        let client = ApiClient::new(app.base_url.clone(), None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let ctx = InputCtx { api: &client, tx: &tx };
+
+        // Ctrl+K opens QuickSwitcher directly from Type mode
+        let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert!(!input::handle_key(&mut app, ctrl_k, &ctx));
+        assert!(matches!(app.modal, Some(Modal::QuickSwitcher(_))));
+        app.modal = None;
+
+        // Ctrl+P also opens QuickSwitcher directly from Type mode
+        let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert!(!input::handle_key(&mut app, ctrl_p, &ctx));
+        assert!(matches!(app.modal, Some(Modal::QuickSwitcher(_))));
+        app.modal = None;
+
+        // Ctrl+X arms leader, then `q` quits cleanly
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert!(!input::handle_key(&mut app, ctrl_x, &ctx));
+        assert!(app.leader_pending.is_some());
+        let q = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(input::handle_key(&mut app, q, &ctx));
+
+        // Browse mode has NO destructive bare `q`
+        let _ = input::handle_key(&mut vim_app, q, &ctx);
+        assert!(!input::handle_key(&mut vim_app, q, &ctx));
+    }
+
+    #[test]
+    fn osc52_wraps_tmux_dcs_passthrough() {
+        let plain = format_osc52_sequence("hello", false);
+        assert!(plain.starts_with("\x1b]52;c;"));
+        assert!(plain.ends_with('\x07'));
+
+        let tmux = format_osc52_sequence("hello", true);
+        assert!(tmux.starts_with("\x1bPtmux;\x1b\x1b]52;c;"));
+        assert!(tmux.ends_with("\x07\x1b\\"));
+    }
+
+    #[test]
+    fn renders_three_tier_splits_and_child_rows_cleanly() {
+        use wisp_proto::{WorkspaceDiffStatus, WorkspaceFileChange};
+
+        let mut app = App::new("http://127.0.0.1:7420".into());
+        app.connected = true;
+        app.upsert_session(SessionSummary {
+            session_id: "ses_parent".into(),
+            thread_id: "thr_1".into(),
+            title: "Build Linear UX".into(),
+            owner_node: "node_mac".into(),
+            owner_name: "macbook".into(),
+            generation: 1,
+            driver: "claude".into(),
+            native_session_id: None,
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            permission_mode: Some("auto".into()),
+            workspace_path: "/Users/dev/code/wisp".into(),
+            repo_url: None,
+            state: SessionState::Running,
+            moved_to_endpoint: None,
+            last_seq: 3,
+            pending_approvals: 0,
+            updated_at_ms: 1_765_100_000_000,
+            parent_session_id: None,
+            archived_at_ms: None,
+            last_summary: Some("Implementing sidebar".into()),
+            turn_started_at_ms: Some(1_765_099_990_000),
+        });
+        app.upsert_session(SessionSummary {
+            session_id: "ses_child".into(),
+            thread_id: "thr_1".into(),
+            title: "Audit diff parser".into(),
+            owner_node: "node_mac".into(),
+            owner_name: "macbook".into(),
+            generation: 1,
+            driver: "codex".into(),
+            native_session_id: None,
+            model: None,
+            effort: None,
+            permission_mode: Some("auto".into()),
+            workspace_path: "/Users/dev/code/wisp".into(),
+            repo_url: None,
+            state: SessionState::Idle,
+            moved_to_endpoint: None,
+            last_seq: 2,
+            pending_approvals: 0,
+            updated_at_ms: 1_765_100_001_000,
+            parent_session_id: Some("ses_parent".into()),
+            archived_at_ms: None,
+            last_summary: Some("All checks passed".into()),
+            turn_started_at_ms: None,
+        });
+        app.select_session_id("ses_parent".into());
+        app.queued_prompts
+            .insert("ses_parent".into(), vec!["Also add unit tests".into()]);
+        app.composer_comments.push(state::DiffCommentChip {
+            file: "src/lib.rs".into(),
+            line: 42,
+            snippet: "let x = 1;".into(),
+            note: "avoid unwrap".into(),
+        });
+        app.diffs.insert(
+            "ses_parent".into(),
+            WorkspaceDiffStatus {
+                workspace_path: "/Users/dev/code/wisp".into(),
+                is_git: true,
+                branch: Some("feat/linear-ux".into()),
+                head_commit: Some("abc1234".into()),
+                ahead: 1,
+                behind: 0,
+                scope: Some("working".into()),
+                base_ref: None,
+                files: vec![WorkspaceFileChange {
+                    path: "src/lib.rs".into(),
+                    status: "modified".into(),
+                    staged: false,
+                    insertions: 2,
+                    deletions: 1,
+                }],
+                diff: "diff --git a/src/lib.rs b/src/lib.rs\n@@ -1,2 +1,3 @@\n fn main() {}\n+let x = 1;\n".into(),
+            },
+        );
+        app.right_split = state::RightSplit::Diff;
+
+        // Tier 1 (80x24), Tier 2 (120x32 auto-collapse sidebar), Tier 3 (160x36 full 3-pane)
+        for (w, h) in [(80, 24), (120, 32), (160, 36)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+            let content: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(content.contains("TYPE"));
+            if w >= 144 {
+                assert!(content.contains("Audit diff"));
+                assert!(content.contains("⇄ cdx"));
+                assert!(content.contains("src/lib.rs"));
+            }
+        }
     }
 
     #[test]
@@ -1337,5 +1716,78 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
         );
         // Invalid reply returns None
         assert_eq!(theme::ThemeMode::from_osc11_reply("garbage"), None);
+    }
+
+    #[test]
+    fn machines_view_shows_cross_machine_spawned_child_under_host_machine() {
+        let mut app = App::new("http://127.0.0.1:7420".into());
+        app.connected = true;
+        app.upsert_session(SessionSummary {
+            session_id: "ses_parent".into(),
+            thread_id: "thr_1".into(),
+            title: "Parent Planner".into(),
+            owner_node: "node_mac".into(),
+            owner_name: "macbook".into(),
+            generation: 1,
+            driver: "claude".into(),
+            native_session_id: None,
+            model: None,
+            effort: None,
+            permission_mode: Some("auto".into()),
+            workspace_path: "/Users/dev/code/wisp".into(),
+            repo_url: None,
+            state: SessionState::Idle,
+            moved_to_endpoint: None,
+            last_seq: 3,
+            pending_approvals: 0,
+            updated_at_ms: 1_765_100_050_000,
+            parent_session_id: None,
+            archived_at_ms: None,
+            last_summary: None,
+            turn_started_at_ms: None,
+        });
+        app.upsert_session(SessionSummary {
+            session_id: "ses_remote_child".into(),
+            thread_id: "thr_1".into(),
+            title: "Remote Codex Audit".into(),
+            owner_node: "node_srv".into(),
+            owner_name: "binal-server".into(),
+            generation: 1,
+            driver: "codex".into(),
+            native_session_id: None,
+            model: None,
+            effort: None,
+            permission_mode: Some("auto".into()),
+            workspace_path: "/root/code/wisp".into(),
+            repo_url: None,
+            state: SessionState::Running,
+            moved_to_endpoint: None,
+            last_seq: 2,
+            pending_approvals: 0,
+            updated_at_ms: 1_765_100_060_000,
+            parent_session_id: Some("ses_parent".into()),
+            archived_at_ms: None,
+            last_summary: None,
+            turn_started_at_ms: None,
+        });
+
+        // In Inbox mode, child nests under parent rather than duplicating at top level
+        app.sort_mode = state::SortMode::Inbox;
+        let inbox_rows = app.build_sidebar_rows();
+        assert!(inbox_rows.iter().any(|r| matches!(r, state::SidebarRow::Child { title, .. } if title == "Remote Codex Audit")));
+
+        // In Machines mode, child appears directly under @binal-server with provenance
+        app.sort_mode = state::SortMode::ByNode;
+        let machine_rows = app.build_sidebar_rows();
+        assert!(machine_rows.iter().any(|r| matches!(r, state::SidebarRow::GroupHeader { label, .. } if label.contains("@binal-server"))));
+        assert!(machine_rows.iter().any(|r| matches!(r, state::SidebarRow::Session { session_id } if session_id == "ses_remote_child")));
+
+        let backend = TestBackend::new(140, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let text: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("@binal-server"));
+        assert!(text.contains("Remote Codex Audit"));
+        assert!(text.contains("from Parent"));
     }
 }

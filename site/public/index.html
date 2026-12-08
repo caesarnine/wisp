@@ -18,7 +18,7 @@
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://wisp.binal.pub/" />
-    <meta property="og:image" content="https://wisp.binal.pub/img/desktop-light.png?v=3" />
+    <meta property="og:image" content="https://wisp.binal.pub/img/desktop-light.png?v=6" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="canonical" href="https://wisp.binal.pub/" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
@@ -156,10 +156,10 @@
           <div class="shot-frame">
             <div id="shot-web" class="shot-panel is-active" role="tabpanel">
               <picture>
-                <source srcset="/img/desktop-dark.png?v=3" media="(prefers-color-scheme: dark)" />
+                <source srcset="/img/desktop-dark.png?v=6" media="(prefers-color-scheme: dark)" />
                 <img
-                  src="/img/desktop-light.png?v=3"
-                  alt="Wisp Web UI showing paired machines, a Claude Code session awaiting approval, and a git diff review pane."
+                  src="/img/desktop-light.png?v=6"
+                  alt="Wisp Web UI showing the async Inbox sidebar with nested cross-machine child sessions, an editorial Claude Code thread, and a syntax-highlighted git diff drawer."
                   width="1440"
                   height="900"
                   decoding="async"
@@ -169,12 +169,12 @@
 
             <div id="shot-tui" class="shot-panel" role="tabpanel" hidden>
               <picture>
-                <source srcset="/img/tui-dark.png?v=5" media="(prefers-color-scheme: dark)" />
+                <source srcset="/img/tui-dark.png?v=6" media="(prefers-color-scheme: dark)" />
                 <img
-                  src="/img/tui-light.png?v=5"
-                  alt="Wisp Terminal UI (wisp tui) showing paired machines, structured tool calls, model and review controls, and an approval prompt."
-                  width="1024"
-                  height="640"
+                  src="/img/tui-light.png?v=6"
+                  alt="Wisp Terminal UI (wisp tui) showing the 3-pane layout with Async Inbox, nested child agent row, editorial thread, inline approval dock, live git diff split, and Type-First composer."
+                  width="1440"
+                  height="864"
                   decoding="async"
                 />
               </picture>
@@ -182,8 +182,9 @@
           </div>
 
           <figcaption id="showcase-caption" class="showcase-caption">
-            Embedded browser studio: paired machines in the sidebar, unified and split git diffs
-            with inline comments, live model and review controls, and inline tool approvals.
+            Embedded Neutral Studio web app: async Inbox with nested child agents, editorial
+            timeline, word-level syntax-highlighted diffs with inline comments, integrated xterm
+            terminal, and live model/approval controls.
           </figcaption>
         </figure>
       </header>
@@ -211,10 +212,10 @@
           <figure class="media-figure">
             <div class="media-frame">
               <picture>
-                <source srcset="/img/agents-dark.png?v=3" media="(prefers-color-scheme: dark)" />
+                <source srcset="/img/agents-dark.png?v=6" media="(prefers-color-scheme: dark)" />
                 <img
-                  src="/img/agents-light.png?v=3"
-                  alt="Wisp cross-harness thread showing Codex on a remote server messaging Claude Code on a MacBook and receiving a correlated reply live."
+                  src="/img/agents-light.png?v=6"
+                  alt="Wisp Machines view showing a cross-machine Codex session spawned on @gpu-box with parent provenance, verifying a patch from Claude Code on @macbook and replying live over MCP."
                   width="1440"
                   height="900"
                   decoding="async"
@@ -222,8 +223,9 @@
               </picture>
             </div>
             <figcaption class="media-caption">
-              Codex on a remote server messaging Claude Code on a MacBook and receiving its
-              correlated reply live.
+              Codex spawned on <code>@gpu-box</code> verifying a patch from Claude Code on
+              <code>@macbook</code> — tracked under its parent in Inbox and under its host server in
+              Machines.
             </figcaption>
           </figure>
 
@@ -424,28 +426,29 @@ Forwarding <span class="t-accent">http://127.0.0.1:5173</span> -&gt; @gpu-box:51
           </div>
         </section>
 
-        <!-- Section 3: Approve from your phone -->
+        <!-- Section 3: Check in from your phone -->
         <section id="sec-phone" class="moment phone-moment" aria-labelledby="sec-phone-title">
           <div class="phone-copy">
-            <h2 id="sec-phone-title">Approve from your phone</h2>
+            <h2 id="sec-phone-title">Check in from your phone</h2>
             <p class="prose">
-              Click <strong>Phone</strong> in the Web UI (or run <code>wisp up --remote</code>) and
-              scan the QR code over Wi-Fi or Tailscale. Wisp keeps <code>127.0.0.1</code>
+              Click the <strong>Phone</strong> icon in the Web UI (or run <code>wisp up --remote</code>)
+              and scan the QR code over Wi-Fi or Tailscale. Wisp keeps <code>127.0.0.1</code>
               passwordless on your machine while requiring an authenticated <code>HttpOnly</code>
               session cookie or <code>0600</code> bearer token from remote browsers.
             </p>
             <p class="prose">
-              Add it to your home screen for a compact mobile composer and inline diff review:
-              inspect edits, allow or deny shell commands, adjust model or review settings, and
-              queue follow-ups while away from your desk.
+              Add it to your home screen for an Inbox-first mobile companion: triage
+              <code>Needs you</code>, <code>Ready</code>, and <code>Working</code> sessions with
+              tappable child rows and swipe-to-archive, dispatch new runs by voice or text, review
+              diffs, and handle approvals away from your desk.
             </p>
           </div>
           <div class="phone-frame">
             <picture>
-              <source srcset="/img/mobile-dark.png?v=3" media="(prefers-color-scheme: dark)" />
+              <source srcset="/img/mobile-dark.png?v=6" media="(prefers-color-scheme: dark)" />
               <img
-                src="/img/mobile-light.png?v=3"
-                alt="Wisp mobile Web UI showing a pending tool approval with Allow Once, Allow Session, and Deny actions."
+                src="/img/mobile-light.png?v=6"
+                alt="Wisp mobile Inbox PWA showing Needs you, Working, and Open sessions with nested cross-machine child agent status and quick + New dispatch."
                 width="390"
                 height="844"
                 decoding="async"

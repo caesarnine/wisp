@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 use wisp_proto::{
     AgentEnvelope, ApprovalDecision, ApprovalId, DriverDescriptor, EndpointId, EventKind,
     EventRecord, MessageId, MigrationAck, MigrationBundle, PeerInfo, PeerRole, PendingApproval,
-    SessionId, SessionPolicy, SessionState, SessionSummary, ThreadId, WorkspaceSpec,
+    SessionId, SessionPolicy, SessionState, SessionSummary, ThreadId, UserSettings, WorkspaceSpec,
     new_session_id, new_thread_id, normalize_config_value, now_ms,
 };
 
@@ -97,6 +97,11 @@ CREATE TABLE IF NOT EXISTS session_directory (
     summary_json    TEXT,
     updated_at_ms   INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS kv_settings (
+    key             TEXT PRIMARY KEY,
+    value_json      TEXT NOT NULL
+);
 "#;
 
 #[derive(Debug, Clone)]
@@ -173,6 +178,10 @@ impl Store {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN model TEXT", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN effort TEXT", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN permission_mode TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived_at_ms INTEGER", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN last_summary TEXT", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN turn_started_at_ms INTEGER", []);
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -180,6 +189,76 @@ impl Store {
 
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn get_settings(&self) -> Result<UserSettings> {
+        let conn = self.lock_conn();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM kv_settings WHERE key = 'user_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => Ok(serde_json::from_str(&s).unwrap_or_default()),
+            None => Ok(UserSettings::default()),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &UserSettings) -> Result<UserSettings> {
+        let mut clean = settings.clone();
+        clean.default_permission_mode = normalize_config_value(Some(clean.default_permission_mode))
+            .unwrap_or_else(|| "auto".into());
+        let json = serde_json::to_string(&clean)?;
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO kv_settings (key, value_json) VALUES ('user_settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![json],
+        )?;
+        Ok(clean)
+    }
+
+    pub fn set_archived(&self, session_id: &str, archived: bool) -> Result<SessionSummary> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ts = now_ms();
+        let arch_val: Option<i64> = if archived { Some(ts) } else { None };
+        let changed = tx.execute(
+            "UPDATE sessions SET archived_at_ms = ?1, updated_at_ms = ?2 WHERE session_id = ?3",
+            params![arch_val, ts, session_id],
+        )?;
+        if changed == 0 {
+            bail!("session '{session_id}' not found");
+        }
+        let row = fetch_session_row_tx(&tx, session_id)?
+            .ok_or_else(|| anyhow!("session '{session_id}' not found"))?;
+        tx.commit()?;
+        Ok(row.summary)
+    }
+
+    pub fn set_last_summary(
+        &self,
+        session_id: &str,
+        summary_text: Option<&str>,
+    ) -> Result<Option<SessionSummary>> {
+        let clean = summary_text
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(200).collect::<String>());
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE sessions SET last_summary = ?1 WHERE session_id = ?2",
+            params![clean, session_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let sum = fetch_summary_tx(&tx, session_id)?;
+        tx.commit()?;
+        Ok(sum)
     }
 
     pub fn rename_session(&self, session_id: &str, new_title: &str) -> Result<SessionSummary> {
@@ -302,6 +381,34 @@ impl Store {
         policy: SessionPolicy,
         forked_from: Option<SessionId>,
     ) -> Result<(SessionSummary, EventRecord)> {
+        self.create_session_with_parent(
+            title,
+            thread_id,
+            driver,
+            model,
+            effort,
+            permission_mode,
+            workspace,
+            policy,
+            forked_from,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session_with_parent(
+        &self,
+        title: String,
+        thread_id: Option<ThreadId>,
+        driver: String,
+        model: Option<String>,
+        effort: Option<String>,
+        permission_mode: Option<String>,
+        workspace: WorkspaceSpec,
+        policy: SessionPolicy,
+        forked_from: Option<SessionId>,
+        parent_session_id: Option<SessionId>,
+    ) -> Result<(SessionSummary, EventRecord)> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -316,8 +423,9 @@ impl Store {
         tx.execute(
             "INSERT INTO sessions (
                 session_id, thread_id, title, generation, driver, native_session_id, model, effort, permission_mode,
-                workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms
-             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?6, ?7, ?8, ?9, 'cold', NULL, ?10, 1, ?11)",
+                workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms,
+                parent_session_id, archived_at_ms, last_summary, turn_started_at_ms
+             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?6, ?7, ?8, ?9, 'cold', NULL, ?10, 1, ?11, ?12, NULL, NULL, NULL)",
             params![
                 session_id,
                 thread_id,
@@ -330,6 +438,7 @@ impl Store {
                 workspace.repo_url,
                 policy_json,
                 ts,
+                parent_session_id,
             ],
         )?;
 
@@ -380,7 +489,8 @@ impl Store {
                 s.session_id, s.thread_id, s.title, s.generation, s.driver, s.native_session_id,
                 s.workspace_path, s.repo_url, s.state, s.moved_to_endpoint, s.last_seq, s.updated_at_ms,
                 (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending'),
-                s.model, s.effort, s.permission_mode
+                s.model, s.effort, s.permission_mode,
+                s.parent_session_id, s.archived_at_ms, s.last_summary, s.turn_started_at_ms
              FROM sessions s
              ORDER BY s.updated_at_ms DESC",
         )?;
@@ -412,10 +522,31 @@ impl Store {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ts = now_ms();
-        let updated = tx.execute(
-            "UPDATE sessions SET state = ?1, updated_at_ms = ?2 WHERE session_id = ?3 AND state != 'moved'",
-            params![state.as_str(), ts, session_id],
-        )?;
+        let updated = match state {
+            SessionState::Running => tx.execute(
+                "UPDATE sessions
+                 SET state = ?1,
+                     turn_started_at_ms = COALESCE(turn_started_at_ms, ?2),
+                     archived_at_ms = NULL,
+                     updated_at_ms = ?2
+                 WHERE session_id = ?3 AND state != 'moved'",
+                params![state.as_str(), ts, session_id],
+            )?,
+            SessionState::Idle | SessionState::Cold | SessionState::Failed | SessionState::Moved => {
+                tx.execute(
+                    "UPDATE sessions
+                     SET state = ?1,
+                         turn_started_at_ms = NULL,
+                         updated_at_ms = ?2
+                     WHERE session_id = ?3 AND state != 'moved'",
+                    params![state.as_str(), ts, session_id],
+                )?
+            }
+            _ => tx.execute(
+                "UPDATE sessions SET state = ?1, updated_at_ms = ?2 WHERE session_id = ?3 AND state != 'moved'",
+                params![state.as_str(), ts, session_id],
+            )?,
+        };
         if updated == 0 {
             bail!("session {session_id} not found or already moved (tombstoned)");
         }
@@ -1256,8 +1387,9 @@ impl Store {
         tx.execute(
             "INSERT INTO sessions (
                 session_id, thread_id, title, generation, driver, native_session_id, model, effort, permission_mode,
-                workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'cold', NULL, ?12, ?13, ?14)
+                workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms,
+                parent_session_id, archived_at_ms, last_summary, turn_started_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'cold', NULL, ?12, ?13, ?14, ?15, ?16, ?17, NULL)
              ON CONFLICT(session_id) DO UPDATE SET
                 generation = excluded.generation,
                 native_session_id = excluded.native_session_id,
@@ -1269,7 +1401,11 @@ impl Store {
                 moved_to_endpoint = NULL,
                 policy_json = excluded.policy_json,
                 last_seq = excluded.last_seq,
-                updated_at_ms = excluded.updated_at_ms",
+                updated_at_ms = excluded.updated_at_ms,
+                parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
+                archived_at_ms = excluded.archived_at_ms,
+                last_summary = COALESCE(excluded.last_summary, sessions.last_summary),
+                turn_started_at_ms = NULL",
             params![
                 bundle.session.session_id,
                 bundle.session.thread_id,
@@ -1285,6 +1421,9 @@ impl Store {
                 policy_json,
                 max_seq as i64,
                 ts,
+                bundle.session.parent_session_id,
+                bundle.session.archived_at_ms,
+                bundle.session.last_summary,
             ],
         )?;
 
@@ -1454,7 +1593,8 @@ fn fetch_summary_tx(conn: &Connection, session_id: &str) -> Result<Option<Sessio
             s.session_id, s.thread_id, s.title, s.generation, s.driver, s.native_session_id,
             s.workspace_path, s.repo_url, s.state, s.moved_to_endpoint, s.last_seq, s.updated_at_ms,
             (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending'),
-            s.model, s.effort, s.permission_mode
+            s.model, s.effort, s.permission_mode,
+            s.parent_session_id, s.archived_at_ms, s.last_summary, s.turn_started_at_ms
          FROM sessions s
          WHERE s.session_id = ?1",
         params![session_id],
@@ -1475,11 +1615,13 @@ fn fetch_session_row_tx(conn: &Connection, session_id: &str) -> Result<Option<Se
                 s.session_id, s.thread_id, s.title, s.generation, s.driver, s.native_session_id,
                 s.workspace_path, s.repo_url, s.state, s.moved_to_endpoint, s.last_seq, s.updated_at_ms,
                 (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending'),
-                s.model, s.effort, s.permission_mode, s.policy_json
+                s.model, s.effort, s.permission_mode,
+                s.parent_session_id, s.archived_at_ms, s.last_summary, s.turn_started_at_ms,
+                s.policy_json
              FROM sessions s
              WHERE s.session_id = ?1",
             params![session_id],
-            |r| Ok((row_to_summary(r)?, r.get(16)?)),
+            |r| Ok((row_to_summary(r)?, r.get(20)?)),
         )
         .optional()?;
 
@@ -1511,6 +1653,10 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
         pending_approvals: r.get::<_, i64>(12)? as usize,
         owner_node: String::new(),
         owner_name: String::new(),
+        parent_session_id: r.get(16)?,
+        archived_at_ms: r.get(17)?,
+        last_summary: r.get(18)?,
+        turn_started_at_ms: r.get(19)?,
     })
 }
 
@@ -1836,6 +1982,79 @@ mod tests {
         assert_eq!(cross_fork.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(cross_fork.effort.as_deref(), Some("xhigh"));
         assert_eq!(cross_fork.permission_mode.as_deref(), Some("ask"));
+        Ok(())
+    }
+
+    #[test]
+    fn archive_parent_summary_turn_timer_and_settings_roundtrip() -> Result<()> {
+        let store = Store::open_in_memory()?;
+
+        // Default user settings are auto-approve + isolated worktree
+        let defaults = store.get_settings()?;
+        assert_eq!(defaults.default_permission_mode, "auto");
+        assert!(defaults.default_worktree);
+
+        let updated_settings = store.save_settings(&UserSettings {
+            default_permission_mode: "ask".into(),
+            default_worktree: false,
+        })?;
+        assert_eq!(updated_settings.default_permission_mode, "ask");
+        assert!(!updated_settings.default_worktree);
+        assert_eq!(store.get_settings()?, updated_settings);
+
+        let (parent, _) = store.create_session_with_parent(
+            "Parent task".into(),
+            None,
+            "claude".into(),
+            None,
+            None,
+            Some("auto".into()),
+            WorkspaceSpec {
+                path: "/tmp/repo".into(),
+                repo_url: None,
+            },
+            SessionPolicy::default(),
+            None,
+            None,
+        )?;
+        let (child, _) = store.create_session_with_parent(
+            "Codex audit".into(),
+            Some(parent.thread_id.clone()),
+            "codex".into(),
+            None,
+            None,
+            Some("auto".into()),
+            WorkspaceSpec {
+                path: "/tmp/repo".into(),
+                repo_url: None,
+            },
+            SessionPolicy::default(),
+            None,
+            Some(parent.session_id.clone()),
+        )?;
+        assert_eq!(
+            child.parent_session_id.as_deref(),
+            Some(parent.session_id.as_str())
+        );
+
+        // Running sets turn_started_at_ms; Idle clears it
+        let (_, running) = store.set_state(&parent.session_id, SessionState::Running, None)?;
+        assert!(running.turn_started_at_ms.is_some());
+        let sum_with_snippet = store
+            .set_last_summary(&parent.session_id, Some("Fixed EOF bug and added tests"))?
+            .expect("summary");
+        assert_eq!(
+            sum_with_snippet.last_summary.as_deref(),
+            Some("Fixed EOF bug and added tests")
+        );
+        let (_, idle) = store.set_state(&parent.session_id, SessionState::Idle, None)?;
+        assert!(idle.turn_started_at_ms.is_none());
+
+        // Archive & unarchive
+        let archived = store.set_archived(&parent.session_id, true)?;
+        assert!(archived.archived_at_ms.is_some());
+        let restored = store.set_archived(&parent.session_id, false)?;
+        assert!(restored.archived_at_ms.is_none());
         Ok(())
     }
 }

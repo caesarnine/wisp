@@ -34,16 +34,15 @@ use wisp_drivers::{
 };
 use wisp_net::{NetNode, PtyFrame, RpcHandler};
 use wisp_proto::{
-    ActorRef, AgentEnvelope, ApprovalDecision, BlobAttachment, DeliveryPriority, DiscoveredLanPeer,
-    DrainFailure, DrainReport, DriverDescriptor, DriverHealth, DriverUpdateInfo, EndpointId,
-    EventKind, EventRecord,
-    MigrationAck, MigrationBundle, NativeStateRef, NodeInfo, PairedClientInfo, PairingTicket,
-    PeerInfo, PeerRole, PendingApproval, PendingLanPairRequest, PortTunnelInfo, PromptMode,
-    ReachableOrigin, RemoteAuthStatus, RpcRequest, RpcResponse, SessionId, SessionPolicy,
-    SessionState, SessionSummary, TargetRef, ThreadId, ThreadStatus, WorkspaceCommitResult,
-    WorkspaceDeltaRef, WorkspaceDiffStatus, WorkspaceFilesResult, WorkspacePrResult,
-    WorkspacePullResult, WorkspacePushResult, WorkspaceSpec, WsServerMessage,
-    is_safe_id, new_approval_id, new_message_id, now_ms,
+    ActorRef, AgentEnvelope, ApprovalDecision, BlobAttachment, DeliveryPriority, DeltaChannel,
+    DiscoveredLanPeer, DrainFailure, DrainReport, DriverDescriptor, DriverHealth, DriverUpdateInfo,
+    EndpointId, EventKind, EventRecord, MigrationAck, MigrationBundle, NativeStateRef, NodeInfo,
+    PairedClientInfo, PairingTicket, PeerInfo, PeerRole, PendingApproval, PendingLanPairRequest,
+    PortTunnelInfo, PromptMode, ReachableOrigin, RemoteAuthStatus, RpcRequest, RpcResponse,
+    SessionId, SessionPolicy, SessionState, SessionSummary, TargetRef, ThreadId, ThreadStatus,
+    UserSettings, WorkspaceCommitResult, WorkspaceDeltaRef, WorkspaceDiffStatus,
+    WorkspaceFilesResult, WorkspacePrResult, WorkspacePullResult, WorkspacePushResult,
+    WorkspaceSpec, WsServerMessage, is_safe_id, new_approval_id, new_message_id, now_ms,
 };
 use wisp_store::{ApprovalResolveOutcome, Store};
 use wisp_workspace::{
@@ -279,6 +278,18 @@ impl Supervisor {
         self.bus.subscribe()
     }
 
+    pub fn settings(&self) -> UserSettings {
+        self.store.get_settings().unwrap_or_default()
+    }
+
+    pub fn update_settings(&self, settings: UserSettings) -> Result<UserSettings> {
+        let saved = self.store.save_settings(&settings)?;
+        let _ = self.bus.send(WsServerMessage::SettingsUpdated {
+            settings: saved.clone(),
+        });
+        Ok(saved)
+    }
+
     pub fn node_info(&self) -> NodeInfo {
         let cwd = std::env::current_dir()
             .ok()
@@ -291,6 +302,7 @@ impl Supervisor {
             drivers: self.drivers.descriptors(),
             cwd,
             home_dir,
+            settings: self.settings(),
         }
     }
 
