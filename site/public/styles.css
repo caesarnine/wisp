@@ -83,6 +83,8 @@ pre {
 .prose code,
 .subs-footnote code,
 .arch-item code,
+.moment-sub code,
+.media-caption code,
 .install-note code,
 .showcase-meta code,
 .mcp-strip code {
@@ -123,17 +125,38 @@ pre {
   text-decoration-color: var(--ink);
 }
 
-/* ── Quiet Top-Right Corner Link ──────────────────────────────────────────── */
+/* ── Quiet Top-Right Utility Links ────────────────────────────────────────── */
 
-.corner-github {
+.corner-nav {
   position: absolute;
-  top: 24px;
+  top: 22px;
   right: 26px;
   display: inline-flex;
   align-items: center;
+  gap: 12px;
+}
+
+.corner-text-link {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--ink-3);
+  text-decoration: underline;
+  text-decoration-color: var(--hair-strong);
+  text-underline-offset: 3px;
+  transition: color 140ms ease, text-decoration-color 140ms ease;
+}
+
+.corner-text-link:hover {
+  color: var(--ink);
+  text-decoration-color: var(--ink);
+}
+
+.corner-github {
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   border-radius: 999px;
   color: var(--ink-3);
   transition: color 140ms ease, background 140ms ease;
@@ -193,7 +216,7 @@ pre {
 
 .hero-desc {
   margin: 0 auto 28px;
-  max-width: 575px;
+  max-width: 600px;
   font-size: 15px;
   line-height: 1.62;
   color: var(--ink-2);
@@ -485,13 +508,27 @@ pre {
   margin-bottom: 28px;
 }
 
+.moment-head-center {
+  max-width: 640px;
+  margin: 0 auto 30px;
+  text-align: center;
+}
+
 .moment h2 {
-  margin: 0 0 14px;
+  margin: 0 0 10px;
   font-size: 26px;
   font-weight: 600;
   letter-spacing: -0.025em;
   line-height: 1.25;
   color: var(--ink);
+}
+
+.moment-sub {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.62;
+  color: var(--ink-2);
+  text-wrap: balance;
 }
 
 .prose {
@@ -855,11 +892,115 @@ pre {
   color: var(--ink-2);
 }
 
-/* ── Section 5: Quiet Hairline Architecture Notes ─────────────────────────── */
+/* ── Section 6: Minimal Architecture Diagram & Notes ──────────────────────── */
 
 .arch-moment {
-  padding-top: 40px;
+  padding-top: 48px;
   border-top: 1px solid var(--hair);
+}
+
+.arch-diagram-wrap {
+  margin: 0 auto 38px;
+  max-width: 880px;
+  padding: 18px 20px;
+  border-radius: 15px;
+  border: 1px solid var(--hair-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+}
+
+.arch-diagram {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.arch-diagram .d-box {
+  fill: var(--paper);
+  stroke: var(--hair-strong);
+  stroke-width: 1.2;
+}
+
+.arch-diagram .d-chip {
+  fill: var(--surface);
+  stroke: var(--hair-strong);
+  stroke-width: 1;
+}
+
+.arch-diagram .d-chip-soft {
+  fill: var(--surface-soft);
+  stroke: var(--hair);
+  stroke-width: 1;
+}
+
+.arch-diagram .d-rule {
+  stroke: var(--hair);
+  stroke-width: 1;
+}
+
+.arch-diagram .d-title {
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  font-weight: 600;
+  fill: var(--ink);
+}
+
+.arch-diagram .d-title-sm {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 600;
+  fill: var(--ink);
+}
+
+.arch-diagram .d-muted {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  fill: var(--ink-3);
+}
+
+.arch-diagram .d-mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  fill: var(--ink);
+}
+
+.arch-diagram .d-mono-muted {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  fill: var(--ink-2);
+}
+
+.arch-diagram .d-small {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  fill: var(--ink-3);
+}
+
+.arch-diagram .d-label-accent {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  fill: var(--accent);
+}
+
+.arch-diagram .d-link-accent {
+  stroke: var(--accent);
+  stroke-width: 1.6;
+}
+
+.arch-diagram .d-arrow-accent {
+  fill: var(--accent);
+}
+
+.arch-diagram .d-link {
+  stroke: var(--ink-3);
+  stroke-width: 1.2;
+  stroke-dasharray: 4 3;
+}
+
+.arch-diagram .d-arrow {
+  fill: var(--ink-3);
 }
 
 .arch-notes {
@@ -979,9 +1120,19 @@ pre {
     padding: 54px 18px 56px;
   }
 
-  .corner-github {
+  .corner-nav {
     top: 16px;
     right: 16px;
+    gap: 10px;
+  }
+
+  .arch-diagram-wrap {
+    padding: 12px;
+    overflow-x: auto;
+  }
+
+  .arch-diagram {
+    min-width: 620px;
   }
 
   .hero-copy {

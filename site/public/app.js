@@ -11,8 +11,8 @@
   };
 
   const SHOT_CAPTIONS = {
-    web: "Embedded Neutral Studio web app: async Inbox with nested child agents, editorial timeline, word-level syntax-highlighted diffs with inline comments, integrated xterm terminal, and live model/approval controls.",
-    tui: "Type-First terminal UI (wisp tui, opt-in --vim): 5-bucket Async Inbox with child trees, 3-tier responsive split diffs, Ctrl+K/Ctrl+P palette, Ctrl+X leader chords, Ctrl+G $EDITOR compose, and OSC 11 auto-theming.",
+    web: "Browser UI on 127.0.0.1:7420: Inbox & Machines views with nested child agents, isolated git worktrees, word-level diffs with inline comments, integrated terminal, and auto-approve by default.",
+    tui: "wisp tui (or wisp tui --vim): start typing immediately to compose, Inbox with child rows, responsive split diffs, Ctrl+K palette, Ctrl+X chords, and Ctrl+G $EDITOR compose.",
   };
 
   const AGENT_PROMPT = [

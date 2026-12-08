@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>wisp | claude code, codex, pi, and opencode across your machines</title>
+    <title>wisp | claude code, codex, pi, and opencode on one machine or many</title>
     <meta
       name="description"
-      content="Bring your own subscriptions and local CLIs. One Rust binary links your laptop, servers, and phone over encrypted Iroh QUIC: no accounts, no API proxy."
+      content="Bring your own subscriptions and local CLIs. One Rust binary with no accounts or API proxy; pair servers peer-to-peer and check in from browser, terminal, or phone."
     />
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#fafaf8" media="(prefers-color-scheme: light)" />
@@ -14,7 +14,7 @@
     <meta property="og:title" content="wisp" />
     <meta
       property="og:description"
-      content="Claude Code, Codex, Pi, and OpenCode across your machines. Bring your own subscriptions and local CLIs over encrypted Iroh QUIC."
+      content="Claude Code, Codex, Pi, and OpenCode on one machine or many. Bring your own subscriptions and local CLIs with no accounts or API proxy."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://wisp.binal.pub/" />
@@ -31,29 +31,32 @@
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
-    <a
-      class="corner-github"
-      href="https://github.com/caesarnine/wisp"
-      target="_blank"
-      rel="noopener"
-      aria-label="wisp on GitHub"
-    >
-      <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true">
-        <path
-          d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.72-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.49-1.11-1.49-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.86.09-.66.35-1.12.63-1.37-2.22-.26-4.56-1.14-4.56-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.36 9.36 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.27 10.27 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z"
-        />
-      </svg>
-    </a>
+    <nav class="corner-nav" aria-label="Links">
+      <a class="corner-text-link" href="/llms.txt">llms.txt</a>
+      <a
+        class="corner-github"
+        href="https://github.com/caesarnine/wisp"
+        target="_blank"
+        rel="noopener"
+        aria-label="wisp on GitHub"
+      >
+        <svg viewBox="0 0 24 24" width="21" height="21" fill="currentColor" aria-hidden="true">
+          <path
+            d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.72-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.49-1.11-1.49-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.86.09-.66.35-1.12.63-1.37-2.22-.26-4.56-1.14-4.56-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.36 9.36 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.27 10.27 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z"
+          />
+        </svg>
+      </a>
+    </nav>
 
     <main class="page">
       <header class="hero">
         <div class="hero-copy">
           <img src="/favicon.svg" alt="" width="48" height="48" class="hero-mark" />
           <h1 class="hero-wordmark">wisp</h1>
-          <p class="hero-subtitle">claude code, codex, pi, and opencode across your machines</p>
+          <p class="hero-subtitle">claude code, codex, pi, and opencode, on one machine or many</p>
           <p class="hero-desc">
-            Bring your own subscriptions and local CLIs. One Rust binary links your laptop,
-            servers, and phone over encrypted Iroh QUIC: no accounts, no API proxy.
+            Bring your own subscriptions and local CLIs. One Rust binary with no accounts or API
+            proxy; pair servers peer-to-peer and check in from browser, terminal, or phone.
           </p>
 
           <div class="hero-actions">
@@ -149,7 +152,9 @@
             <span class="showcase-meta">
               Same daemon on <code>127.0.0.1:7420</code>
               <span class="dot" aria-hidden="true">·</span>
-              <a class="quiet-link" href="#sec-phone">Phone UI</a>
+              <a class="quiet-link" href="#sec-phone">Phone</a>
+              <span class="dot" aria-hidden="true">·</span>
+              <a class="quiet-link" href="#sec-how">How it works</a>
             </span>
           </div>
 
@@ -159,7 +164,7 @@
                 <source srcset="/img/desktop-dark.png?v=6" media="(prefers-color-scheme: dark)" />
                 <img
                   src="/img/desktop-light.png?v=6"
-                  alt="Wisp Web UI showing the async Inbox sidebar with nested cross-machine child sessions, an editorial Claude Code thread, and a syntax-highlighted git diff drawer."
+                  alt="Wisp Web UI showing the Inbox sidebar with nested cross-machine child sessions, a Claude Code thread, and a syntax-highlighted git diff drawer."
                   width="1440"
                   height="900"
                   decoding="async"
@@ -172,7 +177,7 @@
                 <source srcset="/img/tui-dark.png?v=6" media="(prefers-color-scheme: dark)" />
                 <img
                   src="/img/tui-light.png?v=6"
-                  alt="Wisp Terminal UI (wisp tui) showing the 3-pane layout with Async Inbox, nested child agent row, editorial thread, inline approval dock, live git diff split, and Type-First composer."
+                  alt="Wisp Terminal UI (wisp tui) showing the 3-pane layout with Inbox, nested child agent row, thread timeline, inline approval dock, split git diff, and direct composer."
                   width="1440"
                   height="864"
                   decoding="async"
@@ -182,30 +187,24 @@
           </div>
 
           <figcaption id="showcase-caption" class="showcase-caption">
-            Embedded Neutral Studio web app: async Inbox with nested child agents, editorial
-            timeline, word-level syntax-highlighted diffs with inline comments, integrated xterm
-            terminal, and live model/approval controls.
+            Browser UI on 127.0.0.1:7420: Inbox &amp; Machines views with nested child agents,
+            isolated git worktrees, word-level diffs with inline comments, integrated terminal, and
+            auto-approve by default.
           </figcaption>
         </figure>
       </header>
 
       <div class="moments">
-        <!-- Section 1: Cross-harness & location-transparent messaging -->
+        <!-- Section 1: Cross-harness & cross-machine messaging -->
         <section class="moment" aria-labelledby="sec-harness">
-          <div class="moment-head">
-            <h2 id="sec-harness">Different harnesses, any machine</h2>
-            <p class="prose">
-              Most multi-agent setups stay confined inside a single harness's subagent tree. Wisp
-              injects a scoped local stdio MCP bridge (<code>wisp mcp-bridge</code>) into every
-              managed session, so Codex, Claude Code, Pi, and OpenCode can discover and message each
-              other natively.
-            </p>
-            <p class="prose">
-              The same <code>wisp_send</code> and <code>wisp_reply</code> call works identically
-              whether both sessions live on your laptop or span a MacBook and a remote Linux server.
-              Attach uncommitted git diffs and untracked files (<code>attach_workspace: true</code>),
-              wake hibernated sessions from SQLite automatically, and cap runaway loops with
-              per-thread hop budgets.
+          <div class="moment-head moment-head-center">
+            <h2 id="sec-harness">Let different agents talk to each other</h2>
+            <p class="moment-sub">
+              Every session gets a local stdio MCP bridge (<code>wisp mcp-bridge</code>) scoped to
+              its session and thread, so Claude Code, Codex, Pi, and OpenCode can spawn and message
+              each other directly on one machine or across paired servers. Messages land in a
+              durable SQLite inbox with wake-on-message and per-thread hop budgets to stop runaway
+              loops.
             </p>
           </div>
 
@@ -215,7 +214,7 @@
                 <source srcset="/img/agents-dark.png?v=6" media="(prefers-color-scheme: dark)" />
                 <img
                   src="/img/agents-light.png?v=6"
-                  alt="Wisp Machines view showing a cross-machine Codex session spawned on @gpu-box with parent provenance, verifying a patch from Claude Code on @macbook and replying live over MCP."
+                  alt="Wisp Machines view showing a Codex session spawned on @gpu-box with parent provenance, verifying a patch from Claude Code on @macbook and replying live over MCP."
                   width="1440"
                   height="900"
                   decoding="async"
@@ -223,9 +222,9 @@
               </picture>
             </div>
             <figcaption class="media-caption">
-              Codex spawned on <code>@gpu-box</code> verifying a patch from Claude Code on
-              <code>@macbook</code> — tracked under its parent in Inbox and under its host server in
-              Machines.
+              Build in Claude Code on <code>@macbook</code>, spawn Codex on <code>@gpu-box</code>
+              with the uncommitted diff attached (<code>attach_workspace: true</code>), and read its
+              reply back in-thread.
             </figcaption>
           </figure>
 
@@ -246,14 +245,13 @@
           </p>
         </section>
 
-        <!-- Section 2: Interactive 4-step walkthrough -->
+        <!-- Section 2: Interactive 4-step CLI walkthrough -->
         <section class="moment" aria-labelledby="sec-machines">
-          <div class="moment-head">
+          <div class="moment-head moment-head-center">
             <h2 id="sec-machines">Manage every machine from one place</h2>
-            <p class="prose">
-              Check agent versions, run native upgrades across paired machines, pair a server over
-              SSH, move live sessions before closing your laptop, and pull remote diffs back into
-              your local repo. Every panel shows verbatim output from the <code>wisp</code> CLI.
+            <p class="moment-sub">
+              Keep CLIs updated, pair a server over SSH, move live sessions before closing your
+              laptop, and pull diffs back into your local checkout.
             </p>
           </div>
 
@@ -273,7 +271,7 @@
                 <span class="step-copy">
                   <span class="step-title">Keep agents healthy &amp; upgraded</span>
                   <span class="step-desc">
-                    Audit versions across every paired machine and run native upgrades without
+                    Check versions across every paired machine and run native upgrades without
                     SSHing into each box.
                   </span>
                 </span>
@@ -293,8 +291,8 @@
                 <span class="step-copy">
                   <span class="step-title">Pair a server over SSH</span>
                   <span class="step-desc">
-                    Install wisp if missing, start the remote daemon, and exchange mutual Ed25519
-                    keys over Iroh QUIC.
+                    Installs wisp if missing, starts the remote daemon, and exchanges mutual
+                    Ed25519 keys for peer-to-peer pairing.
                   </span>
                 </span>
               </button>
@@ -311,10 +309,10 @@
               >
                 <span class="step-num" aria-hidden="true">3</span>
                 <span class="step-copy">
-                  <span class="step-title">Move sessions before shutting your laptop</span>
+                  <span class="step-title">Move sessions before closing your laptop</span>
                   <span class="step-desc">
-                    Hand off active sessions to a server with native Claude, Codex, or Pi state and
-                    uncommitted git diffs intact.
+                    Transfers native Claude, Codex, or Pi session state along with your branch and
+                    uncommitted git diff intact.
                   </span>
                 </span>
               </button>
@@ -333,8 +331,8 @@
                 <span class="step-copy">
                   <span class="step-title">Pull remote diffs &amp; preview ports</span>
                   <span class="step-desc">
-                    Apply a remote or worktree patch straight into your local checkout and tunnel
-                    dev servers to localhost.
+                    Apply a remote or worktree patch straight to your local checkout and tunnel dev
+                    servers to localhost.
                   </span>
                 </span>
               </button>
@@ -393,8 +391,8 @@ Paired with @macbook!
 
 <span class="t-prompt">$</span> wisp peers
 <span class="t-head">MACHINE          STATUS   ROLE     ID               AGENTS</span>
-macbook          local    full     4f81c2a09d3e71   claude, codex, pi, acp
-gpu-box          <span class="t-ok">online</span>   full     9c4a1f82e3b04a   claude, codex, pi</code></pre>
+macbook          local    owner    4f81c2a09d3e71   claude, codex, pi, acp
+gpu-box          <span class="t-ok">online</span>   owner    9c4a1f82e3b04a   claude, codex, pi</code></pre>
                 </div>
 
                 <div id="step-panel-3" class="terminal-panel" role="tabpanel" aria-labelledby="step-tab-3" hidden>
@@ -431,16 +429,16 @@ Forwarding <span class="t-accent">http://127.0.0.1:5173</span> -&gt; @gpu-box:51
           <div class="phone-copy">
             <h2 id="sec-phone-title">Check in from your phone</h2>
             <p class="prose">
-              Click the <strong>Phone</strong> icon in the Web UI (or run <code>wisp up --remote</code>)
-              and scan the QR code over Wi-Fi or Tailscale. Wisp keeps <code>127.0.0.1</code>
-              passwordless on your machine while requiring an authenticated <code>HttpOnly</code>
-              session cookie or <code>0600</code> bearer token from remote browsers.
+              Click the <strong>Phone</strong> icon in the sidebar footer (or run
+              <code>wisp up --remote</code>) and scan the QR code over Wi-Fi or Tailscale.
+              <code>127.0.0.1</code> stays passwordless on your machine; remote browsers
+              authenticate with a signed <code>HttpOnly</code> cookie or <code>0600</code> bearer
+              token.
             </p>
             <p class="prose">
-              Add it to your home screen for an Inbox-first mobile companion: triage
-              <code>Needs you</code>, <code>Ready</code>, and <code>Working</code> sessions with
-              tappable child rows and swipe-to-archive, dispatch new runs by voice or text, review
-              diffs, and handle approvals away from your desk.
+              Add it to your home screen to check your Inbox, inspect nested child sessions, swipe
+              to archive, dictate a new task, review diffs, or steer a running agent away from your
+              desk.
             </p>
           </div>
           <div class="phone-frame">
@@ -448,7 +446,7 @@ Forwarding <span class="t-accent">http://127.0.0.1:5173</span> -&gt; @gpu-box:51
               <source srcset="/img/mobile-dark.png?v=6" media="(prefers-color-scheme: dark)" />
               <img
                 src="/img/mobile-light.png?v=6"
-                alt="Wisp mobile Inbox PWA showing Needs you, Working, and Open sessions with nested cross-machine child agent status and quick + New dispatch."
+                alt="Wisp mobile Inbox showing Needs you, Working, and Open sessions with nested cross-machine child agent status and quick + New dispatch."
                 width="390"
                 height="844"
                 decoding="async"
@@ -459,17 +457,15 @@ Forwarding <span class="t-accent">http://127.0.0.1:5173</span> -&gt; @gpu-box:51
 
         <!-- Section 4: Bring your own subscriptions -->
         <section class="moment" aria-labelledby="sec-subs">
-          <div class="moment-head">
+          <div class="moment-head moment-head-center">
             <h2 id="sec-subs">Bring your own subscriptions</h2>
+            <p class="moment-sub">
+              Each machine spawns its own official CLIs directly with your local credentials. Your
+              keys and model traffic never pass through a proxy.
+            </p>
           </div>
 
           <div class="subs-card">
-            <p class="subs-intro">
-              Wisp executes each official CLI directly on the machine where the session runs, using
-              your existing Claude Pro/Max, ChatGPT Plus/Pro, or provider API credentials. Your keys
-              and model traffic never pass through a proxy.
-            </p>
-
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
@@ -515,47 +511,103 @@ Forwarding <span class="t-accent">http://127.0.0.1:5173</span> -&gt; @gpu-box:51
             </div>
 
             <p class="subs-footnote">
-              Switch models, reasoning effort, and review modes (<code>ask</code>,
-              <code>accept_edits</code>, <code>auto</code>, <code>bypass</code>, <code>plan</code>)
-              live in any session. Review unified or split diffs across uncommitted or branch
-              scopes, click any line to attach a comment chip straight to the composer, or isolate
-              parallel runs with <code>--worktree</code>.
+              Switch models, reasoning effort, and approval modes (<code>auto</code>,
+              <code>accept_edits</code>, <code>ask</code>, <code>plan</code>, <code>bypass</code>)
+              live inside any session, or run parallel branches with <code>--worktree</code>.
             </p>
           </div>
         </section>
 
-        <!-- Section 5: Quiet architecture notes -->
-        <section class="moment arch-moment" aria-labelledby="sec-arch">
-          <h2 id="sec-arch" class="sr-only">Architecture and security</h2>
+        <!-- Section 5: How it works (minimal SVG architecture diagram + 2x2 notes) -->
+        <section id="sec-how" class="moment arch-moment" aria-labelledby="sec-arch">
+          <div class="moment-head moment-head-center">
+            <h2 id="sec-arch">How it works</h2>
+            <p class="moment-sub">
+              One local daemon per machine, linked peer-to-peer with no central server or account.
+            </p>
+          </div>
+
+          <figure class="arch-diagram-wrap">
+            <svg
+              class="arch-diagram"
+              viewBox="0 0 920 264"
+              role="img"
+              aria-label="Architecture diagram showing a local laptop daemon linked peer-to-peer over Iroh QUIC to a remote server daemon, with local coding CLIs connected via stdio MCP and a phone connecting to any daemon over Wi-Fi or Tailscale."
+            >
+              <!-- Laptop box -->
+              <rect x="16" y="16" width="308" height="154" rx="12" class="d-box" />
+              <text x="34" y="42" class="d-title">Laptop (@macbook)</text>
+              <text x="34" y="61" class="d-muted">wisp daemon · SQLite WAL · 127.0.0.1:7420</text>
+              <line x1="34" y1="74" x2="306" y2="74" class="d-rule" />
+              <rect x="34" y="88" width="130" height="30" rx="6" class="d-chip" />
+              <text x="99" y="107" text-anchor="middle" class="d-mono">Web UI · wisp tui</text>
+              <rect x="174" y="88" width="132" height="30" rx="6" class="d-chip" />
+              <text x="240" y="107" text-anchor="middle" class="d-mono">wisp mcp-bridge</text>
+              <rect x="34" y="128" width="272" height="28" rx="6" class="d-chip-soft" />
+              <text x="170" y="146" text-anchor="middle" class="d-mono-muted">claude · codex · pi · opencode</text>
+
+              <!-- Server box -->
+              <rect x="596" y="16" width="308" height="154" rx="12" class="d-box" />
+              <text x="614" y="42" class="d-title">Remote server (@gpu-box)</text>
+              <text x="614" y="61" class="d-muted">wisp daemon · SQLite WAL</text>
+              <line x1="614" y1="74" x2="886" y2="74" class="d-rule" />
+              <rect x="614" y="88" width="272" height="30" rx="6" class="d-chip" />
+              <text x="750" y="107" text-anchor="middle" class="d-mono">wisp mcp-bridge (stdio)</text>
+              <rect x="614" y="128" width="272" height="28" rx="6" class="d-chip-soft" />
+              <text x="750" y="146" text-anchor="middle" class="d-mono-muted">claude · codex · pi · opencode</text>
+
+              <!-- P2P Iroh QUIC link between Laptop and Server -->
+              <line x1="336" y1="93" x2="584" y2="93" class="d-link-accent" />
+              <polygon points="336,93 344,89 344,97" class="d-arrow-accent" />
+              <polygon points="584,93 576,89 576,97" class="d-arrow-accent" />
+              <text x="460" y="76" text-anchor="middle" class="d-label-accent">Iroh QUIC (P2P)</text>
+              <text x="460" y="112" text-anchor="middle" class="d-small">mutual Ed25519 keys</text>
+              <text x="460" y="128" text-anchor="middle" class="d-small">RPC · BLAKE3 blobs · tunnels · PTY</text>
+
+              <!-- Phone box -->
+              <line x1="170" y1="174" x2="170" y2="210" class="d-link" />
+              <polygon points="170,174 166,182 174,182" class="d-arrow" />
+              <polygon points="170,210 166,202 174,202" class="d-arrow" />
+              <text x="184" y="196" class="d-small">Wi-Fi or Tailscale (any daemon) · QR HttpOnly cookie</text>
+
+              <rect x="60" y="214" width="220" height="36" rx="9" class="d-box" />
+              <text x="170" y="237" text-anchor="middle" class="d-title-sm">Phone (Mobile PWA)</text>
+            </svg>
+          </figure>
+
           <dl class="arch-notes">
             <div class="arch-item">
-              <dt>No API proxy</dt>
+              <dt>Peer-to-peer via <a class="quiet-link" href="https://www.iroh.computer/" target="_blank" rel="noopener">Iroh</a></dt>
               <dd>
-                Wisp never handles model keys or proxies LLM traffic. Each machine invokes its own
-                local <code>claude</code>, <code>codex</code>, <code>pi</code>, or
-                <code>opencode</code> binary directly.
+                Paired machines connect directly over encrypted Iroh QUIC using mutual Ed25519 keys,
+                with no port forwarding or VPN required. When strict firewalls block direct UDP,
+                Iroh falls back to an end-to-end encrypted relay (or pass <code>--local-only</code>
+                to stay strictly on LAN).
               </dd>
             </div>
             <div class="arch-item">
-              <dt>Encrypted Iroh QUIC</dt>
+              <dt>Native session transfer</dt>
               <dd>
-                Machines connect directly over Iroh QUIC with mutual Ed25519 keys and relay
-                fallback for NAT traversal. Pass <code>--local-only</code> to stay strictly on LAN.
+                <code>wisp move</code> and <code>wisp drain</code> pack native Claude, Codex, or Pi
+                state with a BLAKE3-verified git delta of your branch, staged/unstaged edits, and
+                untracked files, falling back to transcript handoff for ACP.
               </dd>
             </div>
             <div class="arch-item">
-              <dt>Loopback vs remote auth</dt>
+              <dt>SQLite WAL and hibernate</dt>
               <dd>
-                Binds <code>127.0.0.1:7420</code> passwordless by default (pass
-                <code>--require-auth</code> to lock loopback too). <code>--remote</code> enforces a
-                <code>0600</code> bearer token or BLAKE3-signed <code>HttpOnly</code> cookie.
+                Timelines, approvals, inter-agent inboxes, and peer metadata live in one local
+                SQLite WAL file per machine. Idle sessions hibernate at zero CPU and wake
+                automatically when a prompt or envelope arrives.
               </dd>
             </div>
             <div class="arch-item">
-              <dt>Single Rust binary + SQLite WAL</dt>
+              <dt>Loopback vs. remote auth</dt>
               <dd>
-                Session logs, approvals, inter-agent inboxes, and peer metadata live in one local
-                SQLite WAL file per machine. Dual-licensed under MIT and Apache-2.0.
+                <code>127.0.0.1:7420</code> stays passwordless by default (pass
+                <code>--require-auth</code> to require a token locally too). Remote browser and
+                phone access enforces a <code>0600</code> bearer token or signed
+                <code>HttpOnly</code> cookie.
               </dd>
             </div>
           </dl>
@@ -563,6 +615,8 @@ Forwarding <span class="t-accent">http://127.0.0.1:5173</span> -&gt; @gpu-box:51
 
         <footer class="footer">
           <span class="footer-ver">wisp v0.1.0</span>
+          <span class="dot" aria-hidden="true">·</span>
+          <span>MIT / Apache-2.0</span>
           <span class="dot" aria-hidden="true">·</span>
           <a href="https://github.com/caesarnine/wisp" target="_blank" rel="noopener">GitHub</a>
           <span class="dot" aria-hidden="true">·</span>
