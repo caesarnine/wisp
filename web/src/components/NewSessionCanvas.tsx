@@ -32,7 +32,7 @@ export function NewSessionCanvas() {
   const {
     info,
     settings,
-    sortedPeers,
+    hostPeers,
     getPeerDrivers,
     spawnSession,
     sidebarCollapsed,
@@ -72,11 +72,11 @@ export function NewSessionCanvas() {
   }, [settings.default_worktree, settings.default_permission_mode]);
 
   useEffect(() => {
-    if (!nodeId && sortedPeers.length > 0) {
-      const local = sortedPeers.find((p) => p.is_local) || sortedPeers[0];
+    if (!nodeId && hostPeers.length > 0) {
+      const local = hostPeers.find((p) => p.is_local) || hostPeers[0];
       if (local) setNodeId(local.endpoint_id);
     }
-  }, [nodeId, sortedPeers]);
+  }, [nodeId, hostPeers]);
 
   const peerDrivers = useMemo(
     () => getPeerDrivers(nodeId || info?.node_id),
@@ -96,8 +96,8 @@ export function NewSessionCanvas() {
     [peerDrivers, driver]
   );
   const selectedPeer = useMemo(
-    () => sortedPeers.find((p) => p.endpoint_id === nodeId) || sortedPeers[0] || null,
-    [sortedPeers, nodeId]
+    () => hostPeers.find((p) => p.endpoint_id === nodeId) || hostPeers[0] || null,
+    [hostPeers, nodeId]
   );
 
   const recentFolders = useMemo(() => getRecentFolders(), []);
@@ -380,7 +380,7 @@ export function NewSessionCanvas() {
                         boxShadow: "var(--w-shadow)",
                       }}
                     >
-                      {sortedPeers.map((p) => {
+                      {hostPeers.map((p) => {
                         const active = p.endpoint_id === nodeId;
                         const online = Boolean(p.is_local || p.online);
                         return (

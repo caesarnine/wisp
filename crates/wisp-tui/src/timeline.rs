@@ -25,11 +25,19 @@ enum BlockItem {
         usage: Option<TokenUsage>,
     },
     ToolCall {
+        call_id: String,
         name: String,
         input: Value,
         output: Option<Value>,
         is_error: bool,
         completed: bool,
+        started_ms: i64,
+        ended_ms: Option<i64>,
+    },
+    Compaction {
+        label: String,
+        detail: Option<String>,
+        tone: SystemTone,
     },
     System {
         text: String,
@@ -184,6 +192,7 @@ fn card_line(
 pub fn build_wrapped_timeline(
     session: &SessionSummary,
     events: &[EventRecord],
+    tool_deltas: Option<&HashMap<String, String>>,
     sessions: &[SessionSummary],
     width: usize,
     tick: u64,
@@ -281,7 +290,10 @@ pub fn build_wrapped_timeline(
                 prev_was_envelope_received = false;
             }
             EventKind::PromptAccepted {
-                source, text, mode, ..
+                source,
+                text,
+                mode,
+                attachments,
             } => {
                 let parsed = parse_injected_envelope_prompt(text);
                 let src_sid = source.session_id.as_deref();
@@ -336,14 +348,33 @@ pub fn build_wrapped_timeline(
                 } else {
                     source.label.clone()
                 };
+                let mut display_text = clean_standalone_envelope_prompt(text);
+                if !attachments.is_empty() {
+                    let names: Vec<String> = attachments
+                        .iter()
+                        .map(|a| format!("[image: {}]", a.name))
+                        .collect();
+                    if !display_text.is_empty() {
+                        display_text.push('\n');
+                    }
+                    display_text.push_str(&names.join(" "));
+                }
                 blocks.push(BlockItem::UserPrompt {
                     label,
                     time: ts,
-                    text: clean_standalone_envelope_prompt(text),
+                    text: display_text,
                     is_steer: *mode == PromptMode::Steer,
                 });
             }
-            EventKind::MessageDelta { channel, text, .. } => {
+            EventKind::MessageDelta {
+                channel,
+                text,
+                parent_call_id,
+                ..
+            } => {
+                if parent_call_id.is_some() {
+                    continue;
+                }
                 prev_was_envelope_received = false;
                 match channel {
                     DeltaChannel::Reasoning => {
@@ -390,43 +421,60 @@ pub fn build_wrapped_timeline(
                 call_id,
                 name,
                 input,
+                parent_call_id,
+                ..
             } => {
+                if parent_call_id.is_some() {
+                    continue;
+                }
                 prev_was_envelope_received = false;
                 let idx = blocks.len();
                 tool_index.insert(call_id.clone(), idx);
                 blocks.push(BlockItem::ToolCall {
+                    call_id: call_id.clone(),
                     name: name.clone(),
                     input: input.clone(),
                     output: None,
                     is_error: false,
                     completed: false,
+                    started_ms: ev.timestamp_ms,
+                    ended_ms: None,
                 });
             }
             EventKind::ToolCallOutput {
                 call_id,
                 output,
                 is_error,
+                parent_call_id,
             } => {
+                if parent_call_id.is_some() {
+                    continue;
+                }
                 if let Some(&idx) = tool_index.get(call_id) {
                     if let Some(BlockItem::ToolCall {
                         output: out_slot,
                         is_error: err_slot,
                         completed,
+                        ended_ms,
                         ..
                     }) = blocks.get_mut(idx)
                     {
                         *out_slot = Some(output.clone());
                         *err_slot = *is_error;
                         *completed = true;
+                        *ended_ms = Some(ev.timestamp_ms);
                         continue;
                     }
                 }
                 blocks.push(BlockItem::ToolCall {
+                    call_id: call_id.clone(),
                     name: "tool".into(),
                     input: Value::Null,
                     output: Some(output.clone()),
                     is_error: *is_error,
                     completed: true,
+                    started_ms: ev.timestamp_ms,
+                    ended_ms: Some(ev.timestamp_ms),
                 });
             }
             EventKind::ApprovalRequested { tool, summary, .. } => {
@@ -444,11 +492,97 @@ pub fn build_wrapped_timeline(
                     ApprovalDecision::AllowOnce => ("allowed once", SystemTone::Ok),
                     ApprovalDecision::AllowSession => ("allowed for session", SystemTone::Ok),
                     ApprovalDecision::Deny { .. } => ("denied", SystemTone::Danger),
+                    ApprovalDecision::Submit { .. } => ("submitted", SystemTone::Ok),
                 };
                 blocks.push(BlockItem::System {
                     text: format!("✓ Approval {dec_str} ({resolved_by})"),
                     tone,
                 });
+            }
+            EventKind::CompactionEvent {
+                phase,
+                trigger,
+                tokens_before,
+                tokens_after,
+                summary,
+            } => {
+                let (label, tone) = match phase {
+                    wisp_proto::CompactionPhase::Started => (
+                        match trigger.as_deref() {
+                            Some(t) => format!("Compacting context ({t})…"),
+                            None => "Compacting context…".into(),
+                        },
+                        SystemTone::Accent,
+                    ),
+                    wisp_proto::CompactionPhase::Completed => {
+                        let mut s = "✦ Context compacted".to_string();
+                        if let (Some(b), Some(a)) = (tokens_before, tokens_after) {
+                            s.push_str(&format!(
+                                " · {} → {}",
+                                theme::format_tokens(*b),
+                                theme::format_tokens(*a)
+                            ));
+                        } else if let Some(b) = tokens_before {
+                            s.push_str(&format!(" · was {}", theme::format_tokens(*b)));
+                        }
+                        if let Some(t) = trigger.as_deref() {
+                            s.push_str(&format!(" ({t})"));
+                        }
+                        (s, SystemTone::Muted)
+                    }
+                    wisp_proto::CompactionPhase::Failed => (
+                        "Compaction failed".into(),
+                        SystemTone::Warn,
+                    ),
+                };
+                blocks.push(BlockItem::Compaction {
+                    label,
+                    detail: summary.clone(),
+                    tone,
+                });
+            }
+            EventKind::RateLimitNotice {
+                status,
+                message,
+                utilization,
+                ..
+            } => {
+                let mut msg = message
+                    .clone()
+                    .unwrap_or_else(|| format!("Rate limit: {status}"));
+                if let Some(u) = utilization {
+                    msg.push_str(&format!(" ({:.0}%)", u * 100.0));
+                }
+                let tone = if status.to_ascii_lowercase().contains("reject")
+                    || status.to_ascii_lowercase().contains("limit")
+                {
+                    SystemTone::Danger
+                } else {
+                    SystemTone::Warn
+                };
+                blocks.push(BlockItem::System {
+                    text: format!("▲ {msg}"),
+                    tone,
+                });
+            }
+            EventKind::SystemNotice {
+                category,
+                title,
+                body,
+            } => {
+                let text = match title.as_deref() {
+                    Some(t) if !t.is_empty() => format!("{t}: {body}"),
+                    _ => body.clone(),
+                };
+                let cat = category.to_ascii_lowercase();
+                let tone = if cat.contains("error") || cat.contains("danger") {
+                    SystemTone::Danger
+                } else if cat.contains("warn") || cat.contains("hook") {
+                    SystemTone::Warn
+                } else {
+                    SystemTone::Muted
+                };
+                blocks.push(BlockItem::System { text, tone });
             }
             EventKind::EnvelopeSent { envelope } => {
                 prev_was_envelope_received = false;
@@ -537,8 +671,13 @@ pub fn build_wrapped_timeline(
                     tone: SystemTone::Danger,
                 });
             }
-            // Intentionally suppress noisy SessionStateChanged & NativeSessionBound chatter
-            EventKind::SessionStateChanged { .. } | EventKind::NativeSessionBound { .. } => {}
+            // Dedicated UI chrome handles plans, context gauges, slash commands, and ephemeral deltas
+            EventKind::SessionStateChanged { .. }
+            | EventKind::NativeSessionBound { .. }
+            | EventKind::PlanUpdated { .. }
+            | EventKind::ContextUsageUpdated { .. }
+            | EventKind::CommandsUpdated { .. }
+            | EventKind::ToolCallDelta { .. } => {}
         }
     }
 
@@ -711,16 +850,27 @@ pub fn build_wrapped_timeline(
                 }
             }
             BlockItem::ToolCall {
+                call_id,
                 name,
                 input,
                 output,
                 is_error,
                 completed,
+                started_ms,
+                ended_ms,
             } => {
+                let live_delta = if !completed {
+                    tool_deltas.and_then(|m| m.get(call_id)).map(String::as_str)
+                } else {
+                    None
+                };
+                let duration_ms = ended_ms.map(|e| e.saturating_sub(*started_ms));
                 render_tool_block(
                     name,
                     input,
                     output.as_ref(),
+                    live_delta,
+                    duration_ms,
                     *is_error,
                     *completed,
                     card_w,
@@ -729,6 +879,40 @@ pub fn build_wrapped_timeline(
                     th,
                     &mut lines,
                 );
+            }
+            BlockItem::Compaction {
+                label,
+                detail,
+                tone,
+            } => {
+                if lines.len() > 1 {
+                    lines.push(Line::from(""));
+                }
+                let st = match tone {
+                    SystemTone::Accent => th.accent(),
+                    SystemTone::Warn => Style::default().fg(th.warn),
+                    _ => th.muted(),
+                };
+                let label_w = label.chars().count();
+                let total_rule = card_w.saturating_sub(label_w + 4);
+                let left_r = (total_rule / 2).max(2);
+                let right_r = total_rule.saturating_sub(left_r).max(2);
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("─".repeat(left_r), th.hairline_on(th.canvas)),
+                    Span::styled(format!(" {label} "), st),
+                    Span::styled("─".repeat(right_r), th.hairline_on(th.canvas)),
+                ]));
+                if let Some(d) = detail {
+                    if !d.trim().is_empty() && expand_tools {
+                        for wl in wrap_plain(d.trim(), inner_w.saturating_sub(8)) {
+                            lines.push(Line::from(vec![
+                                Span::raw("    "),
+                                Span::styled(wl, th.italic_muted()),
+                            ]));
+                        }
+                    }
+                }
             }
             BlockItem::Envelope {
                 direction,
@@ -902,6 +1086,62 @@ pub fn build_edit_diff_lines(input: &Value, max_lines: usize) -> Option<Vec<(cha
             return Some(out);
         }
     }
+    // Claude MultiEdit (`edits: [{ old_string, new_string }]`)
+    if let Some(edits) = input.get("edits").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for edit in edits {
+            if out.len() >= max_lines {
+                break;
+            }
+            if let Some(os) = edit.get("old_string").and_then(Value::as_str) {
+                for l in os.lines() {
+                    if out.len() >= max_lines {
+                        break;
+                    }
+                    out.push(('-', l.to_string()));
+                }
+            }
+            if let Some(ns) = edit.get("new_string").and_then(Value::as_str) {
+                for l in ns.lines() {
+                    if out.len() >= max_lines {
+                        break;
+                    }
+                    out.push(('+', l.to_string()));
+                }
+            }
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    // Codex fileChange (`changes: [{ path, diff }]`)
+    if let Some(changes) = input.get("changes").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for ch in changes {
+            if out.len() >= max_lines {
+                break;
+            }
+            if let Some(diff_txt) = ch.get("diff").and_then(Value::as_str) {
+                for l in diff_txt.lines() {
+                    if out.len() >= max_lines {
+                        break;
+                    }
+                    if let Some(rest) = l.strip_prefix('+') {
+                        if !l.starts_with("+++") {
+                            out.push(('+', rest.to_string()));
+                        }
+                    } else if let Some(rest) = l.strip_prefix('-') {
+                        if !l.starts_with("---") {
+                            out.push(('-', rest.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
     if let Some(content) = input.get("content").and_then(Value::as_str) {
         let mut out = Vec::new();
         for l in content.lines().take(max_lines) {
@@ -997,6 +1237,8 @@ fn render_tool_block(
     name: &str,
     input: &Value,
     output: Option<&Value>,
+    live_delta: Option<&str>,
+    duration_ms: Option<i64>,
     is_error: bool,
     completed: bool,
     card_w: usize,
@@ -1032,10 +1274,20 @@ fn render_tool_block(
         ),
         Span::styled(name.to_string(), th.bold_on(th.card)),
     ];
+    let dur_badge = duration_ms.and_then(|ms| {
+        if ms >= 1000 {
+            Some(format!("{:.1}s", ms as f64 / 1000.0))
+        } else if ms >= 100 {
+            Some(format!("{ms}ms"))
+        } else {
+            None
+        }
+    });
     let badge_w = collapsed_json_badge
         .as_ref()
         .map(|b| b.chars().count() + 8)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + dur_badge.as_ref().map(|d| d.len() + 3).unwrap_or(0);
     let header_max = card_w
         .saturating_sub(name.chars().count() + 8 + badge_w)
         .max(10);
@@ -1046,6 +1298,9 @@ fn render_tool_block(
             th.secondary_on(th.card),
         ));
     }
+    if let Some(ref dur) = dur_badge {
+        header_spans.push(Span::styled(format!(" · {dur}"), th.muted_on(th.card)));
+    }
     if let Some(ref badge) = collapsed_json_badge {
         header_spans.push(Span::styled(" · ", th.muted_on(th.card)));
         header_spans.push(Span::styled(badge.clone(), th.muted_on(th.card)));
@@ -1055,7 +1310,7 @@ fn render_tool_block(
 
     let body_w = card_w.saturating_sub(5).max(14);
 
-    // Inline colored diff preview for Edit/Write tools
+    // Inline colored diff preview for Edit/MultiEdit/Codex fileChange/Write tools
     if let Some(diff_preview) = build_edit_diff_lines(input, if expand_tools { 64 } else { 6 }) {
         for (sign, text) in diff_preview {
             let (bg_d, fg_d) = if sign == '+' {
@@ -1075,6 +1330,26 @@ fn render_tool_block(
                 card_w,
             ));
         }
+    }
+
+    // Live streaming output tail while running (last 4 lines)
+    if !completed {
+        if let Some(delta) = live_delta {
+            let tail: Vec<&str> = delta.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+            for l in tail {
+                out.push(card_line(
+                    th,
+                    th.card,
+                    rail_col,
+                    vec![
+                        Span::styled("  ", Style::default().bg(th.card)),
+                        Span::styled(theme::truncate_chars(l, body_w), th.muted_on(th.card)),
+                    ],
+                    card_w,
+                ));
+            }
+        }
+        return;
     }
 
     if collapsed_json_badge.is_some() {
@@ -1623,6 +1898,10 @@ mod tests {
             archived_at_ms: None,
             last_summary: None,
             turn_started_at_ms: None,
+            context_tokens: None,
+            context_window: None,
+            total_cost_usd: None,
+            plan_summary: None,
         }
     }
 
@@ -1659,6 +1938,8 @@ mod tests {
                     call_id: "c1".into(),
                     name: "Bash".into(),
                     input: serde_json::json!({ "command": "cargo test --workspace" }),
+                    parent_call_id: None,
+                    tool_kind: None,
                 },
                 raw_payload: None,
             },
@@ -1672,6 +1953,7 @@ mod tests {
                     call_id: "c1".into(),
                     output: serde_json::json!({ "stdout": "test result: ok. 43 passed", "exit_code": 0 }),
                     is_error: false,
+                    parent_call_id: None,
                 },
                 raw_payload: None,
             },
@@ -1685,6 +1967,7 @@ mod tests {
                     turn_id: "t1".into(),
                     channel: DeltaChannel::Assistant,
                     text: "All **43 tests** passed via `cargo test`.".into(),
+                    parent_call_id: None,
                 },
                 raw_payload: None,
             },
@@ -1699,6 +1982,11 @@ mod tests {
                     usage: Some(TokenUsage {
                         input_tokens: 1400,
                         output_tokens: 120,
+                        cache_read_tokens: None,
+                        cache_creation_tokens: None,
+                        reasoning_tokens: None,
+                        context_tokens: None,
+                        context_window: None,
                         cost_usd: Some(0.012),
                     }),
                     stop_reason: "end_turn".into(),
@@ -1707,7 +1995,7 @@ mod tests {
             },
         ];
 
-        let lines = build_wrapped_timeline(&s, &events, &[], 56, 0, false, false, &th);
+        let lines = build_wrapped_timeline(&s, &events, None, &[], 56, 0, false, false, &th);
         let joined: String = lines
             .iter()
             .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect::<String>())
@@ -1811,7 +2099,7 @@ mod tests {
             },
         ];
 
-        let lines = build_wrapped_timeline(&s, &events, &[peer], 80, 0, false, false, &th);
+        let lines = build_wrapped_timeline(&s, &events, None, &[peer], 80, 0, false, false, &th);
         let joined: String = lines
             .iter()
             .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect::<String>())

@@ -304,6 +304,10 @@ fn handle_action_result(app: &mut App, act: ActionResult, ctx: &InputCtx<'_>) {
             app.loaded_sessions.insert(session_id.clone());
             let entry = app.events.entry(session_id.clone()).or_default();
             for ev in events {
+                if let EventKind::CommandsUpdated { ref commands } = ev.kind {
+                    app.harness_commands
+                        .insert(session_id.clone(), commands.clone());
+                }
                 if !entry.iter().any(|x| x.seq == ev.seq) {
                     entry.push(ev);
                 }
@@ -522,6 +526,45 @@ fn handle_ws_notice(app: &mut App, notice: WsNotice, ctx: &InputCtx<'_>) {
             WsServerMessage::Event { event } => {
                 let sid = event.session_id.clone();
                 let ev_seq = event.seq;
+
+                // Ephemeral streaming tool deltas (seq == 0) go to live buffer, never durable log
+                if let EventKind::ToolCallDelta {
+                    ref call_id,
+                    ref chunk,
+                    replace,
+                    ..
+                } = event.kind
+                {
+                    let entry = app
+                        .tool_deltas
+                        .entry(sid)
+                        .or_default()
+                        .entry(call_id.clone())
+                        .or_default();
+                    if replace {
+                        entry.clear();
+                    }
+                    entry.push_str(chunk);
+                    const MAX_DELTA: usize = 16_000;
+                    if entry.len() > MAX_DELTA {
+                        let mut cut = entry.len() - MAX_DELTA;
+                        while cut < entry.len() && !entry.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        entry.drain(..cut);
+                    }
+                    return;
+                }
+
+                if let EventKind::ToolCallOutput { ref call_id, .. } = event.kind {
+                    if let Some(m) = app.tool_deltas.get_mut(&sid) {
+                        m.remove(call_id);
+                    }
+                }
+                if let EventKind::CommandsUpdated { ref commands } = event.kind {
+                    app.harness_commands.insert(sid.clone(), commands.clone());
+                }
+
                 let is_apr = matches!(
                     event.kind,
                     EventKind::ApprovalRequested { .. } | EventKind::ApprovalResolved { .. }
@@ -605,6 +648,9 @@ fn handle_ws_notice(app: &mut App, notice: WsNotice, ctx: &InputCtx<'_>) {
             WsServerMessage::PeerUpdated { peer } => {
                 app.upsert_peer(peer);
             }
+            WsServerMessage::PeerRemoved { endpoint_id } => {
+                app.peers.retain(|p| p.endpoint_id != endpoint_id);
+            }
             WsServerMessage::DriversUpdated { drivers } => {
                 if let Some(ref mut info) = app.info {
                     info.drivers = drivers.clone();
@@ -683,6 +729,8 @@ mod tests {
                 "plan".into(),
             ],
             supports_custom_model: true,
+            supports_compaction: true,
+            supports_images: true,
         };
         app.info = Some(NodeInfo {
             node_id: "node_mac".into(),
@@ -738,6 +786,10 @@ mod tests {
             archived_at_ms: None,
             last_summary: None,
             turn_started_at_ms: None,
+            context_tokens: None,
+            context_window: None,
+            total_cost_usd: None,
+            plan_summary: None,
         });
         app.events.insert(
             "ses_1".into(),
@@ -770,6 +822,7 @@ mod tests {
                         turn_id: "t1".into(),
                         channel: DeltaChannel::Assistant,
                         text: "Found a length-prefix edge case in `crates/wisp-net`. Running tests now.".into(),
+                        parent_call_id: None,
                     },
                     raw_payload: None,
                 },
@@ -784,6 +837,11 @@ mod tests {
                         usage: Some(TokenUsage {
                             input_tokens: 1850,
                             output_tokens: 140,
+                            cache_read_tokens: None,
+                            cache_creation_tokens: None,
+                            reasoning_tokens: None,
+                            context_tokens: Some(2000),
+                            context_window: Some(200_000),
                             cost_usd: Some(0.014),
                         }),
                         stop_reason: "end_turn".into(),
@@ -801,6 +859,7 @@ mod tests {
                 tool: "Bash".into(),
                 summary: "Run cargo test across workspace".into(),
                 args: serde_json::json!({ "command": "cargo test --workspace" }),
+                prompt_kind: None,
                 event_seq: 4,
                 created_at_ms: 1_700_000_003_000,
             }],
@@ -867,6 +926,8 @@ mod tests {
                 "plan".into(),
             ],
             supports_custom_model: true,
+            supports_compaction: true,
+            supports_images: true,
         };
         let codex_drv = DriverDescriptor {
             name: "codex".into(),
@@ -894,6 +955,8 @@ mod tests {
             effort_levels: vec!["low".into(), "medium".into(), "high".into()],
             permission_modes: vec!["ask".into(), "auto".into(), "bypass".into(), "plan".into()],
             supports_custom_model: true,
+            supports_compaction: true,
+            supports_images: true,
         };
         app.info = Some(NodeInfo {
             node_id: "node_mac".into(),
@@ -950,6 +1013,10 @@ mod tests {
             archived_at_ms: None,
             last_summary: None,
             turn_started_at_ms: None,
+            context_tokens: None,
+            context_window: None,
+            total_cost_usd: None,
+            plan_summary: None,
         });
         app.upsert_session(SessionSummary {
             session_id: "ses_mac_2".into(),
@@ -974,6 +1041,10 @@ mod tests {
             archived_at_ms: None,
             last_summary: None,
             turn_started_at_ms: None,
+            context_tokens: None,
+            context_window: None,
+            total_cost_usd: None,
+            plan_summary: None,
         });
         app.upsert_session(SessionSummary {
             session_id: "ses_gpu_1".into(),
@@ -998,6 +1069,10 @@ mod tests {
             archived_at_ms: None,
             last_summary: None,
             turn_started_at_ms: None,
+            context_tokens: None,
+            context_window: None,
+            total_cost_usd: None,
+            plan_summary: None,
         });
         app.upsert_session(SessionSummary {
             session_id: "ses_gpu_2".into(),
@@ -1022,6 +1097,10 @@ mod tests {
             archived_at_ms: None,
             last_summary: Some("All 12 wisp-net tests passed on Linux.".into()),
             turn_started_at_ms: None,
+            context_tokens: None,
+            context_window: None,
+            total_cost_usd: None,
+            plan_summary: None,
         });
         app.select_session_id("ses_mac_1".into());
         app.right_split = state::RightSplit::Diff;
@@ -1158,6 +1237,7 @@ mod tests {
                         turn_id: "t1".into(),
                         channel: DeltaChannel::Reasoning,
                         text: "Inspecting read_frame length cap and partial buffer handling in crates/wisp-net/src/framing.rs\nChecking retry path after stream EOF.".into(),
+                        parent_call_id: None,
                     },
                     raw_payload: None,
                 },
@@ -1171,6 +1251,8 @@ mod tests {
                         call_id: "c1".into(),
                         name: "Edit".into(),
                         input: serde_json::json!({ "file_path": "crates/wisp-net/src/framing.rs" }),
+                        parent_call_id: None,
+                        tool_kind: None,
                     },
                     raw_payload: None,
                 },
@@ -1184,6 +1266,7 @@ mod tests {
                         call_id: "c1".into(),
                         output: serde_json::json!({ "stdout": "Validated header length cap before allocation in read_frame() (+18 -6)" }),
                         is_error: false,
+                        parent_call_id: None,
                     },
                     raw_payload: None,
                 },
@@ -1197,6 +1280,7 @@ mod tests {
                         turn_id: "t1".into(),
                         channel: DeltaChannel::Assistant,
                         text: "Fixed in `crates/wisp-net/src/framing.rs`:\n- **Bounded header read** prevents partial length stalls on reconnect\n- Added a regression test covering truncated frame recovery".into(),
+                        parent_call_id: None,
                     },
                     raw_payload: None,
                 },
@@ -1211,6 +1295,11 @@ mod tests {
                         usage: Some(TokenUsage {
                             input_tokens: 2480,
                             output_tokens: 185,
+                            cache_read_tokens: None,
+                            cache_creation_tokens: None,
+                            reasoning_tokens: None,
+                            context_tokens: Some(4200),
+                            context_window: Some(200_000),
                             cost_usd: Some(0.019),
                         }),
                         stop_reason: "end_turn".into(),
@@ -1228,6 +1317,7 @@ mod tests {
                 tool: "Bash".into(),
                 summary: "Run cargo test across the workspace".into(),
                 args: serde_json::json!({ "command": "cargo test --workspace" }),
+                prompt_kind: None,
                 event_seq: 8,
                 created_at_ms: 1_765_100_060_000,
             }],
@@ -1452,6 +1542,10 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
             archived_at_ms: None,
             last_summary: None,
             turn_started_at_ms: None,
+            context_tokens: None,
+            context_window: None,
+            total_cost_usd: None,
+            plan_summary: None,
         };
 
         let mut app = App::new("http://127.0.0.1:7420".into());
@@ -1496,6 +1590,10 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
             archived_at_ms: None,
             last_summary: None,
             turn_started_at_ms: None,
+            context_tokens: None,
+            context_window: None,
+            total_cost_usd: None,
+            plan_summary: None,
         });
 
         let backend = TestBackend::new(72, 24);
@@ -1624,6 +1722,10 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
             archived_at_ms: None,
             last_summary: Some("Implementing sidebar".into()),
             turn_started_at_ms: Some(1_765_099_990_000),
+            context_tokens: None,
+            context_window: None,
+            total_cost_usd: None,
+            plan_summary: None,
         });
         app.upsert_session(SessionSummary {
             session_id: "ses_child".into(),
@@ -1648,6 +1750,10 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
             archived_at_ms: None,
             last_summary: Some("All checks passed".into()),
             turn_started_at_ms: None,
+            context_tokens: None,
+            context_window: None,
+            total_cost_usd: None,
+            plan_summary: None,
         });
         app.select_session_id("ses_parent".into());
         app.queued_prompts
@@ -1745,6 +1851,10 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
             archived_at_ms: None,
             last_summary: None,
             turn_started_at_ms: None,
+            context_tokens: None,
+            context_window: None,
+            total_cost_usd: None,
+            plan_summary: None,
         });
         app.upsert_session(SessionSummary {
             session_id: "ses_remote_child".into(),
@@ -1769,6 +1879,10 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
             archived_at_ms: None,
             last_summary: None,
             turn_started_at_ms: None,
+            context_tokens: None,
+            context_window: None,
+            total_cost_usd: None,
+            plan_summary: None,
         });
 
         // In Inbox mode, child nests under parent rather than duplicating at top level

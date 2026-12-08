@@ -1,13 +1,27 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { api, driverShortTag, formatTime } from "../api";
+import { driverShortTag, formatTime, formatToolDisplayName } from "../api";
 import { useStore } from "../store";
 import type { EventRecord } from "../types";
 import { renderMarkdownHtml } from "../utils/highlight";
 import { extractNativeSubagents } from "../utils/inbox";
-import { ArrowUp, ArrowUpRight, CornerDownRight, StatusGlyph } from "./Icons";
+import { AlertTriangle, ArrowUp, ArrowUpRight, Check, CornerDownRight, Loader2, StatusGlyph } from "./Icons";
+
+function summarizeChildToolInput(input: Record<string, unknown>): string {
+  if (typeof input.command === "string" || typeof input.cmd === "string") {
+    return `$ ${String(input.command || input.cmd).split("\n")[0].slice(0, 72)}`;
+  }
+  if (typeof input.file_path === "string" || typeof input.path === "string") {
+    return String(input.file_path || input.path);
+  }
+  if (typeof input.pattern === "string" || typeof input.query === "string") {
+    return `"${String(input.pattern || input.query).slice(0, 60)}"`;
+  }
+  return "";
+}
 
 export function InspectPanel() {
   const {
+    transport,
     inspectTarget,
     sessions,
     eventsBySession,
@@ -30,10 +44,11 @@ export function InspectPanel() {
       setLinkedEvents(cached);
       return;
     }
-    api<EventRecord[]>(`/api/sessions/${encodeURIComponent(inspectTarget.sessionId)}/events?after_seq=0`)
+    transport
+      .listEvents(inspectTarget.sessionId, 0)
       .then((evs) => setLinkedEvents(Array.isArray(evs) ? evs : []))
       .catch(() => {});
-  }, [inspectTarget, eventsBySession]);
+  }, [inspectTarget, eventsBySession, transport]);
 
   const subagent = useMemo(() => {
     if (!inspectTarget || inspectTarget.kind !== "subagent") return null;
@@ -52,7 +67,7 @@ export function InspectPanel() {
     );
   }
 
-  // Case 1: Native in-harness Subagent (read-only trace + honest "Steer parent ->")
+  // Case 1: Native in-harness Subagent (read-only trace + nested parent_call_id steps + honest "Steer parent ->")
   if (inspectTarget.kind === "subagent") {
     if (!subagent) {
       return <div className="p-4 text-xs w-muted">Subagent trace not found.</div>;
@@ -60,6 +75,42 @@ export function InspectPanel() {
 
     const statusKind =
       subagent.status === "running" ? "working" : subagent.status === "error" ? "error" : "done";
+
+    // Aggregate child events scoped to this subagent via parent_call_id
+    const childSteps: Array<
+      | { kind: "tool"; callId: string; name: string; summary: string; done: boolean; isError: boolean }
+      | { kind: "text"; text: string }
+    > = [];
+    const childToolsById = new Map<
+      string,
+      { kind: "tool"; callId: string; name: string; summary: string; done: boolean; isError: boolean }
+    >();
+    for (const cev of subagent.childEvents || []) {
+      const ck = cev.kind;
+      if (ck.type === "tool_call_started") {
+        const fmt = formatToolDisplayName(ck.name);
+        const item = {
+          kind: "tool" as const,
+          callId: ck.call_id,
+          name: fmt.prefix ? `${fmt.prefix} · ${fmt.label}` : fmt.label,
+          summary: summarizeChildToolInput(ck.input || {}),
+          done: false,
+          isError: false,
+        };
+        childToolsById.set(ck.call_id, item);
+        childSteps.push(item);
+      } else if (ck.type === "tool_call_output") {
+        const hit = childToolsById.get(ck.call_id);
+        if (hit) {
+          hit.done = true;
+          hit.isError = ck.is_error;
+        }
+      } else if (ck.type === "message_delta" && ck.channel === "assistant") {
+        const prev = childSteps[childSteps.length - 1];
+        if (prev && prev.kind === "text") prev.text += ck.text;
+        else childSteps.push({ kind: "text", text: ck.text });
+      }
+    }
 
     return (
       <div className="flex flex-col flex-1 min-h-0">
@@ -91,6 +142,44 @@ export function InspectPanel() {
                 style={{ background: "var(--w-bg-panel)", borderColor: "var(--w-border)" }}
               >
                 {subagent.prompt}
+              </div>
+            </div>
+          )}
+
+          {childSteps.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-[11px] uppercase tracking-wider w-muted font-medium">
+                Subagent Activity ({childSteps.filter((s) => s.kind === "tool").length} tools)
+              </div>
+              <div className="space-y-1">
+                {childSteps.map((step, idx) =>
+                  step.kind === "tool" ? (
+                    <div
+                      key={`${step.callId}:${idx}`}
+                      className="flex items-center gap-2 px-2.5 py-1.5 rounded-md border text-[11.5px] w-mono"
+                      style={{
+                        background: "var(--w-bg-elev)",
+                        borderColor: step.isError ? "var(--w-red-border)" : "var(--w-border)",
+                      }}
+                    >
+                      {!step.done ? (
+                        <Loader2 size={11} className="w-spin shrink-0" style={{ color: "var(--w-green)" }} />
+                      ) : step.isError ? (
+                        <AlertTriangle size={11} className="shrink-0" style={{ color: "var(--w-red)" }} />
+                      ) : (
+                        <Check size={11} className="shrink-0" style={{ color: "var(--w-green)" }} />
+                      )}
+                      <span className="font-medium shrink-0">{step.name}</span>
+                      {step.summary && <span className="w-muted truncate">{step.summary}</span>}
+                    </div>
+                  ) : (
+                    <div
+                      key={`txt:${idx}`}
+                      className="w-prose text-[12.5px] px-1"
+                      dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(step.text) }}
+                    />
+                  )
+                )}
               </div>
             </div>
           )}

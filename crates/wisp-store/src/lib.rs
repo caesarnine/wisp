@@ -4,9 +4,10 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use wisp_proto::{
     AgentEnvelope, ApprovalDecision, ApprovalId, DriverDescriptor, EndpointId, EventKind,
-    EventRecord, MessageId, MigrationAck, MigrationBundle, PeerInfo, PeerRole, PendingApproval,
-    SessionId, SessionPolicy, SessionState, SessionSummary, ThreadId, UserSettings, WorkspaceSpec,
-    new_session_id, new_thread_id, normalize_config_value, now_ms,
+    EventRecord, InteractivePromptKind, MessageId, MigrationAck, MigrationBundle, PeerInfo,
+    PeerRole, PendingApproval, PlanSummary, SessionId, SessionPolicy, SessionState, SessionSummary,
+    ThreadId, TokenUsage, UserSettings, WorkspaceSpec, new_session_id, new_thread_id,
+    normalize_config_value, now_ms,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -182,6 +183,11 @@ impl Store {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived_at_ms INTEGER", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN last_summary TEXT", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN turn_started_at_ms INTEGER", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN context_tokens INTEGER", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN context_window INTEGER", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN total_cost_usd REAL", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN plan_summary_json TEXT", []);
+        let _ = conn.execute("ALTER TABLE approvals ADD COLUMN prompt_kind_json TEXT", []);
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -189,6 +195,59 @@ impl Store {
 
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn update_session_telemetry(
+        &self,
+        session_id: &str,
+        usage: &TokenUsage,
+        add_cost: bool,
+    ) -> Result<Option<SessionSummary>> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ts = now_ms();
+        let ctx_tokens = usage.context_tokens.map(|v| v as i64);
+        let ctx_window = usage.context_window.map(|v| v as i64);
+        let cost_delta = if add_cost { usage.cost_usd } else { None };
+        let changed = tx.execute(
+            "UPDATE sessions
+             SET context_tokens = COALESCE(?1, context_tokens),
+                 context_window = COALESCE(?2, context_window),
+                 total_cost_usd = CASE
+                     WHEN ?3 IS NOT NULL THEN COALESCE(total_cost_usd, 0.0) + ?3
+                     ELSE total_cost_usd
+                 END,
+                 updated_at_ms = ?4
+             WHERE session_id = ?5",
+            params![ctx_tokens, ctx_window, cost_delta, ts, session_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let summary = fetch_summary_tx(&tx, session_id)?;
+        tx.commit()?;
+        Ok(summary)
+    }
+
+    pub fn update_session_plan(
+        &self,
+        session_id: &str,
+        plan_summary: Option<&PlanSummary>,
+    ) -> Result<Option<SessionSummary>> {
+        let json = plan_summary.map(serde_json::to_string).transpose()?;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ts = now_ms();
+        let changed = tx.execute(
+            "UPDATE sessions SET plan_summary_json = ?1, updated_at_ms = ?2 WHERE session_id = ?3",
+            params![json, ts, session_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let summary = fetch_summary_tx(&tx, session_id)?;
+        tx.commit()?;
+        Ok(summary)
     }
 
     pub fn get_settings(&self) -> Result<UserSettings> {
@@ -490,7 +549,8 @@ impl Store {
                 s.workspace_path, s.repo_url, s.state, s.moved_to_endpoint, s.last_seq, s.updated_at_ms,
                 (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending'),
                 s.model, s.effort, s.permission_mode,
-                s.parent_session_id, s.archived_at_ms, s.last_summary, s.turn_started_at_ms
+                s.parent_session_id, s.archived_at_ms, s.last_summary, s.turn_started_at_ms,
+                s.context_tokens, s.context_window, s.total_cost_usd, s.plan_summary_json
              FROM sessions s
              ORDER BY s.updated_at_ms DESC",
         )?;
@@ -620,6 +680,28 @@ impl Store {
         summary_text: String,
         args: serde_json::Value,
     ) -> Result<(PendingApproval, EventRecord, SessionSummary)> {
+        self.record_approval_request_with_kind(
+            session_id,
+            approval_id,
+            vendor_request_id,
+            tool,
+            summary_text,
+            args,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_approval_request_with_kind(
+        &self,
+        session_id: &str,
+        approval_id: ApprovalId,
+        vendor_request_id: String,
+        tool: String,
+        summary_text: String,
+        args: serde_json::Value,
+        prompt_kind: Option<InteractivePromptKind>,
+    ) -> Result<(PendingApproval, EventRecord, SessionSummary)> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ts = now_ms();
@@ -638,16 +720,21 @@ impl Store {
                 tool: tool.clone(),
                 summary: summary_text.clone(),
                 args: args.clone(),
+                prompt_kind: prompt_kind.clone(),
             },
             None,
         )?;
 
         let args_json = serde_json::to_string(&args)?;
+        let prompt_kind_json = prompt_kind
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         tx.execute(
             "INSERT INTO approvals (
                 approval_id, session_id, vendor_request_id, tool, summary, args_json,
-                event_seq, status, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+                prompt_kind_json, event_seq, status, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9)",
             params![
                 approval_id,
                 session_id,
@@ -655,6 +742,7 @@ impl Store {
                 tool,
                 summary_text,
                 args_json,
+                prompt_kind_json,
                 event.seq as i64,
                 ts,
             ],
@@ -671,6 +759,7 @@ impl Store {
             tool,
             summary: summary_text,
             args,
+            prompt_kind,
             event_seq: event.seq,
             created_at_ms: ts,
         };
@@ -704,7 +793,9 @@ impl Store {
         }
 
         let new_status = match &decision {
-            ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => "allowed",
+            ApprovalDecision::AllowOnce
+            | ApprovalDecision::AllowSession
+            | ApprovalDecision::Submit { .. } => "allowed",
             ApprovalDecision::Deny { .. } => "denied",
         };
         let ts = now_ms();
@@ -745,10 +836,10 @@ impl Store {
         let conn = self.lock_conn();
         let mut out = Vec::new();
         let sql = if session_id.is_some() {
-            "SELECT approval_id, session_id, vendor_request_id, tool, summary, args_json, event_seq, created_at_ms
+            "SELECT approval_id, session_id, vendor_request_id, tool, summary, args_json, prompt_kind_json, event_seq, created_at_ms
              FROM approvals WHERE status = 'pending' AND session_id = ?1 ORDER BY created_at_ms ASC"
         } else {
-            "SELECT approval_id, session_id, vendor_request_id, tool, summary, args_json, event_seq, created_at_ms
+            "SELECT approval_id, session_id, vendor_request_id, tool, summary, args_json, prompt_kind_json, event_seq, created_at_ms
              FROM approvals WHERE status = 'pending' ORDER BY created_at_ms ASC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -759,6 +850,9 @@ impl Store {
         };
         while let Some(row) = rows.next()? {
             let args_json: String = row.get(5)?;
+            let prompt_kind_json: Option<String> = row.get(6)?;
+            let prompt_kind = prompt_kind_json
+                .and_then(|s| serde_json::from_str::<InteractivePromptKind>(&s).ok());
             out.push(PendingApproval {
                 approval_id: row.get(0)?,
                 session_id: row.get(1)?,
@@ -766,8 +860,9 @@ impl Store {
                 tool: row.get(3)?,
                 summary: row.get(4)?,
                 args: serde_json::from_str(&args_json)?,
-                event_seq: row.get::<_, i64>(6)? as u64,
-                created_at_ms: row.get(7)?,
+                prompt_kind,
+                event_seq: row.get::<_, i64>(7)? as u64,
+                created_at_ms: row.get(8)?,
             });
         }
         Ok(out)
@@ -1203,6 +1298,35 @@ impl Store {
         Ok(rows)
     }
 
+    pub fn get_peer_role(&self, endpoint_id: &str) -> Result<Option<PeerRole>> {
+        let conn = self.lock_conn();
+        let role_str: Option<String> = conn
+            .query_row(
+                "SELECT role FROM peers WHERE endpoint_id = ?1",
+                params![endpoint_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(role_str.as_deref().map(PeerRole::from_db))
+    }
+
+    pub fn delete_peer(&self, endpoint_id: &str) -> Result<bool> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
+            "DELETE FROM peers WHERE endpoint_id = ?1",
+            params![endpoint_id],
+        )?;
+        if deleted > 0 {
+            let _ = tx.execute(
+                "DELETE FROM session_directory WHERE owner_endpoint = ?1",
+                params![endpoint_id],
+            );
+        }
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
     // ── Session Directory (Multi-Node Location & Generation Routing) ─────────
 
     /// Upsert a session's owner entry only if `generation` is >= the recorded generation.
@@ -1594,7 +1718,8 @@ fn fetch_summary_tx(conn: &Connection, session_id: &str) -> Result<Option<Sessio
             s.workspace_path, s.repo_url, s.state, s.moved_to_endpoint, s.last_seq, s.updated_at_ms,
             (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending'),
             s.model, s.effort, s.permission_mode,
-            s.parent_session_id, s.archived_at_ms, s.last_summary, s.turn_started_at_ms
+            s.parent_session_id, s.archived_at_ms, s.last_summary, s.turn_started_at_ms,
+            s.context_tokens, s.context_window, s.total_cost_usd, s.plan_summary_json
          FROM sessions s
          WHERE s.session_id = ?1",
         params![session_id],
@@ -1617,11 +1742,12 @@ fn fetch_session_row_tx(conn: &Connection, session_id: &str) -> Result<Option<Se
                 (SELECT COUNT(*) FROM approvals a WHERE a.session_id = s.session_id AND a.status = 'pending'),
                 s.model, s.effort, s.permission_mode,
                 s.parent_session_id, s.archived_at_ms, s.last_summary, s.turn_started_at_ms,
+                s.context_tokens, s.context_window, s.total_cost_usd, s.plan_summary_json,
                 s.policy_json
              FROM sessions s
              WHERE s.session_id = ?1",
             params![session_id],
-            |r| Ok((row_to_summary(r)?, r.get(20)?)),
+            |r| Ok((row_to_summary(r)?, r.get(24)?)),
         )
         .optional()?;
 
@@ -1634,6 +1760,9 @@ fn fetch_session_row_tx(conn: &Connection, session_id: &str) -> Result<Option<Se
 
 fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
     let state_str: String = r.get(8)?;
+    let plan_summary_json: Option<String> = r.get(23)?;
+    let plan_summary = plan_summary_json
+        .and_then(|s| serde_json::from_str::<PlanSummary>(&s).ok());
     Ok(SessionSummary {
         session_id: r.get(0)?,
         thread_id: r.get(1)?,
@@ -1657,6 +1786,10 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
         archived_at_ms: r.get(17)?,
         last_summary: r.get(18)?,
         turn_started_at_ms: r.get(19)?,
+        context_tokens: r.get::<_, Option<i64>>(20)?.map(|v| v as u64),
+        context_window: r.get::<_, Option<i64>>(21)?.map(|v| v as u64),
+        total_cost_usd: r.get(22)?,
+        plan_summary,
     })
 }
 
@@ -1688,6 +1821,7 @@ mod tests {
                 turn_id: "t1".into(),
                 channel: DeltaChannel::Assistant,
                 text: "Hello ".into(),
+                parent_call_id: None,
             },
             None,
         )?;
@@ -1697,6 +1831,7 @@ mod tests {
                 turn_id: "t1".into(),
                 channel: DeltaChannel::Assistant,
                 text: "world".into(),
+                parent_call_id: None,
             },
             None,
         )?;

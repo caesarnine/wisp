@@ -2,9 +2,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
@@ -14,32 +14,25 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tracing::{debug, info, warn};
+pub use wisp_proto::wire::PtyFrame;
+use wisp_proto::wire::{
+    BLOB_CHUNK_BYTES, BlobRequest, BlobResponse, MAX_BLOB_TRANSFER_BYTES, MAX_FRAME_BYTES,
+    PtyOpenRequest, PtyOpenResponse, TunnelRequest, TunnelResponse,
+};
 use wisp_proto::{
-    RpcRequest, RpcResponse, WISP_BLOB_ALPN, WISP_PTY_ALPN, WISP_RPC_ALPN, WISP_TUNNEL_ALPN,
-    WsServerMessage,
+    PeerRole, RpcRequest, RpcResponse, WISP_BLOB_ALPN, WISP_PTY_ALPN, WISP_RPC_ALPN,
+    WISP_TUNNEL_ALPN, WsServerMessage,
 };
 use wisp_workspace::BlobStore;
 
-const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
-const BLOB_CHUNK_BYTES: usize = 64 * 1024;
-const MAX_BLOB_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetMode {
     /// Full Iroh N0 preset (global relay + DNS/pkarr lookup for NAT traversal).
     N0,
     /// Minimal direct-UDP preset (zero external relay/DNS traffic; ideal for LAN & tests).
     LocalOnly,
-}
-
-/// Interactive PTY frames multiplexed over local channels or Iroh `/wisp/pty/1`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum PtyFrame {
-    Input { data: Vec<u8> },
-    Resize { cols: u16, rows: u16 },
-    Output { data: Vec<u8> },
-    Exited { code: i32 },
+    /// Custom self-hosted Iroh relay URL alongside N0 address lookup.
+    CustomRelay(String),
 }
 
 /// Application callback implemented by `wisp-daemon` to serve incoming Iroh RPCs and PTYs.
@@ -47,6 +40,22 @@ pub enum PtyFrame {
 pub trait RpcHandler: Send + Sync + 'static {
     async fn handle_rpc(&self, remote_id: String, req: RpcRequest) -> RpcResponse;
     async fn authorize_subscriber(&self, remote_id: &str) -> bool;
+
+    /// Returns the paired peer's role if authorized, or `None` if unknown/revoked.
+    async fn authorize_peer_role(&self, remote_id: &str) -> Option<PeerRole> {
+        if self.authorize_subscriber(remote_id).await {
+            Some(PeerRole::Owner)
+        } else {
+            None
+        }
+    }
+
+    /// Passive presence hook invoked when an authorized peer opens a `Subscribe` stream.
+    async fn on_subscriber_connected(&self, _remote_id: &str) {}
+
+    /// Passive presence hook invoked when a peer's `Subscribe` stream ends.
+    async fn on_subscriber_disconnected(&self, _remote_id: &str) {}
+
     fn subscribe_local_bus(&self) -> broadcast::Receiver<WsServerMessage>;
 
     async fn open_local_pty(
@@ -67,6 +76,25 @@ pub trait RpcHandler: Send + Sync + 'static {
         _rows: u16,
     ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
         bail!("remote agent setup PTY is not enabled on this node")
+    }
+}
+
+type InboundConnMap = Arc<Mutex<HashMap<EndpointId, Vec<Connection>>>>;
+
+async fn track_inbound_conn(map: &InboundConnMap, conn: &Connection) {
+    let mut guard = map.lock().await;
+    let list = guard.entry(conn.remote_id()).or_default();
+    list.retain(|c| c.close_reason().is_none());
+    list.push(conn.clone());
+}
+
+async fn untrack_inbound_conn(map: &InboundConnMap, peer: EndpointId) {
+    let mut guard = map.lock().await;
+    if let Some(list) = guard.get_mut(&peer) {
+        list.retain(|c| c.close_reason().is_none());
+        if list.is_empty() {
+            guard.remove(&peer);
+        }
     }
 }
 
@@ -108,21 +136,10 @@ pub fn load_or_generate_secret_key(path: &Path) -> Result<SecretKey> {
     Ok(key)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct BlobRequest {
-    hash: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum BlobResponse {
-    Ok { size: u64 },
-    Error { message: String },
-}
-
 #[derive(Clone)]
 struct WispRpcProtocol {
     handler: Arc<dyn RpcHandler>,
+    inbound: InboundConnMap,
 }
 
 impl std::fmt::Debug for WispRpcProtocol {
@@ -133,7 +150,9 @@ impl std::fmt::Debug for WispRpcProtocol {
 
 impl ProtocolHandler for WispRpcProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let remote_id = connection.remote_id().to_string();
+        let peer_id = connection.remote_id();
+        let remote_id = peer_id.to_string();
+        track_inbound_conn(&self.inbound, &connection).await;
         debug!(remote = %remote_id, "accepted iroh rpc connection");
 
         loop {
@@ -168,6 +187,7 @@ impl ProtocolHandler for WispRpcProtocol {
                     if write_frame(&mut send, &RpcResponse::Ok).await.is_err() {
                         return;
                     }
+                    handler.on_subscriber_connected(&remote).await;
                     let mut rx = handler.subscribe_local_bus();
                     loop {
                         match rx.recv().await {
@@ -180,6 +200,7 @@ impl ProtocolHandler for WispRpcProtocol {
                             Err(RecvError::Closed) => break,
                         }
                     }
+                    handler.on_subscriber_disconnected(&remote).await;
                     let _ = send.finish();
                     return;
                 }
@@ -192,6 +213,7 @@ impl ProtocolHandler for WispRpcProtocol {
             });
         }
 
+        untrack_inbound_conn(&self.inbound, peer_id).await;
         Ok(())
     }
 }
@@ -201,6 +223,7 @@ impl ProtocolHandler for WispRpcProtocol {
 struct WispBlobProtocol {
     handler: Arc<dyn RpcHandler>,
     blobs: Arc<BlobStore>,
+    inbound: InboundConnMap,
 }
 
 impl std::fmt::Debug for WispBlobProtocol {
@@ -211,7 +234,9 @@ impl std::fmt::Debug for WispBlobProtocol {
 
 impl ProtocolHandler for WispBlobProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let remote_id = connection.remote_id().to_string();
+        let peer_id = connection.remote_id();
+        let remote_id = peer_id.to_string();
+        track_inbound_conn(&self.inbound, &connection).await;
         debug!(remote = %remote_id, "accepted iroh blob connection");
 
         loop {
@@ -291,28 +316,18 @@ impl ProtocolHandler for WispBlobProtocol {
             });
         }
 
+        untrack_inbound_conn(&self.inbound, peer_id).await;
         Ok(())
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct TunnelRequest {
-    port: u16,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum TunnelResponse {
-    Ok,
-    Error { message: String },
-}
-
 /// Authenticated loopback TCP/HTTP port tunneling protocol mounted on `WISP_TUNNEL_ALPN` (`/wisp/tunnel/1`).
 /// Strictly dials `127.0.0.1:<port>` (or `[::1]:<port>` fallback) on the local host and enforces
-/// the same mutual-TLS peer ACL as `/wisp/rpc/1`.
+/// peer role ACL (`PeerRole::can_open_tunnel`).
 #[derive(Clone)]
 struct WispTunnelProtocol {
     handler: Arc<dyn RpcHandler>,
+    inbound: InboundConnMap,
 }
 
 impl std::fmt::Debug for WispTunnelProtocol {
@@ -323,15 +338,22 @@ impl std::fmt::Debug for WispTunnelProtocol {
 
 impl ProtocolHandler for WispTunnelProtocol {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let remote_id = conn.remote_id().to_string();
-        if !self.handler.authorize_subscriber(&remote_id).await {
-            debug!(remote_id, "rejecting unauthorized peer on /wisp/tunnel/1");
+        let peer_id = conn.remote_id();
+        let remote_id = peer_id.to_string();
+        let allowed = self
+            .handler
+            .authorize_peer_role(&remote_id)
+            .await
+            .map(|role| role.can_open_tunnel())
+            .unwrap_or(false);
+        if !allowed {
+            debug!(remote_id, "rejecting unauthorized or viewer peer on /wisp/tunnel/1");
             if let Ok((mut send, mut recv)) = conn.accept_bi().await {
                 let _ = read_frame::<TunnelRequest>(&mut recv).await;
                 let _ = write_frame(
                     &mut send,
                     &TunnelResponse::Error {
-                        message: format!("unauthorized peer {remote_id}"),
+                        message: format!("peer {remote_id} is not authorized to open tunnels"),
                     },
                 )
                 .await;
@@ -339,6 +361,7 @@ impl ProtocolHandler for WispTunnelProtocol {
             }
             return Ok(());
         }
+        track_inbound_conn(&self.inbound, &conn).await;
 
         loop {
             let (mut send, mut recv) = match conn.accept_bi().await {
@@ -401,33 +424,16 @@ impl ProtocolHandler for WispTunnelProtocol {
             });
         }
 
+        untrack_inbound_conn(&self.inbound, peer_id).await;
         Ok(())
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PtyOpenRequest {
-    #[serde(default)]
-    session_id: String,
-    #[serde(default)]
-    setup_driver: Option<String>,
-    #[serde(default)]
-    setup_action: Option<String>,
-    cols: u16,
-    rows: u16,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum PtyOpenResponse {
-    Ok,
-    Error { message: String },
 }
 
 /// Authenticated interactive PTY streaming protocol mounted on `WISP_PTY_ALPN` (`/wisp/pty/1`).
 #[derive(Clone)]
 struct WispPtyProtocol {
     handler: Arc<dyn RpcHandler>,
+    inbound: InboundConnMap,
 }
 
 impl std::fmt::Debug for WispPtyProtocol {
@@ -438,23 +444,27 @@ impl std::fmt::Debug for WispPtyProtocol {
 
 impl ProtocolHandler for WispPtyProtocol {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let remote_id = conn.remote_id().to_string();
-        if !self.handler.authorize_subscriber(&remote_id).await {
-            debug!(remote_id, "rejecting unauthorized peer on /wisp/pty/1");
+        let peer_id = conn.remote_id();
+        let remote_id = peer_id.to_string();
+        let role_opt = self.handler.authorize_peer_role(&remote_id).await;
+        let deny_msg = match role_opt {
+            Some(role) if role.can_open_pty() => None,
+            Some(_) => Some(format!(
+                "viewer peers cannot run or open PTY shells on this node (peer {remote_id})"
+            )),
+            None => Some(format!("unauthorized peer {remote_id} cannot open PTY shells")),
+        };
+        if let Some(message) = deny_msg {
+            debug!(remote_id, "rejecting unauthorized or viewer peer on /wisp/pty/1");
             if let Ok((mut send, mut recv)) = conn.accept_bi().await {
                 let _ = read_frame::<PtyOpenRequest>(&mut recv).await;
-                let _ = write_frame(
-                    &mut send,
-                    &PtyOpenResponse::Error {
-                        message: format!("unauthorized peer {remote_id}"),
-                    },
-                )
-                .await;
+                let _ = write_frame(&mut send, &PtyOpenResponse::Error { message }).await;
                 let _ = send.finish();
                 let _ = tokio::time::timeout(std::time::Duration::from_millis(200), send.stopped()).await;
             }
             return Ok(());
         }
+        track_inbound_conn(&self.inbound, &conn).await;
 
         loop {
             let (mut send, mut recv) = match conn.accept_bi().await {
@@ -519,6 +529,7 @@ impl ProtocolHandler for WispPtyProtocol {
             });
         }
 
+        untrack_inbound_conn(&self.inbound, peer_id).await;
         Ok(())
     }
 }
@@ -528,6 +539,7 @@ pub struct NetNode {
     endpoint: Endpoint,
     router: Router,
     conns: Mutex<HashMap<(EndpointId, &'static [u8]), Connection>>,
+    inbound_conns: InboundConnMap,
 }
 
 impl NetNode {
@@ -537,7 +549,7 @@ impl NetNode {
         handler: Arc<dyn RpcHandler>,
         blobs: Arc<BlobStore>,
     ) -> Result<Arc<Self>> {
-        let endpoint = match mode {
+        let endpoint = match &mode {
             NetMode::N0 => Endpoint::builder(presets::N0)
                 .secret_key(secret_key)
                 .bind()
@@ -548,19 +560,38 @@ impl NetNode {
                 .bind()
                 .await
                 .context("binding iroh Minimal endpoint")?,
+            NetMode::CustomRelay(url_str) => {
+                let relay_url: RelayUrl = url_str
+                    .parse()
+                    .with_context(|| format!("invalid custom relay URL '{url_str}'"))?;
+                let relay_map = RelayMap::from(relay_url);
+                Endpoint::builder(presets::N0)
+                    .relay_mode(RelayMode::Custom(relay_map))
+                    .secret_key(secret_key)
+                    .bind()
+                    .await
+                    .context("binding iroh custom-relay endpoint")?
+            }
         };
 
+        let inbound_conns: InboundConnMap = Arc::new(Mutex::new(HashMap::new()));
         let rpc_proto = WispRpcProtocol {
             handler: Arc::clone(&handler),
+            inbound: Arc::clone(&inbound_conns),
         };
         let blob_proto = WispBlobProtocol {
             handler: Arc::clone(&handler),
             blobs,
+            inbound: Arc::clone(&inbound_conns),
         };
         let tunnel_proto = WispTunnelProtocol {
             handler: Arc::clone(&handler),
+            inbound: Arc::clone(&inbound_conns),
         };
-        let pty_proto = WispPtyProtocol { handler };
+        let pty_proto = WispPtyProtocol {
+            handler,
+            inbound: Arc::clone(&inbound_conns),
+        };
 
         let router = Router::builder(endpoint.clone())
             .accept(WISP_RPC_ALPN, rpc_proto)
@@ -579,7 +610,31 @@ impl NetNode {
             endpoint,
             router,
             conns: Mutex::new(HashMap::new()),
+            inbound_conns,
         }))
+    }
+
+    /// Immediately terminate all cached outbound and active inbound QUIC connections for a revoked peer.
+    pub async fn disconnect_peer(&self, endpoint_id: &str) {
+        let Ok(id) = EndpointId::from_str(endpoint_id) else {
+            return;
+        };
+        {
+            let mut guard = self.conns.lock().await;
+            for alpn in [WISP_RPC_ALPN, WISP_BLOB_ALPN, WISP_TUNNEL_ALPN, WISP_PTY_ALPN] {
+                if let Some(conn) = guard.remove(&(id, alpn)) {
+                    conn.close(4001u32.into(), b"peer revoked");
+                }
+            }
+        }
+        {
+            let mut guard = self.inbound_conns.lock().await;
+            if let Some(list) = guard.remove(&id) {
+                for conn in list {
+                    conn.close(4001u32.into(), b"peer revoked");
+                }
+            }
+        }
     }
 
     pub async fn wait_online(&self, timeout: std::time::Duration) {

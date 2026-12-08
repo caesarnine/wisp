@@ -43,7 +43,7 @@ export function Sidebar() {
   const {
     info,
     settings,
-    sortedPeers,
+    hostPeers,
     sessions,
     eventsBySession,
     unreadDoneIds,
@@ -114,16 +114,16 @@ export function Sidebar() {
         sessions,
         eventsBySession,
         unreadDoneIds,
-        sortedPeers,
+        hostPeers,
         filters,
         info?.node_id,
         info?.cwd
       ),
-    [sessions, eventsBySession, unreadDoneIds, sortedPeers, filters, info?.node_id, info?.cwd]
+    [sessions, eventsBySession, unreadDoneIds, hostPeers, filters, info?.node_id, info?.cwd]
   );
 
-  const onlineMachines = sortedPeers.filter((p) => p.is_local || p.online).length;
-  const totalMachines = Math.max(1, sortedPeers.length);
+  const onlineMachines = hostPeers.filter((p) => p.is_local || p.online).length;
+  const totalMachines = Math.max(1, hostPeers.length);
   const anyDriverNeedsAttention = useMemo(() => {
     const drivers = (info?.drivers || []).filter((d) => d.name !== "mock");
     return drivers.some((d) => d.health === "needs_auth" || d.health === "broken");
@@ -652,7 +652,7 @@ export function Sidebar() {
                       )}
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      {peer.is_local && sortedPeers.length > 1 && entries.length > 0 && (
+                      {peer.is_local && hostPeers.length > 1 && entries.length > 0 && (
                         <button
                           type="button"
                           onClick={() => setActiveModal({ kind: "drain", sourceNodeId: peer.endpoint_id })}

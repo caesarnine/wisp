@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 /// ALPN protocol identifier for Iroh RPC control & event streaming.
 pub const WISP_RPC_ALPN: &[u8] = b"/wisp/rpc/1";
@@ -10,28 +10,95 @@ pub const WISP_TUNNEL_ALPN: &[u8] = b"/wisp/tunnel/1";
 /// ALPN protocol identifier for authenticated interactive remote PTY shell streaming.
 pub const WISP_PTY_ALPN: &[u8] = b"/wisp/pty/1";
 
+/// Shared binary-stream wire protocol frames used by both native `wisp-net` and browser `wisp-wasm`.
+pub mod wire {
+    use serde::{Deserialize, Serialize};
+
+    pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+    pub const BLOB_CHUNK_BYTES: usize = 64 * 1024;
+    pub const MAX_BLOB_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
+
+    /// Interactive PTY frames multiplexed over local channels or Iroh `/wisp/pty/1`.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum PtyFrame {
+        Input { data: Vec<u8> },
+        Resize { cols: u16, rows: u16 },
+        Output { data: Vec<u8> },
+        Exited { code: i32 },
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct BlobRequest {
+        pub hash: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum BlobResponse {
+        Ok { size: u64 },
+        Error { message: String },
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct TunnelRequest {
+        pub port: u16,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum TunnelResponse {
+        Ok,
+        Error { message: String },
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct PtyOpenRequest {
+        #[serde(default)]
+        pub session_id: String,
+        #[serde(default)]
+        pub setup_driver: Option<String>,
+        #[serde(default)]
+        pub setup_action: Option<String>,
+        pub cols: u16,
+        pub rows: u16,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum PtyOpenResponse {
+        Ok,
+        Error { message: String },
+    }
+}
+
 pub type SessionId = String;
 pub type ThreadId = String;
 pub type MessageId = String;
 pub type ApprovalId = String;
 pub type EndpointId = String;
 
+#[cfg(feature = "id-gen")]
 pub fn new_session_id() -> SessionId {
     format!("ses_{}", ulid::Ulid::new().to_string().to_lowercase())
 }
 
+#[cfg(feature = "id-gen")]
 pub fn new_thread_id() -> ThreadId {
     format!("thr_{}", ulid::Ulid::new().to_string().to_lowercase())
 }
 
+#[cfg(feature = "id-gen")]
 pub fn new_approval_id() -> ApprovalId {
     format!("apr_{}", ulid::Ulid::new().to_string().to_lowercase())
 }
 
+#[cfg(feature = "id-gen")]
 pub fn new_message_id() -> MessageId {
     format!("msg_{}", uuid::Uuid::now_v7())
 }
 
+#[cfg(feature = "id-gen")]
 pub fn new_turn_id() -> String {
     format!("trn_{}", ulid::Ulid::new().to_string().to_lowercase())
 }
@@ -116,12 +183,59 @@ pub enum DeltaChannel {
     Reasoning,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ApprovalDecision {
     AllowOnce,
     AllowSession,
     Deny { reason: Option<String> },
+    /// Structured response for interactive questions (AskUserQuestion / requestUserInput),
+    /// MCP/Pi forms & elicitations, or Plan Review approvals with feedback/answers.
+    Submit {
+        answers: serde_json::Value,
+        #[serde(default)]
+        persist_session: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractiveQuestionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractiveQuestion {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub options: Vec<InteractiveQuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default = "default_true_setting")]
+    pub allow_other: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InteractivePromptKind {
+    ToolPermission,
+    PlanReview {
+        plan_markdown: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_prompts: Vec<serde_json::Value>,
+    },
+    Questions {
+        questions: Vec<InteractiveQuestion>,
+    },
+    Form {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        schema: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,12 +325,111 @@ pub enum TargetRef {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    /// Current live context occupancy from the latest model call (not cumulative across turns).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// Maximum model context window in tokens (e.g. 200_000, 1_000_000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanItemStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub content: String,
+    pub status: PlanItemStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_form: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanSummary {
+    pub completed: u32,
+    pub total: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+}
+
+impl PlanSummary {
+    pub fn from_items(items: &[PlanItem]) -> Option<Self> {
+        if items.is_empty() {
+            return None;
+        }
+        let total = items
+            .iter()
+            .filter(|i| i.status != PlanItemStatus::Cancelled)
+            .count() as u32;
+        let completed = items
+            .iter()
+            .filter(|i| i.status == PlanItemStatus::Completed)
+            .count() as u32;
+        let active = items
+            .iter()
+            .find(|i| i.status == PlanItemStatus::InProgress)
+            .map(|i| i.active_form.clone().unwrap_or_else(|| i.content.clone()))
+            .or_else(|| {
+                items
+                    .iter()
+                    .find(|i| i.status == PlanItemStatus::Pending)
+                    .map(|i| i.content.clone())
+            });
+        Some(Self {
+            completed,
+            total,
+            active,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionPhase {
+    Started,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolDeltaStream {
+    Stdout,
+    Stderr,
+    Output,
+    Diff,
+    Progress,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessCommand {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,6 +509,8 @@ pub enum EventKind {
         turn_id: String,
         channel: DeltaChannel,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<String>,
     },
     TurnCompleted {
         turn_id: String,
@@ -307,11 +522,24 @@ pub enum EventKind {
         call_id: String,
         name: String,
         input: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_kind: Option<String>,
+    },
+    ToolCallDelta {
+        call_id: String,
+        stream: ToolDeltaStream,
+        chunk: String,
+        #[serde(default)]
+        replace: bool,
     },
     ToolCallOutput {
         call_id: String,
         output: serde_json::Value,
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<String>,
     },
     ApprovalRequested {
         approval_id: ApprovalId,
@@ -319,11 +547,50 @@ pub enum EventKind {
         tool: String,
         summary: String,
         args: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_kind: Option<InteractivePromptKind>,
     },
     ApprovalResolved {
         approval_id: ApprovalId,
         decision: ApprovalDecision,
         resolved_by: EndpointId,
+    },
+    PlanUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        explanation: Option<String>,
+        items: Vec<PlanItem>,
+    },
+    CompactionEvent {
+        phase: CompactionPhase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_before: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_after: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    ContextUsageUpdated {
+        usage: TokenUsage,
+    },
+    RateLimitNotice {
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        utilization: Option<f64>,
+    },
+    SystemNotice {
+        category: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        body: String,
+    },
+    CommandsUpdated {
+        commands: Vec<HarnessCommand>,
     },
     EnvelopeSent {
         envelope: AgentEnvelope,
@@ -376,9 +643,16 @@ impl EventKind {
             Self::MessageDelta { .. } => "message_delta",
             Self::TurnCompleted { .. } => "turn_completed",
             Self::ToolCallStarted { .. } => "tool_call_started",
+            Self::ToolCallDelta { .. } => "tool_call_delta",
             Self::ToolCallOutput { .. } => "tool_call_output",
             Self::ApprovalRequested { .. } => "approval_requested",
             Self::ApprovalResolved { .. } => "approval_resolved",
+            Self::PlanUpdated { .. } => "plan_updated",
+            Self::CompactionEvent { .. } => "compaction_event",
+            Self::ContextUsageUpdated { .. } => "context_usage_updated",
+            Self::RateLimitNotice { .. } => "rate_limit_notice",
+            Self::SystemNotice { .. } => "system_notice",
+            Self::CommandsUpdated { .. } => "commands_updated",
             Self::EnvelopeSent { .. } => "envelope_sent",
             Self::EnvelopeReceived { .. } => "envelope_received",
             Self::ThreadBudgetReached { .. } => "thread_budget_reached",
@@ -399,6 +673,8 @@ pub struct PendingApproval {
     pub tool: String,
     pub summary: String,
     pub args: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_kind: Option<InteractivePromptKind>,
     pub event_seq: u64,
     pub created_at_ms: i64,
 }
@@ -436,6 +712,14 @@ pub struct SessionSummary {
     pub last_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_summary: Option<PlanSummary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -504,6 +788,10 @@ pub struct DriverDescriptor {
     pub permission_modes: Vec<String>,
     #[serde(default)]
     pub supports_custom_model: bool,
+    #[serde(default)]
+    pub supports_compaction: bool,
+    #[serde(default)]
+    pub supports_images: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -563,6 +851,9 @@ pub enum PeerRole {
     Owner,
     Server,
     Delegate,
+    /// Browser or mobile controller with full operator access; unidirectional (does not host sessions).
+    Client,
+    /// Read-only browser or mobile observer; unidirectional (does not host sessions).
     Viewer,
 }
 
@@ -572,6 +863,7 @@ impl PeerRole {
             Self::Owner => "owner",
             Self::Server => "server",
             Self::Delegate => "delegate",
+            Self::Client => "client",
             Self::Viewer => "viewer",
         }
     }
@@ -581,9 +873,30 @@ impl PeerRole {
             "owner" => Self::Owner,
             "server" => Self::Server,
             "delegate" => Self::Delegate,
+            "client" => Self::Client,
             "viewer" => Self::Viewer,
             _ => Self::Server,
         }
+    }
+
+    /// True if this peer is a daemon node that hosts sessions and should be watched/polled in the mesh.
+    pub fn hosts_sessions(self) -> bool {
+        matches!(self, Self::Owner | Self::Server | Self::Delegate)
+    }
+
+    /// True if this peer is allowed to execute mutating RPCs (spawn, prompt, approve, commit, delete, etc.).
+    pub fn can_mutate(self) -> bool {
+        !matches!(self, Self::Viewer)
+    }
+
+    /// True if this peer is allowed to open interactive PTY shells (`/wisp/pty/1`).
+    pub fn can_open_pty(self) -> bool {
+        !matches!(self, Self::Viewer)
+    }
+
+    /// True if this peer is allowed to open loopback port tunnels (`/wisp/tunnel/1`).
+    pub fn can_open_tunnel(self) -> bool {
+        !matches!(self, Self::Viewer)
     }
 }
 
@@ -604,7 +917,7 @@ pub struct PeerInfo {
     pub last_seen_ms: Option<i64>,
 }
 
-/// Shareable out-of-band pairing ticket (`wisp1_...`) exchanged to authorize two nodes over Iroh.
+/// Shareable out-of-band pairing ticket (`wisp1_...` full or `wisp2_...` compact QR) exchanged over Iroh.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairingTicket {
     pub endpoint_id: EndpointId,
@@ -615,7 +928,39 @@ pub struct PairingTicket {
     pub expires_at_ms: i64,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct CompactPairingTicket {
+    /// endpoint_id
+    i: String,
+    /// node_name
+    n: String,
+    /// optional relay_url (omits LAN/IPv6 direct addrs to keep QR compact)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    r: Option<String>,
+    /// one-time pairing token
+    t: String,
+    /// role string
+    o: String,
+    /// expires_at_ms
+    e: i64,
+}
+
 impl PairingTicket {
+    /// Extract the first relay URL from `addr_json` (if present in Iroh's `EndpointAddr` JSON).
+    pub fn relay_url(&self) -> Option<String> {
+        let val: serde_json::Value = serde_json::from_str(&self.addr_json).ok()?;
+        let addrs = val.get("addrs")?.as_array()?;
+        for item in addrs {
+            if let Some(url) = item.get("Relay").and_then(serde_json::Value::as_str) {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
+    }
+
     pub fn encode(&self) -> Result<String, serde_json::Error> {
         use base64::Engine;
         let bytes = serde_json::to_vec(self)?;
@@ -625,17 +970,62 @@ impl PairingTicket {
         ))
     }
 
+    /// Encode a compact QR-friendly `wisp2_...` ticket omitting ephemeral LAN/IPv6 direct addresses.
+    pub fn encode_compact(&self) -> Result<String, serde_json::Error> {
+        use base64::Engine;
+        let compact = CompactPairingTicket {
+            i: self.endpoint_id.clone(),
+            n: self.node_name.clone(),
+            r: self.relay_url(),
+            t: self.token.clone(),
+            o: self.role.as_str().to_string(),
+            e: self.expires_at_ms,
+        };
+        let bytes = serde_json::to_vec(&compact)?;
+        Ok(format!(
+            "wisp2_{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+        ))
+    }
+
     pub fn decode(raw: &str) -> Result<Self, String> {
         use base64::Engine;
         let mut trimmed = raw.trim();
-        // Tolerate users pasting a full `wisp join wisp1_...` or quoted command
-        if let Some(idx) = trimmed.find("wisp1_") {
-            trimmed = trimmed[idx..].split_whitespace().next().unwrap_or(trimmed);
-            trimmed = trimmed.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | ';' | ')'));
+        // Tolerate users pasting a full `wisp join wisp1_...`, URL `#join=wisp2_...`, or quoted command.
+        if let Some(idx) = trimmed.find("wisp2_").or_else(|| trimmed.find("wisp1_")) {
+            trimmed = trimmed[idx..]
+                .split(|c: char| c.is_whitespace() || matches!(c, '&' | '#' | '\'' | '"' | '`' | ',' | ';' | ')'))
+                .next()
+                .unwrap_or(trimmed);
+        }
+        if let Some(body) = trimmed.strip_prefix("wisp2_") {
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(body)
+                .map_err(|e| format!("invalid base64 compact ticket: {e}"))?;
+            let c: CompactPairingTicket = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("invalid compact ticket JSON: {e}"))?;
+            let addrs: Vec<serde_json::Value> = c
+                .r
+                .filter(|s| !s.trim().is_empty())
+                .map(|url| vec![serde_json::json!({ "Relay": url })])
+                .unwrap_or_default();
+            let addr_json = serde_json::json!({
+                "id": c.i,
+                "addrs": addrs,
+            })
+            .to_string();
+            return Ok(Self {
+                endpoint_id: c.i,
+                node_name: c.n,
+                addr_json,
+                token: c.t,
+                role: PeerRole::from_db(&c.o),
+                expires_at_ms: c.e,
+            });
         }
         let body = trimmed
             .strip_prefix("wisp1_")
-            .ok_or_else(|| "ticket must start with 'wisp1_'".to_string())?;
+            .ok_or_else(|| "ticket must start with 'wisp1_' or 'wisp2_'".to_string())?;
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(body)
             .map_err(|e| format!("invalid base64 ticket: {e}"))?;
@@ -958,6 +1348,13 @@ pub enum RpcRequest {
         #[serde(default)]
         mode: PromptMode,
         source: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<BlobAttachment>,
+    },
+    CompactSession {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
     },
     ListApprovals {
         session_id: SessionId,
@@ -1024,6 +1421,24 @@ pub enum RpcRequest {
     DeliverEnvelope {
         envelope: AgentEnvelope,
     },
+    SendInterAgentMessage {
+        from_session_id: SessionId,
+        to_session_id: SessionId,
+        body: String,
+        #[serde(default)]
+        attach_workspace: bool,
+        #[serde(default)]
+        priority: DeliveryPriority,
+    },
+    PublishArtifact {
+        session_id: SessionId,
+        path: String,
+    },
+    UploadBlob {
+        name: String,
+        mime: String,
+        data_base64: String,
+    },
     MigrateSession {
         bundle: MigrationBundle,
     },
@@ -1033,6 +1448,11 @@ pub enum RpcRequest {
         target_node: EndpointId,
         #[serde(default)]
         target_workspace_hint: Option<String>,
+    },
+    DrainSessions {
+        target_node: String,
+        #[serde(default)]
+        workspace_hint: Option<String>,
     },
     /// Live workspace diff & git review operations routed to the session owner node.
     WorkspaceDiff {
@@ -1071,8 +1491,68 @@ pub enum RpcRequest {
     ExportWorkspaceDelta {
         session_id: SessionId,
     },
+    ListPeers,
+    RevokePeer {
+        endpoint_id: EndpointId,
+    },
+    GetSettings,
+    UpdateSettings {
+        settings: UserSettings,
+    },
+    CheckDriverUpdates {
+        #[serde(default)]
+        force: bool,
+    },
     /// Upgrades the bi-stream into a live push feed of `WsServerMessage` frames.
     Subscribe,
+}
+
+impl RpcRequest {
+    /// Exhaustively classifies whether an authenticated RPC requires mutation permissions (`PeerRole::can_mutate`).
+    pub fn is_mutating(&self) -> bool {
+        match self {
+            Self::Pair { .. }
+            | Self::LanPairPropose { .. }
+            | Self::LanPairApprove { .. }
+            | Self::NodeStatus
+            | Self::ListSessions
+            | Self::ListEvents { .. }
+            | Self::ListApprovals { .. }
+            | Self::WorkspaceDiff { .. }
+            | Self::WorkspaceFiles { .. }
+            | Self::ListPeers
+            | Self::GetSettings
+            | Self::CheckDriverUpdates { .. }
+            | Self::Subscribe => false,
+
+            Self::RefreshDrivers
+            | Self::SpawnSession { .. }
+            | Self::SendPrompt { .. }
+            | Self::CompactSession { .. }
+            | Self::ResolveApproval { .. }
+            | Self::Interrupt { .. }
+            | Self::Hibernate { .. }
+            | Self::RenameSession { .. }
+            | Self::UpdateSessionConfig { .. }
+            | Self::DeleteSession { .. }
+            | Self::ArchiveSession { .. }
+            | Self::ForkSession { .. }
+            | Self::DeliverEnvelope { .. }
+            | Self::SendInterAgentMessage { .. }
+            | Self::PublishArtifact { .. }
+            | Self::UploadBlob { .. }
+            | Self::MigrateSession { .. }
+            | Self::RequestMove { .. }
+            | Self::DrainSessions { .. }
+            | Self::WorkspaceCommit { .. }
+            | Self::WorkspaceRevert { .. }
+            | Self::WorkspacePush { .. }
+            | Self::WorkspacePr { .. }
+            | Self::ExportWorkspaceDelta { .. }
+            | Self::RevokePeer { .. }
+            | Self::UpdateSettings { .. } => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1096,6 +1576,15 @@ pub enum RpcResponse {
     Drivers {
         drivers: Vec<DriverDescriptor>,
     },
+    DriverUpdates {
+        updates: Vec<DriverUpdateInfo>,
+    },
+    Peers {
+        peers: Vec<PeerInfo>,
+    },
+    Settings {
+        settings: UserSettings,
+    },
     Sessions {
         sessions: Vec<SessionSummary>,
     },
@@ -1108,11 +1597,17 @@ pub enum RpcResponse {
     Event {
         event: EventRecord,
     },
+    Blob {
+        attachment: BlobAttachment,
+    },
     Approvals {
         approvals: Vec<PendingApproval>,
     },
     Migrated {
         ack: MigrationAck,
+    },
+    DrainReport {
+        report: DrainReport,
     },
     WorkspaceDiff {
         status: WorkspaceDiffStatus,
@@ -1155,6 +1650,7 @@ pub enum WsServerMessage {
     SessionUpdated { session: SessionSummary },
     SessionDeleted { session_id: SessionId },
     PeerUpdated { peer: PeerInfo },
+    PeerRemoved { endpoint_id: EndpointId },
     ReplayComplete { session_id: SessionId, last_seq: u64 },
     ClientPaired { client: PairedClientInfo },
     LanPeerDiscovered { peer: DiscoveredLanPeer },
@@ -1179,9 +1675,9 @@ mod tests {
         let ticket = PairingTicket {
             endpoint_id: "node_abc".into(),
             node_name: "laptop".into(),
-            addr_json: r#"{"id":"node_abc"}"#.into(),
+            addr_json: r#"{"id":"node_abc","addrs":[{"Relay":"https://use1-1.relay.n0.iroh.link./"},{"Ip":"192.168.1.5:12345"}]}"#.into(),
             token: "tok_12345".into(),
-            role: PeerRole::default(),
+            role: PeerRole::Client,
             expires_at_ms: 9_999_999_999_999,
         };
         let encoded = ticket.encode().expect("encode");
@@ -1190,12 +1686,41 @@ mod tests {
         // Raw ticket
         let d1 = PairingTicket::decode(&encoded).expect("raw decode");
         assert_eq!(d1.token, "tok_12345");
+        assert_eq!(d1.role, PeerRole::Client);
 
         // Full pasted `wisp join wisp1_...` command with whitespace/quotes
         let pasted = format!("  wisp join '{encoded}'  \n");
         let d2 = PairingTicket::decode(&pasted).expect("forgiving decode");
         assert_eq!(d2.endpoint_id, "node_abc");
         assert_eq!(d2.token, "tok_12345");
+
+        // Compact wisp2_ ticket (QR-friendly & URL fragment decoding)
+        let compact = ticket.encode_compact().expect("encode compact");
+        assert!(compact.starts_with("wisp2_"));
+        assert!(compact.len() < encoded.len());
+        let url_pasted = format!("https://app.wisp.binal.pub/#join={compact}&source=qr");
+        let d3 = PairingTicket::decode(&url_pasted).expect("compact url decode");
+        assert_eq!(d3.endpoint_id, "node_abc");
+        assert_eq!(d3.node_name, "laptop");
+        assert_eq!(d3.role, PeerRole::Client);
+        assert_eq!(
+            d3.relay_url().as_deref(),
+            Some("https://use1-1.relay.n0.iroh.link./")
+        );
+    }
+
+    #[test]
+    fn peer_role_capabilities_enforced() {
+        assert!(PeerRole::Owner.hosts_sessions());
+        assert!(PeerRole::Owner.can_mutate());
+        assert!(PeerRole::Server.hosts_sessions());
+        assert!(!PeerRole::Client.hosts_sessions());
+        assert!(PeerRole::Client.can_mutate());
+        assert!(PeerRole::Client.can_open_pty());
+        assert!(!PeerRole::Viewer.hosts_sessions());
+        assert!(!PeerRole::Viewer.can_mutate());
+        assert!(!PeerRole::Viewer.can_open_pty());
+        assert!(!PeerRole::Viewer.can_open_tunnel());
     }
 
     #[test]

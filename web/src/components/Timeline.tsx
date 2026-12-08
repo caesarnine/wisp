@@ -9,7 +9,15 @@ import {
   formatToolDisplayName,
 } from "../api";
 import { useStore } from "../store";
-import type { EventRecord, PendingApproval, SessionSummary } from "../types";
+import type {
+  ApprovalDecision,
+  BlobAttachment,
+  CompactionPhase,
+  EventRecord,
+  InteractiveQuestion,
+  PendingApproval,
+  SessionSummary,
+} from "../types";
 import { buildEditInlineDiff, renderMarkdownHtml } from "../utils/highlight";
 import { computeSessionUsage, getChildRowsForParent, isSubagentToolName } from "../utils/inbox";
 import {
@@ -24,15 +32,25 @@ import {
   Download,
   FileCode2,
   Globe,
+  Info,
   Loader2,
+  Minimize2,
   Search,
   ShieldAlert,
+  Sparkles,
   StatusGlyph,
   X,
 } from "./Icons";
 
 type TimelineBlock =
-  | { key: string; kind: "user"; text: string; sourceLabel: string; timestampMs: number }
+  | {
+      key: string;
+      kind: "user";
+      text: string;
+      sourceLabel: string;
+      attachments: BlobAttachment[];
+      timestampMs: number;
+    }
   | { key: string; kind: "assistant"; text: string; timestampMs: number; showHeader: boolean }
   | { key: string; kind: "reasoning"; text: string; timestampMs: number }
   | {
@@ -40,18 +58,48 @@ type TimelineBlock =
       kind: "tool";
       callId: string;
       name: string;
+      toolKind?: string | null;
       input: Record<string, unknown>;
       output: unknown | null;
       isError: boolean;
       timestampMs: number;
+      finishedAtMs?: number | null;
+      childToolCount: number;
     }
   | {
       key: string;
       kind: "explore_cluster";
       tools: Extract<TimelineBlock, { kind: "tool" }>[];
     }
+  | {
+      key: string;
+      kind: "compaction";
+      phase: CompactionPhase;
+      trigger?: string | null;
+      tokensBefore?: number | null;
+      tokensAfter?: number | null;
+      summary?: string | null;
+      timestampMs: number;
+    }
+  | {
+      key: string;
+      kind: "rate_limit";
+      status: string;
+      message?: string | null;
+      resetsAtMs?: number | null;
+      utilization?: number | null;
+      timestampMs: number;
+    }
+  | {
+      key: string;
+      kind: "system_notice";
+      category: string;
+      title?: string | null;
+      body: string;
+      timestampMs: number;
+    }
   | { key: string; kind: "envelope"; direction: "sent" | "received"; from: string; body: string; timestampMs: number }
-  | { key: string; kind: "artifact"; name: string; blobHash: string; bytes: number; timestampMs: number }
+  | { key: string; kind: "artifact"; name: string; blobHash: string; mime: string; bytes: number; timestampMs: number }
   | { key: string; kind: "port"; port: number; label: string | null }
   | { key: string; kind: "error"; message: string; timestampMs: number }
   | { key: string; kind: "note"; text: string; timestampMs: number };
@@ -77,7 +125,8 @@ const EXPLORE_TOOLS = new Set([
   "fetch",
 ]);
 
-function isExploreTool(name: string): boolean {
+function isExploreTool(name: string, toolKind?: string | null): boolean {
+  if (toolKind === "read" || toolKind === "search" || toolKind === "fetch") return true;
   const n = (name || "").trim().toLowerCase();
   if (!n || n.startsWith("wisp_") || n.includes("mcp")) return false;
   return EXPLORE_TOOLS.has(n);
@@ -133,7 +182,6 @@ function summarizeToolInput(name: string, input: Record<string, unknown>): strin
   }
   if (typeof input.pattern === "string" || typeof input.query === "string") {
     const q = String(input.pattern || input.query).trim();
-    // Humanize Claude ToolSearch queries like `select:mcp__wisp__wisp_reply`
     const selectMcp = q.match(/^select:(mcp__.+)$/i);
     if (selectMcp) {
       const fmt = formatToolDisplayName(selectMcp[1]);
@@ -145,13 +193,49 @@ function summarizeToolInput(name: string, input: Record<string, unknown>): strin
   const keys = Object.keys(input);
   if (keys.length > 0 && typeof input[keys[0]] === "string") {
     let val = String(input[keys[0]]).trim();
-    // Compact long opaque IDs (UUIDs / msg_01a24f3e-...)
     if (/^(?:msg_|ses_|call_)?[0-9a-f-]{20,}$/i.test(val)) {
       val = `${val.slice(0, 14)}…`;
     }
     return `${keys[0]}=${val.slice(0, 64)}`;
   }
   return name;
+}
+
+function extractExitCode(val: unknown): number | null {
+  if (!val || typeof val !== "object") return null;
+  const o = val as Record<string, unknown>;
+  const raw = o.exit_code ?? o.exitCode;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  return null;
+}
+
+function extractToolOutputImages(val: unknown): Array<{ src: string; alt: string }> {
+  const out: Array<{ src: string; alt: string }> = [];
+  const visit = (item: unknown) => {
+    if (!item || typeof item !== "object") return;
+    if (Array.isArray(item)) {
+      for (const el of item) visit(el);
+      return;
+    }
+    const o = item as Record<string, unknown>;
+    if (o.type === "image") {
+      if (typeof o.data === "string" && o.data.length > 0) {
+        const mime = String(o.mimeType || o.mime_type || o.media_type || "image/png");
+        const src = o.data.startsWith("data:") ? o.data : `data:${mime};base64,${o.data}`;
+        out.push({ src, alt: String(o.name || "Tool image") });
+      } else if (o.source && typeof o.source === "object") {
+        const srcObj = o.source as Record<string, unknown>;
+        if (typeof srcObj.data === "string") {
+          const mime = String(srcObj.media_type || "image/png");
+          out.push({ src: `data:${mime};base64,${srcObj.data}`, alt: "Tool image" });
+        }
+      }
+    } else if (Array.isArray(o.content)) {
+      visit(o.content);
+    }
+  };
+  visit(val);
+  return out;
 }
 
 function formatToolVal(val: unknown): string {
@@ -169,12 +253,24 @@ function formatToolVal(val: unknown): string {
       return parts.join("\n").trim() || "(no output)";
     }
     if (typeof o.output === "string") return o.output;
+    if (typeof o.text === "string") return o.text;
   }
   try {
     return JSON.stringify(val, null, 2);
   } catch {
     return String(val);
   }
+}
+
+function formatDurationMs(startMs: number, endMs: number | null | undefined): string | null {
+  if (!endMs || endMs < startMs) return null;
+  const ms = endMs - startMs;
+  if (ms < 1000) return `${ms}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return `${m}m${s}s`;
 }
 
 function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
@@ -254,12 +350,15 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
             kind: "user",
             text: cleanStandaloneEnvelopePrompt(k.text),
             sourceLabel: k.source?.label || "you",
+            attachments: Array.isArray(k.attachments) ? k.attachments : [],
             timestampMs: ev.timestamp_ms,
           });
         }
         break;
       }
       case "message_delta": {
+        // Filter child subagent text out of main timeline (rendered inside InspectPanel)
+        if (k.parent_call_id) break;
         const blockKind = k.channel === "reasoning" ? "reasoning" : "assistant";
         const prev = raw[raw.length - 1];
         if (prev && prev.kind === blockKind) {
@@ -285,15 +384,23 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
         break;
       }
       case "tool_call_started": {
+        if (k.parent_call_id) {
+          const parent = toolByCall.get(k.parent_call_id);
+          if (parent) parent.childToolCount += 1;
+          break;
+        }
         const blk: Extract<TimelineBlock, { kind: "tool" }> = {
           key: `t:${ev.seq}:${k.call_id}`,
           kind: "tool",
           callId: k.call_id,
           name: k.name,
+          toolKind: k.tool_kind,
           input: k.input || {},
           output: null,
           isError: false,
           timestampMs: ev.timestamp_ms,
+          finishedAtMs: null,
+          childToolCount: 0,
         };
         toolByCall.set(k.call_id, blk);
         raw.push(blk);
@@ -301,11 +408,61 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
         break;
       }
       case "tool_call_output": {
+        if (k.parent_call_id) break;
         const hit = toolByCall.get(k.call_id);
         if (hit) {
           hit.output = k.output;
           hit.isError = k.is_error;
+          hit.finishedAtMs = ev.timestamp_ms;
         }
+        break;
+      }
+      case "compaction_event": {
+        // Update an immediately preceding "started" compaction divider in place when completed/failed
+        const last = raw[raw.length - 1];
+        if (last && last.kind === "compaction" && last.phase === "started" && k.phase !== "started") {
+          last.phase = k.phase;
+          last.trigger = k.trigger || last.trigger;
+          last.tokensBefore = k.tokens_before ?? last.tokensBefore;
+          last.tokensAfter = k.tokens_after ?? last.tokensAfter;
+          last.summary = k.summary ?? last.summary;
+          last.timestampMs = ev.timestamp_ms;
+        } else {
+          raw.push({
+            key: `cmp:${ev.seq}`,
+            kind: "compaction",
+            phase: k.phase,
+            trigger: k.trigger,
+            tokensBefore: k.tokens_before,
+            tokensAfter: k.tokens_after,
+            summary: k.summary,
+            timestampMs: ev.timestamp_ms,
+          });
+        }
+        needAssistantHeader = true;
+        break;
+      }
+      case "rate_limit_notice": {
+        raw.push({
+          key: `rl:${ev.seq}`,
+          kind: "rate_limit",
+          status: k.status,
+          message: k.message,
+          resetsAtMs: k.resets_at_ms,
+          utilization: k.utilization,
+          timestampMs: ev.timestamp_ms,
+        });
+        break;
+      }
+      case "system_notice": {
+        raw.push({
+          key: `sn:${ev.seq}`,
+          kind: "system_notice",
+          category: k.category,
+          title: k.title,
+          body: k.body,
+          timestampMs: ev.timestamp_ms,
+        });
         break;
       }
       case "envelope_sent":
@@ -325,6 +482,7 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
           kind: "artifact",
           name: k.name,
           blobHash: k.blob_hash,
+          mime: k.mime,
           bytes: k.bytes,
           timestampMs: ev.timestamp_ms,
         });
@@ -364,11 +522,11 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
   let i = 0;
   while (i < raw.length) {
     const b = raw[i];
-    if (b.kind === "tool" && !b.isError && isExploreTool(b.name)) {
+    if (b.kind === "tool" && !b.isError && isExploreTool(b.name, b.toolKind)) {
       let j = i + 1;
       while (j < raw.length) {
         const next = raw[j];
-        if (next.kind === "tool" && !next.isError && isExploreTool(next.name)) {
+        if (next.kind === "tool" && !next.isError && isExploreTool(next.name, next.toolKind)) {
           j++;
         } else {
           break;
@@ -388,6 +546,505 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
   return folded;
 }
 
+/* Transport-aware image thumbnail (works over HTTP and zero-knowledge Browser Iroh) */
+function BlobImageThumb({
+  attachment,
+  ownerNode,
+  onOpen,
+}: {
+  attachment: BlobAttachment;
+  ownerNode: string;
+  onOpen: (url: string, name: string) => void;
+}) {
+  const { transport } = useStore();
+  const [url, setUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    transport
+      .resolveBlobUrl(attachment.blob_hash, ownerNode, attachment.mime)
+      .then((u) => {
+        if (alive) setUrl(u);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [attachment.blob_hash, attachment.mime, ownerNode, transport]);
+
+  if (!url) {
+    return (
+      <div
+        className="w-20 h-20 rounded-lg border flex items-center justify-center text-[10px] w-muted"
+        style={{ background: "var(--w-bg)", borderColor: "var(--w-border)" }}
+      >
+        Loading…
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(url, attachment.name)}
+      className="group relative rounded-lg overflow-hidden border hover:border-[var(--w-border-strong)] transition-colors"
+      style={{ borderColor: "var(--w-border)", background: "var(--w-bg)" }}
+      title={`${attachment.name} (${formatBytes(attachment.bytes)}) — click to enlarge`}
+    >
+      <img src={url} alt={attachment.name} className="w-24 h-20 object-cover block" />
+      <span
+        className="absolute bottom-0 inset-x-0 px-1.5 py-0.5 text-[10px] truncate opacity-0 group-hover:opacity-100 transition-opacity"
+        style={{ background: "rgba(0,0,0,0.65)", color: "#fff" }}
+      >
+        {attachment.name}
+      </span>
+    </button>
+  );
+}
+
+/* Transport-aware artifact download link */
+function ArtifactLink({
+  name,
+  blobHash,
+  mime,
+  bytes,
+  ownerNode,
+  dimStyle,
+}: {
+  name: string;
+  blobHash: string;
+  mime: string;
+  bytes: number;
+  ownerNode: string;
+  dimStyle?: React.CSSProperties;
+}) {
+  const { transport, showToast } = useStore();
+  const [busy, setBusy] = useState(false);
+
+  const handleClick = async (e: React.MouseEvent) => {
+    if (transport.mode === "http") return;
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    try {
+      const url = await transport.resolveBlobUrl(blobHash, ownerNode, mime);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      a.click();
+    } catch (err) {
+      showToast(`Download failed: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <a
+      href={
+        transport.mode === "http"
+          ? `/api/blobs/${encodeURIComponent(blobHash)}?node=${encodeURIComponent(ownerNode)}`
+          : "#"
+      }
+      download={name}
+      onClick={handleClick}
+      style={{ ...dimStyle, background: "var(--w-bg-elev)", borderColor: "var(--w-border)" }}
+      className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs hover:border-[var(--w-border-strong)] transition-colors"
+    >
+      <Download size={13} className="w-muted" />
+      <span className="font-medium">{busy ? "Fetching…" : name}</span>
+      <span className="w-muted w-mono">{formatBytes(bytes)}</span>
+    </a>
+  );
+}
+
+/* Interactive Questions Card (Claude AskUserQuestion / Codex requestUserInput / Pi select) */
+function QuestionsApprovalCard({
+  approval,
+  questions,
+  busy,
+  onResolve,
+}: {
+  approval: PendingApproval;
+  questions: InteractiveQuestion[];
+  busy: boolean;
+  onResolve: (decision: ApprovalDecision) => Promise<void>;
+}) {
+  const [selected, setSelected] = useState<Record<string, string[]>>(() => {
+    const init: Record<string, string[]> = {};
+    for (const q of questions) {
+      if (q.options.length > 0 && !q.multi_select) {
+        init[q.id] = [q.options[0].label];
+      } else {
+        init[q.id] = [];
+      }
+    }
+    return init;
+  });
+  const [otherText, setOtherText] = useState<Record<string, string>>({});
+  const [useOther, setUseOther] = useState<Record<string, boolean>>({});
+
+  const toggleOption = (q: InteractiveQuestion, label: string) => {
+    if (q.multi_select) {
+      setSelected((prev) => {
+        const cur = prev[q.id] || [];
+        const has = cur.includes(label);
+        return { ...prev, [q.id]: has ? cur.filter((x) => x !== label) : [...cur, label] };
+      });
+    } else {
+      setUseOther((prev) => ({ ...prev, [q.id]: false }));
+      setSelected((prev) => ({ ...prev, [q.id]: [label] }));
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const answers: Record<string, string> = {};
+    for (const q of questions) {
+      const picks = [...(selected[q.id] || [])];
+      const custom = (otherText[q.id] || "").trim();
+      if (useOther[q.id] && custom) {
+        if (q.multi_select) picks.push(custom);
+        else {
+          answers[q.id] = custom;
+          continue;
+        }
+      } else if (q.options.length === 0 && custom) {
+        answers[q.id] = custom;
+        continue;
+      }
+      answers[q.id] = picks.join(", ");
+    }
+    await onResolve({ type: "submit", answers, persist_session: false });
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="space-y-3">
+      <div className="flex items-center gap-2">
+        <Sparkles size={14} style={{ color: "var(--w-accent-text)", flexShrink: 0 }} />
+        <div className="text-xs font-semibold">Agent question · {approval.summary || approval.tool}</div>
+      </div>
+
+      <div className="space-y-3 max-h-72 overflow-y-auto pr-1">
+        {questions.map((q) => {
+          const cur = selected[q.id] || [];
+          const otherActive = Boolean(useOther[q.id]) || q.options.length === 0;
+          return (
+            <div key={q.id} className="space-y-1.5">
+              <div className="flex items-center gap-2 flex-wrap">
+                {q.header && (
+                  <span
+                    className="px-1.5 py-0.5 rounded text-[10.5px] font-medium border"
+                    style={{ background: "var(--w-bg-elev)", borderColor: "var(--w-border)", color: "var(--w-muted)" }}
+                  >
+                    {q.header}
+                  </span>
+                )}
+                <span className="text-xs font-medium">{q.prompt}</span>
+              </div>
+
+              {q.options.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {q.options.map((opt) => {
+                    const active = cur.includes(opt.label) && !(otherActive && !q.multi_select);
+                    return (
+                      <button
+                        key={opt.label}
+                        type="button"
+                        onClick={() => toggleOption(q, opt.label)}
+                        className="flex items-start gap-2 px-2.5 py-2 rounded-lg border text-left transition-colors"
+                        style={{
+                          background: active ? "var(--w-accent-soft)" : "var(--w-bg-elev)",
+                          borderColor: active ? "var(--w-accent-border)" : "var(--w-border)",
+                        }}
+                      >
+                        <span
+                          className="w-3.5 h-3.5 mt-0.5 rounded-full border flex items-center justify-center shrink-0"
+                          style={{
+                            borderRadius: q.multi_select ? 4 : 999,
+                            borderColor: active ? "var(--w-accent)" : "var(--w-border-strong)",
+                            background: active ? "var(--w-accent)" : "transparent",
+                            color: "#fff",
+                          }}
+                        >
+                          {active && <Check size={9} />}
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block text-xs font-medium">{opt.label}</span>
+                          {opt.description && (
+                            <span className="block text-[11px] w-muted leading-snug mt-0.5">{opt.description}</span>
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {(q.allow_other !== false || q.options.length === 0) && (
+                <div className="flex items-center gap-2">
+                  {q.options.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUseOther((prev) => ({ ...prev, [q.id]: !prev[q.id] }));
+                        if (!q.multi_select) setSelected((prev) => ({ ...prev, [q.id]: [] }));
+                      }}
+                      className="text-[11.5px] w-muted hover:text-[var(--w-text)] shrink-0"
+                    >
+                      {otherActive ? "Other:" : "+ Other…"}
+                    </button>
+                  )}
+                  {otherActive && (
+                    <input
+                      type="text"
+                      value={otherText[q.id] || ""}
+                      onChange={(e) => setOtherText((prev) => ({ ...prev, [q.id]: e.target.value }))}
+                      placeholder="Type your response…"
+                      className="w-input h-7 text-xs flex-1"
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="flex items-center gap-1.5 pt-1">
+        <button type="submit" disabled={busy} className="w-btn w-btn-primary w-btn-sm">
+          Submit answers
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => onResolve({ type: "deny", reason: "Dismissed by user" })}
+          className="w-btn w-btn-ghost w-btn-sm"
+        >
+          Dismiss
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/* Plan Review Approval Card (Claude ExitPlanMode) */
+function PlanReviewCard({
+  approval,
+  planMarkdown,
+  busy,
+  onResolve,
+}: {
+  approval: PendingApproval;
+  planMarkdown: string;
+  busy: boolean;
+  onResolve: (decision: ApprovalDecision) => Promise<void>;
+}) {
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedback, setFeedback] = useState("");
+
+  return (
+    <div className="space-y-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Sparkles size={14} style={{ color: "var(--w-accent-text)", flexShrink: 0 }} />
+          <span className="text-xs font-semibold">Plan ready for review</span>
+        </div>
+        <span className="text-[11px] w-mono w-muted">{approval.tool}</span>
+      </div>
+
+      {planMarkdown && (
+        <div
+          className="rounded-lg border p-3 max-h-60 overflow-y-auto w-prose text-[12.5px]"
+          style={{ background: "var(--w-bg)", borderColor: "var(--w-border)" }}
+          dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(planMarkdown) }}
+        />
+      )}
+
+      {feedbackOpen ? (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            onResolve({ type: "deny", reason: feedback.trim() || "Please revise the plan" });
+          }}
+          className="flex items-center gap-2"
+        >
+          <input
+            type="text"
+            value={feedback}
+            onChange={(e) => setFeedback(e.target.value)}
+            placeholder="Describe what to change in the plan…"
+            className="w-input h-7 text-xs flex-1"
+            autoFocus
+          />
+          <button type="submit" disabled={busy} className="w-btn w-btn-primary w-btn-sm">
+            Send feedback
+          </button>
+          <button type="button" onClick={() => setFeedbackOpen(false)} className="w-btn w-btn-ghost w-btn-sm">
+            Cancel
+          </button>
+        </form>
+      ) : (
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onResolve({ type: "allow_once" })}
+            className="w-btn w-btn-primary w-btn-sm"
+          >
+            Approve & Implement
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onResolve({ type: "allow_session" })}
+            className="w-btn w-btn-sm"
+          >
+            Approve (Accept Edits)
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => setFeedbackOpen(true)}
+            className="w-btn w-btn-ghost w-btn-sm"
+          >
+            Request changes…
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* JSON-Schema Form Card (MCP / ACP / Pi elicitation) */
+function SchemaFormCard({
+  approval,
+  title,
+  schema,
+  busy,
+  onResolve,
+}: {
+  approval: PendingApproval;
+  title?: string | null;
+  schema: Record<string, unknown>;
+  busy: boolean;
+  onResolve: (decision: ApprovalDecision) => Promise<void>;
+}) {
+  const properties = (schema?.properties && typeof schema.properties === "object"
+    ? schema.properties
+    : {}) as Record<string, Record<string, unknown>>;
+  const required = new Set(Array.isArray(schema?.required) ? (schema.required as string[]) : []);
+  const fieldKeys = Object.keys(properties);
+
+  const [values, setValues] = useState<Record<string, unknown>>(() => {
+    const init: Record<string, unknown> = {};
+    for (const k of fieldKeys) {
+      const def = properties[k]?.default;
+      if (def !== undefined) init[k] = def;
+      else if (properties[k]?.type === "boolean") init[k] = false;
+      else if (Array.isArray(properties[k]?.enum) && (properties[k].enum as unknown[]).length > 0) {
+        init[k] = (properties[k].enum as unknown[])[0];
+      } else init[k] = "";
+    }
+    return init;
+  });
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const out: Record<string, unknown> = {};
+    for (const k of fieldKeys) {
+      const spec = properties[k] || {};
+      const v = values[k];
+      if (spec.type === "number" || spec.type === "integer") {
+        const n = Number(v);
+        out[k] = Number.isFinite(n) ? n : v;
+      } else {
+        out[k] = v;
+      }
+    }
+    await onResolve({ type: "submit", answers: out, persist_session: false });
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="space-y-2.5">
+      <div className="flex items-center gap-2">
+        <Info size={14} style={{ color: "var(--w-accent-text)", flexShrink: 0 }} />
+        <span className="text-xs font-semibold">{title || approval.summary || approval.tool}</span>
+      </div>
+
+      <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+        {fieldKeys.map((key) => {
+          const spec = properties[key] || {};
+          const label = String(spec.title || key);
+          const desc = typeof spec.description === "string" ? spec.description : null;
+          const enumVals = Array.isArray(spec.enum) ? spec.enum : null;
+          const isBool = spec.type === "boolean";
+          const isNum = spec.type === "number" || spec.type === "integer";
+
+          return (
+            <div key={key} className="space-y-1">
+              {isBool ? (
+                <label className="flex items-center gap-2 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(values[key])}
+                    onChange={(e) => setValues((p) => ({ ...p, [key]: e.target.checked }))}
+                  />
+                  <span className="font-medium">{label}</span>
+                  {desc && <span className="w-muted">— {desc}</span>}
+                </label>
+              ) : (
+                <>
+                  <label className="block text-xs font-medium">
+                    {label}
+                    {required.has(key) && <span style={{ color: "var(--w-amber)" }}> *</span>}
+                  </label>
+                  {desc && <div className="text-[11px] w-muted">{desc}</div>}
+                  {enumVals ? (
+                    <select
+                      value={String(values[key] ?? "")}
+                      onChange={(e) => setValues((p) => ({ ...p, [key]: e.target.value }))}
+                      className="w-input h-8 text-xs"
+                    >
+                      {enumVals.map((ev) => (
+                        <option key={String(ev)} value={String(ev)}>
+                          {String(ev)}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type={isNum ? "number" : "text"}
+                      required={required.has(key)}
+                      value={String(values[key] ?? "")}
+                      onChange={(e) => setValues((p) => ({ ...p, [key]: e.target.value }))}
+                      className="w-input h-8 text-xs"
+                    />
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="flex items-center gap-1.5 pt-1">
+        <button type="submit" disabled={busy} className="w-btn w-btn-primary w-btn-sm">
+          Submit
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => onResolve({ type: "deny", reason: "Cancelled by user" })}
+          className="w-btn w-btn-ghost w-btn-sm"
+        >
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
 function ApprovalDock({ session, approvals }: { session: SessionSummary; approvals: PendingApproval[] }) {
   const { resolveApproval, showToast } = useStore();
   const [denyNoteId, setDenyNoteId] = useState<string | null>(null);
@@ -397,10 +1054,7 @@ function ApprovalDock({ session, approvals }: { session: SessionSummary; approva
 
   if (approvals.length === 0) return null;
 
-  const act = async (
-    approvalId: string,
-    decision: { type: "allow_once" } | { type: "allow_session" } | { type: "deny"; reason?: string | null }
-  ) => {
+  const act = async (approvalId: string, decision: ApprovalDecision) => {
     setBusyId(approvalId);
     try {
       await resolveApproval(session.session_id, approvalId, decision);
@@ -413,107 +1067,146 @@ function ApprovalDock({ session, approvals }: { session: SessionSummary; approva
     }
   };
 
+  const hasInteractiveOnly = approvals.every(
+    (a) => a.prompt_kind && a.prompt_kind.kind !== "tool_permission"
+  );
+
   return (
     <div
       id="approval-dock"
       className="px-4 py-2.5 space-y-2 border-t shrink-0"
-      style={{ borderColor: "var(--w-amber-border)", background: "var(--w-amber-soft)" }}
+      style={{
+        borderColor: hasInteractiveOnly ? "var(--w-accent-border)" : "var(--w-amber-border)",
+        background: hasInteractiveOnly ? "var(--w-accent-soft)" : "var(--w-amber-soft)",
+      }}
     >
-      {approvals.map((a) => (
-        <div
-          key={a.approval_id}
-          className="max-w-[760px] mx-auto rounded-lg border p-3 space-y-2"
-          style={{ background: "var(--w-bg-panel)", borderColor: "var(--w-amber-border)" }}
-        >
-          <div className="flex items-start justify-between gap-2">
-            <div className="flex items-start gap-2 min-w-0">
-              <ShieldAlert size={15} style={{ color: "var(--w-amber)", marginTop: 2, flexShrink: 0 }} />
-              <div className="min-w-0">
-                <div className="text-xs font-semibold">
-                  Approval requested · <span className="w-mono">{a.tool}</span>
-                </div>
-                <div className="text-xs w-text-secondary break-words">{a.summary}</div>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => setRawOpenId(rawOpenId === a.approval_id ? null : a.approval_id)}
-              className="w-btn w-btn-ghost w-btn-xs shrink-0"
-            >
-              {rawOpenId === a.approval_id ? "Hide JSON" : "Raw JSON"}
-            </button>
-          </div>
+      {approvals.map((a) => {
+        const pk = a.prompt_kind;
+        const borderCol =
+          pk && pk.kind !== "tool_permission" ? "var(--w-accent-border)" : "var(--w-amber-border)";
 
-          {rawOpenId === a.approval_id && (
-            <pre
-              className="text-[11.5px] w-mono p-2.5 rounded overflow-x-auto max-h-40 border"
-              style={{ background: "var(--w-code-bg)", borderColor: "var(--w-border)" }}
-            >
-              {JSON.stringify(a.args, null, 2)}
-            </pre>
-          )}
-
-          {denyNoteId === a.approval_id ? (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                act(a.approval_id, { type: "deny", reason: denyReason.trim() || null });
-              }}
-              className="flex items-center gap-2"
-            >
-              <input
-                type="text"
-                value={denyReason}
-                onChange={(e) => setDenyReason(e.target.value)}
-                placeholder="Tell the agent why or what to do instead…"
-                className="w-input h-7 text-xs flex-1"
-                autoFocus
+        return (
+          <div
+            key={a.approval_id}
+            className="max-w-[760px] mx-auto rounded-lg border p-3 space-y-2"
+            style={{ background: "var(--w-bg-panel)", borderColor: borderCol }}
+          >
+            {pk?.kind === "questions" ? (
+              <QuestionsApprovalCard
+                approval={a}
+                questions={pk.questions}
+                busy={busyId === a.approval_id}
+                onResolve={(d) => act(a.approval_id, d)}
               />
-              <button type="submit" disabled={busyId === a.approval_id} className="w-btn w-btn-danger w-btn-sm">
-                Deny
-              </button>
-              <button type="button" onClick={() => setDenyNoteId(null)} className="w-btn w-btn-ghost w-btn-sm">
-                Cancel
-              </button>
-            </form>
-          ) : (
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <button
-                type="button"
-                disabled={busyId === a.approval_id}
-                onClick={() => act(a.approval_id, { type: "allow_once" })}
-                className="w-btn w-btn-primary w-btn-sm"
-              >
-                Allow once
-              </button>
-              <button
-                type="button"
-                disabled={busyId === a.approval_id}
-                onClick={() => act(a.approval_id, { type: "allow_session" })}
-                className="w-btn w-btn-sm"
-              >
-                Allow for session
-              </button>
-              <button
-                type="button"
-                disabled={busyId === a.approval_id}
-                onClick={() => act(a.approval_id, { type: "deny", reason: null })}
-                className="w-btn w-btn-danger w-btn-sm"
-              >
-                Deny
-              </button>
-              <button
-                type="button"
-                disabled={busyId === a.approval_id}
-                onClick={() => setDenyNoteId(a.approval_id)}
-                className="w-btn w-btn-ghost w-btn-sm"
-              >
-                Deny with note…
-              </button>
-            </div>
-          )}
-        </div>
-      ))}
+            ) : pk?.kind === "plan_review" ? (
+              <PlanReviewCard
+                approval={a}
+                planMarkdown={pk.plan_markdown}
+                busy={busyId === a.approval_id}
+                onResolve={(d) => act(a.approval_id, d)}
+              />
+            ) : pk?.kind === "form" ? (
+              <SchemaFormCard
+                approval={a}
+                title={pk.title}
+                schema={pk.schema}
+                busy={busyId === a.approval_id}
+                onResolve={(d) => act(a.approval_id, d)}
+              />
+            ) : (
+              <>
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <ShieldAlert size={15} style={{ color: "var(--w-amber)", marginTop: 2, flexShrink: 0 }} />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold">
+                        Approval requested · <span className="w-mono">{a.tool}</span>
+                      </div>
+                      <div className="text-xs w-text-secondary break-words">{a.summary}</div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRawOpenId(rawOpenId === a.approval_id ? null : a.approval_id)}
+                    className="w-btn w-btn-ghost w-btn-xs shrink-0"
+                  >
+                    {rawOpenId === a.approval_id ? "Hide JSON" : "Raw JSON"}
+                  </button>
+                </div>
+
+                {rawOpenId === a.approval_id && (
+                  <pre
+                    className="text-[11.5px] w-mono p-2.5 rounded overflow-x-auto max-h-40 border"
+                    style={{ background: "var(--w-code-bg)", borderColor: "var(--w-border)" }}
+                  >
+                    {JSON.stringify(a.args, null, 2)}
+                  </pre>
+                )}
+
+                {denyNoteId === a.approval_id ? (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      act(a.approval_id, { type: "deny", reason: denyReason.trim() || null });
+                    }}
+                    className="flex items-center gap-2"
+                  >
+                    <input
+                      type="text"
+                      value={denyReason}
+                      onChange={(e) => setDenyReason(e.target.value)}
+                      placeholder="Tell the agent why or what to do instead…"
+                      className="w-input h-7 text-xs flex-1"
+                      autoFocus
+                    />
+                    <button type="submit" disabled={busyId === a.approval_id} className="w-btn w-btn-danger w-btn-sm">
+                      Deny
+                    </button>
+                    <button type="button" onClick={() => setDenyNoteId(null)} className="w-btn w-btn-ghost w-btn-sm">
+                      Cancel
+                    </button>
+                  </form>
+                ) : (
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      disabled={busyId === a.approval_id}
+                      onClick={() => act(a.approval_id, { type: "allow_once" })}
+                      className="w-btn w-btn-primary w-btn-sm"
+                    >
+                      Allow once
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === a.approval_id}
+                      onClick={() => act(a.approval_id, { type: "allow_session" })}
+                      className="w-btn w-btn-sm"
+                    >
+                      Allow for session
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === a.approval_id}
+                      onClick={() => act(a.approval_id, { type: "deny", reason: null })}
+                      className="w-btn w-btn-danger w-btn-sm"
+                    >
+                      Deny
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === a.approval_id}
+                      onClick={() => setDenyNoteId(a.approval_id)}
+                      className="w-btn w-btn-ghost w-btn-sm"
+                    >
+                      Deny with note…
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -523,6 +1216,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
     activeSession,
     sessions,
     eventsBySession,
+    toolDeltasBySession,
     approvalsBySession,
     getPeerDrivers,
     openWorkbench,
@@ -535,13 +1229,16 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [pinnedBottom, setPinnedBottom] = useState(true);
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
+  const [toolTabByKey, setToolTabByKey] = useState<Record<string, "output" | "input">>({});
+  const [lightbox, setLightbox] = useState<{ url: string; name: string } | null>(null);
 
   const sessionId = activeSession?.session_id || "";
   const events = eventsBySession.get(sessionId) || [];
+  const toolDeltas = toolDeltasBySession.get(sessionId);
   const approvals = approvalsBySession.get(sessionId) || [];
 
   const blocks = useMemo(() => buildTimelineBlocks(events), [events]);
-  const usage = useMemo(() => computeSessionUsage(events), [events]);
+  const usage = useMemo(() => computeSessionUsage(events, activeSession), [events, activeSession]);
   const childRows = useMemo(
     () =>
       activeSession
@@ -561,6 +1258,8 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
       else if (b.kind === "explore_cluster") text = b.tools.map((t) => summarizeToolInput(t.name, t.input)).join(" ");
       else if (b.kind === "error") text = b.message;
       else if (b.kind === "envelope") text = b.body;
+      else if (b.kind === "system_notice") text = `${b.title || ""} ${b.body}`;
+      else if (b.kind === "compaction") text = b.summary || "compacted";
       if (text.toLowerCase().includes(searchTerm)) set.add(b.key);
     }
     return set;
@@ -572,11 +1271,12 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [events.length, pinnedBottom, sessionId]);
+  }, [events.length, toolDeltas, pinnedBottom, sessionId]);
 
   useEffect(() => {
     setPinnedBottom(true);
     setExpandedKeys(new Set());
+    setToolTabByKey({});
   }, [sessionId]);
 
   const onScroll = () => {
@@ -668,7 +1368,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
             const dimmed = matchingKeys !== null && !matchingKeys.has(b.key);
             const dimStyle = dimmed ? { opacity: 0.25 } : undefined;
 
-            /* Full-width calm Neutral Studio user prompt card (matching editorial vertical rhythm) */
+            /* User prompt card + rendered attached image thumbnails */
             if (b.kind === "user") {
               return (
                 <div
@@ -678,15 +1378,40 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
                     background: "var(--w-bg-elev)",
                     borderColor: "var(--w-border)",
                   }}
-                  className="rounded-lg border px-4 py-3 space-y-1.5"
+                  className="rounded-lg border px-4 py-3 space-y-2"
                 >
                   <div className="flex items-center justify-between gap-2 text-[11.5px]">
                     <span className="font-medium w-muted">{b.sourceLabel || "you"}</span>
                     <span className="w-mono w-muted text-[11px]">{formatTime(b.timestampMs)}</span>
                   </div>
-                  <div className="text-[14px] leading-[1.6] whitespace-pre-wrap break-words">
-                    {b.text}
-                  </div>
+                  {b.attachments.length > 0 && (
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {b.attachments.map((att) =>
+                        att.mime.startsWith("image/") ? (
+                          <BlobImageThumb
+                            key={att.blob_hash}
+                            attachment={att}
+                            ownerNode={activeSession.owner_node}
+                            onOpen={(url, name) => setLightbox({ url, name })}
+                          />
+                        ) : (
+                          <ArtifactLink
+                            key={att.blob_hash}
+                            name={att.name}
+                            blobHash={att.blob_hash}
+                            mime={att.mime}
+                            bytes={att.bytes}
+                            ownerNode={activeSession.owner_node}
+                          />
+                        )
+                      )}
+                    </div>
+                  )}
+                  {b.text && (
+                    <div className="text-[14px] leading-[1.6] whitespace-pre-wrap break-words">
+                      {b.text}
+                    </div>
+                  )}
                 </div>
               );
             }
@@ -711,7 +1436,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
               );
             }
 
-            /* Subtle bordered collapsible Reasoning card (zero harsh vertical white bar) */
+            /* Collapsible Reasoning card */
             if (b.kind === "reasoning") {
               const open = expandedKeys.has(b.key);
               return (
@@ -749,6 +1474,135 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
               );
             }
 
+            /* Inline Compaction Boundary Divider */
+            if (b.kind === "compaction") {
+              const open = expandedKeys.has(b.key);
+              const tokenShift =
+                b.tokensBefore && b.tokensAfter
+                  ? ` · ${formatTokensCompact(b.tokensBefore)} → ${formatTokensCompact(b.tokensAfter)}`
+                  : b.tokensBefore
+                    ? ` · from ${formatTokensCompact(b.tokensBefore)}`
+                    : "";
+              const trig = b.trigger ? ` (${b.trigger})` : "";
+
+              if (b.phase === "failed") {
+                return (
+                  <div
+                    key={b.key}
+                    style={{
+                      ...dimStyle,
+                      background: "var(--w-amber-soft)",
+                      borderColor: "var(--w-amber-border)",
+                      color: "var(--w-amber)",
+                    }}
+                    className="rounded-lg border px-3 py-2 text-xs flex items-center gap-2"
+                  >
+                    <AlertTriangle size={13} className="shrink-0" />
+                    <span>Context compaction failed{b.summary ? `: ${b.summary}` : ""}</span>
+                  </div>
+                );
+              }
+
+              return (
+                <div key={b.key} style={dimStyle} className="py-1.5 space-y-1.5">
+                  <div className="flex items-center gap-3">
+                    <span className="flex-1 h-px" style={{ background: "var(--w-border)" }} />
+                    <button
+                      type="button"
+                      disabled={!b.summary}
+                      onClick={() => b.summary && toggleExpand(b.key)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] w-mono w-muted hover:text-[var(--w-text)] disabled:cursor-default transition-colors"
+                      style={{ background: "var(--w-bg-elev)", borderColor: "var(--w-border)" }}
+                    >
+                      {b.phase === "started" ? (
+                        <Loader2 size={11} className="w-spin" style={{ color: "var(--w-accent)" }} />
+                      ) : (
+                        <Minimize2 size={11} className="w-muted" />
+                      )}
+                      <span>
+                        {b.phase === "started"
+                          ? `Compacting context${trig}…`
+                          : `Context compacted${tokenShift}${trig}`}
+                      </span>
+                      {b.summary && (open ? <ChevronDown size={11} /> : <ChevronRight size={11} />)}
+                    </button>
+                    <span className="flex-1 h-px" style={{ background: "var(--w-border)" }} />
+                  </div>
+                  {open && b.summary && (
+                    <div
+                      className="rounded-lg border px-3.5 py-2.5 text-xs w-text-secondary whitespace-pre-wrap leading-relaxed"
+                      style={{ background: "var(--w-bg-elev)", borderColor: "var(--w-border)" }}
+                    >
+                      {b.summary}
+                    </div>
+                  )}
+                </div>
+              );
+            }
+
+            /* Rate-limit Notice Banner */
+            if (b.kind === "rate_limit") {
+              const isHard =
+                b.status.toLowerCase().includes("reject") ||
+                b.status.toLowerCase().includes("limit") ||
+                (typeof b.utilization === "number" && b.utilization >= 0.95);
+              return (
+                <div
+                  key={b.key}
+                  style={{
+                    ...dimStyle,
+                    background: isHard ? "var(--w-red-soft)" : "var(--w-amber-soft)",
+                    borderColor: isHard ? "var(--w-red-border)" : "var(--w-amber-border)",
+                    color: isHard ? "var(--w-red)" : "var(--w-amber)",
+                  }}
+                  className="rounded-lg border px-3.5 py-2 text-xs flex items-center justify-between gap-2 flex-wrap"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <AlertTriangle size={13} className="shrink-0" />
+                    <span className="truncate">
+                      {b.message || `Rate limit: ${b.status}`}
+                      {typeof b.utilization === "number"
+                        ? ` (${Math.round(b.utilization * 100)}%)`
+                        : ""}
+                    </span>
+                  </span>
+                  {b.resetsAtMs && (
+                    <span className="w-mono text-[11px] shrink-0">
+                      resets {formatTime(b.resetsAtMs)}
+                    </span>
+                  )}
+                </div>
+              );
+            }
+
+            /* System Notice (retries, info, warnings) */
+            if (b.kind === "system_notice") {
+              const isWarn =
+                b.category.toLowerCase().includes("warn") || b.category.toLowerCase().includes("retry");
+              return (
+                <div
+                  key={b.key}
+                  style={{
+                    ...dimStyle,
+                    background: isWarn ? "var(--w-amber-soft)" : "var(--w-bg-elev)",
+                    borderColor: isWarn ? "var(--w-amber-border)" : "var(--w-border)",
+                    color: isWarn ? "var(--w-amber)" : "var(--w-text-secondary)",
+                  }}
+                  className="rounded-lg border px-3 py-2 text-xs flex items-start gap-2"
+                >
+                  {isWarn ? (
+                    <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+                  ) : (
+                    <Info size={13} className="shrink-0 mt-0.5 w-muted" />
+                  )}
+                  <div className="min-w-0 space-y-0.5">
+                    {b.title && <div className="font-medium">{b.title}</div>}
+                    <div className="whitespace-pre-wrap break-words">{b.body}</div>
+                  </div>
+                </div>
+              );
+            }
+
             /* Collapsed read-only Explore cluster pill */
             if (b.kind === "explore_cluster") {
               const open = expandedKeys.has(b.key);
@@ -782,10 +1636,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
                     </span>
                     <span
                       className="inline-flex items-center gap-1 text-[10.5px] w-mono px-1.5 py-0.2 rounded"
-                      style={{
-                        color: stillRunning ? "var(--w-green)" : "var(--w-green)",
-                        opacity: stillRunning ? 1 : 0.8,
-                      }}
+                      style={{ color: "var(--w-green)", opacity: stillRunning ? 1 : 0.8 }}
                     >
                       {!stillRunning && <Check size={10} />}
                       {stillRunning ? "running" : "ok"}
@@ -810,7 +1661,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
 
             /* Tool invocation card */
             if (b.kind === "tool") {
-              if (isSubagentToolName(b.name)) {
+              if (isSubagentToolName(b.name, b.toolKind)) {
                 const subTitle = String(
                   b.input.description || b.input.title || b.input.role || b.name || "Subagent"
                 );
@@ -835,18 +1686,26 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
                       <CornerDownRight size={13} className="w-muted shrink-0" />
                       <StatusGlyph kind={status} size={13} />
                       <span className="text-xs font-medium truncate">{subTitle}</span>
-                      <span className="text-[11px] w-mono w-muted shrink-0">subagent</span>
+                      <span className="text-[11px] w-mono w-muted shrink-0">
+                        subagent{b.childToolCount > 0 ? ` · ${b.childToolCount} tools` : ""}
+                      </span>
                     </div>
                     <span className="text-[11.5px] w-muted shrink-0">Inspect →</span>
                   </button>
                 );
               }
 
-              const editDiff = buildEditInlineDiff(b.input);
+              const editDiff = buildEditInlineDiff(b.input, b.output);
               const open = expandedKeys.has(b.key);
+              const activeToolTab = toolTabByKey[b.key] || "output";
               const summary = summarizeToolInput(b.name, b.input);
               const running = b.output === null;
+              const liveDelta = running ? toolDeltas?.get(b.callId) || "" : "";
+              const liveTailLines = liveDelta ? liveDelta.split("\n").slice(-6).join("\n") : "";
               const toolFmt = formatToolDisplayName(b.name);
+              const duration = formatDurationMs(b.timestampMs, b.finishedAtMs);
+              const exitCode = extractExitCode(b.output);
+              const outputImages = b.output ? extractToolOutputImages(b.output) : [];
 
               return (
                 <div
@@ -900,6 +1759,20 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
                           <span>Diff</span>
                         </button>
                       )}
+                      {duration && (
+                        <span className="text-[10.5px] w-mono w-muted hidden sm:inline">{duration}</span>
+                      )}
+                      {exitCode !== null && !running && (
+                        <span
+                          className="text-[10.5px] w-mono px-1 py-0.2 rounded"
+                          style={{
+                            color: exitCode === 0 ? "var(--w-muted)" : "var(--w-red)",
+                            background: exitCode === 0 ? "transparent" : "var(--w-red-soft)",
+                          }}
+                        >
+                          exit {exitCode}
+                        </span>
+                      )}
                       <span
                         className="inline-flex items-center gap-1 text-[10.5px] w-mono px-1.5 py-0.5 rounded"
                         style={{
@@ -922,21 +1795,44 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
                     </div>
                   </div>
 
+                  {/* Live streaming output tail while tool is executing */}
+                  {running && liveTailLines && (
+                    <pre
+                      className="text-[11px] w-mono px-3 py-2 border-t overflow-x-auto max-h-32 whitespace-pre-wrap break-all m-0 w-muted"
+                      style={{ background: "var(--w-code-bg)", borderColor: "var(--w-border)" }}
+                    >
+                      {liveTailLines}
+                    </pre>
+                  )}
+
                   {editDiff && (
                     <div
                       className="border-t overflow-hidden text-[11.5px] w-mono"
                       style={{ borderColor: "var(--w-border)", background: "var(--w-code-bg)" }}
                     >
-                      {editDiff.lines.slice(0, open ? 40 : 8).map((ln, idx) => (
+                      {editDiff.lines.slice(0, open ? 48 : 8).map((ln, idx) => (
                         <div
                           key={idx}
-                          className={`px-3 py-0.5 truncate ${ln.kind === "add" ? "w-diff-row-add" : "w-diff-row-del"}`}
+                          className={`px-3 py-0.5 truncate ${
+                            ln.kind === "add"
+                              ? "w-diff-row-add"
+                              : ln.kind === "del"
+                                ? "w-diff-row-del"
+                                : "w-muted"
+                          }`}
                         >
                           <span
                             className="select-none mr-2 font-medium"
-                            style={{ color: ln.kind === "add" ? "var(--w-diff-add-ink)" : "var(--w-diff-del-ink)" }}
+                            style={{
+                              color:
+                                ln.kind === "add"
+                                  ? "var(--w-diff-add-ink)"
+                                  : ln.kind === "del"
+                                    ? "var(--w-diff-del-ink)"
+                                    : "var(--w-muted)",
+                            }}
                           >
-                            {ln.kind === "add" ? "+" : "-"}
+                            {ln.kind === "add" ? "+" : ln.kind === "del" ? "-" : " "}
                           </span>
                           {ln.text}
                         </div>
@@ -944,23 +1840,82 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
                     </div>
                   )}
 
-                  {open && b.output !== null && (
-                    <pre
-                      className="text-[11.5px] w-mono px-3 py-2.5 border-t overflow-x-auto max-h-72 whitespace-pre-wrap break-all m-0"
-                      style={{
-                        background: "var(--w-code-bg)",
-                        borderColor: "var(--w-border)",
-                        color: b.isError ? "var(--w-red)" : "var(--w-text-secondary)",
-                      }}
+                  {outputImages.length > 0 && (
+                    <div
+                      className="flex items-center gap-2 flex-wrap px-3 py-2 border-t"
+                      style={{ borderColor: "var(--w-border)", background: "var(--w-code-bg)" }}
                     >
-                      {formatToolVal(b.output)}
-                    </pre>
+                      {outputImages.map((im, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => setLightbox({ url: im.src, name: im.alt })}
+                          className="rounded-lg overflow-hidden border hover:border-[var(--w-border-strong)]"
+                          style={{ borderColor: "var(--w-border)" }}
+                        >
+                          <img src={im.src} alt={im.alt} className="max-h-40 max-w-[260px] object-contain block" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Expanded Input + Output inspector */}
+                  {open && (
+                    <div className="border-t" style={{ borderColor: "var(--w-border)", background: "var(--w-code-bg)" }}>
+                      <div
+                        className="flex items-center justify-between px-3 py-1 border-b text-[11px]"
+                        style={{ borderColor: "var(--w-border)", background: "var(--w-bg-elev)" }}
+                      >
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setToolTabByKey((p) => ({ ...p, [b.key]: "output" }))}
+                            className="px-2 py-0.5 rounded font-medium"
+                            style={{
+                              background: activeToolTab === "output" ? "var(--w-bg-active)" : "transparent",
+                              color: activeToolTab === "output" ? "var(--w-text)" : "var(--w-muted)",
+                            }}
+                          >
+                            Output
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setToolTabByKey((p) => ({ ...p, [b.key]: "input" }))}
+                            className="px-2 py-0.5 rounded font-medium"
+                            style={{
+                              background: activeToolTab === "input" ? "var(--w-bg-active)" : "transparent",
+                              color: activeToolTab === "input" ? "var(--w-text)" : "var(--w-muted)",
+                            }}
+                          >
+                            Input
+                          </button>
+                        </div>
+                        <span className="w-mono w-muted">{formatTime(b.timestampMs)}</span>
+                      </div>
+
+                      {activeToolTab === "input" ? (
+                        <pre className="text-[11.5px] w-mono px-3 py-2.5 overflow-x-auto max-h-72 whitespace-pre-wrap break-all m-0 w-text-secondary">
+                          {JSON.stringify(b.input, null, 2)}
+                        </pre>
+                      ) : (
+                        <pre
+                          className="text-[11.5px] w-mono px-3 py-2.5 overflow-x-auto max-h-72 whitespace-pre-wrap break-all m-0"
+                          style={{
+                            color: b.isError ? "var(--w-red)" : "var(--w-text-secondary)",
+                          }}
+                        >
+                          {running
+                            ? liveDelta || "(running…)"
+                            : formatToolVal(b.output) || "(no output)"}
+                        </pre>
+                      )}
+                    </div>
                   )}
                 </div>
               );
             }
 
-            /* Cross-agent envelope card (deduplicated from injected prompt_accepted!) */
+            /* Cross-agent envelope card */
             if (b.kind === "envelope") {
               return (
                 <div
@@ -996,17 +1951,15 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
 
             if (b.kind === "artifact") {
               return (
-                <a
+                <ArtifactLink
                   key={b.key}
-                  href={`/api/blobs/${encodeURIComponent(b.blobHash)}?node=${encodeURIComponent(activeSession.owner_node)}`}
-                  download={b.name}
-                  style={{ ...dimStyle, background: "var(--w-bg-elev)", borderColor: "var(--w-border)" }}
-                  className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs hover:border-[var(--w-border-strong)] transition-colors"
-                >
-                  <Download size={13} className="w-muted" />
-                  <span className="font-medium">{b.name}</span>
-                  <span className="w-muted w-mono">{formatBytes(b.bytes)}</span>
-                </a>
+                  name={b.name}
+                  blobHash={b.blobHash}
+                  mime={b.mime}
+                  bytes={b.bytes}
+                  ownerNode={activeSession.owner_node}
+                  dimStyle={dimStyle}
+                />
               );
             }
 
@@ -1127,6 +2080,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
               <span className="shrink-0">
                 {usage.input + usage.output > 0 &&
                   `${formatTokensCompact(usage.input)} in · ${formatTokensCompact(usage.output)} out`}
+                {usage.cacheRead > 0 && ` · ${formatTokensCompact(usage.cacheRead)} cached`}
                 {usage.costUsd > 0 && ` · $${usage.costUsd.toFixed(3)}`}
               </span>
             </div>
@@ -1156,8 +2110,34 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
         </button>
       )}
 
-      {/* Dormant Approval Dock */}
+      {/* Dormant Approval & Interactive Prompt Dock */}
       <ApprovalDock session={activeSession} approvals={approvals} />
+
+      {/* Image Lightbox */}
+      {lightbox && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center p-6 w-backdrop"
+          onClick={() => setLightbox(null)}
+        >
+          <div
+            className="max-w-[92vw] max-h-[86vh] flex flex-col items-center gap-2"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <img
+              src={lightbox.url}
+              alt={lightbox.name}
+              className="max-w-full max-h-[80vh] rounded-lg border object-contain"
+              style={{ borderColor: "var(--w-border-strong)", background: "var(--w-bg-panel)" }}
+            />
+            <div className="flex items-center gap-3 text-xs">
+              <span className="w-mono">{lightbox.name}</span>
+              <button type="button" onClick={() => setLightbox(null)} className="w-btn w-btn-xs">
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

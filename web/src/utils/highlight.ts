@@ -463,22 +463,142 @@ export function renderPairedWordDiffHtml(
   return { oldHtml: oldParts.join(""), newHtml: newParts.join("") };
 }
 
-/* Build compact inline patch preview for Edit/MultiEdit tool calls */
+/* Build compact inline patch preview for Edit / MultiEdit / Write / Codex fileChange / ACP diff tool calls */
 export function buildEditInlineDiff(
-  input: Record<string, unknown>
-): { filePath: string; lines: { kind: "del" | "add"; text: string }[] } | null {
-  const filePath = String(input.file_path || input.path || input.file || "");
-  if (!filePath) return null;
-  const oldStr = typeof input.old_string === "string" ? input.old_string : typeof input.old_str === "string" ? input.old_str : null;
-  const newStr = typeof input.new_string === "string" ? input.new_string : typeof input.new_str === "string" ? input.new_str : null;
-  if (oldStr === null && newStr === null) return null;
+  input: Record<string, unknown>,
+  output?: unknown
+): { filePath: string; lines: { kind: "del" | "add" | "ctx"; text: string }[] } | null {
+  const lines: { kind: "del" | "add" | "ctx"; text: string }[] = [];
 
-  const lines: { kind: "del" | "add"; text: string }[] = [];
-  if (oldStr) {
-    for (const l of oldStr.split("\n").slice(0, 12)) lines.push({ kind: "del", text: l });
+  const parseUnifiedLines = (diffText: string) => {
+    for (const raw of diffText.split("\n")) {
+      if (lines.length >= 60) break;
+      if (raw.startsWith("+++") || raw.startsWith("---") || raw.startsWith("diff --git") || raw.startsWith("index ")) {
+        continue;
+      }
+      if (raw.startsWith("@@")) {
+        lines.push({ kind: "ctx", text: raw });
+      } else if (raw.startsWith("+")) {
+        lines.push({ kind: "add", text: raw.slice(1) });
+      } else if (raw.startsWith("-")) {
+        lines.push({ kind: "del", text: raw.slice(1) });
+      } else if (raw.startsWith(" ")) {
+        lines.push({ kind: "ctx", text: raw.slice(1) });
+      }
+    }
+  };
+
+  // 1. Codex `fileChange` shape: `{ path?, changes: [{ path, kind, diff }] }`
+  if (Array.isArray(input.changes) && input.changes.length > 0) {
+    let firstPath = String(input.path || input.file_path || "");
+    for (const ch of input.changes) {
+      if (!ch || typeof ch !== "object") continue;
+      const obj = ch as Record<string, unknown>;
+      const p = String(obj.path || obj.file_path || "");
+      if (!firstPath && p) firstPath = p;
+      if (typeof obj.diff === "string" && obj.diff.trim()) {
+        if (input.changes.length > 1 && p) {
+          lines.push({ kind: "ctx", text: `── ${p}` });
+        }
+        parseUnifiedLines(obj.diff);
+      }
+    }
+    if (firstPath && lines.length > 0) {
+      return { filePath: firstPath, lines };
+    }
   }
-  if (newStr) {
-    for (const l of newStr.split("\n").slice(0, 14)) lines.push({ kind: "add", text: l });
+
+  // 2. Claude `MultiEdit` shape: `{ file_path, edits: [{ old_string, new_string }] }`
+  const filePath = String(input.file_path || input.path || input.file || "");
+  if (filePath && Array.isArray(input.edits) && input.edits.length > 0) {
+    for (const ed of input.edits) {
+      if (!ed || typeof ed !== "object") continue;
+      const obj = ed as Record<string, unknown>;
+      const oldS = typeof obj.old_string === "string" ? obj.old_string : typeof obj.old_str === "string" ? obj.old_str : "";
+      const newS = typeof obj.new_string === "string" ? obj.new_string : typeof obj.new_str === "string" ? obj.new_str : "";
+      for (const l of oldS ? oldS.split("\n").slice(0, 12) : []) {
+        if (lines.length < 60) lines.push({ kind: "del", text: l });
+      }
+      for (const l of newS ? newS.split("\n").slice(0, 14) : []) {
+        if (lines.length < 60) lines.push({ kind: "add", text: l });
+      }
+    }
+    if (lines.length > 0) return { filePath, lines };
   }
-  return { filePath, lines };
+
+  // 3. Standard Edit / ACP diff shape in input (`old_string`/`new_string`, `oldText`/`newText`, or `diff`)
+  const oldStr =
+    typeof input.old_string === "string"
+      ? input.old_string
+      : typeof input.old_str === "string"
+        ? input.old_str
+        : typeof input.oldText === "string"
+          ? input.oldText
+          : null;
+  const newStr =
+    typeof input.new_string === "string"
+      ? input.new_string
+      : typeof input.new_str === "string"
+        ? input.new_str
+        : typeof input.newText === "string"
+          ? input.newText
+          : null;
+
+  if (filePath && (oldStr !== null || newStr !== null)) {
+    if (oldStr) {
+      for (const l of oldStr.split("\n").slice(0, 20)) lines.push({ kind: "del", text: l });
+    }
+    if (newStr) {
+      for (const l of newStr.split("\n").slice(0, 24)) lines.push({ kind: "add", text: l });
+    }
+    if (lines.length > 0) return { filePath, lines };
+  }
+
+  if (filePath && typeof input.diff === "string" && input.diff.trim()) {
+    parseUnifiedLines(input.diff);
+    if (lines.length > 0) return { filePath, lines };
+  }
+
+  // 4. Write tool (`file_path` + `content`)
+  if (filePath && typeof input.content === "string" && input.content.length > 0) {
+    for (const l of input.content.split("\n").slice(0, 24)) {
+      lines.push({ kind: "add", text: l });
+    }
+    if (lines.length > 0) return { filePath, lines };
+  }
+
+  // 5. ACP `tool_call_update` diff emitted in output (`{ diffs: [{ path, old_string, new_string }] }` or `{ type: "diff", ... }`)
+  if (output && typeof output === "object") {
+    const outObj = output as Record<string, unknown>;
+    const diffItems: Record<string, unknown>[] = [];
+    if (outObj.type === "diff") {
+      diffItems.push(outObj);
+    } else if (Array.isArray(outObj.diffs)) {
+      for (const d of outObj.diffs) {
+        if (d && typeof d === "object") diffItems.push(d as Record<string, unknown>);
+      }
+    } else if (Array.isArray(outObj.content)) {
+      for (const c of outObj.content) {
+        if (c && typeof c === "object" && (c as Record<string, unknown>).type === "diff") {
+          diffItems.push(c as Record<string, unknown>);
+        }
+      }
+    }
+    let outPath = filePath;
+    for (const d of diffItems) {
+      const p = String(d.path || d.file_path || "");
+      if (!outPath && p) outPath = p;
+      const o = typeof d.old_string === "string" ? d.old_string : typeof d.oldText === "string" ? d.oldText : "";
+      const n = typeof d.new_string === "string" ? d.new_string : typeof d.newText === "string" ? d.newText : "";
+      for (const l of o ? o.split("\n").slice(0, 16) : []) {
+        if (lines.length < 60) lines.push({ kind: "del", text: l });
+      }
+      for (const l of n ? n.split("\n").slice(0, 20) : []) {
+        if (lines.length < 60) lines.push({ kind: "add", text: l });
+      }
+    }
+    if (outPath && lines.length > 0) return { filePath: outPath, lines };
+  }
+
+  return null;
 }

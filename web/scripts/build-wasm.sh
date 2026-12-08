@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+WASM_CRATE="$ROOT_DIR/crates/wisp-wasm"
+OUT_DIR="$ROOT_DIR/web/src/wasm"
+
+export PATH="$HOME/.local/bin:$PATH"
+
+if ! command -v wasm-bindgen >/dev/null 2>&1; then
+  echo "error: wasm-bindgen CLI not found on PATH" >&2
+  exit 1
+fi
+
+echo "==> Building crates/wisp-wasm for wasm32-unknown-unknown (release)…"
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' \
+  cargo build \
+    --manifest-path "$WASM_CRATE/Cargo.toml" \
+    --target wasm32-unknown-unknown \
+    --release
+
+mkdir -p "$OUT_DIR"
+
+echo "==> Running wasm-bindgen…"
+wasm-bindgen \
+  --target web \
+  --weak-refs \
+  --out-dir "$OUT_DIR" \
+  "$WASM_CRATE/target/wasm32-unknown-unknown/release/wisp_wasm.wasm"
+
+if command -v wasm-opt >/dev/null 2>&1; then
+  echo "==> Running wasm-opt -Os…"
+  wasm-opt \
+    --enable-nontrapping-float-to-int \
+    --enable-bulk-memory \
+    --enable-sign-ext \
+    --enable-mutable-globals \
+    -Os \
+    "$OUT_DIR/wisp_wasm_bg.wasm" \
+    -o "$OUT_DIR/wisp_wasm_bg.wasm"
+fi
+
+ls -lh "$OUT_DIR/wisp_wasm_bg.wasm"
+gzip -c "$OUT_DIR/wisp_wasm_bg.wasm" | wc -c | awk '{printf "    gzipped: %.1f KB\n", $1/1024}'

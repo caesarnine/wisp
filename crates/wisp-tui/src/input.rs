@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use wisp_proto::{ApprovalDecision, EventKind, PromptMode, SessionState};
 
 const SLASH_SPECS: &[(&str, &str)] = &[
+    ("/compact", "Compact conversation context"),
     ("/model", "Switch or configure model"),
     ("/effort", "Switch reasoning effort"),
     ("/mode", "Switch review mode"),
@@ -248,6 +249,17 @@ fn handle_leader_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
                 app.busy_ops += 1;
                 api::spawn_hibernate(ctx.api.clone(), ctx.tx.clone(), sid);
             }
+        }
+        KeyCode::Char('L') => {
+            app.plan_expanded = !app.plan_expanded;
+            app.set_toast(
+                if app.plan_expanded {
+                    "Plan checklist expanded"
+                } else {
+                    "Plan checklist collapsed"
+                },
+                false,
+            );
         }
         KeyCode::Char('?') => {
             app.modal = Some(Modal::Help { scroll: 0 });
@@ -843,6 +855,9 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
         }
         KeyCode::Char('F') => open_fleet_modal(app, ctx),
         KeyCode::Char('O') => trigger_forward_latest_port(app, ctx),
+        KeyCode::Char('L') => {
+            app.plan_expanded = !app.plan_expanded;
+        }
         _ => {}
     }
     false
@@ -1155,10 +1170,10 @@ pub fn update_completion(app: &mut App, ctx: &InputCtx<'_>) {
     let cur = app.composer.cursor.min(app.composer.text.len());
     let before = &app.composer.text[..cur];
 
-    // 1. Live `/` slash command popover at column 0
+    // 1. Live `/` slash command popover at column 0 (Wisp built-ins + dynamic harness commands)
     if before.starts_with('/') && !before.contains(char::is_whitespace) {
         let q = before.to_ascii_lowercase();
-        let items: Vec<CompletionItem> = SLASH_SPECS
+        let mut items: Vec<CompletionItem> = SLASH_SPECS
             .iter()
             .filter(|(cmd, desc)| {
                 q.len() <= 1 || cmd.contains(&q) || desc.to_ascii_lowercase().contains(&q[1..])
@@ -1170,6 +1185,34 @@ pub fn update_completion(app: &mut App, ctx: &InputCtx<'_>) {
                 insert_text: format!("{cmd} "),
             })
             .collect();
+        if let Some(dyn_cmds) = app
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| app.harness_commands.get(sid))
+        {
+            for hc in dyn_cmds {
+                let slash = if hc.name.starts_with('/') {
+                    hc.name.clone()
+                } else {
+                    format!("/{}", hc.name)
+                };
+                if items.iter().any(|it| it.label.eq_ignore_ascii_case(&slash)) {
+                    continue;
+                }
+                let desc = hc.description.as_deref().unwrap_or("Harness command");
+                if q.len() <= 1
+                    || slash.to_ascii_lowercase().contains(&q)
+                    || desc.to_ascii_lowercase().contains(&q[1..])
+                {
+                    items.push(CompletionItem {
+                        kind: CompletionKind::Slash,
+                        label: slash.clone(),
+                        detail: desc.to_string(),
+                        insert_text: format!("{slash} "),
+                    });
+                }
+            }
+        }
         app.completion.token_start = 0;
         app.completion.token_end = cur;
         app.completion.open = !items.is_empty();
@@ -1325,6 +1368,22 @@ fn handle_slash_command(app: &mut App, raw: &str, ctx: &InputCtx<'_>) {
     let arg = parts.next().map(str::trim).filter(|s| !s.is_empty());
 
     match cmd.as_str() {
+        "/compact" => {
+            if app.vim_mode {
+                app.input_mode = InputMode::Normal;
+            }
+            if let Some(sid) = app.active_session_id.clone() {
+                app.busy_ops += 1;
+                api::spawn_compact(
+                    ctx.api.clone(),
+                    ctx.tx.clone(),
+                    sid,
+                    arg.map(String::from),
+                );
+            } else {
+                app.set_toast("Select a session first", false);
+            }
+        }
         "/model" => {
             if let Some(val) = arg {
                 if let Some(sid) = app.active_session_id.clone() {
@@ -1500,7 +1559,21 @@ fn handle_slash_command(app: &mut App, raw: &str, ctx: &InputCtx<'_>) {
             app.modal = Some(Modal::Help { scroll: 0 });
         }
         _ => {
-            app.set_toast(format!("Unknown command {cmd} — try /help"), true);
+            // Pass harness-native slash commands (e.g. /review, /security-audit, custom skills)
+            // directly through to the active agent!
+            if let Some(sid) = app.active_session_id.clone() {
+                let mode = app.prompt_mode;
+                app.busy_ops += 1;
+                api::spawn_send_prompt(
+                    ctx.api.clone(),
+                    ctx.tx.clone(),
+                    sid,
+                    raw.to_string(),
+                    mode,
+                );
+            } else {
+                app.set_toast(format!("Unknown command {cmd} — try /help"), true);
+            }
         }
     }
 }
@@ -2560,6 +2633,9 @@ fn open_move_modal(app: &mut App, is_drain: bool) {
         .peers
         .iter()
         .filter(|p| {
+            if !p.role.hosts_sessions() {
+                return false;
+            }
             if is_drain {
                 !p.is_local && Some(p.endpoint_id.as_str()) != local_id.as_deref()
             } else {

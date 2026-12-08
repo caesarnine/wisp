@@ -531,9 +531,13 @@ impl Supervisor {
                         turn_id,
                         channel,
                         text,
+                        parent_call_id,
                         raw,
                     } => {
-                        if channel == DeltaChannel::Assistant && turn_assistant_buf.len() < 4096 {
+                        if channel == DeltaChannel::Assistant
+                            && parent_call_id.is_none()
+                            && turn_assistant_buf.len() < 4096
+                        {
                             turn_assistant_buf.push_str(&text);
                         }
                         if let Ok((rec, sum)) = sup.store.append_event(
@@ -542,6 +546,7 @@ impl Supervisor {
                                 turn_id,
                                 channel,
                                 text,
+                                parent_call_id,
                             },
                             raw,
                         ) {
@@ -552,6 +557,8 @@ impl Supervisor {
                         call_id,
                         name,
                         input,
+                        parent_call_id,
+                        tool_kind,
                         raw,
                     } => {
                         if let Ok((rec, sum)) = sup.store.append_event(
@@ -560,16 +567,35 @@ impl Supervisor {
                                 call_id,
                                 name,
                                 input,
+                                parent_call_id,
+                                tool_kind,
                             },
                             raw,
                         ) {
                             sup.emit_local(rec, sum);
                         }
                     }
+                    DriverEvent::ToolCallDelta {
+                        call_id,
+                        stream,
+                        chunk,
+                        replace,
+                    } => {
+                        sup.emit_ephemeral_event(
+                            &session_id,
+                            EventKind::ToolCallDelta {
+                                call_id,
+                                stream,
+                                chunk,
+                                replace,
+                            },
+                        );
+                    }
                     DriverEvent::ToolCallOutput {
                         call_id,
                         output,
                         is_error,
+                        parent_call_id,
                         raw,
                     } => {
                         if let Ok((rec, sum)) = sup.store.append_event(
@@ -578,6 +604,7 @@ impl Supervisor {
                                 call_id,
                                 output,
                                 is_error,
+                                parent_call_id,
                             },
                             raw,
                         ) {
@@ -589,17 +616,110 @@ impl Supervisor {
                         tool,
                         summary,
                         args,
+                        prompt_kind,
                     } => {
                         let approval_id = new_approval_id();
                         let snippet = format!("Approval: {tool} — {summary}");
                         let _ = sup.store.set_last_summary(&session_id, Some(&snippet));
-                        if let Ok((_pending, rec, sum)) = sup.store.record_approval_request(
+                        if let Ok((_pending, rec, sum)) = sup.store.record_approval_request_with_kind(
                             &session_id,
                             approval_id,
                             vendor_request_id,
                             tool,
                             summary,
                             args,
+                            prompt_kind,
+                        ) {
+                            sup.emit_local(rec, sum);
+                        }
+                    }
+                    DriverEvent::PlanUpdated { explanation, items } => {
+                        let plan_summary = PlanSummary::from_items(&items);
+                        let _ = sup
+                            .store
+                            .update_session_plan(&session_id, plan_summary.as_ref());
+                        if let Ok((rec, sum)) = sup.store.append_event(
+                            &session_id,
+                            EventKind::PlanUpdated { explanation, items },
+                            None,
+                        ) {
+                            sup.emit_local(rec, sum);
+                        }
+                    }
+                    DriverEvent::CompactionEvent {
+                        phase,
+                        trigger,
+                        tokens_before,
+                        tokens_after,
+                        summary,
+                    } => {
+                        if let Ok((rec, sum)) = sup.store.append_event(
+                            &session_id,
+                            EventKind::CompactionEvent {
+                                phase,
+                                trigger,
+                                tokens_before,
+                                tokens_after,
+                                summary,
+                            },
+                            None,
+                        ) {
+                            sup.emit_local(rec, sum);
+                        }
+                    }
+                    DriverEvent::ContextUsageUpdated { usage } => {
+                        let _ = sup
+                            .store
+                            .update_session_telemetry(&session_id, &usage, false);
+                        if let Ok((rec, sum)) = sup.store.append_event(
+                            &session_id,
+                            EventKind::ContextUsageUpdated { usage },
+                            None,
+                        ) {
+                            sup.emit_local(rec, sum);
+                        }
+                    }
+                    DriverEvent::RateLimitNotice {
+                        status,
+                        message,
+                        resets_at_ms,
+                        utilization,
+                    } => {
+                        if let Ok((rec, sum)) = sup.store.append_event(
+                            &session_id,
+                            EventKind::RateLimitNotice {
+                                status,
+                                message,
+                                resets_at_ms,
+                                utilization,
+                            },
+                            None,
+                        ) {
+                            sup.emit_local(rec, sum);
+                        }
+                    }
+                    DriverEvent::SystemNotice {
+                        category,
+                        title,
+                        body,
+                    } => {
+                        if let Ok((rec, sum)) = sup.store.append_event(
+                            &session_id,
+                            EventKind::SystemNotice {
+                                category,
+                                title,
+                                body,
+                            },
+                            None,
+                        ) {
+                            sup.emit_local(rec, sum);
+                        }
+                    }
+                    DriverEvent::CommandsUpdated { commands } => {
+                        if let Ok((rec, sum)) = sup.store.append_event(
+                            &session_id,
+                            EventKind::CommandsUpdated { commands },
+                            None,
                         ) {
                             sup.emit_local(rec, sum);
                         }
@@ -612,6 +732,9 @@ impl Supervisor {
                     } => {
                         if let Some(snippet) = extract_summary_snippet(&turn_assistant_buf) {
                             let _ = sup.store.set_last_summary(&session_id, Some(&snippet));
+                        }
+                        if let Some(ref u) = usage {
+                            let _ = sup.store.update_session_telemetry(&session_id, u, true);
                         }
                         turn_assistant_buf.clear();
                         if let Ok((rec, sum)) = sup.store.append_event(
@@ -698,9 +821,47 @@ impl Supervisor {
         mode: PromptMode,
         source_label: String,
     ) -> Result<EventRecord> {
+        self.send_prompt_routed_with_attachments(session_id, text, mode, source_label, Vec::new())
+            .await
+    }
+
+    pub async fn send_prompt_routed_with_attachments(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+        mode: PromptMode,
+        source_label: String,
+        attachments: Vec<BlobAttachment>,
+    ) -> Result<EventRecord> {
         match self.route_owner(session_id)? {
-            SessionOwner::Local => self.send_prompt(session_id, text, mode, source_label).await,
+            SessionOwner::Local => {
+                self.send_prompt_with_attachments(session_id, text, mode, source_label, attachments)
+                    .await
+            }
             SessionOwner::Remote(peer_id) => {
+                // If local blobs exist for attachments, upload them to the remote owner peer so the
+                // remote driver can access them on disk.
+                let mut remote_attachments = Vec::with_capacity(attachments.len());
+                for att in attachments {
+                    if let Ok(bytes) = self.blobs.read_bytes(&att.blob_hash) {
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        if let Ok(RpcResponse::Blob { attachment }) = self
+                            .call_remote(
+                                &peer_id,
+                                RpcRequest::UploadBlob {
+                                    name: att.name.clone(),
+                                    mime: att.mime.clone(),
+                                    data_base64: b64,
+                                },
+                            )
+                            .await
+                        {
+                            remote_attachments.push(attachment);
+                            continue;
+                        }
+                    }
+                    remote_attachments.push(att);
+                }
                 match self
                     .call_remote(
                         &peer_id,
@@ -709,6 +870,7 @@ impl Supervisor {
                             text,
                             mode,
                             source: source_label,
+                            attachments: remote_attachments,
                         },
                     )
                     .await?
@@ -727,6 +889,18 @@ impl Supervisor {
         mode: PromptMode,
         source_label: String,
     ) -> Result<EventRecord> {
+        self.send_prompt_with_attachments(session_id, text, mode, source_label, Vec::new())
+            .await
+    }
+
+    pub async fn send_prompt_with_attachments(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+        mode: PromptMode,
+        source_label: String,
+        attachments: Vec<BlobAttachment>,
+    ) -> Result<EventRecord> {
         let row = self
             .store
             .get_session(session_id)?
@@ -736,6 +910,17 @@ impl Supervisor {
         }
 
         let (handle, was_cold) = self.ensure_warm(session_id).await?;
+
+        // Resolve local disk paths for any uploaded blob attachments so drivers can pass them
+        // natively as image blocks or localImage paths.
+        let mut attachment_paths: Vec<PathBuf> = Vec::with_capacity(attachments.len());
+        for att in &attachments {
+            if let Ok(path) = self.blobs.blob_path(&att.blob_hash) {
+                if path.is_file() {
+                    attachment_paths.push(path);
+                }
+            }
+        }
 
         // Build Tier-2 checkpoint ONLY when cold-waking a session that has prior history
         // and no native session ID to resume — and build it BEFORE appending the new prompt
@@ -764,7 +949,7 @@ impl Supervisor {
                 },
                 text,
                 mode,
-                attachments: vec![],
+                attachments,
             },
             None,
         )?;
@@ -777,7 +962,10 @@ impl Supervisor {
             self.emit_local(st_ev, st_sum);
         }
 
-        if let Err(err) = handle.send_turn(&effective_prompt, mode, &[]).await {
+        if let Err(err) = handle
+            .send_turn(&effective_prompt, mode, &attachment_paths)
+            .await
+        {
             error!(session_id, ?err, "driver send_turn failed");
             let (err_ev, err_sum) = self.store.append_event(
                 session_id,
@@ -802,6 +990,36 @@ impl Supervisor {
         }
 
         Ok(prompt_ev)
+    }
+
+    pub async fn compact_session_routed(
+        self: &Arc<Self>,
+        session_id: &str,
+        instructions: Option<String>,
+    ) -> Result<()> {
+        match self.route_owner(session_id)? {
+            SessionOwner::Local => self.compact_session(session_id, instructions).await,
+            SessionOwner::Remote(peer_id) => {
+                self.call_remote(
+                    &peer_id,
+                    RpcRequest::CompactSession {
+                        session_id: session_id.to_string(),
+                        instructions,
+                    },
+                )
+                .await?;
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn compact_session(
+        self: &Arc<Self>,
+        session_id: &str,
+        instructions: Option<String>,
+    ) -> Result<()> {
+        let (handle, _) = self.ensure_warm(session_id).await?;
+        handle.compact(instructions.as_deref()).await
     }
 
     // ── Approvals, Interrupt, Hibernate, Fork ────────────────────────────────

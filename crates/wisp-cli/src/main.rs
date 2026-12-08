@@ -17,7 +17,7 @@ use wisp_net::NetMode;
 #[command(
     name = "wisp",
     version,
-    about = "Run Claude Code, Codex, and Pi across your laptop, servers, and phone"
+    about = "Run Claude Code, Codex, Antigravity, and Pi across your laptop, servers, and phone"
 )]
 struct Cli {
     /// Base URL of a running wisp server.
@@ -46,6 +46,9 @@ struct DaemonArgs {
     /// Local network only (disable relay/WAN lookup).
     #[arg(long)]
     local_only: bool,
+    /// Optional self-hosted Iroh relay URL (overrides default n0 public relays).
+    #[arg(long, env = "WISP_RELAY_URL")]
+    relay_url: Option<String>,
     /// Optional static access token for remote/mobile clients.
     #[arg(long, env = "WISP_AUTH_TOKEN")]
     auth_token: Option<String>,
@@ -65,6 +68,7 @@ impl Default for DaemonArgs {
             key: None,
             node_name: None,
             local_only: false,
+            relay_url: std::env::var("WISP_RELAY_URL").ok(),
             auth_token: std::env::var("WISP_AUTH_TOKEN").ok(),
             public_url: std::env::var("WISP_PUBLIC_URL").ok(),
             require_auth: false,
@@ -92,6 +96,8 @@ impl DaemonArgs {
         }
         if self.local_only {
             cfg.net_mode = NetMode::LocalOnly;
+        } else if let Some(url) = self.relay_url.filter(|s| !s.trim().is_empty()) {
+            cfg.net_mode = NetMode::CustomRelay(url);
         }
         cfg.auth_token = self.auth_token;
         cfg.public_url = self.public_url;
@@ -113,7 +119,7 @@ enum Commands {
         #[arg(long)]
         no_open: bool,
     },
-    /// Check installed coding agents (Claude, Codex, Pi, ACP), sign-in state, and phone reachability.
+    /// Check installed coding agents (Claude, Codex, Antigravity, Pi, ACP), sign-in state, and phone reachability.
     Doctor,
     /// Show coding agent health and versions across all connected machines.
     Agents {
@@ -126,16 +132,16 @@ enum Commands {
     },
     /// Upgrade one or all coding agents locally, on a remote machine, or across the whole fleet.
     Upgrade {
-        /// Agent to upgrade (`claude`, `codex`, `pi`, `acp`, or `all`).
+        /// Agent to upgrade (`claude`, `codex`, `antigravity`, `pi`, `acp`, or `all`).
         #[arg(default_value = "all")]
         driver: String,
         /// Target machine name, `local`, or `all` to upgrade every online machine.
         #[arg(long)]
         node: Option<String>,
     },
-    /// Install, upgrade, repair, or sign in to a coding agent (`claude`, `codex`, `pi`, `acp`).
+    /// Install, upgrade, repair, or sign in to a coding agent (`claude`, `codex`, `antigravity`, `pi`, `acp`).
     Setup {
-        /// Agent name (`claude`, `codex`, `pi`, `acp`). Omit for interactive menu.
+        /// Agent name (`claude`, `codex`, `antigravity`, `pi`, `acp`). Omit for interactive menu.
         driver: Option<String>,
         /// Explicit action (`install`, `upgrade`, or `login`). Auto-selected when omitted.
         #[arg(long)]
@@ -172,15 +178,28 @@ enum Commands {
         #[arg(long)]
         vim: bool,
     },
-    /// List this machine and all connected machines.
-    Peers,
-    /// Print a pairing invite or approve a pending LAN code (`--approve <code>`).
+    /// List this machine and all connected machines/clients (or `--revoke <id>` to disconnect one).
+    Peers {
+        /// Revoke a paired peer or browser client by EndpointId or name.
+        #[arg(long)]
+        revoke: Option<String>,
+    },
+    /// Print a pairing invite (`--web` for browser Iroh link) or approve a pending LAN code (`--approve <code>`).
     Pair {
         #[arg(long, default_value_t = 300)]
         ttl: u64,
         /// Approve an incoming LAN pairing request by its 6-digit code.
         #[arg(long)]
         approve: Option<String>,
+        /// Generate a compact zero-knowledge browser Iroh link (`https://app.wisp.binal.pub/#join=wisp2_...`).
+        #[arg(long)]
+        web: bool,
+        /// Peer role to grant (`owner`, `client`, or `viewer`). Defaults to `client` with `--web`, `owner` otherwise.
+        #[arg(long)]
+        role: Option<String>,
+        /// Override the hosted static web app URL when using `--web`.
+        #[arg(long)]
+        web_app_url: Option<String>,
     },
     /// Pair with another machine using its invite code.
     Join { ticket: String },
@@ -189,10 +208,10 @@ enum Commands {
         /// Target machine name (defaults to this machine).
         #[arg(long)]
         node: Option<String>,
-        /// Coding agent to use (`claude`, `codex`, `pi`, `acp`, `mock`). Auto-selects best ready agent when omitted.
+        /// Coding agent to use (`claude`, `codex`, `antigravity`, `pi`, `acp`, `mock`). Auto-selects best ready agent when omitted.
         #[arg(long)]
         driver: Option<String>,
-        /// Optional model alias or ID for the agent (e.g., `opus`, `sonnet`, `gpt-5.4`).
+        /// Optional model alias or ID for the agent (e.g., `opus`, `sonnet`, `gpt-5.4`, `gemini-4-neon`).
         #[arg(long)]
         model: Option<String>,
         /// Optional reasoning/thinking effort level (e.g., `low`, `medium`, `high`, `max`, `xhigh`).
@@ -252,6 +271,12 @@ enum Commands {
         prompt: String,
         #[arg(long)]
         steer: bool,
+    },
+    /// Trigger manual context compaction on a session.
+    Compact {
+        session_id: String,
+        /// Optional focus instructions for what to preserve during compaction.
+        instructions: Option<String>,
     },
     /// Send a message from one session to another.
     Msg {
@@ -437,8 +462,14 @@ async fn main() -> Result<()> {
         Commands::Tui { vim } => {
             wisp_tui::run_tui_with_opts(client.base, vim).await?;
         }
-        Commands::Peers => commands::cmd_peers(&client).await?,
-        Commands::Pair { ttl, approve } => commands::cmd_pair(&client, ttl, approve).await?,
+        Commands::Peers { revoke } => commands::cmd_peers(&client, revoke).await?,
+        Commands::Pair {
+            ttl,
+            approve,
+            web,
+            role,
+            web_app_url,
+        } => commands::cmd_pair(&client, ttl, approve, web, role, web_app_url).await?,
         Commands::Join { ticket } => commands::cmd_join(&client, ticket).await?,
         Commands::Spawn {
             node,
@@ -480,6 +511,10 @@ async fn main() -> Result<()> {
             prompt,
             steer,
         } => commands::cmd_send(&client, session_id, prompt, steer).await?,
+        Commands::Compact {
+            session_id,
+            instructions,
+        } => commands::cmd_compact(&client, session_id, instructions).await?,
         Commands::Msg {
             from_session,
             to_session,

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { Suspense, useEffect, useState } from "react";
 import { AuthGate, ToastHost, TopBanners } from "./components/AuthGate";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
@@ -11,6 +11,13 @@ import { Sidebar } from "./components/Sidebar";
 import { Timeline } from "./components/Timeline";
 import { WorkbenchDrawer } from "./components/WorkbenchDrawer";
 import { StoreProvider, useStore } from "./store";
+import { IS_IROH_MODE } from "./transport";
+
+const LazyIrohConnectGate = IS_IROH_MODE
+  ? React.lazy(() =>
+      import("#wisp-iroh-gate").then((m) => ({ default: m.IrohConnectGate }))
+    )
+  : null;
 
 function useIsMobile() {
   const [isMobile, setIsMobile] = useState(() =>
@@ -180,6 +187,11 @@ function WispShell() {
       )}
 
       {/* Root-mounted overlays & modals */}
+      {LazyIrohConnectGate && (
+        <Suspense fallback={null}>
+          <LazyIrohConnectGate />
+        </Suspense>
+      )}
       <AuthGate />
       <CommandPalette />
       <FleetConnectModal />

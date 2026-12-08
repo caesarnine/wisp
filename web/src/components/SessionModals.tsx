@@ -1,7 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { api } from "../api";
 import { useStore } from "../store";
-import type { SessionSummary } from "../types";
 import { X } from "./Icons";
 
 function ModalFrame({
@@ -45,10 +43,11 @@ function ModalFrame({
 
 export function SessionModals() {
   const {
+    transport,
     activeModal,
     setActiveModal,
     sessions,
-    sortedPeers,
+    hostPeers,
     getPeerDrivers,
     diffBySession,
     renameSession,
@@ -80,11 +79,11 @@ export function SessionModals() {
     } else if (activeModal.kind === "custom_model" && session) {
       setVal1(session.model || "");
     } else if (activeModal.kind === "move" && session) {
-      const other = sortedPeers.find((p) => p.endpoint_id !== session.owner_node && (p.is_local || p.online));
+      const other = hostPeers.find((p) => p.endpoint_id !== session.owner_node && (p.is_local || p.online));
       setVal1(other?.endpoint_id || "");
       setVal2("");
     } else if (activeModal.kind === "drain") {
-      const remote = sortedPeers.find((p) => !p.is_local && p.online);
+      const remote = hostPeers.find((p) => !p.is_local && p.online);
       setVal1(remote?.endpoint_id || "");
       setVal2("");
     } else if (activeModal.kind === "fork" && session) {
@@ -108,7 +107,7 @@ export function SessionModals() {
       setVal1(activeModal.toSessionId || others[0]?.session_id || "");
       setVal2("");
     }
-  }, [activeModal, diffBySession, session, sessions, sortedPeers]);
+  }, [activeModal, diffBySession, session, sessions, hostPeers]);
 
   if (!activeModal) return null;
   const close = () => setActiveModal(null);
@@ -192,7 +191,7 @@ export function SessionModals() {
   }
 
   if (activeModal.kind === "move" && session) {
-    const candidates = sortedPeers.filter((p) => p.endpoint_id !== session.owner_node);
+    const candidates = hostPeers.filter((p) => p.endpoint_id !== session.owner_node);
     const targetPeer = candidates.find((p) => p.endpoint_id === val1) || null;
     const targetDriver = targetPeer?.drivers?.find((d) => d.name === session.driver) || null;
     const tier1 = Boolean(targetDriver?.native_teleport && session.native_session_id);
@@ -205,16 +204,10 @@ export function SessionModals() {
             if (!val1 || busy) return;
             setBusy(true);
             try {
-              const ack = await api<{ target_node_name: string; tier1_teleported?: boolean }>(
-                `/api/sessions/${encodeURIComponent(session.session_id)}/move`,
-                {
-                  method: "POST",
-                  body: JSON.stringify({
-                    target_node: val1,
-                    workspace_hint: val2.trim() || null,
-                  }),
-                }
-              );
+              const ack = await transport.moveSession(session.session_id, {
+                target_node: val1,
+                workspace_hint: val2.trim() || null,
+              });
               await reloadControlPlane();
               showToast(
                 `Moved to @${ack.target_node_name} (${ack.tier1_teleported ? "Tier-1 native" : "Tier-2 replay"})`
@@ -283,7 +276,7 @@ export function SessionModals() {
   }
 
   if (activeModal.kind === "drain") {
-    const targets = sortedPeers.filter((p) => !p.is_local);
+    const targets = hostPeers.filter((p) => !p.is_local);
     return (
       <ModalFrame title="Drain local sessions" onClose={close}>
         <form
@@ -292,13 +285,10 @@ export function SessionModals() {
             if (!val1 || busy) return;
             setBusy(true);
             try {
-              const rep = await api<{ moved: unknown[]; failed: unknown[]; target_node_name: string }>(
-                "/api/drain",
-                {
-                  method: "POST",
-                  body: JSON.stringify({ target_node: val1, workspace_hint: val2.trim() || null }),
-                }
-              );
+              const rep = await transport.drainSessions({
+                target_node: val1,
+                workspace_hint: val2.trim() || null,
+              });
               await reloadControlPlane();
               showToast(`Moved ${rep.moved.length} session(s) to @${rep.target_node_name}`);
               close();
@@ -350,17 +340,11 @@ export function SessionModals() {
             if (busy) return;
             setBusy(true);
             try {
-              const forked = await api<SessionSummary>(
-                `/api/sessions/${encodeURIComponent(session.session_id)}/fork`,
-                {
-                  method: "POST",
-                  body: JSON.stringify({
-                    title: val1.trim() || null,
-                    override_driver: val2 || null,
-                    model: val3.trim() || null,
-                  }),
-                }
-              );
+              const forked = await transport.forkSession(session.session_id, {
+                title: val1.trim() || null,
+                override_driver: val2 || null,
+                model: val3.trim() || null,
+              });
               await reloadControlPlane();
               await selectSession(forked.session_id);
               showToast(`Forked "${forked.title}"`);
@@ -419,10 +403,7 @@ export function SessionModals() {
             if (!val1.trim() || busy) return;
             setBusy(true);
             try {
-              await api(`/api/sessions/${encodeURIComponent(session.session_id)}/artifacts`, {
-                method: "POST",
-                body: JSON.stringify({ path: val1.trim() }),
-              });
+              await transport.publishArtifact(session.session_id, val1.trim());
               showToast(`Published ${val1.trim()}`);
               close();
             } catch (err) {
@@ -463,9 +444,10 @@ export function SessionModals() {
             if (!val1.trim() || busy) return;
             setBusy(true);
             try {
-              const res = await api<{ url: string }>(`/api/sessions/${encodeURIComponent(session.session_id)}/pr`, {
-                method: "POST",
-                body: JSON.stringify({ title: val1.trim(), body: val2.trim() || null, draft: flag }),
+              const res = await transport.createPullRequest(session.session_id, {
+                title: val1.trim(),
+                body: val2.trim() || null,
+                draft: flag,
               });
               showToast("Pull request created", {
                 label: "Open PR",
@@ -522,14 +504,11 @@ export function SessionModals() {
             if (!val1 || !val2.trim() || busy) return;
             setBusy(true);
             try {
-              await api("/api/envelopes", {
-                method: "POST",
-                body: JSON.stringify({
-                  from_session_id: session.session_id,
-                  to_session_id: val1,
-                  body: val2.trim(),
-                  attach_workspace: flag,
-                }),
+              await transport.sendEnvelope({
+                from_session_id: session.session_id,
+                to_session_id: val1,
+                body: val2.trim(),
+                attach_workspace: flag,
               });
               showToast("Message delivered");
               close();

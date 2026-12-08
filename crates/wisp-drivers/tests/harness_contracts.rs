@@ -1418,3 +1418,569 @@ rl.on("line", (line) => {
     handle.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn antigravity_acp_driver_lifecycle_resume_plan_usage_and_compaction() -> Result<()> {
+    let tmp = TempGuard::new("antigravity_acp")?;
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws)?;
+
+    let agy_shim = write_executable_script(
+        tmp.path(),
+        "fake-agy",
+        r#"#!/usr/bin/env node
+const readline = require("readline");
+const args = process.argv.slice(2);
+
+if (args.includes("--version")) {
+  console.log("Antigravity CLI 1.5.26");
+  process.exit(0);
+}
+if (args[0] === "models") {
+  console.log("Available models:\n  gemini-pro-orchestrator  (default)\n  gemini-4-neon-low\n  gemini-4-neon-high\n  gemini-4-neon-xhigh\n  claude-sonnet-4-6");
+  process.exit(0);
+}
+if (args[0] !== "acp") {
+  console.error("expected acp subcommand");
+  process.exit(1);
+}
+
+const rl = readline.createInterface({ input: process.stdin });
+let sawEagerMcp = false;
+let activeMode = "default";
+const validSessions = new Set(["agy_ses_live_1"]);
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } }
+      }
+    });
+  } else if (msg.method === "session/new") {
+    sawEagerMcp = Array.isArray(msg.params?._meta?.antigravity?.eagerMcpServers)
+      && msg.params._meta.antigravity.eagerMcpServers.includes("wisp");
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "agy_ses_live_1" }
+    });
+  } else if (msg.method === "session/resume") {
+    const sid = msg.params?.sessionId;
+    if (!validSessions.has(sid)) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "session not found" } });
+    } else {
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid } });
+    }
+  } else if (msg.method === "session/set_mode") {
+    activeMode = msg.params?.modeId || "default";
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        update: {
+          sessionUpdate: "plan",
+          entries: [
+            { content: "Inspect repository", status: "completed", priority: "high" },
+            { content: "Implement fix", status: "in_progress", priority: "medium" }
+          ]
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        update: {
+          sessionUpdate: "usage_update",
+          used: 42000,
+          size: 1000000
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        update: {
+          sessionUpdate: "compaction_update",
+          status: "completed",
+          tokensBefore: 80000,
+          tokensAfter: 20000,
+          summary: "Compacted earlier reasoning"
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `AGY_OK:eager=${sawEagerMcp}:mode=${activeMode}` }
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        stopReason: "end_turn",
+        usage: { inputTokens: 1500, outputTokens: 250, cachedReadTokens: 800 }
+      }
+    });
+  }
+});
+"#,
+    )?;
+
+    let driver = wisp_drivers::antigravity::AntigravityDriver {
+        binary: agy_shim.display().to_string(),
+        config_dir: Some(tmp.path().join("agy_cfg")),
+    };
+    let diag = driver.diagnose();
+    assert_eq!(diag.health, wisp_proto::DriverHealth::Ready);
+    assert_eq!(diag.version.as_deref(), Some("1.5.26"));
+    let neon = diag
+        .catalog
+        .models
+        .iter()
+        .find(|m| m.id == "gemini-4-neon")
+        .expect("should de-combine gemini-4-neon-* slugs");
+    assert!(neon.effort_levels.contains(&"xhigh".to_string()));
+
+    let (handle, mut rx) = driver
+        .start(DriverStartContext {
+            session_id: "ses_agy_1".into(),
+            workspace_path: ws.clone(),
+            native_session_id: None,
+            model: Some("gemini-4-neon".into()),
+            effort: Some("high".into()),
+            permission_mode: Some("plan".into()),
+            handoff_context: None,
+            mcp: Some(McpInjectionContext {
+                wisp_binary: "wisp".into(),
+                daemon_url: "http://127.0.0.1:7420".into(),
+                session_id: "ses_agy_1".into(),
+                token: "tok_agy".into(),
+                config_file_path: tmp.path().join("agy_mcp.json"),
+            }),
+        })
+        .await?;
+
+    handle.send_turn("test antigravity", PromptMode::FollowUp, &[]).await?;
+
+    let mut bound_id = None;
+    let mut saw_plan = false;
+    let mut saw_ctx_usage = false;
+    let mut saw_compaction = false;
+    let mut assistant = String::new();
+    let mut final_usage = None;
+
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await? {
+        match ev {
+            DriverEvent::NativeSessionBound { native_id } => bound_id = Some(native_id),
+            DriverEvent::PlanUpdated { items, .. } => {
+                assert_eq!(items.len(), 2);
+                saw_plan = true;
+            }
+            DriverEvent::ContextUsageUpdated { usage } => {
+                if usage.context_tokens == Some(42_000) && usage.context_window == Some(1_000_000) {
+                    saw_ctx_usage = true;
+                }
+            }
+            DriverEvent::CompactionEvent {
+                phase: wisp_proto::CompactionPhase::Completed,
+                tokens_before: Some(80_000),
+                tokens_after: Some(20_000),
+                ..
+            } => saw_compaction = true,
+            DriverEvent::MessageDelta {
+                channel: DeltaChannel::Assistant,
+                text,
+                ..
+            } => assistant.push_str(&text),
+            DriverEvent::TurnCompleted { usage, .. } => {
+                final_usage = usage;
+                break;
+            }
+            DriverEvent::Error { message } => panic!("unexpected antigravity error: {message}"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(bound_id.as_deref(), Some("agy_ses_live_1"));
+    assert!(saw_plan, "should receive ACP plan update");
+    assert!(saw_ctx_usage, "should receive ACP usage_update");
+    assert!(saw_compaction, "should receive ACP compaction_update");
+    assert!(
+        assistant.contains("AGY_OK:eager=true:mode=plan"),
+        "got: {assistant}"
+    );
+    let u = final_usage.expect("PromptResponse.usage should populate TurnCompleted usage");
+    assert_eq!(u.input_tokens, 1500);
+    assert_eq!(u.output_tokens, 250);
+    assert_eq!(u.cache_read_tokens, Some(800));
+    handle.shutdown().await?;
+
+    // Verify stale native_session_id triggers -32002 fallback to session/new cleanly!
+    let (h2, mut rx2) = driver
+        .start(DriverStartContext {
+            session_id: "ses_agy_stale".into(),
+            workspace_path: ws,
+            native_session_id: Some("stale_missing_id".into()),
+            model: None,
+            effort: None,
+            permission_mode: None,
+            handoff_context: None,
+            mcp: None,
+        })
+        .await?;
+    let bound2 = tokio::time::timeout(Duration::from_secs(3), rx2.recv())
+        .await?
+        .expect("should bind fresh session after -32002 fallback");
+    assert!(matches!(bound2, DriverEvent::NativeSessionBound { ref native_id } if native_id == "agy_ses_live_1"));
+    h2.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_codex_pi_harness_parity_events_and_interactive_prompts() -> Result<()> {
+    let tmp = TempGuard::new("parity_all")?;
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws)?;
+
+    // 1. Claude Code: TodoWrite -> PlanUpdated, AskUserQuestion -> Questions + Submit, compact_boundary, parent_tool_use_id
+    let claude_shim = write_executable_script(
+        tmp.path(),
+        "fake-claude-parity",
+        r#"#!/usr/bin/env node
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin });
+console.log(JSON.stringify({
+  type: "system",
+  subtype: "init",
+  session_id: "claude_parity_1",
+  slash_commands: ["compact", "review"]
+}));
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === "user") {
+    console.log(JSON.stringify({
+      type: "assistant",
+      message: {
+        usage: { input_tokens: 1000, cache_read_input_tokens: 4000, cache_creation_input_tokens: 500, output_tokens: 80 },
+        content: [{
+          type: "tool_use",
+          id: "tu_todo",
+          name: "TodoWrite",
+          input: { todos: [{ id: "t1", content: "Audit drivers", status: "completed" }, { id: "t2", content: "Ship parity", status: "in_progress", activeForm: "Shipping parity" }] }
+        }]
+      }
+    }));
+    console.log(JSON.stringify({
+      type: "assistant",
+      parent_tool_use_id: "sub_call_9",
+      message: { content: [{ type: "text", text: "Subagent detail" }] }
+    }));
+    console.log(JSON.stringify({
+      type: "system",
+      subtype: "compact_boundary",
+      compact_metadata: { trigger: "auto", pre_tokens: 165000 }
+    }));
+    console.log(JSON.stringify({
+      type: "control_request",
+      request_id: "req_ask_1",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "AskUserQuestion",
+        input: {
+          questions: [{
+            header: "Database",
+            question: "Which engine should we use?",
+            multiSelect: false,
+            options: [{ label: "SQLite", description: "Embedded" }, { label: "Postgres", description: "Server" }]
+          }]
+        }
+      }
+    }));
+  } else if (msg.type === "control_response") {
+    const ans = msg.response?.response?.updatedInput?.answers || {};
+    console.log(JSON.stringify({
+      type: "stream_event",
+      event: { type: "content_block_delta", delta: { type: "text_delta", text: "PICKED:" + JSON.stringify(ans) } }
+    }));
+    console.log(JSON.stringify({
+      type: "result",
+      subtype: "success",
+      total_cost_usd: 0.042,
+      usage: { input_tokens: 1000, output_tokens: 120, cache_read_input_tokens: 4000 },
+      modelUsage: { "claude-sonnet-4-6": { contextWindow: 200000 } }
+    }));
+  }
+});
+"#,
+    )?;
+
+    let claude = ClaudeCodeDriver {
+        binary: claude_shim.display().to_string(),
+        config_dir: Some(tmp.path().join("c_cfg")),
+    };
+    let (hc, mut rxc) = claude
+        .start(DriverStartContext {
+            session_id: "ses_cp".into(),
+            workspace_path: ws.clone(),
+            native_session_id: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            handoff_context: None,
+            mcp: None,
+        })
+        .await?;
+    hc.send_turn("go", PromptMode::FollowUp, &[]).await?;
+    let mut saw_cmds = false;
+    let mut saw_plan = false;
+    let mut saw_subagent_parent = false;
+    let mut saw_compact = false;
+    let mut saw_questions = false;
+    let mut c_text = String::new();
+    let mut c_ctx_win = None;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rxc.recv()).await? {
+        match ev {
+            DriverEvent::CommandsUpdated { commands } if commands.len() == 2 => saw_cmds = true,
+            DriverEvent::PlanUpdated { items, .. } if items.len() == 2 => saw_plan = true,
+            DriverEvent::MessageDelta { parent_call_id: Some(ref p), .. } if p == "sub_call_9" => {
+                saw_subagent_parent = true;
+            }
+            DriverEvent::CompactionEvent {
+                phase: wisp_proto::CompactionPhase::Completed,
+                tokens_before: Some(165_000),
+                ..
+            } => saw_compact = true,
+            DriverEvent::ApprovalRequested {
+                vendor_request_id,
+                prompt_kind: Some(wisp_proto::InteractivePromptKind::Questions { questions }),
+                ..
+            } => {
+                assert_eq!(questions.len(), 1);
+                saw_questions = true;
+                hc.resolve_approval(
+                    &vendor_request_id,
+                    ApprovalDecision::Submit {
+                        answers: serde_json::json!({ "Which engine should we use?": "SQLite" }),
+                        persist_session: false,
+                    },
+                )
+                .await?;
+            }
+            DriverEvent::MessageDelta {
+                channel: DeltaChannel::Assistant,
+                parent_call_id: None,
+                text,
+                ..
+            } => c_text.push_str(&text),
+            DriverEvent::TurnCompleted { usage, .. } => {
+                c_ctx_win = usage.and_then(|u| u.context_window);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_cmds && saw_plan && saw_subagent_parent && saw_compact && saw_questions);
+    assert!(c_text.contains("SQLite"), "got: {c_text}");
+    assert_eq!(c_ctx_win, Some(200_000));
+    hc.shutdown().await?;
+
+    // 2. Codex: turn/plan/updated, outputDelta, requestUserInput Submit, thread/tokenUsage/updated context window, thread/compacted, collabAgentToolCall
+    let codex_shim = write_executable_script(
+        tmp.path(),
+        "fake-codex-parity",
+        r#"#!/usr/bin/env node
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin });
+function send(o) { process.stdout.write(JSON.stringify(o) + "\n"); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ id: msg.id, result: {} });
+  if (msg.method === "initialized") return;
+  if (msg.method === "thread/start") return send({ id: msg.id, result: { thread: { id: "thr_p1" } } });
+  if (msg.method === "turn/start") {
+    send({ id: msg.id, result: { turn: { id: "trn_p1" } } });
+    send({ method: "turn/started", params: { turn: { id: "trn_p1" } } });
+    send({ method: "turn/plan/updated", params: { explanation: "Step plan", plan: [{ step: "Run tests", status: "inProgress" }] } });
+    send({ method: "item/started", params: { item: { type: "collabAgentToolCall", id: "ca_1", tool: "spawnAgent", prompt: "Inspect UI" } } });
+    send({ method: "item/commandExecution/outputDelta", params: { itemId: "cmd_1", delta: "compiling...\n" } });
+    send({ method: "thread/compacted", params: { preTokens: 90000, postTokens: 18000 } });
+    send({
+      id: 55,
+      method: "item/tool/requestUserInput",
+      params: {
+        questions: [{ id: "q_env", header: "Env", question: "Target env?", options: [{ label: "Staging" }, { label: "Prod" }] }]
+      }
+    });
+  } else if (msg.id === 55 && msg.result) {
+    const chosen = msg.result.answers?.q_env?.answers?.[0] || "";
+    send({ method: "item/agentMessage/delta", params: { itemId: "m1", delta: `CODEX_ANS:${chosen}` } });
+    send({
+      method: "thread/tokenUsage/updated",
+      params: { tokenUsage: { modelContextWindow: 258000, last: { inputTokens: 12000, cachedInputTokens: 3000, outputTokens: 500, totalTokens: 15500 } } }
+    });
+    send({ method: "turn/completed", params: { turn: { id: "trn_p1", status: "completed" } } });
+  }
+});
+"#,
+    )?;
+    let codex = CodexDriver {
+        binary: codex_shim.display().to_string(),
+        config_dir: Some(tmp.path().join("x_cfg")),
+    };
+    let (hx, mut rxx) = codex
+        .start(DriverStartContext {
+            session_id: "ses_xp".into(),
+            workspace_path: ws.clone(),
+            native_session_id: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            handoff_context: None,
+            mcp: None,
+        })
+        .await?;
+    hx.send_turn("go", PromptMode::FollowUp, &[]).await?;
+    let mut x_plan = false;
+    let mut x_delta = false;
+    let mut x_subagent = false;
+    let mut x_compact = false;
+    let mut x_ctx = false;
+    let mut x_text = String::new();
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rxx.recv()).await? {
+        match ev {
+            DriverEvent::PlanUpdated { items, .. } if items.len() == 1 => x_plan = true,
+            DriverEvent::ToolCallStarted { tool_kind: Some(ref k), .. } if k == "subagent" => x_subagent = true,
+            DriverEvent::ToolCallDelta { chunk, .. } if chunk.contains("compiling") => x_delta = true,
+            DriverEvent::CompactionEvent { phase: wisp_proto::CompactionPhase::Completed, .. } => x_compact = true,
+            DriverEvent::ContextUsageUpdated { usage } if usage.context_window == Some(258_000) => x_ctx = true,
+            DriverEvent::ApprovalRequested {
+                vendor_request_id,
+                prompt_kind: Some(wisp_proto::InteractivePromptKind::Questions { .. }),
+                ..
+            } => {
+                hx.resolve_approval(
+                    &vendor_request_id,
+                    ApprovalDecision::Submit {
+                        answers: serde_json::json!({ "q_env": "Prod" }),
+                        persist_session: false,
+                    },
+                )
+                .await?;
+            }
+            DriverEvent::MessageDelta { channel: DeltaChannel::Assistant, text, .. } => x_text.push_str(&text),
+            DriverEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(x_plan && x_delta && x_subagent && x_compact && x_ctx);
+    assert_eq!(x_text, "CODEX_ANS:Prod");
+    hx.shutdown().await?;
+
+    // 3. Pi: turn_end does NOT trigger premature TurnCompleted, real usage/cost, select UI, tool_execution_update, compaction_end
+    let pi_shim = write_executable_script(
+        tmp.path(),
+        "fake-pi-parity",
+        r#"#!/usr/bin/env node
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin });
+function send(o) { process.stdout.write(JSON.stringify(o) + "\n"); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === "get_state") {
+    send({ type: "response", command: "get_state", success: true, data: { sessionId: "pi_p1", model: { contextWindow: 200000 } } });
+  } else if (msg.type === "prompt") {
+    send({ type: "tool_execution_start", toolCallId: "tc_p1", toolName: "bash", args: { command: "echo hi" } });
+    send({ type: "tool_execution_update", toolCallId: "tc_p1", partialResult: { content: [{ type: "text", text: "partial output" }] } });
+    send({ type: "tool_execution_end", toolCallId: "tc_p1", result: "done", isError: false });
+    send({ type: "turn_end", message: { stopReason: "toolUse", usage: { input: 500, output: 50, cost: { total: 0.01 } } } });
+    send({ type: "extension_ui_request", id: "ui_sel_1", method: "select", title: "Pick branch", options: ["main", "dev"] });
+  } else if (msg.type === "extension_ui_response" && msg.id === "ui_sel_1") {
+    send({ type: "compaction_end", result: { tokensBefore: 50000, tokensAfter: 12000, summary: "Trimmed logs" } });
+    send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: `PI_VAL:${msg.value}` } });
+    send({ type: "message_end", message: { stopReason: "stop", usage: { input: 600, output: 100, cost: { total: 0.02 } } } });
+    send({ type: "agent_end" });
+  }
+});
+"#,
+    )?;
+    let pi = PiDriver {
+        binary: pi_shim.display().to_string(),
+        config_dir: Some(tmp.path().join("p_cfg")),
+    };
+    let (hp, mut rxp) = pi
+        .start(DriverStartContext {
+            session_id: "ses_pp".into(),
+            workspace_path: ws,
+            native_session_id: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            handoff_context: None,
+            mcp: None,
+        })
+        .await?;
+    hp.send_turn("go", PromptMode::FollowUp, &[]).await?;
+    let mut p_delta = false;
+    let mut p_compact = false;
+    let mut p_text = String::new();
+    let mut p_turns = 0u32;
+    let mut p_usage = None;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rxp.recv()).await? {
+        match ev {
+            DriverEvent::ToolCallDelta { chunk, replace: true, .. } if chunk == "partial output" => p_delta = true,
+            DriverEvent::CompactionEvent { phase: wisp_proto::CompactionPhase::Completed, tokens_before: Some(50_000), .. } => p_compact = true,
+            DriverEvent::ApprovalRequested {
+                vendor_request_id,
+                prompt_kind: Some(wisp_proto::InteractivePromptKind::Questions { .. }),
+                ..
+            } => {
+                hp.resolve_approval(
+                    &vendor_request_id,
+                    ApprovalDecision::Submit {
+                        answers: serde_json::json!({ "value": "dev" }),
+                        persist_session: false,
+                    },
+                )
+                .await?;
+            }
+            DriverEvent::MessageDelta { channel: DeltaChannel::Assistant, text, .. } => p_text.push_str(&text),
+            DriverEvent::TurnCompleted { usage, .. } => {
+                p_turns += 1;
+                p_usage = usage;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(p_delta && p_compact);
+    assert_eq!(p_turns, 1, "turn_end must not emit premature TurnCompleted");
+    assert_eq!(p_text, "PI_VAL:dev");
+    let pu = p_usage.expect("Pi TurnCompleted should carry accumulated usage");
+    assert_eq!(pu.input_tokens, 1100);
+    assert_eq!(pu.output_tokens, 150);
+    hp.shutdown().await?;
+    Ok(())
+}
+

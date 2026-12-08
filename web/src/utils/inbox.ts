@@ -1,10 +1,12 @@
-import { formatRepoName, formatToolDisplayName } from "../api";
+import { formatRepoName, formatToolDisplayName, peerHostsSessions } from "../api";
 import type {
   ChildRowItem,
   EventRecord,
+  HarnessCommand,
   InboxBucket,
   NativeSubagent,
   PeerInfo,
+  PlanItem,
   PortTunnelInfo,
   SessionSummary,
   TokenUsage,
@@ -18,9 +20,11 @@ const SUBAGENT_TOOL_NAMES = new Set([
   "delegate",
   "dispatch_agent",
   "run_subagent",
+  "collab_agent",
 ]);
 
-export function isSubagentToolName(name: string): boolean {
+export function isSubagentToolName(name: string, toolKind?: string | null): boolean {
+  if ((toolKind || "").trim().toLowerCase() === "subagent") return true;
   const n = (name || "").trim().toLowerCase();
   if (SUBAGENT_TOOL_NAMES.has(n)) return true;
   return n.endsWith("_subagent") || n.endsWith(":agent") || n.endsWith(":task");
@@ -49,7 +53,7 @@ export function extractNativeSubagents(sessionId: string, events: EventRecord[])
 
   for (const ev of events) {
     const k = ev.kind;
-    if (k.type === "tool_call_started" && isSubagentToolName(k.name)) {
+    if (k.type === "tool_call_started" && !k.parent_call_id && isSubagentToolName(k.name, k.tool_kind)) {
       const inp = k.input || {};
       const title = String(
         inp.description || inp.title || inp.role || inp.name || inp.subagent_type || k.name || "Subagent"
@@ -70,13 +74,23 @@ export function extractNativeSubagents(sessionId: string, events: EventRecord[])
         status: "running",
         startedAtMs: ev.timestamp_ms,
         seq: ev.seq,
+        childEvents: [],
       });
       order.push(k.call_id);
-    } else if (k.type === "tool_call_output") {
+    } else if (k.type === "tool_call_output" && !k.parent_call_id) {
       const sub = byCall.get(k.call_id);
       if (sub) {
         sub.output = formatToolOutputText(k.output);
         sub.status = k.is_error ? "error" : "done";
+      }
+    } else if (
+      (k.type === "message_delta" || k.type === "tool_call_started" || k.type === "tool_call_output") &&
+      k.parent_call_id
+    ) {
+      const parent = byCall.get(k.parent_call_id);
+      if (parent) {
+        parent.childEvents = parent.childEvents || [];
+        parent.childEvents.push(ev);
       }
     }
   }
@@ -340,6 +354,7 @@ export function buildMachineGroups(
   const groups: MachineGroup[] = [];
   const seenNodes = new Set<string>();
   for (const peer of sortedPeers) {
+    if (!peerHostsSessions(peer)) continue;
     if (filters.machine && peer.label !== filters.machine) continue;
     seenNodes.add(peer.endpoint_id);
     groups.push({
@@ -367,16 +382,44 @@ export function buildMachineGroups(
   return groups;
 }
 
-export function computeSessionUsage(events: EventRecord[]): {
+export interface SessionUsageBreakdown {
   input: number;
   output: number;
+  cacheRead: number;
+  cacheCreation: number;
+  reasoning: number;
   costUsd: number;
+  contextTokens: number | null;
+  contextWindow: number | null;
   turns: number;
-} {
+}
+
+export function computeSessionUsage(
+  events: EventRecord[],
+  session?: SessionSummary | null
+): SessionUsageBreakdown {
   let input = 0;
   let output = 0;
+  let cacheRead = 0;
+  let cacheCreation = 0;
+  let reasoning = 0;
   let costUsd = 0;
+  let contextTokens: number | null = session?.context_tokens ?? null;
+  let contextWindow: number | null = session?.context_window ?? null;
   let turns = 0;
+
+  const applyContext = (u: TokenUsage) => {
+    if (typeof u.context_tokens === "number" && u.context_tokens > 0) {
+      contextTokens = u.context_tokens;
+    } else if (u.input_tokens > 0 || (u.cache_read_tokens || 0) > 0) {
+      const est = u.input_tokens + (u.cache_read_tokens || 0) + (u.cache_creation_tokens || 0);
+      if (est > 0) contextTokens = est;
+    }
+    if (typeof u.context_window === "number" && u.context_window > 0) {
+      contextWindow = u.context_window;
+    }
+  };
+
   for (const ev of events) {
     if (ev.kind.type === "turn_completed") {
       turns++;
@@ -384,11 +427,62 @@ export function computeSessionUsage(events: EventRecord[]): {
       if (u) {
         input += u.input_tokens || 0;
         output += u.output_tokens || 0;
-        if (typeof u.cost_usd === "number") costUsd += u.cost_usd;
+        cacheRead += u.cache_read_tokens || 0;
+        cacheCreation += u.cache_creation_tokens || 0;
+        reasoning += u.reasoning_tokens || 0;
+        if (typeof u.cost_usd === "number" && Number.isFinite(u.cost_usd)) costUsd += u.cost_usd;
+        applyContext(u);
+      }
+    } else if (ev.kind.type === "context_usage_updated") {
+      applyContext(ev.kind.usage);
+      if (typeof ev.kind.usage.cost_usd === "number" && ev.kind.usage.cost_usd > costUsd) {
+        costUsd = ev.kind.usage.cost_usd;
+      }
+    } else if (ev.kind.type === "compaction_event" && ev.kind.phase === "completed") {
+      if (typeof ev.kind.tokens_after === "number" && ev.kind.tokens_after > 0) {
+        contextTokens = ev.kind.tokens_after;
       }
     }
   }
-  return { input, output, costUsd, turns };
+
+  if (typeof session?.total_cost_usd === "number" && session.total_cost_usd > costUsd) {
+    costUsd = session.total_cost_usd;
+  }
+
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheCreation,
+    reasoning,
+    costUsd,
+    contextTokens,
+    contextWindow,
+    turns,
+  };
+}
+
+export function extractLatestPlan(
+  events: EventRecord[]
+): { explanation: string | null; items: PlanItem[] } | null {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const k = events[i].kind;
+    if (k.type === "plan_updated") {
+      if (!Array.isArray(k.items) || k.items.length === 0) return null;
+      return { explanation: k.explanation || null, items: k.items };
+    }
+  }
+  return null;
+}
+
+export function extractSessionCommands(events: EventRecord[]): HarnessCommand[] {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const k = events[i].kind;
+    if (k.type === "commands_updated" && Array.isArray(k.commands)) {
+      return k.commands;
+    }
+  }
+  return [];
 }
 
 export interface DetectedPort {
@@ -464,6 +558,9 @@ export function getLatestActivityLabel(session: SessionSummary, events: EventRec
   if (session.state === "running") {
     for (let i = events.length - 1; i >= 0; i--) {
       const k = events[i].kind;
+      if (k.type === "compaction_event" && k.phase === "started") {
+        return "Compacting context…";
+      }
       if (k.type === "tool_call_started") {
         const inp = k.input || {};
         const fmt = formatToolDisplayName(k.name);
@@ -479,6 +576,9 @@ export function getLatestActivityLabel(session: SessionSummary, events: EventRec
       if (k.type === "message_delta" && k.channel === "reasoning") return "Thinking…";
       if (k.type === "message_delta" && k.channel === "assistant") return "Writing response…";
       if (k.type === "prompt_accepted") break;
+    }
+    if (session.plan_summary?.active) {
+      return `${session.plan_summary.completed}/${session.plan_summary.total} · ${session.plan_summary.active}`;
     }
     return "Working…";
   }

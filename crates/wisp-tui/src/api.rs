@@ -412,6 +412,7 @@ pub fn spawn_resolve_approval(
             ApprovalDecision::AllowOnce => "Allowed once",
             ApprovalDecision::AllowSession => "Allowed for session",
             ApprovalDecision::Deny { .. } => "Denied",
+            ApprovalDecision::Submit { .. } => "Submitted",
         };
         let payload = json!({
             "decision": decision,
@@ -434,6 +435,34 @@ pub fn spawn_resolve_approval(
             Err(e) => {
                 let _ = tx.send(ActionResult::Toast {
                     message: format!("Approval error: {e}"),
+                    is_error: true,
+                });
+            }
+        }
+    });
+}
+
+pub fn spawn_compact(
+    api: ApiClient,
+    tx: mpsc::UnboundedSender<ActionResult>,
+    session_id: SessionId,
+    instructions: Option<String>,
+) {
+    tokio::spawn(async move {
+        let payload = json!({ "instructions": instructions });
+        match api
+            .post_no_content(&format!("/api/sessions/{session_id}/compact"), &payload)
+            .await
+        {
+            Ok(()) => {
+                let _ = tx.send(ActionResult::Toast {
+                    message: "Compacting conversation context…".into(),
+                    is_error: false,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(ActionResult::Toast {
+                    message: format!("Compact failed: {e}"),
                     is_error: true,
                 });
             }

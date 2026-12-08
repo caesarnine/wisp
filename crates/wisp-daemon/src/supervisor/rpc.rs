@@ -9,6 +9,18 @@ impl RpcHandler for SupervisorRpc {
         self.0.store.is_peer_authorized(remote_id).unwrap_or(false)
     }
 
+    async fn authorize_peer_role(&self, remote_id: &str) -> Option<PeerRole> {
+        self.0.store.get_peer_role(remote_id).ok().flatten()
+    }
+
+    async fn on_subscriber_connected(&self, remote_id: &str) {
+        self.0.mark_client_subscriber_connected(remote_id).await;
+    }
+
+    async fn on_subscriber_disconnected(&self, remote_id: &str) {
+        self.0.mark_client_subscriber_disconnected(remote_id).await;
+    }
+
     fn subscribe_local_bus(&self) -> broadcast::Receiver<WsServerMessage> {
         self.0.local_origin_bus.subscribe()
     }
@@ -57,27 +69,46 @@ impl SupervisorRpc {
                 addr_json,
                 drivers,
             } => {
+                // Sliding-window rate limit against brute-force pairing probes (max 5 failed attempts / 60s).
+                let now = now_ms();
+                {
+                    let mut attempts = sup.failed_pair_attempts.lock().await;
+                    attempts.retain(|&ts| now - ts < 60_000);
+                    if attempts.len() >= 5 {
+                        bail!("too many failed pairing attempts; retry in 60 seconds");
+                    }
+                }
                 let Some((role, expires_at)) = sup.pairing_tokens.lock().await.remove(&token)
                 else {
+                    sup.failed_pair_attempts.lock().await.push(now);
                     bail!("invalid or already used pairing token");
                 };
-                if now_ms() > expires_at {
+                if now > expires_at {
+                    sup.failed_pair_attempts.lock().await.push(now);
                     bail!("pairing token expired");
                 }
+                let clean_addr = if addr_json.trim().is_empty() {
+                    None
+                } else {
+                    Some(addr_json)
+                };
                 let peer = PeerInfo {
                     endpoint_id: remote_id.clone(),
                     label: node_name,
                     role,
                     is_local: false,
                     online: true,
-                    addr_json: Some(addr_json),
+                    addr_json: clean_addr,
                     drivers,
-                    last_seen_ms: Some(now_ms()),
+                    last_seen_ms: Some(now),
                 };
                 sup.store.upsert_peer(&peer)?;
                 sup.online_peers.write().await.insert(remote_id.clone());
-                let _ = sup.bus.send(WsServerMessage::PeerUpdated { peer });
-                sup.ensure_peer_watcher(remote_id).await;
+                let _ = sup.bus.send(WsServerMessage::PeerUpdated { peer: peer.clone() });
+                // Only actively poll & subscribe to daemon peers that host sessions.
+                if peer.role.hosts_sessions() {
+                    sup.ensure_peer_watcher(remote_id).await;
+                }
 
                 let our_addr = sup
                     .net
@@ -208,9 +239,15 @@ impl SupervisorRpc {
             }
             other => {
                 // All remaining RPCs require the remote peer to be in our authorized peer table.
-                let authorized = sup.store.is_peer_authorized(&remote_id).unwrap_or(false);
-                if !authorized {
-                    bail!("unauthorized peer '{remote_id}' (pair first via `wisp pair` / `wisp join`)");
+                let Some(role) = sup.store.get_peer_role(&remote_id)? else {
+                    bail!(
+                        "unauthorized peer '{remote_id}' (pair first via `wisp pair` / `wisp join`)"
+                    );
+                };
+                if other.is_mutating() && !role.can_mutate() {
+                    bail!(
+                        "peer '{remote_id}' has read-only viewer role and cannot perform mutating operations"
+                    );
                 }
                 sup.online_peers.write().await.insert(remote_id.clone());
 
@@ -269,9 +306,25 @@ impl SupervisorRpc {
                         text,
                         mode,
                         source,
+                        attachments,
                     } => Ok(RpcResponse::Event {
-                        event: sup.send_prompt(&session_id, text, mode, source).await?,
+                        event: sup
+                            .send_prompt_with_attachments(
+                                &session_id,
+                                text,
+                                mode,
+                                source,
+                                attachments,
+                            )
+                            .await?,
                     }),
+                    RpcRequest::CompactSession {
+                        session_id,
+                        instructions,
+                    } => {
+                        sup.compact_session(&session_id, instructions).await?;
+                        Ok(RpcResponse::Ok)
+                    }
                     RpcRequest::ResolveApproval {
                         session_id,
                         approval_id,
@@ -337,6 +390,36 @@ impl SupervisorRpc {
                         sup.deliver_envelope(envelope).await?;
                         Ok(RpcResponse::Ok)
                     }
+                    RpcRequest::SendInterAgentMessage {
+                        from_session_id,
+                        to_session_id,
+                        body,
+                        attach_workspace,
+                        priority,
+                    } => {
+                        sup.send_inter_agent_message_opts(
+                            &from_session_id,
+                            &to_session_id,
+                            body,
+                            EnvelopeOptions {
+                                correlation_id: None,
+                                attach_workspace,
+                                priority,
+                            },
+                        )
+                        .await?;
+                        Ok(RpcResponse::Ok)
+                    }
+                    RpcRequest::PublishArtifact { session_id, path } => Ok(RpcResponse::Blob {
+                        attachment: sup.publish_artifact(&session_id, &path).await?,
+                    }),
+                    RpcRequest::UploadBlob {
+                        name,
+                        mime,
+                        data_base64,
+                    } => Ok(RpcResponse::Blob {
+                        attachment: sup.upload_blob_base64(&name, &mime, &data_base64).await?,
+                    }),
                     RpcRequest::MigrateSession { bundle } => Ok(RpcResponse::Migrated {
                         ack: sup.accept_migrated_session(bundle).await?,
                     }),
@@ -347,6 +430,14 @@ impl SupervisorRpc {
                     } => Ok(RpcResponse::Migrated {
                         ack: sup
                             .move_session(&session_id, &target_node, target_workspace_hint)
+                            .await?,
+                    }),
+                    RpcRequest::DrainSessions {
+                        target_node,
+                        workspace_hint,
+                    } => Ok(RpcResponse::DrainReport {
+                        report: sup
+                            .drain_local_sessions(&target_node, workspace_hint)
                             .await?,
                     }),
                     RpcRequest::WorkspaceDiff { session_id, scope } => {
@@ -388,6 +479,22 @@ impl SupervisorRpc {
                             delta: sup.export_session_workspace_delta(&session_id).await?,
                         })
                     }
+                    RpcRequest::ListPeers => Ok(RpcResponse::Peers {
+                        peers: sup.list_peers().await?,
+                    }),
+                    RpcRequest::RevokePeer { endpoint_id } => {
+                        sup.revoke_peer(&endpoint_id).await?;
+                        Ok(RpcResponse::Ok)
+                    }
+                    RpcRequest::GetSettings => Ok(RpcResponse::Settings {
+                        settings: sup.settings(),
+                    }),
+                    RpcRequest::UpdateSettings { settings } => Ok(RpcResponse::Settings {
+                        settings: sup.update_settings(settings)?,
+                    }),
+                    RpcRequest::CheckDriverUpdates { force } => Ok(RpcResponse::DriverUpdates {
+                        updates: sup.check_driver_updates(force).await,
+                    }),
                     RpcRequest::RefreshDrivers => Ok(RpcResponse::Drivers {
                         drivers: sup.refresh_drivers().await,
                     }),

@@ -191,19 +191,102 @@ impl Supervisor {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        let (claude, codex, pi, acp) = tokio::join!(
+        let (claude, codex, antigravity, pi, acp) = tokio::join!(
             fetch_claude_latest(&client),
             fetch_npm_latest(&client, "codex", "@openai/codex"),
+            fetch_antigravity_latest(&client),
             fetch_npm_latest(&client, "pi", "@earendil-works/pi-coding-agent"),
             fetch_npm_latest(&client, "acp", "@opencode/cli"),
         );
 
-        let results = vec![claude, codex, pi, acp];
+        let results = vec![claude, codex, antigravity, pi, acp];
         if results.iter().any(|r| r.latest_version.is_some()) {
             let mut guard = self.driver_updates_cache.lock().await;
             *guard = Some((Instant::now(), results.clone()));
         }
         results
+    }
+
+    /// Store a base64-encoded user upload (e.g., pasted/attached image, max 15 MiB decoded)
+    /// into the local BLAKE3 blob store.
+    pub async fn upload_blob_base64(
+        &self,
+        name: &str,
+        mime: &str,
+        data_base64: &str,
+    ) -> Result<BlobAttachment> {
+        const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
+        let trimmed = data_base64.trim();
+        // Strip optional data URL prefix (e.g. "data:image/png;base64,...")
+        let raw_b64 = trimmed
+            .split_once(";base64,")
+            .map(|(_, rest)| rest)
+            .unwrap_or(trimmed);
+        if raw_b64.len() > MAX_UPLOAD_BYTES * 4 / 3 + 16 {
+            bail!("upload exceeds 15 MiB limit");
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(raw_b64)
+            .or_else(|_| URL_SAFE_NO_PAD.decode(raw_b64))
+            .context("invalid base64 payload")?;
+        if decoded.len() > MAX_UPLOAD_BYTES {
+            bail!("upload exceeds 15 MiB limit");
+        }
+        let clean_name = name
+            .trim()
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("attachment.bin")
+            .chars()
+            .take(120)
+            .collect::<String>();
+        let clean_mime = mime.trim();
+        let effective_mime = if clean_mime.is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            clean_mime.chars().take(128).collect()
+        };
+        let blobs = Arc::clone(&self.blobs);
+        let bytes_len = decoded.len() as u64;
+        let meta = tokio::task::spawn_blocking(move || blobs.put_bytes(&decoded)).await??;
+        Ok(BlobAttachment {
+            name: clean_name,
+            blob_hash: meta.hash,
+            mime: effective_mime,
+            bytes: bytes_len,
+        })
+    }
+
+    /// Mint a compact `wisp2_...` Iroh pairing link + QR SVG for connecting from the zero-knowledge
+    /// static web app (`https://app.wisp.binal.pub/#join=wisp2_...`) or mobile app over Iroh relays.
+    pub async fn create_web_pair_link(
+        &self,
+        role: PeerRole,
+        ttl_secs: u64,
+        web_app_url: Option<&str>,
+    ) -> Result<(String, String, String, String, i64)> {
+        let (_full_ticket, ticket) = self.create_pairing_ticket(role, ttl_secs).await?;
+        let Some(_relay) = ticket.relay_url() else {
+            bail!(
+                "this daemon has no reachable Iroh relay URL (restart without `--local-only` so browser Iroh clients can connect over WebSockets)"
+            );
+        };
+        let compact = ticket.encode_compact().map_err(|e| anyhow!(e))?;
+        let base = web_app_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://app.wisp.binal.pub")
+            .trim_end_matches('/');
+        let pair_url = format!("{base}/#join={compact}");
+        let qr_svg = crate::auth::render_qr_svg(&pair_url);
+        Ok((
+            compact,
+            pair_url,
+            qr_svg,
+            ticket.node_name,
+            ticket.expires_at_ms,
+        ))
     }
 
     /// Detect reachable non-loopback HTTP/HTTPS origins (Public URL, Tailscale, Wi-Fi/LAN) for QR pairing.
@@ -345,6 +428,36 @@ async fn fetch_claude_latest(client: &reqwest::Client) -> DriverUpdateInfo {
         }
     }
     fetch_npm_latest(client, "claude", "@anthropic-ai/claude-code").await
+}
+
+async fn fetch_antigravity_latest(client: &reqwest::Client) -> DriverUpdateInfo {
+    const LATEST_URL: &str =
+        "https://github.com/google-antigravity/antigravity-cli/releases/latest";
+    // Follow redirect or inspect final URL `/releases/tag/vX.Y.Z` without hitting GitHub API rate limits.
+    match client.get(LATEST_URL).send().await {
+        Ok(resp) => {
+            let final_url = resp.url().as_str();
+            if let Some(tag) = final_url.rsplit("/tag/").next() {
+                if let Some(ver) = wisp_drivers::extract_semver_str(tag) {
+                    return DriverUpdateInfo {
+                        driver: "antigravity".into(),
+                        latest_version: Some(ver),
+                        error: None,
+                    };
+                }
+            }
+            DriverUpdateInfo {
+                driver: "antigravity".into(),
+                latest_version: None,
+                error: Some(format!("could not parse release tag from {final_url}")),
+            }
+        }
+        Err(e) => DriverUpdateInfo {
+            driver: "antigravity".into(),
+            latest_version: None,
+            error: Some(e.to_string()),
+        },
+    }
 }
 
 async fn fetch_npm_latest(

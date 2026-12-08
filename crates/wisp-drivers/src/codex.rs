@@ -4,7 +4,8 @@ use crate::teleport::{
 };
 use crate::{
     AgentDriver, DriverCapabilities, DriverDiagnostic, DriverEvent, DriverHandle,
-    DriverModelCatalog, DriverStartContext, binary_in_path, resolve_binary_path, run_probe_cmd,
+    DriverModelCatalog, DriverStartContext, binary_in_path, normalize_tool_kind,
+    resolve_binary_path, run_probe_cmd,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -19,7 +20,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use wisp_proto::{
-    ApprovalDecision, DeltaChannel, DriverHealth, ModelOption, PromptMode, TokenUsage, new_turn_id,
+    ApprovalDecision, CompactionPhase, DeltaChannel, DriverHealth, InteractivePromptKind,
+    InteractiveQuestion, InteractiveQuestionOption, ModelOption, PlanItem, PlanItemStatus,
+    PromptMode, TokenUsage, ToolDeltaStream, new_turn_id,
 };
 
 /// Subprocess adapter driving OpenAI Codex via `codex app-server --listen stdio://` JSON-RPC 2.0.
@@ -471,7 +474,7 @@ impl DriverHandle for CodexHandle {
         &self,
         prompt: &str,
         mode: PromptMode,
-        _attachments: &[PathBuf],
+        attachments: &[PathBuf],
     ) -> Result<()> {
         let thread_id = self
             .thread_id
@@ -480,7 +483,14 @@ impl DriverHandle for CodexHandle {
             .clone()
             .ok_or_else(|| anyhow!("codex thread is not initialized"))?;
 
-        let input = json!([{ "type": "text", "text": prompt }]);
+        let mut input_items = vec![json!({ "type": "text", "text": prompt })];
+        for path in attachments {
+            input_items.push(json!({
+                "type": "localImage",
+                "path": path.display().to_string(),
+            }));
+        }
+        let input = Value::Array(input_items);
 
         if mode == PromptMode::Steer {
             if let Some(expected_turn_id) = self.active_turn_id.lock().await.clone() {
@@ -508,11 +518,13 @@ impl DriverHandle for CodexHandle {
             "threadId": thread_id,
             "input": input,
         });
-        if let Some(model) = self.active_model.lock().await.clone() {
-            start_params["model"] = Value::String(model);
+        let cur_model = self.active_model.lock().await.clone();
+        let cur_effort = self.active_effort.lock().await.clone();
+        if let Some(ref model) = cur_model {
+            start_params["model"] = Value::String(model.clone());
         }
-        if let Some(effort) = self.active_effort.lock().await.clone() {
-            start_params["effort"] = Value::String(effort);
+        if let Some(ref effort) = cur_effort {
+            start_params["effort"] = Value::String(effort.clone());
         }
         if let Some(perm_mode) = self.active_permission_mode.lock().await.clone() {
             if let Some((approval_policy, reviewer, _thread_sandbox, sandbox_policy)) =
@@ -521,6 +533,19 @@ impl DriverHandle for CodexHandle {
                 start_params["approvalPolicy"] = Value::String(approval_policy.to_string());
                 start_params["approvalsReviewer"] = Value::String(reviewer.to_string());
                 start_params["sandboxPolicy"] = sandbox_policy;
+            }
+            if perm_mode.trim().eq_ignore_ascii_case("plan") {
+                let mut settings = json!({});
+                if let Some(ref model) = cur_model {
+                    settings["model"] = Value::String(model.clone());
+                }
+                if let Some(ref effort) = cur_effort {
+                    settings["reasoning_effort"] = Value::String(effort.clone());
+                }
+                start_params["collaborationMode"] = json!({
+                    "mode": "plan",
+                    "settings": settings,
+                });
             }
         }
         let result = self
@@ -560,6 +585,15 @@ impl DriverHandle for CodexHandle {
                 let decision_str = match decision {
                     ApprovalDecision::AllowOnce => "approved",
                     ApprovalDecision::AllowSession => "approved_for_session",
+                    ApprovalDecision::Submit {
+                        persist_session, ..
+                    } => {
+                        if persist_session {
+                            "approved_for_session"
+                        } else {
+                            "approved"
+                        }
+                    }
                     ApprovalDecision::Deny { .. } => "denied",
                 };
                 json!({ "decision": decision_str })
@@ -573,6 +607,12 @@ impl DriverHandle for CodexHandle {
                     "permissions": orig_params.get("permissions").cloned().unwrap_or_else(|| json!({})),
                     "scope": "session",
                 }),
+                ApprovalDecision::Submit {
+                    persist_session, ..
+                } => json!({
+                    "permissions": orig_params.get("permissions").cloned().unwrap_or_else(|| json!({})),
+                    "scope": if persist_session { "session" } else { "turn" },
+                }),
                 ApprovalDecision::Deny { .. } => json!({
                     "permissions": {},
                     "scope": "turn",
@@ -584,45 +624,70 @@ impl DriverHandle for CodexHandle {
                     .and_then(Value::as_str)
                     .map(|m| m.eq_ignore_ascii_case("url"))
                     .unwrap_or(false);
-                let accept_content = if is_url_mode {
-                    Value::Null
-                } else {
-                    let mut obj = serde_json::Map::new();
-                    if let Some(props) = orig_params
-                        .pointer("/requestedSchema/properties")
-                        .and_then(Value::as_object)
-                    {
-                        for (k, spec) in props {
-                            if let Some(def) = spec.get("default") {
-                                obj.insert(k.clone(), def.clone());
+                let default_content = || {
+                    if is_url_mode {
+                        Value::Null
+                    } else {
+                        let mut obj = serde_json::Map::new();
+                        if let Some(props) = orig_params
+                            .pointer("/requestedSchema/properties")
+                            .and_then(Value::as_object)
+                        {
+                            for (k, spec) in props {
+                                if let Some(def) = spec.get("default") {
+                                    obj.insert(k.clone(), def.clone());
+                                }
                             }
                         }
+                        Value::Object(obj)
                     }
-                    Value::Object(obj)
                 };
                 match decision {
                     ApprovalDecision::AllowOnce => json!({
                         "action": "accept",
-                        "content": accept_content,
+                        "content": default_content(),
                     }),
                     ApprovalDecision::AllowSession => json!({
                         "action": "accept",
-                        "content": accept_content,
+                        "content": default_content(),
                         "_meta": { "persist": "session" },
                     }),
+                    ApprovalDecision::Submit {
+                        answers,
+                        persist_session,
+                    } => {
+                        let content = if is_url_mode { Value::Null } else { answers };
+                        let mut body = json!({
+                            "action": "accept",
+                            "content": content,
+                        });
+                        if persist_session {
+                            body["_meta"] = json!({ "persist": "session" });
+                        }
+                        body
+                    }
                     ApprovalDecision::Deny { .. } => json!({
                         "action": "decline",
                         "content": Value::Null,
                     }),
                 }
             }
-            "item/tool/requestUserInput" => {
+            "item/tool/requestUserInput" | "tool/requestUserInput" => {
                 build_codex_user_input_response(&orig_params, &decision)
             }
             _ => {
                 let decision_str = match decision {
                     ApprovalDecision::AllowOnce => "accept",
                     ApprovalDecision::AllowSession => "acceptForSession",
+                    ApprovalDecision::Submit {
+                        persist_session, ..
+                    } => {
+                        if persist_session {
+                            "acceptForSession"
+                        } else {
+                            "accept"
+                        }
+                    }
                     ApprovalDecision::Deny { .. } => "decline",
                 };
                 json!({ "decision": decision_str })
@@ -672,6 +737,22 @@ impl DriverHandle for CodexHandle {
         Ok(!(cleared_model || cleared_effort || cleared_perm))
     }
 
+    async fn compact(&self, _instructions: Option<&str>) -> Result<()> {
+        let thread_id = self
+            .thread_id
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| anyhow!("codex thread is not initialized"))?;
+        self.call_rpc(
+            "thread/compact/start",
+            json!({ "threadId": thread_id }),
+            Duration::from_secs(30),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn interrupt(&self) -> Result<()> {
         let thread_id = self.thread_id.lock().await.clone();
         let turn_id = self.active_turn_id.lock().await.clone();
@@ -706,6 +787,8 @@ impl AgentDriver for CodexDriver {
             approvals: true,
             mid_turn_steer: true,
             native_teleport: true,
+            supports_compaction: true,
+            supports_images: true,
         }
     }
 
@@ -937,7 +1020,8 @@ impl AgentDriver for CodexDriver {
             .send_rpc_only(
                 "initialize",
                 json!({
-                    "clientInfo": { "name": "wisp", "version": env!("CARGO_PKG_VERSION") }
+                    "clientInfo": { "name": "wisp", "version": env!("CARGO_PKG_VERSION") },
+                    "capabilities": { "experimentalApi": true }
                 }),
             )
             .await?;
@@ -1076,6 +1160,7 @@ impl AgentDriver for CodexDriver {
             let mut active_turn = new_turn_id();
             let mut streamed_agent_items: HashSet<String> = HashSet::new();
             let mut last_usage: Option<TokenUsage> = None;
+            let mut compacted_via_item = false;
 
             while let Ok(Some(line)) = reader.next_line().await {
                 let trimmed = line.trim();
@@ -1144,13 +1229,15 @@ impl AgentDriver for CodexDriver {
                     let is_interactive_approval = method_str.contains("Approval")
                         || method_str.contains("approval")
                         || method_str == "mcpServer/elicitation/request"
-                        || method_str == "item/tool/requestUserInput";
+                        || method_str == "item/tool/requestUserInput"
+                        || method_str == "tool/requestUserInput";
                     if is_interactive_approval {
                         let req_key = match req_id {
                             Value::String(s) => s.clone(),
                             other => other.to_string(),
                         };
-                        let (tool, summary) = describe_codex_approval(method_str, &params);
+                        let (tool, summary, prompt_kind) =
+                            describe_codex_approval(method_str, &params);
                         apr_ref.lock().await.insert(
                             req_key.clone(),
                             PendingCodexApproval {
@@ -1165,6 +1252,7 @@ impl AgentDriver for CodexDriver {
                                 tool,
                                 summary,
                                 args: params,
+                                prompt_kind: Some(prompt_kind),
                             })
                             .await;
                     } else {
@@ -1195,8 +1283,9 @@ impl AgentDriver for CodexDriver {
                         }
                         streamed_agent_items.clear();
                         last_usage = None;
+                        compacted_via_item = false;
                     }
-                    "item/agentMessage/delta" => {
+                    "item/agentMessage/delta" | "item/plan/delta" => {
                         if let Some(item_id) = params.get("itemId").and_then(Value::as_str) {
                             streamed_agent_items.insert(item_id.to_string());
                         }
@@ -1206,6 +1295,7 @@ impl AgentDriver for CodexDriver {
                                     turn_id: active_turn.clone(),
                                     channel: DeltaChannel::Assistant,
                                     text: delta.to_string(),
+                                    parent_call_id: None,
                                     raw: None,
                                 })
                                 .await;
@@ -1218,10 +1308,114 @@ impl AgentDriver for CodexDriver {
                                     turn_id: active_turn.clone(),
                                     channel: DeltaChannel::Reasoning,
                                     text: delta.to_string(),
+                                    parent_call_id: None,
                                     raw: None,
                                 })
                                 .await;
                         }
+                    }
+                    "item/reasoning/summaryPartAdded" => {
+                        let _ = tx_out
+                            .send(DriverEvent::MessageDelta {
+                                turn_id: active_turn.clone(),
+                                channel: DeltaChannel::Reasoning,
+                                text: "\n\n".into(),
+                                parent_call_id: None,
+                                raw: None,
+                            })
+                            .await;
+                    }
+                    "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+                        let call_id = params
+                            .get("itemId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("call")
+                            .to_string();
+                        if let Some(delta) = params
+                            .get("delta")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let _ = tx_out
+                                .send(DriverEvent::ToolCallDelta {
+                                    call_id,
+                                    stream: ToolDeltaStream::Output,
+                                    chunk: delta.to_string(),
+                                    replace: false,
+                                })
+                                .await;
+                        }
+                    }
+                    "item/mcpToolCall/progress" => {
+                        let call_id = params
+                            .get("itemId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("call")
+                            .to_string();
+                        if let Some(msg) = params
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let _ = tx_out
+                                .send(DriverEvent::ToolCallDelta {
+                                    call_id,
+                                    stream: ToolDeltaStream::Progress,
+                                    chunk: msg.to_string(),
+                                    replace: false,
+                                })
+                                .await;
+                        }
+                    }
+                    "turn/plan/updated" => {
+                        let explanation = params
+                            .get("explanation")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from);
+                        let items: Vec<PlanItem> = params
+                            .get("plan")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .enumerate()
+                                    .filter_map(|(i, p)| {
+                                        let content = p
+                                            .get("step")
+                                            .or_else(|| p.get("content"))
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())?
+                                            .to_string();
+                                        let status = match p
+                                            .get("status")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("pending")
+                                            .to_ascii_lowercase()
+                                            .as_str()
+                                        {
+                                            "completed" | "done" => PlanItemStatus::Completed,
+                                            "inprogress" | "in_progress" => {
+                                                PlanItemStatus::InProgress
+                                            }
+                                            "cancelled" | "canceled" => PlanItemStatus::Cancelled,
+                                            _ => PlanItemStatus::Pending,
+                                        };
+                                        Some(PlanItem {
+                                            id: Some(format!("step_{}", i + 1)),
+                                            content,
+                                            active_form: None,
+                                            status,
+                                            priority: None,
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let _ = tx_out
+                            .send(DriverEvent::PlanUpdated { explanation, items })
+                            .await;
                     }
                     "item/started" => {
                         if let Some(item) = params.get("item") {
@@ -1242,6 +1436,8 @@ impl AgentDriver for CodexDriver {
                                             call_id,
                                             name: "commandExecution".into(),
                                             input,
+                                            parent_call_id: None,
+                                            tool_kind: Some("bash".into()),
                                             raw: Some(val.clone()),
                                         })
                                         .await;
@@ -1264,20 +1460,31 @@ impl AgentDriver for CodexDriver {
                                             call_id,
                                             name,
                                             input,
+                                            parent_call_id: None,
+                                            tool_kind: Some("mcp".into()),
                                             raw: Some(val.clone()),
                                         })
                                         .await;
                                 }
                                 "fileChange" => {
-                                    let input = item
-                                        .get("changes")
-                                        .cloned()
-                                        .unwrap_or_else(|| item.clone());
+                                    let changes =
+                                        item.get("changes").cloned().unwrap_or(Value::Null);
+                                    let first_path = changes
+                                        .as_array()
+                                        .and_then(|arr| arr.first())
+                                        .and_then(|c| c.get("path").and_then(Value::as_str))
+                                        .map(String::from);
+                                    let input = json!({
+                                        "path": first_path,
+                                        "changes": changes,
+                                    });
                                     let _ = tx_out
                                         .send(DriverEvent::ToolCallStarted {
                                             call_id,
                                             name: "fileChange".into(),
                                             input,
+                                            parent_call_id: None,
+                                            tool_kind: Some("edit".into()),
                                             raw: Some(val.clone()),
                                         })
                                         .await;
@@ -1291,6 +1498,8 @@ impl AgentDriver for CodexDriver {
                                             call_id,
                                             name: "webSearch".into(),
                                             input,
+                                            parent_call_id: None,
+                                            tool_kind: Some("search".into()),
                                             raw: Some(val.clone()),
                                         })
                                         .await;
@@ -1305,12 +1514,49 @@ impl AgentDriver for CodexDriver {
                                         .get("arguments")
                                         .cloned()
                                         .unwrap_or_else(|| item.clone());
+                                    let tool_kind = normalize_tool_kind(&name).map(String::from);
                                     let _ = tx_out
                                         .send(DriverEvent::ToolCallStarted {
                                             call_id,
                                             name,
                                             input,
+                                            parent_call_id: None,
+                                            tool_kind,
                                             raw: Some(val.clone()),
+                                        })
+                                        .await;
+                                }
+                                "collabAgentToolCall" => {
+                                    let tool_name = item
+                                        .get("tool")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("subagent")
+                                        .to_string();
+                                    let input = json!({
+                                        "tool": tool_name,
+                                        "prompt": item.get("prompt").cloned().unwrap_or(Value::Null),
+                                        "receiverThreadIds": item.get("receiverThreadIds").cloned().unwrap_or(Value::Null),
+                                    });
+                                    let _ = tx_out
+                                        .send(DriverEvent::ToolCallStarted {
+                                            call_id,
+                                            name: tool_name,
+                                            input,
+                                            parent_call_id: None,
+                                            tool_kind: Some("subagent".into()),
+                                            raw: Some(val.clone()),
+                                        })
+                                        .await;
+                                }
+                                "contextCompaction" => {
+                                    compacted_via_item = true;
+                                    let _ = tx_out
+                                        .send(DriverEvent::CompactionEvent {
+                                            phase: CompactionPhase::Started,
+                                            trigger: Some("auto".into()),
+                                            tokens_before: None,
+                                            tokens_after: None,
+                                            summary: None,
                                         })
                                         .await;
                                 }
@@ -1327,7 +1573,7 @@ impl AgentDriver for CodexDriver {
                                 .unwrap_or("call")
                                 .to_string();
                             match kind {
-                                "agentMessage" => {
+                                "agentMessage" | "plan" => {
                                     if !streamed_agent_items.contains(&call_id) {
                                         if let Some(text) =
                                             item.get("text").and_then(Value::as_str)
@@ -1338,6 +1584,7 @@ impl AgentDriver for CodexDriver {
                                                         turn_id: active_turn.clone(),
                                                         channel: DeltaChannel::Assistant,
                                                         text: text.to_string(),
+                                                        parent_call_id: None,
                                                         raw: Some(val.clone()),
                                                     })
                                                     .await;
@@ -1362,6 +1609,7 @@ impl AgentDriver for CodexDriver {
                                             call_id,
                                             output,
                                             is_error,
+                                            parent_call_id: None,
                                             raw: Some(val.clone()),
                                         })
                                         .await;
@@ -1383,6 +1631,7 @@ impl AgentDriver for CodexDriver {
                                             call_id,
                                             output,
                                             is_error: status == "failed" || has_err,
+                                            parent_call_id: None,
                                             raw: Some(val.clone()),
                                         })
                                         .await;
@@ -1398,6 +1647,7 @@ impl AgentDriver for CodexDriver {
                                                 .cloned()
                                                 .unwrap_or_else(|| item.clone()),
                                             is_error: status == "failed",
+                                            parent_call_id: None,
                                             raw: Some(val.clone()),
                                         })
                                         .await;
@@ -1417,7 +1667,45 @@ impl AgentDriver for CodexDriver {
                                             is_error: status == "failed"
                                                 || item.get("success").and_then(Value::as_bool)
                                                     == Some(false),
+                                            parent_call_id: None,
                                             raw: Some(val.clone()),
+                                        })
+                                        .await;
+                                }
+                                "collabAgentToolCall" => {
+                                    let status =
+                                        item.get("status").and_then(Value::as_str).unwrap_or("");
+                                    let output = item
+                                        .get("agentsStates")
+                                        .or_else(|| item.get("result"))
+                                        .cloned()
+                                        .unwrap_or_else(|| item.clone());
+                                    let _ = tx_out
+                                        .send(DriverEvent::ToolCallOutput {
+                                            call_id,
+                                            output,
+                                            is_error: status == "failed",
+                                            parent_call_id: None,
+                                            raw: Some(val.clone()),
+                                        })
+                                        .await;
+                                }
+                                "contextCompaction" => {
+                                    compacted_via_item = true;
+                                    let _ = tx_out
+                                        .send(DriverEvent::CompactionEvent {
+                                            phase: CompactionPhase::Completed,
+                                            trigger: Some("auto".into()),
+                                            tokens_before: item
+                                                .get("preTokens")
+                                                .and_then(Value::as_u64),
+                                            tokens_after: item
+                                                .get("postTokens")
+                                                .and_then(Value::as_u64),
+                                            summary: item
+                                                .get("summary")
+                                                .and_then(Value::as_str)
+                                                .map(String::from),
                                         })
                                         .await;
                                 }
@@ -1425,22 +1713,133 @@ impl AgentDriver for CodexDriver {
                             }
                         }
                     }
+                    "thread/compacted" => {
+                        if !compacted_via_item {
+                            let _ = tx_out
+                                .send(DriverEvent::CompactionEvent {
+                                    phase: CompactionPhase::Completed,
+                                    trigger: Some("manual".into()),
+                                    tokens_before: params
+                                        .get("preTokens")
+                                        .and_then(Value::as_u64),
+                                    tokens_after: params
+                                        .get("postTokens")
+                                        .and_then(Value::as_u64),
+                                    summary: params
+                                        .get("summary")
+                                        .and_then(Value::as_str)
+                                        .map(String::from),
+                                })
+                                .await;
+                        }
+                        compacted_via_item = false;
+                    }
                     "thread/tokenUsage/updated" => {
+                        let context_window = params
+                            .pointer("/tokenUsage/modelContextWindow")
+                            .and_then(Value::as_u64);
                         let breakdown = params
                             .pointer("/tokenUsage/last")
                             .or_else(|| params.pointer("/tokenUsage/total"));
                         if let Some(u) = breakdown {
-                            last_usage = Some(TokenUsage {
-                                input_tokens: u
-                                    .get("inputTokens")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0),
-                                output_tokens: u
-                                    .get("outputTokens")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0),
+                            let input_tokens = u
+                                .get("inputTokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let output_tokens = u
+                                .get("outputTokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let cache_read_tokens = u
+                                .get("cachedInputTokens")
+                                .and_then(Value::as_u64)
+                                .filter(|&v| v > 0);
+                            let reasoning_tokens = u
+                                .get("reasoningOutputTokens")
+                                .and_then(Value::as_u64)
+                                .filter(|&v| v > 0);
+                            let context_tokens = u
+                                .get("totalTokens")
+                                .and_then(Value::as_u64)
+                                .or_else(|| {
+                                    let sum = input_tokens + cache_read_tokens.unwrap_or(0);
+                                    (sum > 0).then_some(sum)
+                                });
+                            let usage = TokenUsage {
+                                input_tokens,
+                                output_tokens,
+                                cache_read_tokens,
+                                cache_creation_tokens: None,
+                                reasoning_tokens,
+                                context_tokens,
+                                context_window,
                                 cost_usd: None,
-                            });
+                            };
+                            last_usage = Some(usage.clone());
+                            let _ = tx_out
+                                .send(DriverEvent::ContextUsageUpdated { usage })
+                                .await;
+                        }
+                    }
+                    "account/rateLimits/updated" => {
+                        if let Some(rl) = params.get("rateLimits") {
+                            let primary_pct = rl
+                                .pointer("/primary/usedPercent")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0);
+                            let secondary_pct = rl
+                                .pointer("/secondary/usedPercent")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0);
+                            let no_credits = rl
+                                .pointer("/credits/hasCredits")
+                                .and_then(Value::as_bool)
+                                == Some(false);
+                            if primary_pct >= 90.0 || secondary_pct >= 90.0 || no_credits {
+                                let (status, pct, resets_at_s) = if no_credits {
+                                    ("rejected".to_string(), 100.0, None)
+                                } else if primary_pct >= secondary_pct {
+                                    (
+                                        if primary_pct >= 100.0 {
+                                            "rejected"
+                                        } else {
+                                            "warning"
+                                        }
+                                        .to_string(),
+                                        primary_pct,
+                                        rl.pointer("/primary/resetsAt")
+                                            .and_then(Value::as_i64),
+                                    )
+                                } else {
+                                    (
+                                        if secondary_pct >= 100.0 {
+                                            "rejected"
+                                        } else {
+                                            "warning"
+                                        }
+                                        .to_string(),
+                                        secondary_pct,
+                                        rl.pointer("/secondary/resetsAt")
+                                            .and_then(Value::as_i64),
+                                    )
+                                };
+                                let resets_at_ms = resets_at_s.map(|s| {
+                                    if s > 1_000_000_000_000 { s } else { s * 1000 }
+                                });
+                                let message = if no_credits {
+                                    "Codex account has no remaining credits".to_string()
+                                } else {
+                                    format!("Codex rate limit at {pct:.0}% utilization")
+                                };
+                                let _ = tx_out
+                                    .send(DriverEvent::RateLimitNotice {
+                                        status,
+                                        message: Some(message),
+                                        resets_at_ms,
+                                        utilization: Some(pct / 100.0),
+                                    })
+                                    .await;
+                            }
                         }
                     }
                     "error" => {
@@ -1679,7 +2078,10 @@ fn format_codex_turn_error(err: Option<&Value>) -> String {
     }
 }
 
-fn describe_codex_approval(method: &str, params: &Value) -> (String, String) {
+fn describe_codex_approval(
+    method: &str,
+    params: &Value,
+) -> (String, String, InteractivePromptKind) {
     let reason = params
         .get("reason")
         .and_then(Value::as_str)
@@ -1695,7 +2097,11 @@ fn describe_codex_approval(method: &str, params: &Value) -> (String, String) {
                         .map(|c| format!("Codex requests permission to run `{c}`"))
                 })
                 .unwrap_or_else(|| "Codex requests command execution approval".into());
-            ("commandExecution".into(), summary)
+            (
+                "commandExecution".into(),
+                summary,
+                InteractivePromptKind::ToolPermission,
+            )
         }
         "item/fileChange/requestApproval" | "applyPatchApproval" => {
             let summary = reason
@@ -1707,13 +2113,21 @@ fn describe_codex_approval(method: &str, params: &Value) -> (String, String) {
                         .map(|r| format!("Codex requests file write approval under `{r}`"))
                 })
                 .unwrap_or_else(|| "Codex requests file change approval".into());
-            ("fileChange".into(), summary)
+            (
+                "fileChange".into(),
+                summary,
+                InteractivePromptKind::ToolPermission,
+            )
         }
         "item/permissions/requestApproval" => {
             let summary = reason
                 .map(String::from)
                 .unwrap_or_else(|| "Codex requests additional workspace/network permissions".into());
-            ("permissions".into(), summary)
+            (
+                "permissions".into(),
+                summary,
+                InteractivePromptKind::ToolPermission,
+            )
         }
         "mcpServer/elicitation/request" => {
             let server = params
@@ -1748,11 +2162,27 @@ fn describe_codex_approval(method: &str, params: &Value) -> (String, String) {
                 (None, Some(u)) => format!("Codex requests confirmation for `{tool}` ({u})"),
                 (None, None) => format!("Codex requests permission to run MCP tool `{tool}`"),
             };
-            (tool, summary)
+            let has_form_fields = params
+                .pointer("/requestedSchema/properties")
+                .and_then(Value::as_object)
+                .map(|m| !m.is_empty())
+                .unwrap_or(false);
+            let prompt_kind = if has_form_fields {
+                InteractivePromptKind::Form {
+                    title: Some(summary.clone()),
+                    schema: params
+                        .get("requestedSchema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                }
+            } else {
+                InteractivePromptKind::ToolPermission
+            };
+            (tool, summary, prompt_kind)
         }
-        "item/tool/requestUserInput" => {
-            let questions = params.get("questions").and_then(Value::as_array);
-            let tool = questions
+        "item/tool/requestUserInput" | "tool/requestUserInput" => {
+            let raw_questions = params.get("questions").and_then(Value::as_array);
+            let tool = raw_questions
                 .and_then(|qs| qs.first())
                 .and_then(|q| q.get("header"))
                 .and_then(Value::as_str)
@@ -1761,29 +2191,83 @@ fn describe_codex_approval(method: &str, params: &Value) -> (String, String) {
                 .unwrap_or("requestUserInput")
                 .to_string();
             let mut parts: Vec<String> = Vec::new();
-            if let Some(qs) = questions {
-                for q in qs {
-                    if let Some(text) = q
+            let mut structured_questions: Vec<InteractiveQuestion> = Vec::new();
+            if let Some(qs) = raw_questions {
+                for (idx, q) in qs.iter().enumerate() {
+                    let qid = q
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("q_{idx}"));
+                    let header = q
+                        .get("header")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let text = q
                         .get("question")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                    {
-                        let opts: Vec<&str> = q
-                            .get("options")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|o| o.get("label").and_then(Value::as_str))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if opts.is_empty() {
-                            parts.push(text.to_string());
+                        .unwrap_or("")
+                        .to_string();
+                    let options: Vec<InteractiveQuestionOption> = q
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|o| {
+                                    let label = o
+                                        .get("label")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())?
+                                        .to_string();
+                                    let description = o
+                                        .get("description")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(String::from);
+                                    Some(InteractiveQuestionOption { label, description })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !text.is_empty() {
+                        let opt_labels: Vec<&str> =
+                            options.iter().map(|o| o.label.as_str()).collect();
+                        if opt_labels.is_empty() {
+                            parts.push(text.clone());
                         } else {
-                            parts.push(format!("{text} [{}]", opts.join(" / ")));
+                            parts.push(format!("{text} [{}]", opt_labels.join(" / ")));
                         }
                     }
+                    let multi_select = q
+                        .get("multiSelect")
+                        .or_else(|| q.get("multi_select"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let allow_other = q
+                        .get("isOther")
+                        .or_else(|| q.get("allowOther"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    structured_questions.push(InteractiveQuestion {
+                        id: qid,
+                        header,
+                        prompt: if text.is_empty() {
+                            "Select an option".into()
+                        } else {
+                            text
+                        },
+                        options,
+                        multi_select,
+                        allow_other,
+                    });
                 }
             }
             let summary = if parts.is_empty() {
@@ -1791,18 +2275,84 @@ fn describe_codex_approval(method: &str, params: &Value) -> (String, String) {
             } else {
                 parts.join(" · ")
             };
-            (tool, summary)
+            let prompt_kind = if structured_questions.is_empty() {
+                InteractivePromptKind::ToolPermission
+            } else {
+                InteractivePromptKind::Questions {
+                    questions: structured_questions,
+                }
+            };
+            (tool, summary, prompt_kind)
         }
         other => (
             other.to_string(),
             reason
                 .map(String::from)
                 .unwrap_or_else(|| "Codex requests approval".into()),
+            InteractivePromptKind::ToolPermission,
         ),
     }
 }
 
+fn extract_answer_list(val: &Value) -> Vec<String> {
+    if let Some(s) = val.as_str() {
+        return vec![s.to_string()];
+    }
+    if let Some(arr) = val.as_array() {
+        return arr
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+    }
+    if let Some(inner) = val.get("answers").and_then(Value::as_array) {
+        return inner
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+    }
+    Vec::new()
+}
+
 fn build_codex_user_input_response(orig_params: &Value, decision: &ApprovalDecision) -> Value {
+    if let ApprovalDecision::Submit { answers, .. } = decision {
+        let mut out = serde_json::Map::new();
+        let src_map = answers.as_object();
+        if let Some(questions) = orig_params.get("questions").and_then(Value::as_array) {
+            for (idx, q) in questions.iter().enumerate() {
+                let qid = q
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("q_{idx}"));
+                let header = q.get("header").and_then(Value::as_str);
+                let question_text = q.get("question").and_then(Value::as_str);
+                let picked = src_map
+                    .and_then(|m| {
+                        m.get(&qid)
+                            .or_else(|| question_text.and_then(|qt| m.get(qt)))
+                            .or_else(|| header.and_then(|h| m.get(h)))
+                    })
+                    .map(extract_answer_list)
+                    .filter(|v| !v.is_empty());
+                if let Some(vals) = picked {
+                    out.insert(qid, json!({ "answers": vals }));
+                }
+            }
+        }
+        // Pass through any extra keys directly if questions array wasn't present
+        if out.is_empty() {
+            if let Some(m) = src_map {
+                for (k, v) in m {
+                    let vals = extract_answer_list(v);
+                    if !vals.is_empty() {
+                        out.insert(k.clone(), json!({ "answers": vals }));
+                    }
+                }
+            }
+        }
+        return json!({ "answers": out });
+    }
+
     let mut answers = serde_json::Map::new();
     if let Some(questions) = orig_params.get("questions").and_then(Value::as_array) {
         for q in questions {
@@ -1824,7 +2374,10 @@ fn build_codex_user_input_response(orig_params: &Value, decision: &ApprovalDecis
                     .iter()
                     .find(|l| {
                         let lo = l.to_ascii_lowercase();
-                        (lo.contains("allow") || lo.contains("yes") || lo.contains("approve") || lo.contains("once"))
+                        (lo.contains("allow")
+                            || lo.contains("yes")
+                            || lo.contains("approve")
+                            || lo.contains("once"))
                             && !lo.contains("always")
                             && !lo.contains("session")
                     })
@@ -1882,6 +2435,7 @@ fn build_codex_user_input_response(orig_params: &Value, decision: &ApprovalDecis
                         }
                     })
                     .unwrap_or_else(|| "Decline".to_string()),
+                ApprovalDecision::Submit { .. } => unreachable!(),
             };
 
             answers.insert(qid.to_string(), json!({ "answers": [picked] }));

@@ -10,16 +10,26 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use wisp_proto::{
-    ApprovalDecision, DeltaChannel, DriverHealth, ModelOption, PromptMode, TokenUsage, new_turn_id,
+    ApprovalDecision, CompactionPhase, DeltaChannel, DriverHealth, InteractivePromptKind,
+    InteractiveQuestion, InteractiveQuestionOption, ModelOption, PlanItem, PlanItemStatus,
+    PromptMode, TokenUsage, ToolDeltaStream, new_turn_id,
 };
 
 /// Deterministic, zero-cost interactive driver that exercises every wisp actor primitive:
 /// streaming reasoning/assistant tokens, tool calls, blocking approval pauses, mid-turn steering,
-/// cold-wake resume, and inter-agent messaging (`wisp:send <session_id> <message>`).
+/// cold-wake resume, plans, interactive questions, compaction, and inter-agent messaging
+/// (`wisp:send <session_id> <message>`).
 pub struct MockDriver;
 
 enum MockCommand {
-    Prompt { prompt: String, mode: PromptMode },
+    Prompt {
+        prompt: String,
+        mode: PromptMode,
+        attachments: Vec<PathBuf>,
+    },
+    Compact {
+        instructions: Option<String>,
+    },
     Interrupt,
     Shutdown,
 }
@@ -40,7 +50,7 @@ impl DriverHandle for MockHandle {
         &self,
         prompt: &str,
         mode: PromptMode,
-        _attachments: &[PathBuf],
+        attachments: &[PathBuf],
     ) -> Result<()> {
         if mode == PromptMode::Steer {
             self.steer_notes.lock().await.push(prompt.to_string());
@@ -49,6 +59,7 @@ impl DriverHandle for MockHandle {
             .send(MockCommand::Prompt {
                 prompt: prompt.to_string(),
                 mode,
+                attachments: attachments.to_vec(),
             })
             .await
             .map_err(|_| anyhow::anyhow!("mock actor loop stopped"))
@@ -77,6 +88,15 @@ impl DriverHandle for MockHandle {
         Ok(true)
     }
 
+    async fn compact(&self, instructions: Option<&str>) -> Result<()> {
+        self.cmd_tx
+            .send(MockCommand::Compact {
+                instructions: instructions.map(String::from),
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("mock actor loop stopped"))
+    }
+
     async fn interrupt(&self) -> Result<()> {
         *self.interrupted.lock().await = true;
         let _ = self.cmd_tx.try_send(MockCommand::Interrupt);
@@ -97,11 +117,13 @@ impl AgentDriver for MockDriver {
 
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
-            description: "Built-in interactive simulator (streaming, tools, approvals, steer, messaging)",
+            description: "Built-in interactive simulator (streaming, tools, approvals, steer, plans, compaction, messaging)",
             structured_events: true,
             approvals: true,
             mid_turn_steer: true,
             native_teleport: true,
+            supports_compaction: true,
+            supports_images: true,
         }
     }
 
@@ -188,6 +210,8 @@ impl AgentDriver for MockDriver {
 
             let mut allow_session_tools = false;
             let mut turn_counter: u32 = 0;
+            let mut simulated_context: u64 = 4_200;
+            const MOCK_CONTEXT_WINDOW: u64 = 200_000;
 
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
@@ -196,7 +220,56 @@ impl AgentDriver for MockDriver {
                         *interrupted_clone.lock().await = false;
                         continue;
                     }
-                    MockCommand::Prompt { prompt, mode } => {
+                    MockCommand::Compact { instructions } => {
+                        let pre = simulated_context;
+                        let _ = event_tx
+                            .send(DriverEvent::CompactionEvent {
+                                phase: CompactionPhase::Started,
+                                trigger: Some("manual".into()),
+                                tokens_before: Some(pre),
+                                tokens_after: None,
+                                summary: instructions.clone(),
+                            })
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        let post = (pre / 4).max(1_200);
+                        simulated_context = post;
+                        let summary = match instructions {
+                            Some(inst) if !inst.trim().is_empty() => {
+                                format!("Compacted conversation focusing on: {}", inst.trim())
+                            }
+                            _ => "Summarized earlier turns and tool outputs.".into(),
+                        };
+                        let _ = event_tx
+                            .send(DriverEvent::CompactionEvent {
+                                phase: CompactionPhase::Completed,
+                                trigger: Some("manual".into()),
+                                tokens_before: Some(pre),
+                                tokens_after: Some(post),
+                                summary: Some(summary),
+                            })
+                            .await;
+                        let _ = event_tx
+                            .send(DriverEvent::ContextUsageUpdated {
+                                usage: TokenUsage {
+                                    input_tokens: post,
+                                    output_tokens: 0,
+                                    cache_read_tokens: None,
+                                    cache_creation_tokens: None,
+                                    reasoning_tokens: None,
+                                    context_tokens: Some(post),
+                                    context_window: Some(MOCK_CONTEXT_WINDOW),
+                                    cost_usd: Some(0.0),
+                                },
+                            })
+                            .await;
+                        continue;
+                    }
+                    MockCommand::Prompt {
+                        prompt,
+                        mode,
+                        attachments,
+                    } => {
                         if mode == PromptMode::Steer {
                             // If a steer arrived while idle, treat it as a normal turn
                             let mut notes = steer_clone.lock().await;
@@ -256,6 +329,7 @@ impl AgentDriver for MockDriver {
                                     turn_id: turn_id.clone(),
                                     channel: DeltaChannel::Reasoning,
                                     text: chunk,
+                                    parent_call_id: None,
                                     raw: None,
                                 })
                                 .await;
@@ -287,6 +361,8 @@ impl AgentDriver for MockDriver {
                                             "target_session": target,
                                             "body": body,
                                         }),
+                                        parent_call_id: None,
+                                        tool_kind: Some("mcp".into()),
                                         raw: None,
                                     })
                                     .await;
@@ -304,6 +380,7 @@ impl AgentDriver for MockDriver {
                                             "target_session": target,
                                         }),
                                         is_error: false,
+                                        parent_call_id: None,
                                         raw: None,
                                     })
                                     .await;
@@ -317,9 +394,109 @@ impl AgentDriver for MockDriver {
                                     ),
                                 )
                                 .await;
-                                finish_turn(&event_tx, turn_id, &prompt).await;
+                                simulated_context += 1_200;
+                                finish_turn(
+                                    &event_tx,
+                                    turn_id,
+                                    &prompt,
+                                    simulated_context,
+                                    MOCK_CONTEXT_WINDOW,
+                                )
+                                .await;
                                 continue;
                             }
+                        }
+
+                        // 2b. Optional demo triggers: `wisp:plan` and `wisp:ask`
+                        if lower.contains("wisp:plan") {
+                            let _ = event_tx
+                                .send(DriverEvent::PlanUpdated {
+                                    explanation: Some("Simulated implementation plan".into()),
+                                    items: vec![
+                                        PlanItem {
+                                            id: Some("1".into()),
+                                            content: "Inspect workspace structure".into(),
+                                            active_form: Some("Inspecting workspace".into()),
+                                            status: PlanItemStatus::Completed,
+                                            priority: Some("high".into()),
+                                        },
+                                        PlanItem {
+                                            id: Some("2".into()),
+                                            content: "Verify tests and build".into(),
+                                            active_form: Some("Verifying tests".into()),
+                                            status: PlanItemStatus::InProgress,
+                                            priority: Some("medium".into()),
+                                        },
+                                        PlanItem {
+                                            id: Some("3".into()),
+                                            content: "Summarize changes".into(),
+                                            active_form: None,
+                                            status: PlanItemStatus::Pending,
+                                            priority: None,
+                                        },
+                                    ],
+                                })
+                                .await;
+                        }
+
+                        if lower.contains("wisp:ask") {
+                            let vendor_req_id = format!("mock_ask_{}", ulid::Ulid::new());
+                            let (tx, rx) = oneshot::channel();
+                            approvals_clone
+                                .lock()
+                                .await
+                                .insert(vendor_req_id.clone(), tx);
+                            let _ = event_tx
+                                .send(DriverEvent::ApprovalRequested {
+                                    vendor_request_id: vendor_req_id,
+                                    tool: "AskUserQuestion".into(),
+                                    summary: "Choose target deployment profile".into(),
+                                    args: serde_json::json!({}),
+                                    prompt_kind: Some(InteractivePromptKind::Questions {
+                                        questions: vec![InteractiveQuestion {
+                                            id: "profile".into(),
+                                            header: Some("Profile".into()),
+                                            prompt: "Which build profile should we run?".into(),
+                                            options: vec![
+                                                InteractiveQuestionOption {
+                                                    label: "Debug".into(),
+                                                    description: Some("Fast incremental checks".into()),
+                                                },
+                                                InteractiveQuestionOption {
+                                                    label: "Release".into(),
+                                                    description: Some("Optimized production build".into()),
+                                                },
+                                            ],
+                                            multi_select: false,
+                                            allow_other: true,
+                                        }],
+                                    }),
+                                })
+                                .await;
+                            let picked = match rx.await {
+                                Ok(ApprovalDecision::Submit { answers, .. }) => answers.to_string(),
+                                Ok(ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession) => {
+                                    "Debug".into()
+                                }
+                                _ => "Cancelled".into(),
+                            };
+                            stream_assistant(
+                                &event_tx,
+                                &turn_id,
+                                &interrupted_clone,
+                                &format!("Received your answer: `{picked}`."),
+                            )
+                            .await;
+                            simulated_context += 1_500;
+                            finish_turn(
+                                &event_tx,
+                                turn_id,
+                                &prompt,
+                                simulated_context,
+                                MOCK_CONTEXT_WINDOW,
+                            )
+                            .await;
+                            continue;
                         }
 
                         // 3. Always demonstrate a safe read tool call
@@ -332,6 +509,8 @@ impl AgentDriver for MockDriver {
                                     "path": ctx.workspace_path.display().to_string(),
                                     "mode": "git_status",
                                 }),
+                                parent_call_id: None,
+                                tool_kind: Some("read".into()),
                                 raw: None,
                             })
                             .await;
@@ -344,8 +523,10 @@ impl AgentDriver for MockDriver {
                                     "branch": "main",
                                     "clean": true,
                                     "handoff_present": ctx.handoff_context.is_some(),
+                                    "attachments": attachments.len(),
                                 }),
                                 is_error: false,
+                                parent_call_id: None,
                                 raw: None,
                             })
                             .await;
@@ -386,6 +567,7 @@ impl AgentDriver for MockDriver {
                                             "command": bash_cmd,
                                             "cwd": ctx.workspace_path.display().to_string(),
                                         }),
+                                        prompt_kind: Some(InteractivePromptKind::ToolPermission),
                                     })
                                     .await;
 
@@ -400,6 +582,15 @@ impl AgentDriver for MockDriver {
                                         allow_session_tools = true;
                                         approval_note =
                                             "Approval granted (Allow Session). ".to_string();
+                                    }
+                                    Ok(ApprovalDecision::Submit {
+                                        persist_session, ..
+                                    }) => {
+                                        approved = true;
+                                        if persist_session {
+                                            allow_session_tools = true;
+                                        }
+                                        approval_note = "Approval submitted. ".to_string();
                                     }
                                     Ok(ApprovalDecision::Deny { reason }) => {
                                         approved = false;
@@ -431,7 +622,17 @@ impl AgentDriver for MockDriver {
                                         call_id: call_id.clone(),
                                         name: "bash".into(),
                                         input: serde_json::json!({ "command": bash_cmd }),
+                                        parent_call_id: None,
+                                        tool_kind: Some("bash".into()),
                                         raw: None,
+                                    })
+                                    .await;
+                                let _ = event_tx
+                                    .send(DriverEvent::ToolCallDelta {
+                                        call_id: call_id.clone(),
+                                        stream: ToolDeltaStream::Output,
+                                        chunk: "Running requested action...\n".into(),
+                                        replace: false,
                                     })
                                     .await;
                                 tokio::time::sleep(Duration::from_millis(220)).await;
@@ -443,6 +644,7 @@ impl AgentDriver for MockDriver {
                                             "stdout": "Action completed cleanly.\n",
                                         }),
                                         is_error: false,
+                                        parent_call_id: None,
                                         raw: None,
                                     })
                                     .await;
@@ -462,15 +664,20 @@ impl AgentDriver for MockDriver {
                                 steers.join(" | ")
                             )
                         };
+                        let attach_suffix = if attachments.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (received {} attachment(s))", attachments.len())
+                        };
 
                         let reply = if !approval_note.is_empty() {
                             format!(
-                                "{approval_note}Completed turn #{turn_counter} for \"{}\".{steer_suffix}",
+                                "{approval_note}Completed turn #{turn_counter} for \"{}\"{attach_suffix}.{steer_suffix}",
                                 truncate(&prompt, 72)
                             )
                         } else {
                             format!(
-                                "Here's a quick look at what you can do in **wisp** (`{}`):\n\n- **Run real agents:** Switch to Claude Code, Codex, or Pi from **+ New Session** (or set them up in **Agents**).\n- **Review & ship code:** Open **Changes** to view live git diffs, revert files, or commit.\n- **Terminal & preview:** Open a shell in **Terminal**, or preview a local dev server in **Preview**.\n- **Try an approval prompt:** Ask me to run `bash` or `deploy` to see how tool approvals work across desktop and phone.{steer_suffix}",
+                                "Here's a quick look at what you can do in **wisp** (`{}`){attach_suffix}:\n\n- **Run real agents:** Switch to Claude Code, Codex, Antigravity, or Pi from **+ New Session** (or set them up in **Agents**).\n- **Review & ship code:** Open **Changes** to view live git diffs, revert files, or commit.\n- **Terminal & preview:** Open a shell in **Terminal**, or preview a local dev server in **Preview**.\n- **Try an approval prompt:** Ask me to run `bash` or `deploy` (or try `wisp:plan` / `wisp:ask`) to see approvals and plans across desktop and phone.{steer_suffix}",
                                 ctx.workspace_path.display()
                             )
                         };
@@ -481,14 +688,23 @@ impl AgentDriver for MockDriver {
                         } else {
                             "end_turn"
                         };
+                        let in_toks = (prompt.len() as u64 / 4).max(16);
+                        let out_toks = (reply.len() as u64 / 4).max(24);
+                        simulated_context = simulated_context.saturating_add(in_toks + out_toks + 1_800);
+                        let usage = TokenUsage {
+                            input_tokens: in_toks,
+                            output_tokens: out_toks,
+                            cache_read_tokens: None,
+                            cache_creation_tokens: None,
+                            reasoning_tokens: None,
+                            context_tokens: Some(simulated_context),
+                            context_window: Some(MOCK_CONTEXT_WINDOW),
+                            cost_usd: Some(0.0),
+                        };
                         let _ = event_tx
                             .send(DriverEvent::TurnCompleted {
                                 turn_id,
-                                usage: Some(TokenUsage {
-                                    input_tokens: (prompt.len() as u64 / 4).max(16),
-                                    output_tokens: (reply.len() as u64 / 4).max(24),
-                                    cost_usd: Some(0.0),
-                                }),
+                                usage: Some(usage),
                                 stop_reason: stop.into(),
                                 raw: None,
                             })
@@ -534,6 +750,7 @@ async fn stream_assistant(
                 turn_id: turn_id.to_string(),
                 channel: DeltaChannel::Assistant,
                 text: chunk,
+                parent_call_id: None,
                 raw: None,
             })
             .await;
@@ -541,13 +758,24 @@ async fn stream_assistant(
     }
 }
 
-async fn finish_turn(event_tx: &mpsc::Sender<DriverEvent>, turn_id: String, prompt: &str) {
+async fn finish_turn(
+    event_tx: &mpsc::Sender<DriverEvent>,
+    turn_id: String,
+    prompt: &str,
+    context_tokens: u64,
+    context_window: u64,
+) {
     let _ = event_tx
         .send(DriverEvent::TurnCompleted {
             turn_id,
             usage: Some(TokenUsage {
                 input_tokens: (prompt.len() as u64 / 4).max(12),
                 output_tokens: 32,
+                cache_read_tokens: None,
+                cache_creation_tokens: None,
+                reasoning_tokens: None,
+                context_tokens: Some(context_tokens),
+                context_window: Some(context_window),
                 cost_usd: Some(0.0),
             }),
             stop_reason: "end_turn".into(),

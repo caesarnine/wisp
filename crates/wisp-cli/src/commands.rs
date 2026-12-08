@@ -43,7 +43,7 @@ fn resolve_cli_local_path(raw: &str) -> String {
 }
 
 pub fn pick_best_driver(drivers: &[DriverDescriptor]) -> String {
-    const PREFERENCE: &[&str] = &["claude", "codex", "pi", "acp"];
+    const PREFERENCE: &[&str] = &["claude", "codex", "antigravity", "pi", "acp"];
     for name in PREFERENCE {
         if drivers
             .iter()
@@ -61,11 +61,16 @@ pub fn pick_best_driver(drivers: &[DriverDescriptor]) -> String {
     "mock".to_string()
 }
 
-pub async fn cmd_peers(client: &DaemonClient) -> Result<()> {
+pub async fn cmd_peers(client: &DaemonClient, revoke: Option<String>) -> Result<()> {
+    if let Some(peer_id) = revoke {
+        client.delete(&format!("/api/peers/{peer_id}")).await?;
+        println!("Revoked peer {peer_id}");
+        return Ok(());
+    }
     let peers: Vec<PeerInfo> = client.get_json("/api/peers").await?;
     println!(
-        "{:<16} {:<8} {:<8} {:<16} {}",
-        "MACHINE", "STATUS", "ROLE", "ID", "AGENTS"
+        "{:<18} {:<8} {:<8} {:<16} {}",
+        "MACHINE / CLIENT", "STATUS", "ROLE", "ID", "AGENTS"
     );
     for p in peers {
         let status = if p.is_local {
@@ -82,13 +87,15 @@ pub async fn cmd_peers(client: &DaemonClient) -> Result<()> {
             .filter(|d| d.available && d.name != "mock")
             .map(|d| d.name.as_str())
             .collect();
-        let agents_str = if drv.is_empty() {
+        let agents_str = if !p.role.hosts_sessions() {
+            "remote client".to_string()
+        } else if drv.is_empty() {
             "demo".to_string()
         } else {
             drv.join(", ")
         };
         println!(
-            "{:<16} {:<8} {:<8} {:<16} {}",
+            "{:<18} {:<8} {:<8} {:<16} {}",
             p.label,
             status,
             p.role.as_str(),
@@ -99,7 +106,14 @@ pub async fn cmd_peers(client: &DaemonClient) -> Result<()> {
     Ok(())
 }
 
-pub async fn cmd_pair(client: &DaemonClient, ttl: u64, approve: Option<String>) -> Result<()> {
+pub async fn cmd_pair(
+    client: &DaemonClient,
+    ttl: u64,
+    approve: Option<String>,
+    web: bool,
+    role: Option<String>,
+    web_app_url: Option<String>,
+) -> Result<()> {
     if let Some(code_or_id) = approve {
         let lan: serde_json::Value = client.get_json("/api/lan/peers").await?;
         let pending: Vec<PendingLanPairRequest> = serde_json::from_value(
@@ -126,8 +140,36 @@ pub async fn cmd_pair(client: &DaemonClient, ttl: u64, approve: Option<String>) 
         return Ok(());
     }
 
+    if web {
+        let chosen_role = role.unwrap_or_else(|| "client".to_string());
+        let resp: serde_json::Value = client
+            .post_json(
+                "/api/pair/web",
+                &serde_json::json!({
+                    "ttl_secs": ttl,
+                    "role": chosen_role,
+                    "web_app_url": web_app_url,
+                }),
+            )
+            .await?;
+        let pair_url = resp["pair_url"].as_str().unwrap_or("");
+        let ticket = resp["ticket"].as_str().unwrap_or("");
+        println!(
+            "Open this zero-knowledge Iroh link in any browser (valid {ttl}s, role: {chosen_role}):\n"
+        );
+        println!("  {pair_url}\n");
+        println!("Or paste the compact ticket directly:\n");
+        println!("  {ticket}\n");
+        println!("Tip: The static site connects end-to-end encrypted over Iroh QUIC — no server ever sees your sessions or tokens.");
+        return Ok(());
+    }
+
+    let chosen_role = role.unwrap_or_else(|| "owner".to_string());
     let resp: serde_json::Value = client
-        .post_json("/api/pair", &serde_json::json!({ "ttl_secs": ttl }))
+        .post_json(
+            "/api/pair",
+            &serde_json::json!({ "ttl_secs": ttl, "role": chosen_role }),
+        )
         .await?;
     let join_cmd = resp["join_command"]
         .as_str()
@@ -140,7 +182,7 @@ pub async fn cmd_pair(client: &DaemonClient, ttl: u64, approve: Option<String>) 
         println!("On a fresh Linux/macOS server (installs + starts + joins in one shot):\n");
         println!("  {boot_cmd}\n");
     }
-    println!("Tip: If you have SSH access, run `wisp add-node user@server` from here instead.");
+    println!("Tip: Use `wisp pair --web` for a browser Iroh link, or `wisp add-node user@server` over SSH.");
     Ok(())
 }
 
@@ -207,7 +249,7 @@ pub async fn cmd_spawn(
             let picked = pick_best_driver(&drivers);
             if picked == "mock" {
                 eprintln!(
-                    "Note: no coding agent ready yet — starting demo agent. Run `wisp setup` to configure Claude or Codex."
+                    "Note: no coding agent ready yet — starting demo agent. Run `wisp setup` to configure Claude, Codex, or Antigravity."
                 );
             }
             picked
@@ -270,7 +312,7 @@ pub async fn cmd_ls(client: &DaemonClient) -> Result<()> {
         );
     } else {
         println!(
-            "{:<32} {:<14} {:<8} {:<16} {:<5} {}",
+            "{:<32} {:<14} {:<12} {:<16} {:<5} {}",
             "SESSION ID", "MACHINE", "AGENT", "STATE", "WAIT", "TITLE"
         );
         for s in sessions {
@@ -280,7 +322,7 @@ pub async fn cmd_ls(client: &DaemonClient) -> Result<()> {
                 "-".to_string()
             };
             println!(
-                "{:<32} {:<14} {:<8} {:<16} {:<5} {}",
+                "{:<32} {:<14} {:<12} {:<16} {:<5} {}",
                 s.session_id,
                 if s.owner_name.is_empty() {
                     "local"
@@ -468,6 +510,21 @@ pub async fn cmd_send(
         )
         .await?;
     println!("Sent prompt (event #{})", ev.seq);
+    Ok(())
+}
+
+pub async fn cmd_compact(
+    client: &DaemonClient,
+    session_id: String,
+    instructions: Option<String>,
+) -> Result<()> {
+    client
+        .post_json_no_content(
+            &format!("/api/sessions/{session_id}/compact"),
+            &serde_json::json!({ "instructions": instructions }),
+        )
+        .await?;
+    println!("Requested context compaction for {session_id}");
     Ok(())
 }
 

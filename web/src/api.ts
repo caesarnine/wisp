@@ -201,7 +201,8 @@ export function formatPermissionDesc(mode: string): string {
 export function formatEffortLabel(level: string | null | undefined): string {
   if (!level) return "Default";
   const clean = level.trim().toLowerCase();
-  if (clean === "xhigh") return "Max";
+  if (clean === "xhigh") return "Extra";
+  if (clean === "max") return "Max";
   return clean.charAt(0).toUpperCase() + clean.slice(1);
 }
 
@@ -256,7 +257,19 @@ export function humanizeModelId(rawId: string | null | undefined): string {
     return s.toLowerCase();
   }
 
-  // Gemini family: gemini-2.5-pro, gemini-2.5-flash
+  // Gemini Pro Orchestrator (Antigravity)
+  if (/^gemini-pro-orchestrator(?:-(.+))?$/i.test(s)) {
+    const m = s.match(/^gemini-pro-orchestrator(?:-(.+))?$/i);
+    const suffix = m?.[1]
+      ? ` ${m[1]
+          .split("-")
+          .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+          .join(" ")}`
+      : "";
+    return `Gemini Pro Orchestrator${suffix}`;
+  }
+
+  // Gemini family: gemini-2.5-pro, gemini-3-flash, gemini-4-neon
   const geminiMatch = s.match(/^gemini-(\d+(?:[.-]\d+)?)(?:-(.+))?$/i);
   if (geminiMatch) {
     const ver = geminiMatch[1].replace(/-/g, ".");
@@ -364,6 +377,8 @@ export function driverShortTag(driver: string): string {
       return "claude";
     case "codex":
       return "codex";
+    case "antigravity":
+      return "agy";
     case "pi":
       return "pi";
     case "acp":
@@ -375,6 +390,11 @@ export function driverShortTag(driver: string): string {
     default:
       return driver;
   }
+}
+
+export function peerHostsSessions(peer: Pick<PeerInfo, "role"> | null | undefined): boolean {
+  if (!peer) return false;
+  return peer.role === "owner" || peer.role === "server" || peer.role === "delegate";
 }
 
 export function extractSemver(raw: string | null | undefined): string | null {
@@ -423,6 +443,10 @@ export function sortPeers(peers: Iterable<PeerInfo>): PeerInfo[] {
 }
 
 export function pickDefaultDriver(drivers: DriverDescriptor[]): string {
+  for (const pref of ["claude", "codex", "antigravity", "pi", "acp"]) {
+    const hit = drivers.find((d) => d.name === pref && (d.health === "ready" || d.available));
+    if (hit) return hit.name;
+  }
   const ready = drivers.find((d) => d.name !== "mock" && (d.health === "ready" || d.available));
   if (ready) return ready.name;
   const real = drivers.find((d) => d.name !== "mock");

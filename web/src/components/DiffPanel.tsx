@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { api, formatBytes, formatWorkspaceTail } from "../api";
+import { formatBytes, formatWorkspaceTail } from "../api";
 import { useStore } from "../store";
 import {
   buildSplitRows,
@@ -57,6 +57,7 @@ function statusTag(st: string): { letter: string; color: string } {
 export function DiffPanel({ mobile = false }: { mobile?: boolean }) {
   const {
     activeSession,
+    transport,
     diffBySession,
     diffLoading,
     diffScope,
@@ -211,10 +212,7 @@ export function DiffPanel({ mobile = false }: { mobile?: boolean }) {
 
   const handleRevert = async (filePath: string) => {
     try {
-      await api(`/api/sessions/${encodeURIComponent(sid)}/revert`, {
-        method: "POST",
-        body: JSON.stringify({ path: filePath }),
-      });
+      await transport.revertFile(sid, filePath);
       setConfirmRevertFile(null);
       showToast(`Reverted ${filePath}`);
       await refreshDiff(sid, diffScope);
@@ -229,13 +227,7 @@ export function DiffPanel({ mobile = false }: { mobile?: boolean }) {
     setCommitting(true);
     try {
       const paths = commitSelectedFile ? [commitSelectedFile] : [];
-      const res = await api<{ commit_hash: string; summary: string }>(
-        `/api/sessions/${encodeURIComponent(sid)}/commit`,
-        {
-          method: "POST",
-          body: JSON.stringify({ message: commitMsg.trim(), paths }),
-        }
-      );
+      const res = await transport.commitWorkspace(sid, commitMsg.trim(), paths);
       setCommitMsg("");
       setCommitSelectedFile(null);
       showToast(`Committed ${res.commit_hash.slice(0, 8)} — ${res.summary}`);
@@ -251,9 +243,7 @@ export function DiffPanel({ mobile = false }: { mobile?: boolean }) {
     if (pushing) return;
     setPushing(true);
     try {
-      const res = await api<{ summary: string }>(`/api/sessions/${encodeURIComponent(sid)}/push`, {
-        method: "POST",
-      });
+      const res = await transport.pushWorkspace(sid);
       showToast(res.summary || "Pushed branch");
       await refreshDiff(sid, diffScope);
     } catch (err) {
@@ -268,13 +258,7 @@ export function DiffPanel({ mobile = false }: { mobile?: boolean }) {
     if (pulling) return;
     setPulling(true);
     try {
-      const res = await api<{ files_changed: number; patch_bytes: number; applied_to: string }>(
-        `/api/sessions/${encodeURIComponent(sid)}/pull-back`,
-        {
-          method: "POST",
-          body: JSON.stringify({ target_path: pullTarget.trim() || null }),
-        }
-      );
+      const res = await transport.pullBackWorkspace(sid, pullTarget.trim() || null);
       setPullOpen(false);
       showToast(
         `Pulled ${res.files_changed} file(s) (${formatBytes(res.patch_bytes)}) → ${formatWorkspaceTail(res.applied_to) || res.applied_to}`

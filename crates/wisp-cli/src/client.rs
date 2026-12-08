@@ -85,6 +85,20 @@ impl DaemonClient {
         ok.json::<T>().await.context("invalid JSON response from wisp")
     }
 
+    pub async fn post_json_no_content<B: Serialize + ?Sized>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<()> {
+        let resp = self
+            .apply_auth(self.http.post(self.url(path)).json(body))
+            .send()
+            .await
+            .map_err(|e| self.connect_err(e))?;
+        check_response(resp).await?;
+        Ok(())
+    }
+
     pub async fn patch_json<B: Serialize + ?Sized, T: DeserializeOwned>(
         &self,
         path: &str,

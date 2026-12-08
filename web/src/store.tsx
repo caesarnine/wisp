@@ -1,10 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { api, recordRecentFolder, sortPeers } from "./api";
+import { peerHostsSessions, recordRecentFolder, sortPeers } from "./api";
+import { getTransport, initTransport, type PairedIrohNode, type SpawnSessionRequest, type WispTransport } from "./transport";
 import type {
   ApprovalDecision,
+  BlobAttachment,
   DiscoveredLanPeer,
   DriverDescriptor,
-  DriverUpdateInfo,
   EventRecord,
   InlineDiffComment,
   InspectTarget,
@@ -43,16 +44,22 @@ export type ConnectModalState =
   | { tab: "machines" | "agents" | "phone"; setupAction?: { driver: string; action: string; label: string; nodeId: string | null } };
 
 interface StoreContextValue {
-  // Core control plane
+  // Transport & Control plane
+  transport: WispTransport;
+  transportReady: boolean;
+  irohPairedNodes: PairedIrohNode[];
   info: NodeInfo | null;
   settings: UserSettings;
   auth: RemoteAuthStatus | null;
   authRequired: boolean;
   peers: Map<string, PeerInfo>;
   sortedPeers: PeerInfo[];
+  hostPeers: PeerInfo[];
+  clientPeers: PeerInfo[];
   sessions: Map<string, SessionSummary>;
   sessionsLoaded: boolean;
   eventsBySession: Map<string, EventRecord[]>;
+  toolDeltasBySession: Map<string, Map<string, string>>;
   approvalsBySession: Map<string, PendingApproval[]>;
   tunnels: PortTunnelInfo[];
   lanPeers: DiscoveredLanPeer[];
@@ -123,6 +130,7 @@ interface StoreContextValue {
   addComposerComment: (c: Omit<InlineDiffComment, "id">) => void;
   removeComposerComment: (id: string) => void;
   composerImages: PastedImage[];
+  uploadComposerImage: (file: Blob, fileName?: string) => Promise<void>;
   addComposerImage: (img: Omit<PastedImage, "id">) => void;
   removeComposerImage: (id: string) => void;
   routeTarget: RouteTarget | null;
@@ -152,20 +160,14 @@ interface StoreContextValue {
   // Actions
   selectSession: (sessionId: string | null) => Promise<void>;
   getPeerDrivers: (nodeId?: string | null) => DriverDescriptor[];
-  spawnSession: (req: {
-    node_id?: string | null;
-    title?: string | null;
-    driver: string;
-    model?: string | null;
-    effort?: string | null;
-    permission_mode?: string | null;
-    workspace: { path: string; repo_url?: string | null };
-    initial_prompt?: string | null;
-    isolate_worktree?: boolean;
-    branch?: string | null;
-    parent_session_id?: string | null;
-  }) => Promise<SessionSummary>;
-  sendPrompt: (sessionId: string, text: string, mode?: PromptMode) => Promise<void>;
+  spawnSession: (req: SpawnSessionRequest) => Promise<SessionSummary>;
+  sendPrompt: (
+    sessionId: string,
+    text: string,
+    mode?: PromptMode,
+    attachments?: BlobAttachment[]
+  ) => Promise<void>;
+  compactSession: (sessionId: string, instructions?: string | null) => Promise<void>;
   interruptSession: (sessionId: string) => Promise<void>;
   hibernateSession: (sessionId: string) => Promise<void>;
   archiveSession: (sessionId: string, archived: boolean) => Promise<void>;
@@ -180,6 +182,7 @@ interface StoreContextValue {
   openInEditor: (sessionId: string, editor?: string) => Promise<void>;
   refreshDiff: (sessionId: string, scope?: "working" | "branch") => Promise<WorkspaceDiffStatus | null>;
   refreshPeers: () => Promise<void>;
+  revokePeer: (endpointId: string, label?: string) => Promise<void>;
   refreshLanPeers: () => Promise<void>;
   refreshAuth: () => Promise<void>;
   refreshTunnels: () => Promise<void>;
@@ -237,7 +240,14 @@ function saveLastSeenSeq(m: Map<string, number>) {
   }
 }
 
+const MAX_TOOL_DELTA_CHARS = 16_000;
+
 export function StoreProvider({ children }: { children: React.ReactNode }) {
+  const [transport, setTransport] = useState<WispTransport>(() => getTransport());
+  const [transportReady, setTransportReady] = useState(false);
+  const [irohPairedNodes, setIrohPairedNodes] = useState<PairedIrohNode[]>([]);
+  const transportRef = useRef<WispTransport>(transport);
+
   const [info, setInfo] = useState<NodeInfo | null>(null);
   const [settings, setSettings] = useState<UserSettings>({
     default_permission_mode: "auto",
@@ -249,6 +259,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [sessions, setSessions] = useState<Map<string, SessionSummary>>(() => new Map());
   const [sessionsLoaded, setSessionsLoaded] = useState(false);
   const [eventsBySession, setEventsBySession] = useState<Map<string, EventRecord[]>>(() => new Map());
+  const [toolDeltasBySession, setToolDeltasBySession] = useState<Map<string, Map<string, string>>>(
+    () => new Map()
+  );
   const [approvalsBySession, setApprovalsBySession] = useState<Map<string, PendingApproval[]>>(() => new Map());
   const [tunnels, setTunnels] = useState<PortTunnelInfo[]>([]);
   const [lanPeers, setLanPeers] = useState<DiscoveredLanPeer[]>([]);
@@ -323,15 +336,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const toastTimerRef = useRef<number | null>(null);
   const toastIdRef = useRef(0);
-  const wsRef = useRef<WebSocket | null>(null);
-  const wsRetryRef = useRef<number | null>(null);
-  const wsRetryDelayRef = useRef(1000);
+  const eventsDisconnectRef = useRef<(() => void) | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
   const sessionsRef = useRef<Map<string, SessionSummary>>(sessions);
   const lastSeenSeqRef = useRef<Map<string, number>>(loadLastSeenSeq());
   const seenApprovalsRef = useRef<Set<string>>(new Set());
   const alertsRef = useRef({ enabled: alertsEnabled, chime: chimeEnabled });
   const workbenchPinnedRef = useRef(workbenchPinned);
+
+  useEffect(() => {
+    transportRef.current = transport;
+  }, [transport]);
 
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
@@ -477,12 +492,68 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const mergeEvents = useCallback((sessionId: string, incoming: EventRecord[]) => {
     if (incoming.length === 0) return;
+
+    // Route ephemeral ToolCallDelta (seq === 0) into live delta buffers; persist seq > 0 in eventsBySession
+    const durable: EventRecord[] = [];
+    const deltas: Array<{ callId: string; chunk: string; replace: boolean }> = [];
+    const completedCalls: string[] = [];
+
+    for (const ev of incoming) {
+      if (ev.kind.type === "tool_call_delta") {
+        deltas.push({
+          callId: ev.kind.call_id,
+          chunk: ev.kind.chunk,
+          replace: Boolean(ev.kind.replace),
+        });
+        continue;
+      }
+      if (ev.kind.type === "tool_call_output") {
+        completedCalls.push(ev.kind.call_id);
+      }
+      if (ev.seq > 0) {
+        durable.push(ev);
+      }
+    }
+
+    if (deltas.length > 0 || completedCalls.length > 0) {
+      setToolDeltasBySession((prev) => {
+        const curMap = prev.get(sessionId);
+        let nextMap: Map<string, string> | undefined;
+        const getOrClone = (): Map<string, string> => {
+          if (!nextMap) nextMap = new Map(curMap || []);
+          return nextMap;
+        };
+        for (const d of deltas) {
+          const m = getOrClone();
+          const prevTxt = d.replace ? "" : m.get(d.callId) || "";
+          const combined = prevTxt + d.chunk;
+          m.set(
+            d.callId,
+            combined.length > MAX_TOOL_DELTA_CHARS
+              ? combined.slice(combined.length - MAX_TOOL_DELTA_CHARS)
+              : combined
+          );
+        }
+        for (const cid of completedCalls) {
+          const active = nextMap ?? curMap;
+          if (active?.has(cid)) {
+            getOrClone().delete(cid);
+          }
+        }
+        if (!nextMap) return prev;
+        const out = new Map(prev);
+        out.set(sessionId, nextMap);
+        return out;
+      });
+    }
+
+    if (durable.length === 0) return;
     setEventsBySession((prev) => {
       const existing = prev.get(sessionId) || [];
       const bySeq = new Map<number, EventRecord>();
       for (const ev of existing) bySeq.set(ev.seq, ev);
       let changed = false;
-      for (const ev of incoming) {
+      for (const ev of durable) {
         if (!bySeq.has(ev.seq)) {
           bySeq.set(ev.seq, ev);
           changed = true;
@@ -498,7 +569,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const refreshApprovals = useCallback(async (sessionId: string) => {
     try {
-      const list = await api<PendingApproval[]>(`/api/sessions/${encodeURIComponent(sessionId)}/approvals`);
+      const list = await transportRef.current.listApprovals(sessionId);
       setApprovalsBySession((prev) => {
         const next = new Map(prev);
         next.set(sessionId, Array.isArray(list) ? list : []);
@@ -514,9 +585,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const sc = scopeOverride || diffScope;
       setDiffLoading(true);
       try {
-        const res = await api<WorkspaceDiffStatus>(
-          `/api/sessions/${encodeURIComponent(sessionId)}/diff?scope=${encodeURIComponent(sc)}`
-        );
+        const res = await transportRef.current.getDiff(sessionId, sc);
         setDiffBySession((prev) => {
           const next = new Map(prev);
           next.set(sessionId, res);
@@ -586,8 +655,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const selectSession = useCallback(
     async (sessionId: string | null) => {
-      // Smooth UX rule: demote PREVIOUS session from "Ready" -> "Open" on switch-away,
-      // NOT the clicked session mid-click so rows never jump under the cursor!
       const prevId = activeSessionIdRef.current;
       if (prevId && prevId !== sessionId) {
         markSessionSeen(prevId);
@@ -604,30 +671,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      // Close inspect tab if switching sessions
       setInspectTarget(null);
       if (workbenchTab === "inspect") {
         setWorkbenchTab("diff");
       }
 
-      // Subscribe over WS + fetch events & approvals & diff summary
       const existing = eventsBySession.get(sessionId) || [];
       const afterSeq = existing.length > 0 ? existing[existing.length - 1].seq : 0;
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(
-          JSON.stringify({ type: "subscribe_session", session_id: sessionId, after_seq: afterSeq })
-        );
-      } else {
-        api<EventRecord[]>(
-          `/api/sessions/${encodeURIComponent(sessionId)}/events?after_seq=${afterSeq}`
-        )
-          .then((evs) => mergeEvents(sessionId, evs))
-          .catch(() => {});
-      }
+      transportRef.current.subscribeSession(sessionId, afterSeq);
+      transportRef.current
+        .listEvents(sessionId, afterSeq)
+        .then((evs) => mergeEvents(sessionId, evs))
+        .catch(() => {});
 
       refreshApprovals(sessionId);
 
-      // Fetch diff status; auto-close diff drawer on clean sessions unless pinned
       refreshDiff(sessionId).then((diff) => {
         if (
           activeSessionIdRef.current === sessionId &&
@@ -644,20 +702,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [eventsBySession, markSessionSeen, mergeEvents, refreshApprovals, refreshDiff, workbenchOpen, workbenchTab]
   );
 
-  // Also demote unread Ready session if user archives or opens New canvas
-  useEffect(() => {
-    const onVisChange = () => {
-      if (document.visibilityState === "hidden" && activeSessionIdRef.current) {
-        markSessionSeen(activeSessionIdRef.current);
-      }
-    };
-    document.addEventListener("visibilitychange", onVisChange);
-    return () => document.removeEventListener("visibilitychange", onVisChange);
-  }, [markSessionSeen]);
-
   const refreshPeers = useCallback(async () => {
     try {
-      const list = await api<PeerInfo[]>("/api/peers");
+      const list = await transportRef.current.listPeers();
       setPeers(() => {
         const m = new Map<string, PeerInfo>();
         for (const p of list || []) m.set(p.endpoint_id, p);
@@ -668,11 +715,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const revokePeer = useCallback(
+    async (endpointId: string, label?: string) => {
+      await transportRef.current.revokePeer(endpointId);
+      setPeers((prev) => {
+        if (!prev.has(endpointId)) return prev;
+        const next = new Map(prev);
+        next.delete(endpointId);
+        return next;
+      });
+      showToast(`Revoked ${label ? `@${label}` : endpointId.slice(0, 12)}`);
+    },
+    [showToast]
+  );
+
   const refreshLanPeers = useCallback(async () => {
     try {
-      const res = await api<{ peers: DiscoveredLanPeer[]; pending_requests: PendingLanPairRequest[] }>(
-        "/api/lan/peers"
-      );
+      const res = await transportRef.current.listLanPeers();
       setLanPeers(Array.isArray(res?.peers) ? res.peers : []);
       setLanPendingRequests(Array.isArray(res?.pending_requests) ? res.pending_requests : []);
     } catch {
@@ -682,7 +741,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const refreshAuth = useCallback(async () => {
     try {
-      const status = await api<RemoteAuthStatus>("/api/auth/status");
+      const status = await transportRef.current.getAuthStatus();
       setAuth(status);
       setAuthRequired(Boolean(status && !status.authenticated));
     } catch {
@@ -692,34 +751,32 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const refreshTunnels = useCallback(async () => {
     try {
-      const list = await api<PortTunnelInfo[]>("/api/tunnels");
+      const list = await transportRef.current.listTunnels();
       setTunnels(Array.isArray(list) ? list : []);
     } catch {
       // ignore
     }
   }, []);
 
-  const refreshDrivers = useCallback(async (nodeId?: string | null) => {
-    try {
-      const drivers = await api<DriverDescriptor[]>("/api/drivers/refresh", {
-        method: "POST",
-        body: JSON.stringify(nodeId ? { node_id: nodeId } : {}),
-      });
-      if (!nodeId) {
-        setInfo((prev) => (prev ? { ...prev, drivers } : prev));
+  const refreshDrivers = useCallback(
+    async (nodeId?: string | null) => {
+      try {
+        const drivers = await transportRef.current.refreshDrivers(nodeId);
+        if (!nodeId) {
+          setInfo((prev) => (prev ? { ...prev, drivers } : prev));
+        }
+        await refreshPeers();
+      } catch (err) {
+        showToast(`Refresh failed: ${(err as Error).message}`);
       }
-      await refreshPeers();
-    } catch (err) {
-      showToast(`Refresh failed: ${(err as Error).message}`);
-    }
-  }, [refreshPeers, showToast]);
+    },
+    [refreshPeers, showToast]
+  );
 
   const checkDriverUpdates = useCallback(async (force = false) => {
     setDriverUpdatesLoading(true);
     try {
-      const list = await api<DriverUpdateInfo[]>("/api/drivers/updates", {
-        method: force ? "POST" : "GET",
-      });
+      const list = await transportRef.current.checkDriverUpdates(force);
       setDriverUpdates(() => {
         const m = new Map<string, string>();
         for (const item of list || []) {
@@ -735,7 +792,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const reloadControlPlane = useCallback(async () => {
-    const authRes = await api<RemoteAuthStatus>("/api/auth/status").catch(() => null);
+    const t = transportRef.current;
+    const authRes = await t.getAuthStatus().catch(() => null);
     if (authRes) {
       setAuth(authRes);
       if (!authRes.authenticated) {
@@ -743,17 +801,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       setAuthRequired(false);
+    } else {
+      setAuthRequired(false);
     }
 
     const [nodeInfo, peerList, sessionList, tunnelList] = await Promise.all([
-      api<NodeInfo>("/api/info"),
-      api<PeerInfo[]>("/api/peers").catch(() => [] as PeerInfo[]),
-      api<SessionSummary[]>("/api/sessions").catch(() => [] as SessionSummary[]),
-      api<PortTunnelInfo[]>("/api/tunnels").catch(() => [] as PortTunnelInfo[]),
+      t.getInfo().catch(() => null),
+      t.listPeers().catch(() => [] as PeerInfo[]),
+      t.listSessions().catch(() => [] as SessionSummary[]),
+      t.listTunnels().catch(() => [] as PortTunnelInfo[]),
     ]);
 
-    setInfo(nodeInfo);
-    if (nodeInfo?.settings) setSettings(nodeInfo.settings);
+    if (nodeInfo) {
+      setInfo(nodeInfo);
+      if (nodeInfo.settings) setSettings(nodeInfo.settings);
+    }
     setPeers(() => {
       const m = new Map<string, PeerInfo>();
       for (const p of peerList) m.set(p.endpoint_id, p);
@@ -770,54 +832,34 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     checkDriverUpdates(false);
   }, [checkDriverUpdates, refreshLanPeers]);
 
-  // WebSocket lifecycle
-  const connectWs = useCallback(() => {
-    if (wsRef.current) {
-      try {
-        wsRef.current.close();
-      } catch {
-        // ignore
-      }
-    }
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      setWsConnected(true);
-      setWsEverOpened(true);
-      wsRetryDelayRef.current = 1000;
-      ws.send(JSON.stringify({ type: "subscribe_all" }));
-      const sid = activeSessionIdRef.current;
-      if (sid) {
-        ws.send(JSON.stringify({ type: "subscribe_session", session_id: sid, after_seq: 0 }));
+  // Also demote unread Ready session on tab hide & catch up Iroh connections on foreground
+  useEffect(() => {
+    const onVisChange = () => {
+      if (document.visibilityState === "hidden" && activeSessionIdRef.current) {
+        markSessionSeen(activeSessionIdRef.current);
+      } else if (document.visibilityState === "visible" && transportRef.current.mode === "iroh") {
+        transportRef.current.iroh?.reconnectAll().catch(() => {});
+        const sid = activeSessionIdRef.current;
+        if (sid) {
+          transportRef.current
+            .listEvents(sid, 0)
+            .then((evs) => mergeEvents(sid, evs))
+            .catch(() => {});
+          refreshApprovals(sid);
+        }
       }
     };
+    document.addEventListener("visibilitychange", onVisChange);
+    return () => document.removeEventListener("visibilitychange", onVisChange);
+  }, [markSessionSeen, mergeEvents, refreshApprovals]);
 
-    ws.onclose = () => {
-      setWsConnected(false);
-      if (wsRetryRef.current) window.clearTimeout(wsRetryRef.current);
-      const delay = wsRetryDelayRef.current;
-      wsRetryDelayRef.current = Math.min(10_000, Math.round(delay * 1.6));
-      wsRetryRef.current = window.setTimeout(() => {
-        if (!authRequired) connectWs();
-      }, delay);
-    };
-
-    ws.onmessage = (evt) => {
-      let msg: WsServerMessage;
-      try {
-        msg = JSON.parse(String(evt.data));
-      } catch {
-        return;
-      }
-
+  const handleServerMessage = useCallback(
+    (msg: WsServerMessage) => {
       switch (msg.type) {
         case "session_updated": {
           const updated = msg.session;
           const prev = sessionsRef.current.get(updated.session_id);
 
-          // Detect transition from Running -> Idle/Cold for Ready inbox bucket
           if (
             prev &&
             (prev.state === "running" || prev.state === "migrating") &&
@@ -837,14 +879,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
                 `done:${updated.session_id}`
               );
             }
-            // Refresh diff when active session completes a turn
             if (activeSessionIdRef.current === updated.session_id) {
               refreshDiff(updated.session_id);
             }
           }
 
           if (updated.state === "running") {
-            // Clear queued prompts once agent moves on or accepts follow-ups
             setUnreadDoneIds((old) => {
               if (!old.has(updated.session_id)) return old;
               const next = new Set(old);
@@ -900,7 +940,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           } else if (ev.kind.type === "approval_resolved") {
             refreshApprovals(ev.session_id);
           } else if (ev.kind.type === "prompt_accepted") {
-            // Pop matching item from visual queue strip when accepted into timeline
             const acceptedText = ev.kind.text.trim();
             setQueuedPromptsBySession((prev) => {
               const list = prev.get(ev.session_id);
@@ -928,6 +967,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           setPeers((old) => {
             const next = new Map(old);
             next.set(msg.peer.endpoint_id, msg.peer);
+            return next;
+          });
+          break;
+        }
+        case "peer_removed": {
+          setPeers((old) => {
+            if (!old.has(msg.endpoint_id)) return old;
+            const next = new Map(old);
+            next.delete(msg.endpoint_id);
             return next;
           });
           break;
@@ -977,39 +1025,82 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         default:
           break;
       }
-    };
-  }, [
-    authRequired,
-    fireOsNotification,
-    mergeEvents,
-    playChime,
-    refreshApprovals,
-    refreshAuth,
-    refreshDiff,
-    refreshLanPeers,
-    refreshPeers,
-    reloadControlPlane,
-    showToast,
-  ]);
+    },
+    [
+      fireOsNotification,
+      mergeEvents,
+      playChime,
+      refreshApprovals,
+      refreshAuth,
+      refreshDiff,
+      refreshLanPeers,
+      refreshPeers,
+      reloadControlPlane,
+      showToast,
+    ]
+  );
+
+  const connectEvents = useCallback(() => {
+    eventsDisconnectRef.current?.();
+    eventsDisconnectRef.current = transportRef.current.connectEvents({
+      onOpen: () => {
+        setWsConnected(true);
+        setWsEverOpened(true);
+        const sid = activeSessionIdRef.current;
+        if (sid) {
+          transportRef.current.subscribeSession(sid, 0);
+        }
+      },
+      onClose: () => {
+        setWsConnected(false);
+      },
+      onMessage: handleServerMessage,
+    });
+  }, [handleServerMessage]);
 
   useEffect(() => {
-    reloadControlPlane()
-      .then(() => connectWs())
-      .catch(() => {});
-    return () => {
-      if (wsRetryRef.current) window.clearTimeout(wsRetryRef.current);
-      if (wsRef.current) {
-        try {
-          wsRef.current.close();
-        } catch {
-          // ignore
+    let cancelled = false;
+    let unsubIrohNodes: (() => void) | null = null;
+
+    initTransport()
+      .then(async (t) => {
+        if (cancelled) return;
+        transportRef.current = t;
+        setTransport(t);
+        setTransportReady(true);
+
+        if (t.iroh) {
+          setIrohPairedNodes(t.iroh.getPairedNodes());
+          unsubIrohNodes = t.iroh.onPairedNodesChange((nodes) => {
+            setIrohPairedNodes(nodes);
+            if (nodes.length > 0) {
+              reloadControlPlane().catch(() => {});
+            }
+          });
         }
-      }
+
+        await reloadControlPlane().catch(() => {});
+        if (!cancelled) connectEvents();
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setTransportReady(true);
+          showToast(`Transport init failed: ${(err as Error).message}`);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      unsubIrohNodes?.();
+      eventsDisconnectRef.current?.();
+      eventsDisconnectRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const sortedPeers = useMemo(() => sortPeers(peers.values()), [peers]);
+  const hostPeers = useMemo(() => sortedPeers.filter((p) => peerHostsSessions(p)), [sortedPeers]);
+  const clientPeers = useMemo(() => sortedPeers.filter((p) => !peerHostsSessions(p)), [sortedPeers]);
 
   const getPeerDrivers = useCallback(
     (nodeId?: string | null): DriverDescriptor[] => {
@@ -1023,34 +1114,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const spawnSession = useCallback(
-    async (req: {
-      node_id?: string | null;
-      title?: string | null;
-      driver: string;
-      model?: string | null;
-      effort?: string | null;
-      permission_mode?: string | null;
-      workspace: { path: string; repo_url?: string | null };
-      initial_prompt?: string | null;
-      isolate_worktree?: boolean;
-      branch?: string | null;
-      parent_session_id?: string | null;
-    }) => {
-      const created = await api<SessionSummary>("/api/sessions", {
-        method: "POST",
-        body: JSON.stringify({
-          node_id: req.node_id || null,
-          title: req.title || null,
-          driver: req.driver,
-          model: req.model || null,
-          effort: req.effort || null,
-          permission_mode: req.permission_mode ?? settings.default_permission_mode,
-          workspace: req.workspace,
-          initial_prompt: req.initial_prompt || null,
-          isolate_worktree: req.isolate_worktree ?? settings.default_worktree,
-          branch: req.branch || null,
-          parent_session_id: req.parent_session_id || null,
-        }),
+    async (req: SpawnSessionRequest) => {
+      const created = await transportRef.current.spawnSession({
+        node_id: req.node_id || null,
+        title: req.title || null,
+        driver: req.driver,
+        model: req.model || null,
+        effort: req.effort || null,
+        permission_mode: req.permission_mode ?? settings.default_permission_mode,
+        workspace: req.workspace,
+        initial_prompt: req.initial_prompt || null,
+        isolate_worktree: req.isolate_worktree ?? settings.default_worktree,
+        branch: req.branch || null,
+        parent_session_id: req.parent_session_id || null,
       });
       recordRecentFolder(req.workspace.path);
       setSessions((old) => {
@@ -1065,7 +1141,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const sendPrompt = useCallback(
-    async (sessionId: string, text: string, modeOverride?: PromptMode) => {
+    async (
+      sessionId: string,
+      text: string,
+      modeOverride?: PromptMode,
+      attachments?: BlobAttachment[]
+    ) => {
       const mode = modeOverride || promptMode;
       const targetSession = sessionsRef.current.get(sessionId);
       const isQueued = Boolean(targetSession?.state === "running" && mode === "follow_up");
@@ -1079,10 +1160,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         });
       }
       try {
-        await api(`/api/sessions/${encodeURIComponent(sessionId)}/prompt`, {
-          method: "POST",
-          body: JSON.stringify({ text, mode }),
-        });
+        await transportRef.current.sendPrompt(sessionId, text, mode, attachments);
       } catch (err) {
         if (isQueued) {
           setQueuedPromptsBySession((prev) => {
@@ -1098,6 +1176,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [promptMode]
+  );
+
+  const compactSession = useCallback(
+    async (sessionId: string, instructions?: string | null) => {
+      await transportRef.current.compactSession(sessionId, instructions);
+      showToast("Compacting session context…");
+    },
+    [showToast]
   );
 
   const removeQueuedPrompt = useCallback((sessionId: string, id: string) => {
@@ -1119,10 +1205,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       if (!item) return;
       removeQueuedPrompt(sessionId, id);
       try {
-        await api(`/api/sessions/${encodeURIComponent(sessionId)}/prompt`, {
-          method: "POST",
-          body: JSON.stringify({ text: item.text, mode: "steer" }),
-        });
+        await transportRef.current.sendPrompt(sessionId, item.text, "steer");
         showToast("Steered agent with queued message");
       } catch (err) {
         showToast(`Steer failed: ${(err as Error).message}`);
@@ -1133,7 +1216,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const interruptSession = useCallback(
     async (sessionId: string) => {
-      await api(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" });
+      await transportRef.current.interruptSession(sessionId);
       showToast("Stop requested");
     },
     [showToast]
@@ -1141,10 +1224,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const hibernateSession = useCallback(
     async (sessionId: string) => {
-      const updated = await api<SessionSummary>(
-        `/api/sessions/${encodeURIComponent(sessionId)}/hibernate`,
-        { method: "POST" }
-      );
+      const updated = await transportRef.current.hibernateSession(sessionId);
       setSessions((old) => {
         const next = new Map(old);
         next.set(updated.session_id, updated);
@@ -1157,13 +1237,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const archiveSession = useCallback(
     async (sessionId: string, archived: boolean) => {
-      const updated = await api<SessionSummary>(
-        `/api/sessions/${encodeURIComponent(sessionId)}/archive`,
-        {
-          method: "POST",
-          body: JSON.stringify({ archived }),
-        }
-      );
+      const updated = await transportRef.current.archiveSession(sessionId, archived);
       setSessions((old) => {
         const next = new Map(old);
         next.set(updated.session_id, updated);
@@ -1172,7 +1246,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       if (archived) {
         markSessionSeen(sessionId);
         if (activeSessionIdRef.current === sessionId) {
-          // Smoothly advance to next unread Ready or Needs You session, or back to launcher
           const candidates = Array.from(sessionsRef.current.values())
             .filter((s) => s.session_id !== sessionId && !s.archived_at_ms && !s.parent_session_id)
             .sort((a, b) => b.updated_at_ms - a.updated_at_ms);
@@ -1193,7 +1266,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const deleteSession = useCallback(
     async (sessionId: string) => {
-      await api(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+      await transportRef.current.deleteSession(sessionId);
       setSessions((old) => {
         const next = new Map(old);
         next.delete(sessionId);
@@ -1209,10 +1282,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const renameSession = useCallback(
     async (sessionId: string, title: string) => {
-      const updated = await api<SessionSummary>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ title }),
-      });
+      const updated = await transportRef.current.renameSession(sessionId, title);
       setSessions((old) => {
         const next = new Map(old);
         next.set(updated.session_id, updated);
@@ -1228,13 +1298,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       sessionId: string,
       patch: { model?: string | null; effort?: string | null; permission_mode?: string | null }
     ) => {
-      const updated = await api<SessionSummary>(
-        `/api/sessions/${encodeURIComponent(sessionId)}/config`,
-        {
-          method: "PATCH",
-          body: JSON.stringify(patch),
-        }
-      );
+      const updated = await transportRef.current.updateSessionConfig(sessionId, patch);
       setSessions((old) => {
         const next = new Map(old);
         next.set(updated.session_id, updated);
@@ -1247,10 +1311,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const updateGlobalSettings = useCallback(
     async (patch: Partial<UserSettings>) => {
-      const saved = await api<UserSettings>("/api/settings", {
-        method: "PATCH",
-        body: JSON.stringify(patch),
-      });
+      const saved = await transportRef.current.updateGlobalSettings(patch);
       setSettings(saved);
       setInfo((prev) => (prev ? { ...prev, settings: saved } : prev));
       showToast("Default settings saved");
@@ -1260,13 +1321,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const resolveApproval = useCallback(
     async (sessionId: string, approvalId: string, decision: ApprovalDecision) => {
-      await api(
-        `/api/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(approvalId)}`,
-        {
-          method: "POST",
-          body: JSON.stringify({ decision }),
-        }
-      );
+      await transportRef.current.resolveApproval(sessionId, approvalId, decision);
       await refreshApprovals(sessionId);
     },
     [refreshApprovals]
@@ -1275,13 +1330,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const openInEditor = useCallback(
     async (sessionId: string, editor?: string) => {
       try {
-        const res = await api<{ editor: string }>(
-          `/api/sessions/${encodeURIComponent(sessionId)}/open-editor`,
-          {
-            method: "POST",
-            body: JSON.stringify(editor ? { editor } : {}),
-          }
-        );
+        const res = await transportRef.current.openInEditor(sessionId, editor);
         showToast(`Opened in ${res.editor}`);
       } catch (err) {
         showToast(`Open in editor failed: ${(err as Error).message}`);
@@ -1293,9 +1342,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const approveLanPair = useCallback(
     async (requestId: string) => {
       try {
-        const peer = await api<PeerInfo>(`/api/lan/pair/${encodeURIComponent(requestId)}/approve`, {
-          method: "POST",
-        });
+        const peer = await transportRef.current.approveLanPair(requestId);
         setLanPendingRequests((prev) => prev.filter((r) => r.request_id !== requestId));
         await Promise.all([refreshPeers(), refreshLanPeers(), reloadControlPlane()]);
         showToast(`Paired with @${peer.label}`);
@@ -1308,7 +1355,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const declineLanPair = useCallback(async (requestId: string) => {
     try {
-      await api(`/api/lan/pair/${encodeURIComponent(requestId)}/decline`, { method: "POST" });
+      await transportRef.current.declineLanPair(requestId);
     } catch {
       // ignore
     }
@@ -1317,20 +1364,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const loginWithToken = useCallback(
     async (token: string) => {
-      const status = await api<RemoteAuthStatus>("/api/auth/login", {
-        method: "POST",
-        body: JSON.stringify({ token }),
-      });
+      const status = await transportRef.current.loginWithToken(token);
       setAuth(status);
       setAuthRequired(false);
       await reloadControlPlane();
-      connectWs();
+      connectEvents();
     },
-    [connectWs, reloadControlPlane]
+    [connectEvents, reloadControlPlane]
   );
 
   const logoutRemote = useCallback(async () => {
-    await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+    await transportRef.current.logoutRemote().catch(() => {});
     await refreshAuth();
   }, [refreshAuth]);
 
@@ -1361,6 +1405,46 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setComposerImages((prev) => [...prev, { ...img, id }]);
   }, []);
 
+  const uploadComposerImage = useCallback(
+    async (file: Blob, fileName?: string) => {
+      const mime = file.type || "image/png";
+      const ext = mime.split("/")[1]?.replace("jpeg", "jpg") || "png";
+      const name = fileName || `image.${ext}`;
+      if (file.size > 15 * 1024 * 1024) {
+        showToast("Image exceeds 15 MB limit");
+        return;
+      }
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error("Could not read image"));
+        reader.readAsDataURL(file);
+      });
+
+      const id = `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      setComposerImages((prev) => [
+        ...prev,
+        { id, name, mime, dataUrl, width: 0, height: 0, bytes: file.size || 0, uploading: true, attachment: null },
+      ]);
+
+      try {
+        const activeSid = activeSessionIdRef.current;
+        const ownerNode = activeSid ? sessionsRef.current.get(activeSid)?.owner_node : null;
+        const attachment = await transportRef.current.uploadBlob(name, mime, dataUrl, ownerNode);
+        setComposerImages((prev) =>
+          prev.map((img) => (img.id === id ? { ...img, uploading: false, attachment, error: null } : img))
+        );
+      } catch (err) {
+        const message = (err as Error).message || "Upload failed";
+        setComposerImages((prev) =>
+          prev.map((img) => (img.id === id ? { ...img, uploading: false, error: message } : img))
+        );
+        showToast(`Image upload failed: ${message}`);
+      }
+    },
+    [showToast]
+  );
+
   const removeComposerImage = useCallback((id: string) => {
     setComposerImages((prev) => prev.filter((img) => img.id !== id));
   }, []);
@@ -1368,15 +1452,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const activeSession = activeSessionId ? sessions.get(activeSessionId) || null : null;
 
   const value: StoreContextValue = {
+    transport,
+    transportReady,
+    irohPairedNodes,
     info,
     settings,
     auth,
     authRequired,
     peers,
     sortedPeers,
+    hostPeers,
+    clientPeers,
     sessions,
     sessionsLoaded,
     eventsBySession,
+    toolDeltasBySession,
     approvalsBySession,
     tunnels,
     lanPeers,
@@ -1439,6 +1529,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     addComposerComment,
     removeComposerComment,
     composerImages,
+    uploadComposerImage,
     addComposerImage,
     removeComposerImage,
     routeTarget,
@@ -1466,6 +1557,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     getPeerDrivers,
     spawnSession,
     sendPrompt,
+    compactSession,
     interruptSession,
     hibernateSession,
     archiveSession,
@@ -1477,6 +1569,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     openInEditor,
     refreshDiff,
     refreshPeers,
+    revokePeer,
     refreshLanPeers,
     refreshAuth,
     refreshTunnels,

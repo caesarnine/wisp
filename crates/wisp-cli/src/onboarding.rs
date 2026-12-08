@@ -75,7 +75,7 @@ pub async fn run_doctor(client: &DaemonClient) -> Result<()> {
             DriverHealth::NotInstalled => ("–", "not installed"),
         };
         let ver = d.version.as_deref().unwrap_or("-");
-        println!("  {icon} {:<8} {:<15} {:<16}", d.name, label, ver);
+        println!("  {icon} {:<12} {:<15} {:<16}", d.name, label, ver);
         if let Some(detail) = &d.status_detail {
             println!("             {detail}");
         }
@@ -291,12 +291,12 @@ pub async fn run_agents(client: &DaemonClient, check_updates: bool, refresh: boo
 
     if check_updates {
         println!(
-            "{:<18} {:<8} {:<15} {:<20} {:<24} {}",
+            "{:<18} {:<12} {:<15} {:<20} {:<24} {}",
             "MACHINE", "AGENT", "STATUS", "VERSION", "UPDATE", "MODELS"
         );
     } else {
         println!(
-            "{:<18} {:<8} {:<15} {:<22} {}",
+            "{:<18} {:<12} {:<15} {:<22} {}",
             "MACHINE", "AGENT", "STATUS", "VERSION", "MODELS"
         );
     }
@@ -359,12 +359,12 @@ pub async fn run_agents(client: &DaemonClient, check_updates: bool, refresh: boo
                     _ => "-".into(),
                 };
                 println!(
-                    "{:<18} {:<8} {:<15} {:<20} {:<24} {}",
+                    "{:<18} {:<12} {:<15} {:<20} {:<24} {}",
                     machine_col, d.name, status, ver, update_col, models
                 );
             } else {
                 println!(
-                    "{:<18} {:<8} {:<15} {:<22} {}",
+                    "{:<18} {:<12} {:<15} {:<22} {}",
                     machine_col, d.name, status, ver, models
                 );
             }

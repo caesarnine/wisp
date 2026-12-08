@@ -459,3 +459,106 @@ async fn iroh_remote_driver_refresh_and_setup_pty_security() -> Result<()> {
     let _ = stranger_net.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn browser_client_and_viewer_role_acl_and_immediate_revocation() -> Result<()> {
+    let (host, _host_store, host_net) = spawn_test_node("host").await?;
+    let (client, _client_store, client_net) = spawn_test_node("browser-client").await?;
+    let (viewer, _viewer_store, viewer_net) = spawn_test_node("browser-viewer").await?;
+
+    let host_addr = host_net.addr_json()?;
+
+    // Pair a Browser Client (PeerRole::Client) and a Browser Viewer (PeerRole::Viewer)
+    let (ticket_c, _) = host.create_pairing_ticket(PeerRole::Client, 300).await?;
+    client.join_pairing_ticket(&ticket_c).await?;
+
+    let (ticket_v, _) = host.create_pairing_ticket(PeerRole::Viewer, 300).await?;
+    viewer.join_pairing_ticket(&ticket_v).await?;
+
+    // 1. Viewer CAN execute read RPCs (NodeStatus, ListSessions)
+    let v_info = viewer_net
+        .call_peer(&host.node_id, Some(&host_addr), wisp_proto::RpcRequest::NodeStatus)
+        .await?;
+    assert!(matches!(v_info, wisp_proto::RpcResponse::NodeStatus { .. }));
+
+    // 2. Viewer is DENIED mutating RPCs (SpawnSession)
+    let v_spawn = viewer_net
+        .call_peer(
+            &host.node_id,
+            Some(&host_addr),
+            wisp_proto::RpcRequest::SpawnSession {
+                title: Some("Should Fail".into()),
+                thread_id: None,
+                driver: "mock".into(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: WorkspaceSpec {
+                    path: ".".into(),
+                    repo_url: None,
+                },
+                policy: SessionPolicy::default(),
+                workspace_delta: None,
+                initial_prompt: None,
+                isolate_worktree: false,
+                branch: None,
+                parent_session_id: None,
+            },
+        )
+        .await?;
+    assert!(
+        matches!(v_spawn, wisp_proto::RpcResponse::Error { ref message } if message.to_lowercase().contains("viewer") || message.to_lowercase().contains("read-only")),
+        "expected viewer rejection on SpawnSession, got: {v_spawn:?}"
+    );
+
+    // 3. Client CAN execute mutating RPCs (SpawnSession)
+    let c_spawn = client_net
+        .call_peer(
+            &host.node_id,
+            Some(&host_addr),
+            wisp_proto::RpcRequest::SpawnSession {
+                title: Some("Client Spawned".into()),
+                thread_id: None,
+                driver: "mock".into(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                workspace: WorkspaceSpec {
+                    path: ".".into(),
+                    repo_url: None,
+                },
+                policy: SessionPolicy::default(),
+                workspace_delta: None,
+                initial_prompt: None,
+                isolate_worktree: false,
+                branch: None,
+                parent_session_id: None,
+            },
+        )
+        .await?;
+    assert!(matches!(c_spawn, wisp_proto::RpcResponse::Session { .. }));
+
+    // 4. Revoking the Client peer immediately removes authorization and disconnects it
+    let revoked = host.revoke_peer(&client.node_id).await?;
+    assert!(revoked, "revoke_peer should return true for paired client");
+
+    let after_revoke = client_net
+        .call_peer(&host.node_id, Some(&host_addr), wisp_proto::RpcRequest::ListSessions)
+        .await;
+    match after_revoke {
+        Err(_) => {}
+        Ok(wisp_proto::RpcResponse::Error { message }) => {
+            assert!(
+                message.to_lowercase().contains("unauthorized")
+                    || message.to_lowercase().contains("not authorized"),
+                "expected unauthorized error after revoke, got: {message}"
+            );
+        }
+        Ok(other) => panic!("revoked client must not succeed on RPCs, got: {other:?}"),
+    }
+
+    let _ = host_net.shutdown().await;
+    let _ = client_net.shutdown().await;
+    let _ = viewer_net.shutdown().await;
+    Ok(())
+}

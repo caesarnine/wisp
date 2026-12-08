@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { api, isLocalhostOrigin } from "../api";
+import { isLocalhostOrigin } from "../api";
 import { useStore } from "../store";
 import type { PortTunnelInfo } from "../types";
 import { collectSessionPorts } from "../utils/inbox";
@@ -8,7 +8,7 @@ import { ExternalLink, Globe, RefreshCw, Square } from "./Icons";
 const COMMON_PORTS = [3000, 5173, 8080, 4321, 8000];
 
 export function PreviewPanel() {
-  const { activeSession, eventsBySession, tunnels, refreshTunnels, showToast } = useStore();
+  const { activeSession, eventsBySession, tunnels, transport, refreshTunnels, showToast } = useStore();
   const [portInput, setPortInput] = useState("");
   const [mode, setMode] = useState<"proxy" | "direct">("proxy");
   const [tunnel, setTunnel] = useState<PortTunnelInfo | null>(null);
@@ -26,6 +26,19 @@ export function PreviewPanel() {
 
   if (!activeSession) return null;
 
+  if (transport.mode === "iroh") {
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-2.5">
+        <Globe size={22} className="w-muted opacity-60" />
+        <div className="text-xs font-medium">Local port preview requires a local Wisp daemon</div>
+        <div className="text-[11.5px] w-muted max-w-xs leading-relaxed">
+          Browser-direct Iroh sessions stream timelines, diffs, approvals, files, and terminals end-to-end encrypted,
+          but browsers cannot bind local TCP sockets for HTTP reverse-proxying. Run <code className="w-mono">wisp forward</code> locally or open Wisp over Tailscale for live dev-server iframes.
+        </div>
+      </div>
+    );
+  }
+
   const openPort = async (port: number, nextSubpath = "/") => {
     if (!Number.isFinite(port) || port < 1 || port > 65535) return;
     setPortInput(String(port));
@@ -33,14 +46,11 @@ export function PreviewPanel() {
     setLoading(true);
     setError(null);
     try {
-      const info = await api<PortTunnelInfo>("/api/tunnels", {
-        method: "POST",
-        body: JSON.stringify({
-          node: activeSession.owner_node,
-          remote_port: port,
-          label: `preview@${activeSession.owner_name || "local"}`,
-        }),
-      });
+      const info = await transport.openTunnel(
+        activeSession.owner_node,
+        port,
+        `preview@${activeSession.owner_name || "local"}`
+      );
       setTunnel(info);
       refreshTunnels();
     } catch (err) {
@@ -55,7 +65,7 @@ export function PreviewPanel() {
   const stopTunnel = async () => {
     if (!tunnel) return;
     try {
-      await api(`/api/tunnels/${encodeURIComponent(tunnel.tunnel_id)}`, { method: "DELETE" });
+      await transport.closeTunnel(tunnel.tunnel_id);
       setTunnel(null);
       refreshTunnels();
       showToast(`Stopped preview :${tunnel.remote_port}`);

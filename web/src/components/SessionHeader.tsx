@@ -1,7 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { copyText, driverShortTag, formatElapsed, formatRepoName, formatStateLabel } from "../api";
+import {
+  copyText,
+  driverShortTag,
+  formatElapsed,
+  formatRepoName,
+  formatStateLabel,
+  formatTokensCompact,
+} from "../api";
 import { useStore } from "../store";
-import { collectSessionPorts, extractNativeSubagents } from "../utils/inbox";
+import { collectSessionPorts, computeSessionUsage, extractNativeSubagents } from "../utils/inbox";
 import {
   Archive,
   ArchiveRestore,
@@ -14,6 +21,7 @@ import {
   GitFork,
   Globe,
   MessageSquare,
+  Minimize2,
   MoreHorizontal,
   PanelLeft,
   Pause,
@@ -33,6 +41,7 @@ export function SessionHeader() {
     eventsBySession,
     diffBySession,
     tunnels,
+    getPeerDrivers,
     sidebarCollapsed,
     setSidebarCollapsed,
     workbenchOpen,
@@ -40,6 +49,7 @@ export function SessionHeader() {
     inspectTarget,
     toggleWorkbenchTab,
     openWorkbench,
+    compactSession,
     interruptSession,
     hibernateSession,
     archiveSession,
@@ -53,13 +63,19 @@ export function SessionHeader() {
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [contextPopOpen, setContextPopOpen] = useState(false);
+  const [compacting, setCompacting] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const contextRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setMenuOpen(false);
         setConfirmDelete(false);
+      }
+      if (contextRef.current && !contextRef.current.contains(e.target as Node)) {
+        setContextPopOpen(false);
       }
     };
     document.addEventListener("mousedown", onDown);
@@ -76,6 +92,14 @@ export function SessionHeader() {
   const ports = useMemo(
     () => collectSessionPorts(activeSession, events, tunnels),
     [activeSession, events, tunnels]
+  );
+  const usage = useMemo(
+    () => computeSessionUsage(events, activeSession),
+    [events, activeSession]
+  );
+  const driverDesc = useMemo(
+    () => getPeerDrivers(activeSession.owner_node).find((d) => d.name === activeSession.driver) || null,
+    [getPeerDrivers, activeSession.owner_node, activeSession.driver]
   );
 
   const fileCount = diff?.files?.length || 0;
@@ -110,6 +134,40 @@ export function SessionHeader() {
         : activeSession.state === "failed"
           ? { bg: "var(--w-red-soft)", color: "var(--w-red)", border: "var(--w-red-border)" }
           : null;
+
+  // Context window occupancy calculation (neutral <70%, amber 70–85%, red >85%)
+  const ctxTokens = usage.contextTokens;
+  const ctxWindow = usage.contextWindow;
+  const ctxPct =
+    ctxTokens && ctxWindow && ctxWindow > 0 ? Math.min(100, Math.round((ctxTokens / ctxWindow) * 100)) : null;
+  const hasTelemetry =
+    ctxPct !== null || usage.input + usage.output > 0 || usage.costUsd > 0 || Boolean(ctxTokens);
+  const ctxTone =
+    ctxPct !== null && ctxPct > 85
+      ? { color: "var(--w-red)", bg: "var(--w-red-soft)", border: "var(--w-red-border)", bar: "var(--w-red)" }
+      : ctxPct !== null && ctxPct >= 70
+        ? { color: "var(--w-amber)", bg: "var(--w-amber-soft)", border: "var(--w-amber-border)", bar: "var(--w-amber)" }
+        : { color: "var(--w-text-secondary)", bg: "transparent", border: "var(--w-border)", bar: "var(--w-accent)" };
+
+  const cacheHitPct =
+    usage.cacheRead > 0 && usage.input + usage.cacheRead > 0
+      ? Math.round((usage.cacheRead / (usage.input + usage.cacheRead)) * 100)
+      : null;
+
+  const canCompact = driverDesc?.supports_compaction !== false;
+
+  const triggerCompact = async () => {
+    if (compacting) return;
+    setCompacting(true);
+    try {
+      await compactSession(activeSession.session_id);
+      setContextPopOpen(false);
+    } catch (err) {
+      showToast(`Compact failed: ${(err as Error).message}`);
+    } finally {
+      setCompacting(false);
+    }
+  };
 
   return (
     <header
@@ -192,8 +250,146 @@ export function SessionHeader() {
         </div>
       </div>
 
-      {/* Right: Clean workbench controls with restrained hairline framing */}
+      {/* Right: Quiet Context Gauge + Clean workbench controls */}
       <div className="flex items-center gap-1 shrink-0">
+        {hasTelemetry && (
+          <div className="relative" ref={contextRef}>
+            <button
+              type="button"
+              onClick={() => setContextPopOpen((o) => !o)}
+              className="w-btn w-btn-ghost w-btn-sm w-mono text-[11px] gap-1.5 hidden md:inline-flex"
+              style={{
+                color: ctxTone.color,
+                background: contextPopOpen ? "var(--w-bg-active)" : ctxTone.bg,
+                borderColor: contextPopOpen ? "var(--w-border-strong)" : ctxTone.border,
+              }}
+              title="Context window & token breakdown"
+              aria-expanded={contextPopOpen}
+            >
+              {ctxPct !== null ? (
+                <>
+                  <span
+                    className="w-6 h-1.5 rounded-full overflow-hidden shrink-0"
+                    style={{ background: "var(--w-bg-surface)" }}
+                  >
+                    <span
+                      className="block h-full rounded-full"
+                      style={{ width: `${ctxPct}%`, background: ctxTone.bar }}
+                    />
+                  </span>
+                  <span>{ctxPct}%</span>
+                </>
+              ) : (
+                <span>
+                  {formatTokensCompact(ctxTokens || usage.input + usage.output)} tok
+                </span>
+              )}
+              {usage.costUsd > 0 && (
+                <span className="hidden 2xl:inline opacity-80">· ${usage.costUsd.toFixed(2)}</span>
+              )}
+            </button>
+
+            {contextPopOpen && (
+              <div
+                className="absolute right-0 mt-1.5 w-64 rounded-lg border p-3 z-40 text-xs space-y-2.5"
+                style={{
+                  background: "var(--w-bg-panel)",
+                  borderColor: "var(--w-border-strong)",
+                  boxShadow: "var(--w-card-highlight), var(--w-shadow)",
+                }}
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider w-muted">
+                      Context Window
+                    </span>
+                    {ctxPct !== null && (
+                      <span className="w-mono font-medium" style={{ color: ctxTone.color }}>
+                        {ctxPct}%
+                      </span>
+                    )}
+                  </div>
+                  {ctxPct !== null && ctxTokens !== null && ctxWindow !== null && (
+                    <>
+                      <div
+                        className="w-full h-1.5 rounded-full overflow-hidden"
+                        style={{ background: "var(--w-bg-surface)" }}
+                      >
+                        <div
+                          className="h-full rounded-full transition-all"
+                          style={{ width: `${ctxPct}%`, background: ctxTone.bar }}
+                        />
+                      </div>
+                      <div className="text-[11px] w-mono w-muted">
+                        {formatTokensCompact(ctxTokens)} / {formatTokensCompact(ctxWindow)} tokens
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                <div
+                  className="space-y-1 pt-2 border-t text-[11.5px] w-mono"
+                  style={{ borderColor: "var(--w-border)" }}
+                >
+                  <div className="flex justify-between">
+                    <span className="w-muted">Input</span>
+                    <span>{formatTokensCompact(usage.input)}</span>
+                  </div>
+                  {usage.cacheRead > 0 && (
+                    <div className="flex justify-between">
+                      <span className="w-muted">Cache read</span>
+                      <span>
+                        {formatTokensCompact(usage.cacheRead)}
+                        {cacheHitPct !== null && (
+                          <span className="w-muted"> ({cacheHitPct}%)</span>
+                        )}
+                      </span>
+                    </div>
+                  )}
+                  {usage.cacheCreation > 0 && (
+                    <div className="flex justify-between">
+                      <span className="w-muted">Cache write</span>
+                      <span>{formatTokensCompact(usage.cacheCreation)}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between">
+                    <span className="w-muted">Output</span>
+                    <span>{formatTokensCompact(usage.output)}</span>
+                  </div>
+                  {usage.reasoning > 0 && (
+                    <div className="flex justify-between">
+                      <span className="w-muted">Reasoning</span>
+                      <span>{formatTokensCompact(usage.reasoning)}</span>
+                    </div>
+                  )}
+                  {usage.costUsd > 0 && (
+                    <div
+                      className="flex justify-between pt-1 mt-1 border-t font-medium"
+                      style={{ borderColor: "var(--w-border)" }}
+                    >
+                      <span className="w-muted">Total cost</span>
+                      <span>${usage.costUsd.toFixed(4)}</span>
+                    </div>
+                  )}
+                </div>
+
+                {canCompact && (
+                  <button
+                    type="button"
+                    disabled={compacting || isRunning}
+                    onClick={triggerCompact}
+                    className="w-btn w-btn-sm w-full"
+                    title={isRunning ? "Wait for current turn to finish" : "Summarize older turns to free context"}
+                  >
+                    <Minimize2 size={12} />
+                    <span>{compacting ? "Compacting…" : "Compact context"}</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         <button
           type="button"
           onClick={() => toggleWorkbenchTab("diff")}
@@ -335,6 +531,20 @@ export function SessionHeader() {
                 boxShadow: "var(--w-shadow)",
               }}
             >
+              {canCompact && (
+                <button
+                  type="button"
+                  disabled={compacting || isRunning}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    triggerCompact();
+                  }}
+                  className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left disabled:opacity-40"
+                >
+                  <Minimize2 size={13} className="w-muted" />
+                  <span>Compact context</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {

@@ -1,4 +1,5 @@
 pub mod acp;
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod mock;
@@ -6,7 +7,7 @@ pub mod pi;
 pub mod process;
 pub mod teleport;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,8 +16,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use wisp_proto::{
-    ApprovalDecision, DeltaChannel, DriverDescriptor, DriverHealth, ModelOption, PromptMode,
-    SessionId, TokenUsage,
+    ApprovalDecision, CompactionPhase, DeltaChannel, DriverDescriptor, DriverHealth,
+    HarnessCommand, InteractivePromptKind, ModelOption, PlanItem, PromptMode, SessionId,
+    TokenUsage, ToolDeltaStream,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -47,6 +49,8 @@ pub struct DriverCapabilities {
     pub approvals: bool,
     pub mid_turn_steer: bool,
     pub native_teleport: bool,
+    pub supports_compaction: bool,
+    pub supports_images: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -85,18 +89,28 @@ pub enum DriverEvent {
         turn_id: String,
         channel: DeltaChannel,
         text: String,
+        parent_call_id: Option<String>,
         raw: Option<serde_json::Value>,
     },
     ToolCallStarted {
         call_id: String,
         name: String,
         input: serde_json::Value,
+        parent_call_id: Option<String>,
+        tool_kind: Option<String>,
         raw: Option<serde_json::Value>,
+    },
+    ToolCallDelta {
+        call_id: String,
+        stream: ToolDeltaStream,
+        chunk: String,
+        replace: bool,
     },
     ToolCallOutput {
         call_id: String,
         output: serde_json::Value,
         is_error: bool,
+        parent_call_id: Option<String>,
         raw: Option<serde_json::Value>,
     },
     ApprovalRequested {
@@ -104,6 +118,35 @@ pub enum DriverEvent {
         tool: String,
         summary: String,
         args: serde_json::Value,
+        prompt_kind: Option<InteractivePromptKind>,
+    },
+    PlanUpdated {
+        explanation: Option<String>,
+        items: Vec<PlanItem>,
+    },
+    CompactionEvent {
+        phase: CompactionPhase,
+        trigger: Option<String>,
+        tokens_before: Option<u64>,
+        tokens_after: Option<u64>,
+        summary: Option<String>,
+    },
+    ContextUsageUpdated {
+        usage: TokenUsage,
+    },
+    RateLimitNotice {
+        status: String,
+        message: Option<String>,
+        resets_at_ms: Option<i64>,
+        utilization: Option<f64>,
+    },
+    SystemNotice {
+        category: String,
+        title: Option<String>,
+        body: String,
+    },
+    CommandsUpdated {
+        commands: Vec<HarnessCommand>,
     },
     TurnCompleted {
         turn_id: String,
@@ -149,6 +192,11 @@ pub trait DriverHandle: Send + Sync {
         _permission_mode: Option<&str>,
     ) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Trigger manual context compaction when supported by the underlying harness.
+    async fn compact(&self, _instructions: Option<&str>) -> Result<()> {
+        bail!("this driver does not support manual context compaction")
     }
 
     async fn interrupt(&self) -> Result<()>;
@@ -230,6 +278,7 @@ impl Default for DriverRegistry {
         reg.register(Arc::new(mock::MockDriver));
         reg.register(Arc::new(claude::ClaudeCodeDriver::default()));
         reg.register(Arc::new(codex::CodexDriver::default()));
+        reg.register(Arc::new(antigravity::AntigravityDriver::default()));
         reg.register(Arc::new(pi::PiDriver::default()));
         reg.register(Arc::new(acp::AcpDriver::default()));
         reg
@@ -352,6 +401,8 @@ impl DriverRegistry {
                     effort_levels: diag.catalog.effort_levels,
                     permission_modes: diag.catalog.permission_modes,
                     supports_custom_model: diag.catalog.supports_custom_model,
+                    supports_compaction: cap.supports_compaction,
+                    supports_images: cap.supports_images,
                 }
             })
             .collect()
@@ -395,6 +446,27 @@ pub fn setup_command_for(driver: &str, action: &str) -> Option<(&'static str, &'
         "*node_modules/@openai/codex*) npm install -g --no-fund --no-audit --progress=false @openai/codex@latest ;; ",
         "*) curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=true sh ;; ",
         "esac"
+    );
+
+    const ANTIGRAVITY_INSTALL: &str = "curl -fsSL https://antigravity.google/cli/install.sh | bash";
+
+    const ANTIGRAVITY_UPGRADE: &str = concat!(
+        "export PATH=\"$HOME/.local/bin:$PATH\"; ",
+        "bin=\"$(command -v agy 2>/dev/null || true)\"; ",
+        "real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
+        "case \"$bin:$real\" in ",
+        "*Caskroom/antigravity-cli*|*homebrew*antigravity*) brew upgrade --cask antigravity-cli ;; ",
+        "*) (command -v agy >/dev/null 2>&1 && agy update) || curl -fsSL https://antigravity.google/cli/install.sh | bash ;; ",
+        "esac"
+    );
+
+    const ANTIGRAVITY_LOGIN: &str = concat!(
+        "export PATH=\"$HOME/.local/bin:$PATH\"; ",
+        "export AGY_CLI_DISABLE_AUTO_UPDATE=true; ",
+        "if [ \"$(uname -s)\" = \"Linux\" ] && [ -z \"${DBUS_SESSION_BUS_ADDRESS:-}\" ]; then ",
+        "export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1; ",
+        "fi; ",
+        "agy acp --login"
     );
 
     const PI_INSTALL: &str =
@@ -442,6 +514,11 @@ pub fn setup_command_for(driver: &str, action: &str) -> Option<(&'static str, &'
         "*Caskroom/codex*) brew upgrade --cask codex ;; ",
         "*node_modules/@openai/codex*) npm install -g --no-fund --no-audit --progress=false @openai/codex@latest ;; ",
         "*) curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=true sh ;; esac) || wisp_rc=1; fi; ",
+        "if command -v agy >/dev/null 2>&1; then wisp_found=1; echo '==> Upgrading Antigravity CLI...'; ",
+        "(bin=\"$(command -v agy)\"; real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
+        "case \"$bin:$real\" in ",
+        "*Caskroom/antigravity-cli*|*homebrew*antigravity*) brew upgrade --cask antigravity-cli ;; ",
+        "*) agy update || curl -fsSL https://antigravity.google/cli/install.sh | bash ;; esac) || wisp_rc=1; fi; ",
         "if command -v pi >/dev/null 2>&1; then wisp_found=1; echo '==> Upgrading Pi Coding Agent...'; ",
         "(bin=\"$(command -v pi)\"; real=\"$(readlink \"$bin\" 2>/dev/null || true)\"; ",
         "case \"$bin:$real\" in ",
@@ -474,6 +551,9 @@ pub fn setup_command_for(driver: &str, action: &str) -> Option<(&'static str, &'
             "Sign in to Codex",
             "export PATH=\"$HOME/.local/bin:$PATH\"; codex login",
         )),
+        ("antigravity", "install") => Some(("Install Antigravity CLI", ANTIGRAVITY_INSTALL)),
+        ("antigravity", "upgrade") => Some(("Upgrade Antigravity CLI", ANTIGRAVITY_UPGRADE)),
+        ("antigravity", "login") => Some(("Sign in to Antigravity", ANTIGRAVITY_LOGIN)),
         ("pi", "install") => Some(("Install Pi Coding Agent", PI_INSTALL)),
         ("pi", "upgrade") => Some(("Upgrade Pi Coding Agent", PI_UPGRADE)),
         ("pi", "login") => Some((
@@ -661,13 +741,24 @@ pub(crate) fn run_probe_cmd(
     args: &[&str],
     timeout_ms: u64,
 ) -> Option<std::process::Output> {
-    let mut child = std::process::Command::new(bin)
-        .args(args)
+    run_probe_cmd_env(bin, args, &[], timeout_ms)
+}
+
+pub(crate) fn run_probe_cmd_env(
+    bin: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout_ms: u64,
+) -> Option<std::process::Output> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         match child.try_wait() {
@@ -685,6 +776,71 @@ pub(crate) fn run_probe_cmd(
     }
 }
 
+/// Detect image MIME type from file header magic bytes or extension and base64-encode up to 15 MiB.
+pub(crate) fn encode_image_attachment(path: &Path) -> Option<(String, String)> {
+    use base64::Engine;
+    const MAX_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let mime = detect_image_mime(&bytes, path)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some((mime.to_string(), b64))
+}
+
+fn detect_image_mime(bytes: &[u8], path: &Path) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Map a harness tool name to a normalized Wisp `tool_kind` (`read`, `search`, `edit`, `execute`, `web`, `subagent`, `mcp`).
+pub(crate) fn normalize_tool_kind(name: &str) -> Option<&'static str> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.starts_with("mcp__") || lower.contains('/') {
+        return Some("mcp");
+    }
+    match lower.as_str() {
+        "read" | "read_file" | "view" | "view_file" | "ls" | "list" | "list_dir" => Some("read"),
+        "grep" | "ripgrep" | "search" | "grep_search" | "glob" | "find" | "find_by_name"
+        | "toolsearch" => Some("search"),
+        "edit" | "multiedit" | "write" | "write_file" | "notebookedit" | "filechange"
+        | "apply_patch" => Some("edit"),
+        "bash" | "commandexecution" | "execute" | "shell" | "run_command" => Some("execute"),
+        "websearch" | "web_search" | "webfetch" | "web_fetch" | "fetch" => Some("web"),
+        "agent" | "task" | "dispatch_agent" | "collabagenttoolcall" | "subagent" => {
+            Some("subagent")
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,6 +853,9 @@ mod tests {
         assert!(setup_command_for("codex", "install").is_some());
         assert!(setup_command_for("codex", "upgrade").is_some());
         assert!(setup_command_for("codex", "login").is_some());
+        assert!(setup_command_for("antigravity", "install").is_some());
+        assert!(setup_command_for("antigravity", "upgrade").is_some());
+        assert!(setup_command_for("antigravity", "login").is_some());
         assert!(setup_command_for("pi", "install").is_some());
         assert!(setup_command_for("pi", "upgrade").is_some());
         assert!(setup_command_for("acp", "install").is_some());
@@ -715,6 +874,9 @@ mod tests {
             ("claude", "upgrade"),
             ("codex", "install"),
             ("codex", "upgrade"),
+            ("antigravity", "install"),
+            ("antigravity", "upgrade"),
+            ("antigravity", "login"),
             ("pi", "install"),
             ("pi", "upgrade"),
             ("acp", "install"),

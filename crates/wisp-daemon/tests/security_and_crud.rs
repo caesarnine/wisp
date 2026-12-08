@@ -20,8 +20,8 @@ async fn cswsh_csrf_preview_scrubbing_artifact_confinement_logout_and_session_cr
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
-    // 1. Embedded ES modules served cleanly, path traversal returns 404
-    let js_res = http.get(format!("{base_url}/js/state.js")).send().await?;
+    // 1. Embedded JS assets served cleanly, nonexistent & traversal paths return 404
+    let js_res = http.get(format!("{base_url}/sw.js")).send().await?;
     assert_eq!(js_res.status(), reqwest::StatusCode::OK);
     assert!(
         js_res
@@ -31,7 +31,7 @@ async fn cswsh_csrf_preview_scrubbing_artifact_confinement_logout_and_session_cr
             .unwrap_or("")
             .contains("javascript")
     );
-    let bad_js = http.get(format!("{base_url}/js/nonexistent.js")).send().await?;
+    let bad_js = http.get(format!("{base_url}/assets/nonexistent.js")).send().await?;
     assert_eq!(bad_js.status(), reqwest::StatusCode::NOT_FOUND);
 
     // 2. CSWSH protection: mismatched Origin on /ws is rejected with 403 even from loopback!
@@ -447,6 +447,184 @@ async fn session_model_and_effort_config_end_to_end() -> Result<()> {
     assert_eq!(forked.model.as_deref(), Some("mock-balanced"));
     assert_eq!(forked.effort.as_deref(), Some("low"));
     assert_eq!(forked.permission_mode.as_deref(), Some("ask"));
+
+    sup.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn blob_upload_image_prompt_interactive_ask_and_compaction_e2e() -> Result<()> {
+    let tmp = TempDirGuard::new("parity_e2e")?;
+    let (base_url, sup) = spawn_test_node("parity-node", tmp.path(), None, false).await?;
+    let http = reqwest::Client::new();
+
+    // 1. Upload a 1x1 PNG via JSON POST /api/blobs (preserving CSRF protection)
+    // Minimal valid 1x1 PNG header + bytes
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    ];
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+    let att: wisp_proto::BlobAttachment = http
+        .post(format!("{base_url}/api/blobs"))
+        .json(&json!({
+            "name": "screenshot.png",
+            "mime": "image/png",
+            "data_base64": b64,
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(att.name, "screenshot.png");
+    assert_eq!(att.bytes as usize, png_bytes.len());
+
+    // 2. Verify GET /api/blobs/{hash} sniffs safe image/png and sets X-Content-Type-Options: nosniff
+    let blob_res = http
+        .get(format!("{base_url}/api/blobs/{}", att.blob_hash))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        blob_res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(
+        blob_res
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(blob_res.bytes().await?.as_ref(), png_bytes);
+
+    // 3. Create mock session and send a prompt with the uploaded image attachment + wisp:plan
+    let created: SessionSummary = http
+        .post(format!("{base_url}/api/sessions"))
+        .json(&json!({
+            "title": "Parity E2E",
+            "driver": "mock",
+            "workspace": { "path": tmp.path().display().to_string() },
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+
+    http.post(format!("{base_url}/api/sessions/{}/prompt", created.session_id))
+        .json(&json!({
+            "text": "wisp:plan review this screenshot",
+            "attachments": [att],
+        }))
+        .send()
+        .await?
+        .error_for_status()?;
+
+    let mut events: Vec<wisp_proto::EventRecord> = Vec::new();
+    for _ in 0..40 {
+        events = http
+            .get(format!("{base_url}/api/sessions/{}/events?after_seq=0", created.session_id))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if events
+            .iter()
+            .any(|e| matches!(e.kind, wisp_proto::EventKind::TurnCompleted { .. }))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+    assert!(events.iter().any(|e| matches!(
+        &e.kind,
+        wisp_proto::EventKind::PromptAccepted { attachments, .. } if attachments.len() == 1
+    )));
+    assert!(events.iter().any(|e| matches!(e.kind, wisp_proto::EventKind::PlanUpdated { .. })));
+
+    // 4. Trigger interactive question (`wisp:ask`) and resolve with ApprovalDecision::Submit
+    http.post(format!("{base_url}/api/sessions/{}/prompt", created.session_id))
+        .json(&json!({ "text": "wisp:ask choose strategy" }))
+        .send()
+        .await?
+        .error_for_status()?;
+
+    let mut pending: Vec<wisp_proto::PendingApproval> = Vec::new();
+    for _ in 0..40 {
+        pending = http
+            .get(format!("{base_url}/api/sessions/{}/approvals", created.session_id))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if !pending.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
+    assert_eq!(pending.len(), 1);
+    assert!(matches!(
+        pending[0].prompt_kind,
+        Some(wisp_proto::InteractivePromptKind::Questions { .. })
+    ));
+
+    http.post(format!(
+        "{base_url}/api/sessions/{}/approvals/{}",
+        created.session_id, pending[0].approval_id
+    ))
+    .json(&json!({
+        "decision": {
+            "type": "submit",
+            "answers": { "q1": "Option A" },
+            "persist_session": false
+        }
+    }))
+    .send()
+    .await?
+    .error_for_status()?;
+
+    // 5. Trigger manual compaction via POST /api/sessions/{id}/compact
+    let compact_res = http
+        .post(format!("{base_url}/api/sessions/{}/compact", created.session_id))
+        .json(&json!({ "instructions": "focus on tests" }))
+        .send()
+        .await?;
+    assert_eq!(compact_res.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let mut compacted = false;
+    for _ in 0..40 {
+        events = http
+            .get(format!("{base_url}/api/sessions/{}/events?after_seq=0", created.session_id))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if events.iter().any(|e| {
+            matches!(
+                e.kind,
+                wisp_proto::EventKind::CompactionEvent {
+                    phase: wisp_proto::CompactionPhase::Completed,
+                    ..
+                }
+            )
+        }) {
+            compacted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
+    assert!(compacted, "expected CompactionEvent::Completed after POST /compact");
 
     sup.shutdown().await;
     Ok(())

@@ -4,7 +4,7 @@ mod preview;
 mod ws;
 
 use crate::Supervisor;
-use axum::extract::{ConnectInfo, FromRequestParts, Path, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -52,7 +52,9 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
             get(api::get_driver_updates).post(api::check_driver_updates),
         )
         .route("/api/peers", get(api::list_peers))
+        .route("/api/peers/{id}", delete(api::revoke_peer))
         .route("/api/pair", post(api::create_pair_ticket))
+        .route("/api/pair/web", post(api::create_web_pair_link))
         .route("/api/join", post(api::join_pair_ticket))
         .route("/api/lan/peers", get(api::list_lan_peers))
         .route("/api/lan/pair", post(api::propose_lan_pair))
@@ -71,6 +73,7 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
         )
         .route("/api/sessions/{id}/events", get(api::list_events))
         .route("/api/sessions/{id}/prompt", post(api::send_prompt))
+        .route("/api/sessions/{id}/compact", post(api::compact_session))
         .route("/api/sessions/{id}/interrupt", post(api::interrupt_session))
         .route("/api/sessions/{id}/hibernate", post(api::hibernate_session))
         .route("/api/sessions/{id}/fork", post(api::fork_session))
@@ -99,6 +102,10 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
             post(api::resolve_approval),
         )
         .route("/api/envelopes", post(api::send_envelope))
+        .route(
+            "/api/blobs",
+            post(api::upload_blob).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
         .route("/api/blobs/{hash}", get(api::get_blob))
         .route("/api/tunnels", get(api::list_tunnels).post(api::open_tunnel))
         .route("/api/tunnels/{id}", delete(api::close_tunnel))

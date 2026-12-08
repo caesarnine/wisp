@@ -38,7 +38,9 @@ impl Supervisor {
             .await
             .clone()
             .ok_or_else(|| anyhow!("iroh networking is not enabled on this supervisor"))?;
-        let token = format!("tok_{}", ulid::Ulid::new().to_string().to_lowercase());
+        // 256-bit cryptographically random pairing secret (base64url)
+        let secret_bytes = iroh::SecretKey::generate().to_bytes();
+        let token = format!("tok_{}", URL_SAFE_NO_PAD.encode(secret_bytes));
         let expires_at_ms = now_ms() + (ttl_secs as i64) * 1000;
         self.pairing_tokens
             .lock()
@@ -55,6 +57,79 @@ impl Supervisor {
         };
         let encoded = ticket.encode()?;
         Ok((encoded, ticket))
+    }
+
+    /// Revoke a paired peer (daemon, browser client, or viewer), immediately severing any live
+    /// inbound Iroh QUIC connections and broadcasting `PeerRemoved`.
+    pub async fn revoke_peer(&self, endpoint_id: &str) -> Result<bool> {
+        let target = endpoint_id.trim();
+        if target.is_empty() || target == self.node_id {
+            bail!("cannot revoke local node");
+        }
+        let resolved_id = match self.store.find_peer_by_name_or_id(target)? {
+            Some(p) => p.endpoint_id,
+            None => target.to_string(),
+        };
+        let deleted = self.store.delete_peer(&resolved_id)?;
+        self.online_peers.write().await.remove(&resolved_id);
+        self.client_subscribers.lock().await.remove(&resolved_id);
+        if let Some(net) = self.net.read().await.clone() {
+            net.disconnect_peer(&resolved_id).await;
+        }
+        if deleted {
+            let msg = WsServerMessage::PeerRemoved {
+                endpoint_id: resolved_id,
+            };
+            let _ = self.bus.send(msg.clone());
+            let _ = self.local_origin_bus.send(msg);
+        }
+        Ok(deleted)
+    }
+
+    pub(super) async fn mark_client_subscriber_connected(&self, endpoint_id: &str) {
+        let mut counts = self.client_subscribers.lock().await;
+        let entry = counts.entry(endpoint_id.to_string()).or_insert(0);
+        *entry += 1;
+        let became_online = *entry == 1;
+        drop(counts);
+
+        if became_online {
+            self.online_peers.write().await.insert(endpoint_id.to_string());
+            if let Ok(Some(mut peer)) = self.store.get_peer(endpoint_id) {
+                peer.online = true;
+                peer.last_seen_ms = Some(now_ms());
+                let _ = self.store.upsert_peer(&peer);
+                let _ = self.bus.send(WsServerMessage::PeerUpdated { peer });
+            }
+        }
+    }
+
+    pub(super) async fn mark_client_subscriber_disconnected(&self, endpoint_id: &str) {
+        let mut counts = self.client_subscribers.lock().await;
+        let became_offline = if let Some(c) = counts.get_mut(endpoint_id) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                counts.remove(endpoint_id);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        drop(counts);
+
+        if became_offline {
+            if let Ok(Some(mut peer)) = self.store.get_peer(endpoint_id) {
+                if !peer.role.hosts_sessions() {
+                    self.online_peers.write().await.remove(endpoint_id);
+                    peer.online = false;
+                    peer.last_seen_ms = Some(now_ms());
+                    let _ = self.store.upsert_peer(&peer);
+                    let _ = self.bus.send(WsServerMessage::PeerUpdated { peer });
+                }
+            }
+        }
     }
 
     pub async fn join_pairing_ticket(self: &Arc<Self>, raw_ticket: &str) -> Result<PeerInfo> {
@@ -107,7 +182,9 @@ impl Supervisor {
                 let _ = self.bus.send(WsServerMessage::PeerUpdated {
                     peer: peer.clone(),
                 });
-                self.ensure_peer_watcher(node_id).await;
+                if peer.role.hosts_sessions() {
+                    self.ensure_peer_watcher(node_id).await;
+                }
                 Ok(peer)
             }
             RpcResponse::Error { message } => bail!("pairing rejected: {message}"),

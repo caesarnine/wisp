@@ -649,6 +649,9 @@ pub struct App {
     pub active_session_id: Option<SessionId>,
 
     pub events: HashMap<SessionId, Vec<EventRecord>>,
+    pub tool_deltas: HashMap<SessionId, HashMap<String, String>>,
+    pub harness_commands: HashMap<SessionId, Vec<wisp_proto::HarnessCommand>>,
+    pub plan_expanded: bool,
     pub approvals: HashMap<SessionId, Vec<PendingApproval>>,
     pub diffs: HashMap<SessionId, WorkspaceDiffStatus>,
     pub diff_scope: DiffScope,
@@ -732,6 +735,9 @@ impl App {
             sessions: Vec::new(),
             active_session_id: None,
             events: HashMap::new(),
+            tool_deltas: HashMap::new(),
+            harness_commands: HashMap::new(),
+            plan_expanded: false,
             approvals: HashMap::new(),
             diffs: HashMap::new(),
             diff_scope: DiffScope::Working,
@@ -888,6 +894,8 @@ impl App {
     pub fn remove_session(&mut self, session_id: &str) {
         self.sessions.retain(|s| s.session_id != session_id);
         self.events.remove(session_id);
+        self.tool_deltas.remove(session_id);
+        self.harness_commands.remove(session_id);
         self.approvals.remove(session_id);
         self.diffs.remove(session_id);
         self.loaded_sessions.remove(session_id);
@@ -961,12 +969,24 @@ impl App {
                     call_id,
                     name,
                     input,
+                    parent_call_id,
+                    tool_kind,
                 } => {
+                    if parent_call_id.is_some() {
+                        continue;
+                    }
                     let lower = name.trim().to_ascii_lowercase();
-                    let is_sub = matches!(
-                        lower.as_str(),
-                        "agent" | "task" | "spawn_agent" | "subagent" | "delegate" | "run_subagent"
-                    ) || lower.ends_with("_subagent")
+                    let is_sub = tool_kind.as_deref() == Some("subagent")
+                        || matches!(
+                            lower.as_str(),
+                            "agent"
+                                | "task"
+                                | "spawn_agent"
+                                | "subagent"
+                                | "delegate"
+                                | "run_subagent"
+                        )
+                        || lower.ends_with("_subagent")
                         || lower.ends_with(":agent")
                         || lower.ends_with(":task");
                     if !is_sub {
@@ -1006,6 +1026,7 @@ impl App {
                     call_id,
                     output,
                     is_error,
+                    ..
                 } => {
                     if let Some(sub) = by_call.iter_mut().find(|s| &s.call_id == call_id) {
                         sub.status = if *is_error {
@@ -1044,6 +1065,7 @@ impl App {
                 let short_drv = match s.driver.as_str() {
                     "claude" => "cld",
                     "codex" => "cdx",
+                    "antigravity" => "agy",
                     "pi" => "pi",
                     "opencode" => "oc",
                     other => other,
@@ -1409,30 +1431,90 @@ impl App {
             .count()
     }
 
-    pub fn session_usage_totals(&self, session_id: &str) -> (u64, u64, f64, bool) {
-        let Some(evs) = self.events.get(session_id) else {
-            return (0, 0, 0.0, false);
-        };
+    pub fn active_plan(&self, session_id: &str) -> Option<(Option<&str>, &[wisp_proto::PlanItem])> {
+        let evs = self.events.get(session_id)?;
+        for ev in evs.iter().rev() {
+            if let wisp_proto::EventKind::PlanUpdated {
+                ref explanation,
+                ref items,
+            } = ev.kind
+            {
+                if items.is_empty() {
+                    return None;
+                }
+                return Some((explanation.as_deref(), items.as_slice()));
+            }
+        }
+        None
+    }
+
+    pub fn session_context_usage(
+        &self,
+        session_id: &str,
+    ) -> (u64, u64, f64, Option<u64>, Option<u64>, bool) {
         let mut inp = 0u64;
         let mut out = 0u64;
         let mut cost = 0.0f64;
+        let mut ctx_tokens: Option<u64> = None;
+        let mut ctx_window: Option<u64> = None;
         let mut any = false;
-        for ev in evs {
-            if let wisp_proto::EventKind::TurnCompleted {
-                usage: Some(ref u), ..
-            } = ev.kind
-            {
-                any = true;
-                inp = inp.saturating_add(u.input_tokens);
-                out = out.saturating_add(u.output_tokens);
-                if let Some(c) = u.cost_usd {
-                    if c.is_finite() && c > 0.0 {
-                        cost += c;
+        if let Some(evs) = self.events.get(session_id) {
+            for ev in evs {
+                match &ev.kind {
+                    wisp_proto::EventKind::TurnCompleted { usage: Some(u), .. } => {
+                        any = true;
+                        inp = inp.saturating_add(u.input_tokens);
+                        out = out.saturating_add(u.output_tokens);
+                        if let Some(c) = u.cost_usd {
+                            if c.is_finite() && c > 0.0 {
+                                cost += c;
+                            }
+                        }
+                        if let Some(ct) = u.context_tokens {
+                            ctx_tokens = Some(ct);
+                        }
+                        if let Some(cw) = u.context_window {
+                            ctx_window = Some(cw);
+                        }
                     }
+                    wisp_proto::EventKind::ContextUsageUpdated { usage: u } => {
+                        any = true;
+                        if let Some(ct) = u.context_tokens {
+                            ctx_tokens = Some(ct);
+                        } else if u.input_tokens > 0 {
+                            ctx_tokens = Some(u.input_tokens);
+                        }
+                        if let Some(cw) = u.context_window {
+                            ctx_window = Some(cw);
+                        }
+                        if let Some(c) = u.cost_usd {
+                            if c.is_finite() && c > cost {
+                                cost = c;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        (inp, out, cost, any)
+        if let Some(s) = self.sessions.iter().find(|x| x.session_id == session_id) {
+            if ctx_tokens.is_none() {
+                ctx_tokens = s.context_tokens;
+            }
+            if ctx_window.is_none() {
+                ctx_window = s.context_window;
+            }
+            if let Some(sc) = s.total_cost_usd {
+                if sc.is_finite() && sc > cost {
+                    cost = sc;
+                    any = true;
+                }
+            }
+            if ctx_tokens.is_some() || ctx_window.is_some() {
+                any = true;
+            }
+        }
+        (inp, out, cost, ctx_tokens, ctx_window, any)
     }
 
     pub fn thread_peers(&self, session: &SessionSummary) -> Vec<&SessionSummary> {
@@ -1474,6 +1556,7 @@ impl App {
                 turn_id,
                 channel: wisp_proto::DeltaChannel::Assistant,
                 text,
+                parent_call_id: None,
             } = &ev.kind
             {
                 if turn_id == tid {
@@ -1530,7 +1613,7 @@ impl App {
     }
 
     pub fn pick_best_driver_idx(drivers: &[DriverDescriptor]) -> usize {
-        for pref in ["claude", "codex", "pi", "acp"] {
+        for pref in ["claude", "codex", "antigravity", "pi", "acp"] {
             if let Some(idx) = drivers
                 .iter()
                 .position(|d| d.name == pref && d.health == DriverHealth::Ready)
@@ -1610,7 +1693,12 @@ impl App {
     }
 
     pub fn build_new_session_modal(&self) -> NewSessionModal {
-        let mut peers = self.peers.clone();
+        let mut peers: Vec<PeerInfo> = self
+            .peers
+            .iter()
+            .filter(|p| p.role.hosts_sessions())
+            .cloned()
+            .collect();
         if peers.is_empty() {
             if let Some(ref info) = self.info {
                 peers.push(PeerInfo {

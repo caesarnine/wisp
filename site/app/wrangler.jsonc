@@ -1,0 +1,11 @@
+{
+  "name": "wisp-app",
+  "compatibility_date": "2026-12-07",
+  // Zero-knowledge static assets only: no Worker code runs on Cloudflare.
+  // All Iroh QUIC/TLS 1.3 cryptography executes solely inside the user's browser WASM Worker.
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application"
+  },
+  "routes": [{ "pattern": "app.wisp.binal.pub", "custom_domain": true }]
+}

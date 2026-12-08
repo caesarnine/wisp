@@ -6,6 +6,7 @@ import {
   FileDiff,
   Globe,
   Keyboard,
+  Minimize2,
   Moon,
   Plus,
   Search,
@@ -34,6 +35,7 @@ export function CommandPalette() {
     unreadDoneIds,
     selectSession,
     archiveSession,
+    compactSession,
     toggleWorkbenchTab,
     setConnectModal,
     setActiveModal,
@@ -132,6 +134,16 @@ export function CommandPalette() {
               },
             },
             {
+              id: "act:compact",
+              label: "Compact conversation context",
+              meta: "/compact",
+              icon: <Minimize2 size={13} className="w-muted" />,
+              run: () => {
+                setPaletteOpen(false);
+                compactSession(activeSession.session_id);
+              },
+            },
+            {
               id: "act:archive",
               label: activeSession.archived_at_ms ? "Restore active session" : "Archive active session",
               meta: "e",
@@ -191,6 +203,7 @@ export function CommandPalette() {
   }, [
     activeSession,
     archiveSession,
+    compactSession,
     query,
     selectSession,
     sessions,

@@ -388,35 +388,46 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-// ── Pure-Rust ISO-18004 QR Code SVG Encoder (Versions 1..=8, Byte Mode, ECC-L) ─
+// ── Pure-Rust ISO-18004 QR Code SVG Encoder (Versions 1..=14, Byte Mode, ECC-L) ─
 
 /// Encode `data` into a clean, scannable ISO-18004 QR Code SVG (ECC Level L, Byte mode).
 pub fn render_qr_svg(data: &str) -> String {
     let bytes = data.as_bytes();
-    // (version, size, total_codewords, ec_codewords_per_block, num_blocks, alignment_centers)
-    const SPECS: &[(usize, usize, usize, usize, usize, &[usize])] = &[
-        (1, 21, 26, 7, 1, &[]),
-        (2, 25, 44, 10, 1, &[6, 18]),
-        (3, 29, 70, 15, 1, &[6, 22]),
-        (4, 33, 100, 20, 1, &[6, 26]),
-        (5, 37, 134, 26, 1, &[6, 30]),
-        (6, 41, 172, 18, 2, &[6, 34]),
-        (7, 45, 196, 20, 2, &[6, 22, 38]),
-        (8, 49, 242, 24, 2, &[6, 24, 42]),
+    // (version, size, total_cw, ec_per_block, g1_blocks, g1_data_cw, g2_blocks, g2_data_cw, alignment_centers)
+    #[allow(clippy::type_complexity)]
+    const SPECS: &[(usize, usize, usize, usize, usize, usize, usize, usize, &[usize])] = &[
+        (1, 21, 26, 7, 1, 19, 0, 0, &[]),
+        (2, 25, 44, 10, 1, 34, 0, 0, &[6, 18]),
+        (3, 29, 70, 15, 1, 55, 0, 0, &[6, 22]),
+        (4, 33, 100, 20, 1, 80, 0, 0, &[6, 26]),
+        (5, 37, 134, 26, 1, 108, 0, 0, &[6, 30]),
+        (6, 41, 172, 18, 2, 68, 0, 0, &[6, 34]),
+        (7, 45, 196, 20, 2, 78, 0, 0, &[6, 22, 38]),
+        (8, 49, 242, 24, 2, 97, 0, 0, &[6, 24, 42]),
+        (9, 53, 292, 30, 2, 116, 0, 0, &[6, 26, 46]),
+        (10, 57, 346, 18, 2, 68, 2, 69, &[6, 28, 50]),
+        (11, 61, 404, 20, 4, 81, 0, 0, &[6, 30, 54]),
+        (12, 65, 466, 24, 2, 92, 2, 93, &[6, 32, 58]),
+        (13, 69, 532, 26, 4, 107, 0, 0, &[6, 34, 62]),
+        (14, 73, 581, 30, 3, 115, 1, 116, &[6, 26, 46, 66]),
     ];
 
     let spec = SPECS
         .iter()
-        .find(|&&(_, _, total, ec, blocks, _)| {
-            let data_cap = total - ec * blocks;
-            // 4-bit mode + 8-bit length + bytes + 4-bit terminator
-            bytes.len() + 2 <= data_cap
+        .find(|&&(ver, _, _, _, g1_b, g1_d, g2_b, g2_d, _)| {
+            let data_cap = g1_b * g1_d + g2_b * g2_d;
+            // 4-bit mode + (8-bit for V1..=9 or 16-bit for V10+) length + bytes + 4-bit terminator
+            let overhead_bytes = if ver <= 9 { 2 } else { 3 };
+            bytes.len() + overhead_bytes <= data_cap
         })
         .copied()
         .unwrap_or(SPECS[SPECS.len() - 1]);
 
-    let (version, size, total_cw, ec_per_block, num_blocks, align) = spec;
-    let data_cap = total_cw - ec_per_block * num_blocks;
+    let (version, size, total_cw, ec_per_block, g1_blocks, g1_data_cw, g2_blocks, g2_data_cw, align) =
+        spec;
+    let data_cap = g1_blocks * g1_data_cw + g2_blocks * g2_data_cw;
+    let len_bits = if version <= 9 { 8 } else { 16 };
+    let overhead_bytes = if version <= 9 { 2 } else { 3 };
 
     // 1. Encode Byte-mode bitstream
     let mut bits: Vec<bool> = Vec::with_capacity(data_cap * 8);
@@ -426,8 +437,8 @@ pub fn render_qr_svg(data: &str) -> String {
         }
     };
     push_bits(&mut bits, 0b0100, 4); // Byte mode
-    let len_clamped = bytes.len().min(data_cap.saturating_sub(2));
-    push_bits(&mut bits, len_clamped as u32, 8);
+    let len_clamped = bytes.len().min(data_cap.saturating_sub(overhead_bytes));
+    push_bits(&mut bits, len_clamped as u32, len_bits);
     for &b in &bytes[..len_clamped] {
         push_bits(&mut bits, b as u32, 8);
     }
@@ -448,20 +459,30 @@ pub fn render_qr_svg(data: &str) -> String {
         pad_idx += 1;
     }
 
-    // 2. Split into blocks + Reed-Solomon ECC + interleave
-    let block_data_len = data_cap / num_blocks;
-    let mut data_blocks = Vec::with_capacity(num_blocks);
-    let mut ec_blocks = Vec::with_capacity(num_blocks);
+    // 2. Split into Group 1 + Group 2 blocks + Reed-Solomon ECC + interleave
+    let mut data_blocks = Vec::with_capacity(g1_blocks + g2_blocks);
+    let mut ec_blocks = Vec::with_capacity(g1_blocks + g2_blocks);
     let poly = rs_generator(ec_per_block);
-    for b in 0..num_blocks {
-        let slice = &data_cw[b * block_data_len..(b + 1) * block_data_len];
+    let mut offset = 0usize;
+    for _ in 0..g1_blocks {
+        let slice = &data_cw[offset..offset + g1_data_cw];
+        offset += g1_data_cw;
         data_blocks.push(slice.to_vec());
         ec_blocks.push(rs_remainder(slice, &poly));
     }
+    for _ in 0..g2_blocks {
+        let slice = &data_cw[offset..offset + g2_data_cw];
+        offset += g2_data_cw;
+        data_blocks.push(slice.to_vec());
+        ec_blocks.push(rs_remainder(slice, &poly));
+    }
+    let max_data_len = g1_data_cw.max(g2_data_cw);
     let mut final_cw = Vec::with_capacity(total_cw);
-    for i in 0..block_data_len {
+    for i in 0..max_data_len {
         for blk in &data_blocks {
-            final_cw.push(blk[i]);
+            if i < blk.len() {
+                final_cw.push(blk[i]);
+            }
         }
     }
     for i in 0..ec_per_block {
@@ -732,5 +753,22 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn qr_svg_handles_v10_plus_browser_iroh_join_urls() {
+        let long_url = format!(
+            "https://app.wisp.binal.pub/#join=wisp2_{}",
+            "A".repeat(230)
+        );
+        let svg = render_qr_svg(&long_url);
+        assert!(svg.starts_with("<svg "), "expected SVG output");
+        assert!(svg.contains("<path d=\"M"), "expected dark QR modules");
+        // V10 has 57 modules (+8 quiet = 65); V11 has 61 (+8 = 69)
+        assert!(
+            svg.contains("viewBox=\"0 0 65 65\"") || svg.contains("viewBox=\"0 0 69 69\""),
+            "expected V10/V11 viewBox for 269-byte URL, got: {}",
+            &svg[..svg.len().min(140)]
+        );
     }
 }

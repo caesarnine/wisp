@@ -9,7 +9,7 @@ export type SessionState =
 
 export type PromptMode = "follow_up" | "steer";
 export type DriverHealth = "ready" | "needs_auth" | "broken" | "not_installed";
-export type PeerRole = "owner" | "server" | "delegate" | "viewer";
+export type PeerRole = "owner" | "server" | "delegate" | "client" | "viewer";
 
 export interface UserSettings {
   default_permission_mode: string;
@@ -44,6 +44,8 @@ export interface DriverDescriptor {
   effort_levels?: string[];
   permission_modes?: string[];
   supports_custom_model?: boolean;
+  supports_compaction?: boolean;
+  supports_images?: boolean;
 }
 
 export interface DriverUpdateInfo {
@@ -73,6 +75,51 @@ export interface PeerInfo {
   last_seen_ms?: number | null;
 }
 
+export type PlanItemStatus = "pending" | "in_progress" | "completed" | "cancelled";
+
+export interface PlanItem {
+  id?: string | null;
+  content: string;
+  status: PlanItemStatus;
+  priority?: string | null;
+  active_form?: string | null;
+}
+
+export interface PlanSummary {
+  completed: number;
+  total: number;
+  active?: string | null;
+}
+
+export type CompactionPhase = "started" | "completed" | "failed";
+export type ToolDeltaStream = "stdout" | "stderr" | "output" | "diff" | "progress";
+
+export interface HarnessCommand {
+  name: string;
+  description?: string | null;
+  argument_hint?: string | null;
+}
+
+export interface InteractiveQuestionOption {
+  label: string;
+  description?: string | null;
+}
+
+export interface InteractiveQuestion {
+  id: string;
+  header?: string | null;
+  prompt: string;
+  options: InteractiveQuestionOption[];
+  multi_select?: boolean;
+  allow_other?: boolean;
+}
+
+export type InteractivePromptKind =
+  | { kind: "tool_permission" }
+  | { kind: "plan_review"; plan_markdown: string; allowed_prompts?: unknown[] }
+  | { kind: "questions"; questions: InteractiveQuestion[] }
+  | { kind: "form"; title?: string | null; schema: Record<string, unknown> };
+
 export interface SessionSummary {
   session_id: string;
   thread_id: string;
@@ -96,11 +143,20 @@ export interface SessionSummary {
   archived_at_ms?: number | null;
   last_summary?: string | null;
   turn_started_at_ms?: number | null;
+  context_tokens?: number | null;
+  context_window?: number | null;
+  total_cost_usd?: number | null;
+  plan_summary?: PlanSummary | null;
 }
 
 export interface TokenUsage {
   input_tokens: number;
   output_tokens: number;
+  cache_read_tokens?: number | null;
+  cache_creation_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  context_tokens?: number | null;
+  context_window?: number | null;
   cost_usd?: number | null;
 }
 
@@ -145,7 +201,8 @@ export interface AgentEnvelope {
 export type ApprovalDecision =
   | { type: "allow_once" }
   | { type: "allow_session" }
-  | { type: "deny"; reason?: string | null };
+  | { type: "deny"; reason?: string | null }
+  | { type: "submit"; answers: unknown; persist_session?: boolean };
 
 export type EventKind =
   | {
@@ -173,10 +230,36 @@ export type EventKind =
       mode: PromptMode;
       attachments?: BlobAttachment[];
     }
-  | { type: "message_delta"; turn_id: string; channel: "assistant" | "reasoning"; text: string }
+  | {
+      type: "message_delta";
+      turn_id: string;
+      channel: "assistant" | "reasoning";
+      text: string;
+      parent_call_id?: string | null;
+    }
   | { type: "turn_completed"; turn_id: string; usage?: TokenUsage | null; stop_reason: string }
-  | { type: "tool_call_started"; call_id: string; name: string; input: Record<string, unknown> }
-  | { type: "tool_call_output"; call_id: string; output: unknown; is_error: boolean }
+  | {
+      type: "tool_call_started";
+      call_id: string;
+      name: string;
+      input: Record<string, unknown>;
+      parent_call_id?: string | null;
+      tool_kind?: string | null;
+    }
+  | {
+      type: "tool_call_delta";
+      call_id: string;
+      stream: ToolDeltaStream;
+      chunk: string;
+      replace?: boolean;
+    }
+  | {
+      type: "tool_call_output";
+      call_id: string;
+      output: unknown;
+      is_error: boolean;
+      parent_call_id?: string | null;
+    }
   | {
       type: "approval_requested";
       approval_id: string;
@@ -184,12 +267,47 @@ export type EventKind =
       tool: string;
       summary: string;
       args: unknown;
+      prompt_kind?: InteractivePromptKind | null;
     }
   | {
       type: "approval_resolved";
       approval_id: string;
       decision: ApprovalDecision;
       resolved_by: string;
+    }
+  | {
+      type: "plan_updated";
+      explanation?: string | null;
+      items: PlanItem[];
+    }
+  | {
+      type: "compaction_event";
+      phase: CompactionPhase;
+      trigger?: string | null;
+      tokens_before?: number | null;
+      tokens_after?: number | null;
+      summary?: string | null;
+    }
+  | {
+      type: "context_usage_updated";
+      usage: TokenUsage;
+    }
+  | {
+      type: "rate_limit_notice";
+      status: string;
+      message?: string | null;
+      resets_at_ms?: number | null;
+      utilization?: number | null;
+    }
+  | {
+      type: "system_notice";
+      category: string;
+      title?: string | null;
+      body: string;
+    }
+  | {
+      type: "commands_updated";
+      commands: HarnessCommand[];
     }
   | { type: "envelope_sent"; envelope: AgentEnvelope }
   | { type: "envelope_received"; envelope: AgentEnvelope }
@@ -217,6 +335,7 @@ export interface PendingApproval {
   tool: string;
   summary: string;
   args: unknown;
+  prompt_kind?: InteractivePromptKind | null;
   event_seq: number;
   created_at_ms: number;
 }
@@ -287,6 +406,15 @@ export interface MobilePairLink {
   qr_svg: string;
 }
 
+export interface WebPairLink {
+  ticket: string;
+  pair_url: string;
+  qr_svg: string;
+  node_name: string;
+  role: PeerRole;
+  expires_at_ms: number;
+}
+
 export interface DiscoveredLanPeer {
   endpoint_id: string;
   node_name: string;
@@ -313,6 +441,7 @@ export type WsServerMessage =
   | { type: "session_updated"; session: SessionSummary }
   | { type: "session_deleted"; session_id: string }
   | { type: "peer_updated"; peer: PeerInfo }
+  | { type: "peer_removed"; endpoint_id: string }
   | { type: "replay_complete"; session_id: string; last_seq: number }
   | { type: "client_paired"; client: PairedClientInfo }
   | { type: "lan_peer_discovered"; peer: DiscoveredLanPeer }
@@ -337,6 +466,7 @@ export interface NativeSubagent {
   status: "running" | "done" | "error";
   startedAtMs: number;
   seq: number;
+  childEvents?: EventRecord[];
 }
 
 export type ChildRowItem =
@@ -361,10 +491,14 @@ export interface InlineDiffComment {
 export interface PastedImage {
   id: string;
   name: string;
+  mime: string;
   dataUrl: string;
   width: number;
   height: number;
   bytes: number;
+  uploading?: boolean;
+  attachment?: BlobAttachment | null;
+  error?: string | null;
 }
 
 export interface QueuedPromptItem {

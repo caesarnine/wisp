@@ -18,6 +18,8 @@ use crate::network::{
 use crate::pty::spawn_workspace_pty;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -38,9 +40,9 @@ use wisp_proto::{
     DiscoveredLanPeer, DrainFailure, DrainReport, DriverDescriptor, DriverHealth, DriverUpdateInfo,
     EndpointId, EventKind, EventRecord, MigrationAck, MigrationBundle, NativeStateRef, NodeInfo,
     PairedClientInfo, PairingTicket, PeerInfo, PeerRole, PendingApproval, PendingLanPairRequest,
-    PortTunnelInfo, PromptMode, ReachableOrigin, RemoteAuthStatus, RpcRequest, RpcResponse,
-    SessionId, SessionPolicy, SessionState, SessionSummary, TargetRef, ThreadId, ThreadStatus,
-    UserSettings, WorkspaceCommitResult, WorkspaceDeltaRef, WorkspaceDiffStatus,
+    PlanSummary, PortTunnelInfo, PromptMode, ReachableOrigin, RemoteAuthStatus, RpcRequest,
+    RpcResponse, SessionId, SessionPolicy, SessionState, SessionSummary, TargetRef, ThreadId,
+    ThreadStatus, UserSettings, WorkspaceCommitResult, WorkspaceDeltaRef, WorkspaceDiffStatus,
     WorkspaceFilesResult, WorkspacePrResult, WorkspacePullResult, WorkspacePushResult,
     WorkspaceSpec, WsServerMessage, is_safe_id, new_approval_id, new_message_id, now_ms,
 };
@@ -101,8 +103,12 @@ pub struct Supervisor {
     local_origin_bus: broadcast::Sender<WsServerMessage>,
     net: RwLock<Option<Arc<NetNode>>>,
     pairing_tokens: Mutex<HashMap<String, (PeerRole, i64)>>,
+    /// Sliding window of recent failed `RpcRequest::Pair` timestamps (ms) for brute-force protection.
+    failed_pair_attempts: Mutex<Vec<i64>>,
     online_peers: RwLock<HashSet<EndpointId>>,
     watched_peers: Mutex<HashSet<EndpointId>>,
+    /// Active inbound `Subscribe` refcounts for passive client/viewer peers (browsers & mobile apps).
+    client_subscribers: Mutex<HashMap<EndpointId, usize>>,
     /// Active local TCP listeners forwarding traffic to remote nodes over `/wisp/tunnel/1`.
     tunnels: RwLock<HashMap<String, ActiveTunnel>>,
     /// Serializes tunnel check-and-open so concurrent preview requests never open duplicates.
@@ -177,8 +183,10 @@ impl Supervisor {
             local_origin_bus,
             net: RwLock::new(None),
             pairing_tokens: Mutex::new(HashMap::new()),
+            failed_pair_attempts: Mutex::new(Vec::new()),
             online_peers: RwLock::new(HashSet::new()),
             watched_peers: Mutex::new(HashSet::new()),
+            client_subscribers: Mutex::new(HashMap::new()),
             tunnels: RwLock::new(HashMap::new()),
             tunnel_open_lock: Mutex::new(()),
             remote_auth: RwLock::new(None),
@@ -264,7 +272,11 @@ impl Supervisor {
 
         if let Ok(peers) = self.store.list_peers() {
             for peer in peers {
-                self.ensure_peer_watcher(peer.endpoint_id).await;
+                // Only actively poll & subscribe to daemon peers that host sessions;
+                // passive browser/mobile clients (`Client`/`Viewer`) initiate connections inbound.
+                if peer.role.hosts_sessions() {
+                    self.ensure_peer_watcher(peer.endpoint_id).await;
+                }
             }
         }
         self.spawn_outbox_retry_loop();
@@ -323,6 +335,23 @@ impl Supervisor {
         let _ = self.bus.send(sum_msg.clone());
         let _ = self.local_origin_bus.send(ev_msg);
         let _ = self.local_origin_bus.send(sum_msg);
+    }
+
+    /// Broadcast an ephemeral live event (such as `ToolCallDelta`) to local and remote
+    /// subscribers without persisting it to SQLite.
+    fn emit_ephemeral_event(&self, session_id: &str, kind: EventKind) {
+        let event = EventRecord {
+            session_id: session_id.to_string(),
+            thread_id: String::new(),
+            generation: 0,
+            seq: 0,
+            timestamp_ms: now_ms(),
+            kind,
+            raw_payload: None,
+        };
+        let msg = WsServerMessage::Event { event };
+        let _ = self.bus.send(msg.clone());
+        let _ = self.local_origin_bus.send(msg);
     }
 
     fn emit_summary_only(&self, summary: SessionSummary, from_local: bool) {

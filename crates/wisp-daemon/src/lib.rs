@@ -86,6 +86,7 @@ struct BootedDaemon {
 }
 
 async fn boot_daemon(config: &DaemonConfig, drivers: Arc<DriverRegistry>) -> Result<BootedDaemon> {
+    enrich_unix_login_path();
     let secret_key = load_or_generate_secret_key(&config.key_path)?;
     let endpoint_id = secret_key.public().to_string();
 
@@ -102,12 +103,12 @@ async fn boot_daemon(config: &DaemonConfig, drivers: Arc<DriverRegistry>) -> Res
 
     let net = NetNode::start(
         secret_key,
-        config.net_mode,
+        config.net_mode.clone(),
         Arc::new(supervisor::SupervisorRpc(supervisor.clone())),
         blobs,
     )
     .await?;
-    if config.net_mode == NetMode::N0 {
+    if config.net_mode != NetMode::LocalOnly {
         net.wait_online(Duration::from_secs(3)).await;
     }
     supervisor.attach_net(net).await;
@@ -124,7 +125,7 @@ async fn boot_daemon(config: &DaemonConfig, drivers: Arc<DriverRegistry>) -> Res
     supervisor.set_remote_auth(remote_auth.clone()).await;
     supervisor.set_local_http_url(format!("http://{local_addr}"));
     supervisor.set_http_port(local_addr.port());
-    if config.net_mode == NetMode::N0 {
+    if config.net_mode != NetMode::LocalOnly {
         supervisor.start_lan_discovery();
     }
 
@@ -146,7 +147,60 @@ async fn boot_daemon(config: &DaemonConfig, drivers: Arc<DriverRegistry>) -> Res
     })
 }
 
+/// Ensure common user CLI install directories (Homebrew, `~/.local/bin`, Cargo, nvm, bun) are
+/// present on `PATH` when `wisp` is started from a non-interactive service manager (LaunchAgent,
+/// systemd, or Desktop GUI wrapper) where shell rc files weren't sourced.
+fn enrich_unix_login_path() {
+    #[cfg(unix)]
+    {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let cur_path = std::env::var("PATH").unwrap_or_default();
+            let home = std::env::var("HOME").unwrap_or_default();
+            let mut entries: Vec<String> = cur_path
+                .split(':')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let mut push_if_exists = |dir: PathBuf| {
+                if dir.is_dir() {
+                    let s = dir.display().to_string();
+                    if !entries.iter().any(|e| e == &s) {
+                        entries.push(s);
+                    }
+                }
+            };
+            if !home.is_empty() {
+                let h = PathBuf::from(&home);
+                push_if_exists(h.join(".local/bin"));
+                push_if_exists(h.join(".cargo/bin"));
+                push_if_exists(h.join(".bun/bin"));
+                push_if_exists(h.join(".npm-global/bin"));
+                push_if_exists(h.join("bin"));
+                push_if_exists(h.join(".nvm/current/bin"));
+            }
+            for sys in [
+                "/opt/homebrew/bin",
+                "/opt/homebrew/sbin",
+                "/usr/local/bin",
+                "/opt/nvm/current/bin",
+            ] {
+                push_if_exists(PathBuf::from(sys));
+            }
+            let joined = entries.join(":");
+            if joined != cur_path {
+                // SAFETY: called once during daemon startup before spawning driver subprocesses.
+                unsafe {
+                    std::env::set_var("PATH", joined);
+                }
+            }
+        });
+    }
+}
+
 pub async fn start_daemon(config: DaemonConfig) -> Result<(SocketAddr, Arc<Supervisor>)> {
+    enrich_unix_login_path();
     start_daemon_with_drivers(config, Arc::new(DriverRegistry::default())).await
 }
 
@@ -176,6 +230,7 @@ pub async fn start_daemon_with_drivers(
 }
 
 pub async fn run_daemon_blocking(config: DaemonConfig) -> Result<()> {
+    enrich_unix_login_path();
     let drivers = Arc::new(DriverRegistry::default());
     let booted = boot_daemon(&config, drivers).await?;
     let local_addr = booted.local_addr;

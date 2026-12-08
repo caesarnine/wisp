@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   driverShortTag,
   formatEffortLabel,
@@ -8,6 +8,7 @@ import {
   formatPermissionLabel,
   formatRelativeTime,
   formatStateLabel,
+  formatTokensCompact,
   formatWorkspaceTail,
   getEffortOptionsFor,
   getPermissionModesFor,
@@ -19,6 +20,7 @@ import type { ChildRowItem, InboxBucket, WorkbenchTab } from "../types";
 import {
   buildInboxEntries,
   buildMachineGroups,
+  computeSessionUsage,
   getLatestActivityLabel,
   type InboxGroupEntry,
 } from "../utils/inbox";
@@ -37,20 +39,17 @@ import {
   Filter,
   Folder,
   GitBranch,
-  Globe,
   Mic,
   MicOff,
+  Minimize2,
   Moon,
   MoreHorizontal,
   Plus,
   Search,
-  Server,
   Settings2,
-  Sparkles,
   Square,
   StatusGlyph,
   Sun,
-  Terminal,
   WispLogo,
   X,
 } from "./Icons";
@@ -223,7 +222,7 @@ export function MobileNewDispatchSheet() {
   const {
     info,
     settings,
-    sortedPeers,
+    hostPeers,
     getPeerDrivers,
     spawnSession,
     mobileNewSheetOpen,
@@ -241,7 +240,7 @@ export function MobileNewDispatchSheet() {
   const [dictating, setDictating] = useState(false);
   const speechRef = useRef<{ stop: () => void } | null>(null);
 
-  const resolvedNode = nodeId || sortedPeers.find((p) => p.is_local)?.endpoint_id || sortedPeers[0]?.endpoint_id || "";
+  const resolvedNode = nodeId || hostPeers.find((p) => p.is_local)?.endpoint_id || hostPeers[0]?.endpoint_id || "";
   const drivers = useMemo(() => getPeerDrivers(resolvedNode || info?.node_id), [getPeerDrivers, resolvedNode, info?.node_id]);
   const resolvedDriver = driver && drivers.some((d) => d.name === driver) ? driver : pickDefaultDriver(drivers);
   const recentFolders = useMemo(() => getRecentFolders(), []);
@@ -394,7 +393,7 @@ export function MobileNewDispatchSheet() {
             className="w-input h-10 text-[16px]"
             aria-label="Machine"
           >
-            {sortedPeers.map((p) => (
+            {hostPeers.map((p) => (
               <option key={p.endpoint_id} value={p.endpoint_id}>
                 @{p.label}
               </option>
@@ -467,15 +466,27 @@ export function MobileNewDispatchSheet() {
   );
 }
 
-/* Mobile Config Bottom Sheet (Model / Effort / Approvals) */
+/* Mobile Config Bottom Sheet (Model / Effort / Approvals / Context) */
 function MobileConfigSheet({ onClose }: { onClose: () => void }) {
-  const { activeSession, settings, getPeerDrivers, updateSessionConfig } = useStore();
+  const { activeSession, eventsBySession, settings, getPeerDrivers, updateSessionConfig, compactSession } = useStore();
   if (!activeSession) return null;
 
   const desc = getPeerDrivers(activeSession.owner_node).find((d) => d.name === activeSession.driver) || null;
   const effortOpts = getEffortOptionsFor(desc, activeSession.model);
   const permModes = getPermissionModesFor(desc);
   const effectivePerm = activeSession.permission_mode || settings.default_permission_mode || "auto";
+  const usage = computeSessionUsage(eventsBySession.get(activeSession.session_id) || [], activeSession);
+  const totalTokens = usage.input + usage.output;
+  const ctxPct =
+    usage.contextTokens !== null && usage.contextWindow && usage.contextWindow > 0
+      ? Math.min(100, Math.round((usage.contextTokens / usage.contextWindow) * 100))
+      : null;
+  const ctxColor =
+    ctxPct !== null && ctxPct >= 85
+      ? "var(--w-red)"
+      : ctxPct !== null && ctxPct >= 70
+        ? "var(--w-amber)"
+        : "var(--w-text-secondary)";
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col justify-end w-backdrop">
@@ -490,6 +501,44 @@ function MobileConfigSheet({ onClose }: { onClose: () => void }) {
             <X size={16} />
           </button>
         </div>
+
+        {/* Context & Compaction */}
+        {(totalTokens > 0 || usage.contextWindow !== null) && (
+          <div
+            className="rounded-lg border p-3 space-y-2"
+            style={{ background: "var(--w-bg-elev)", borderColor: "var(--w-border)" }}
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-medium w-muted">Context</span>
+              <span className="w-mono" style={{ color: ctxColor }}>
+                {ctxPct !== null && usage.contextTokens !== null
+                  ? `${ctxPct}% (${formatTokensCompact(usage.contextTokens)}/${formatTokensCompact(usage.contextWindow || 0)})`
+                  : `${formatTokensCompact(totalTokens)} tok`}
+                {usage.costUsd > 0 ? ` · $${usage.costUsd.toFixed(usage.costUsd < 0.01 ? 4 : 2)}` : ""}
+              </span>
+            </div>
+            {ctxPct !== null && (
+              <div className="h-1.5 rounded-full overflow-hidden" style={{ background: "var(--w-bg-active)" }}>
+                <div
+                  className="h-full rounded-full transition-all"
+                  style={{ width: `${Math.min(100, ctxPct)}%`, background: ctxColor }}
+                />
+              </div>
+            )}
+            <button
+              type="button"
+              disabled={activeSession.state === "running"}
+              onClick={() => {
+                onClose();
+                compactSession(activeSession.session_id);
+              }}
+              className="w-btn w-btn-sm w-full justify-center"
+            >
+              <Minimize2 size={13} />
+              <span>Compact conversation context</span>
+            </button>
+          </div>
+        )}
 
         {/* Model */}
         <div className="space-y-1.5">
@@ -601,7 +650,7 @@ export function MobileShell() {
     eventsBySession,
     unreadDoneIds,
     diffBySession,
-    sortedPeers,
+    hostPeers,
     getPeerDrivers,
     viewMode,
     setViewMode,
@@ -613,8 +662,13 @@ export function MobileShell() {
     setFilterMachine,
     selectSession,
     archiveSession,
+    compactSession,
     interruptSession,
+    workbenchOpen,
+    workbenchTab,
+    inspectTarget,
     openWorkbench,
+    closeWorkbench,
     setConnectModal,
     setActiveModal,
     setMobileNewSheetOpen,
@@ -628,6 +682,21 @@ export function MobileShell() {
   const [configSheetOpen, setConfigSheetOpen] = useState(false);
   const [toolsSheetTab, setToolsSheetTab] = useState<WorkbenchTab | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+
+  // Sync workbench requests from inside Timeline (e.g. tapping inline subagent cards or file diff pills)
+  // straight into the full-screen Mobile Tools Sheet.
+  useEffect(() => {
+    if (workbenchOpen && activeSession) {
+      setToolsSheetTab(workbenchTab);
+    }
+  }, [workbenchOpen, workbenchTab, inspectTarget, activeSession]);
+
+  useEffect(() => {
+    setMoreMenuOpen(false);
+    if (!activeSession) {
+      setToolsSheetTab(null);
+    }
+  }, [activeSession]);
 
   const filters = useMemo(
     () => ({ query: filterQuery, repo: filterRepo, machine: filterMachine }),
@@ -653,12 +722,12 @@ export function MobileShell() {
         sessions,
         eventsBySession,
         unreadDoneIds,
-        sortedPeers,
+        hostPeers,
         filters,
         info?.node_id,
         info?.cwd
       ),
-    [sessions, eventsBySession, unreadDoneIds, sortedPeers, filters, info?.node_id, info?.cwd]
+    [sessions, eventsBySession, unreadDoneIds, hostPeers, filters, info?.node_id, info?.cwd]
   );
 
   // Thread View when a session is selected
@@ -672,6 +741,20 @@ export function MobileShell() {
     const effectivePerm = formatPermissionLabel(
       activeSession.permission_mode || settings.default_permission_mode
     );
+    const usage = computeSessionUsage(
+      eventsBySession.get(activeSession.session_id) || [],
+      activeSession
+    );
+    const ctxPct =
+      usage.contextTokens !== null && usage.contextWindow && usage.contextWindow > 0
+        ? Math.min(100, Math.round((usage.contextTokens / usage.contextWindow) * 100))
+        : null;
+    const ctxTone =
+      ctxPct !== null && ctxPct >= 85
+        ? "var(--w-red)"
+        : ctxPct !== null && ctxPct >= 70
+          ? "var(--w-amber)"
+          : "var(--w-muted)";
 
     return (
       <div className="flex flex-col h-full w-full">
@@ -682,7 +765,10 @@ export function MobileShell() {
         >
           <button
             type="button"
-            onClick={() => selectSession(null)}
+            onClick={() => {
+              closeWorkbench();
+              selectSession(null);
+            }}
             className="w-btn w-btn-ghost h-10 px-2 shrink-0"
             aria-label="Back to Inbox"
           >
@@ -735,6 +821,18 @@ export function MobileShell() {
           >
             <button
               type="button"
+              disabled={isRunning}
+              className="w-btn w-btn-sm"
+              onClick={() => {
+                setMoreMenuOpen(false);
+                compactSession(activeSession.session_id);
+              }}
+            >
+              <Minimize2 size={12} />
+              <span>Compact</span>
+            </button>
+            <button
+              type="button"
               className="w-btn w-btn-sm"
               onClick={() => {
                 setMoreMenuOpen(false);
@@ -773,6 +871,13 @@ export function MobileShell() {
             >
               + New
             </button>
+            {(ctxPct !== null || usage.costUsd > 0) && (
+              <span className="ml-auto text-[11px] w-mono" style={{ color: ctxTone }}>
+                {ctxPct !== null ? `${ctxPct}% ctx` : ""}
+                {ctxPct !== null && usage.costUsd > 0 ? " · " : ""}
+                {usage.costUsd > 0 ? `$${usage.costUsd.toFixed(usage.costUsd < 0.01 ? 4 : 2)}` : ""}
+              </span>
+            )}
           </div>
         )}
 
@@ -794,6 +899,11 @@ export function MobileShell() {
             <span className="truncate">
               {shortModel} · {effectivePerm}
             </span>
+            {ctxPct !== null && (
+              <span className="text-[10.5px] w-mono shrink-0" style={{ color: ctxTone }}>
+                · {ctxPct}%
+              </span>
+            )}
           </button>
 
           <div className="flex items-center gap-1.5">
@@ -848,7 +958,10 @@ export function MobileShell() {
               </div>
               <button
                 type="button"
-                onClick={() => setToolsSheetTab(null)}
+                onClick={() => {
+                  setToolsSheetTab(null);
+                  closeWorkbench();
+                }}
                 className="w-btn w-btn-ghost w-btn-icon w-10 h-10"
                 aria-label="Close tools"
               >
@@ -908,7 +1021,7 @@ export function MobileShell() {
     );
   };
 
-  const onlineMachines = sortedPeers.filter((p) => p.is_local || p.online).length;
+  const onlineMachines = hostPeers.filter((p) => p.is_local || p.online).length;
 
   return (
     <div className="flex flex-col h-full w-full relative" style={{ background: "var(--w-bg-elev)" }}>
@@ -931,7 +1044,7 @@ export function MobileShell() {
               className="w-btn w-btn-ghost h-9 px-2 text-xs"
             >
               <span className="w-2 h-2 rounded-full" style={{ background: "var(--w-green)" }} />
-              <span>{onlineMachines}/{Math.max(1, sortedPeers.length)}</span>
+              <span>{onlineMachines}/{Math.max(1, hostPeers.length)}</span>
             </button>
             <button
               type="button"

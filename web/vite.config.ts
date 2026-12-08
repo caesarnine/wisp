@@ -1,9 +1,27 @@
+import { resolve } from "node:path";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
+const isIrohMode = process.env.VITE_WISP_MODE === "iroh";
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  resolve: {
+    alias: {
+      "#wisp-iroh-transport": resolve(
+        __dirname,
+        isIrohMode ? "src/transport/iroh.ts" : "src/transport/irohStub.ts"
+      ),
+      "#wisp-iroh-gate": resolve(
+        __dirname,
+        isIrohMode ? "src/components/IrohConnectGate.tsx" : "src/transport/irohStub.ts"
+      ),
+    },
+  },
+  worker: {
+    format: "es",
+  },
   build: {
     outDir: "dist",
     emptyOutDir: true,

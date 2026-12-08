@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use wisp_proto::{
-    ApprovalDecision, DeliveryPriority, PeerRole, PromptMode, SessionId, SessionPolicy,
-    UserSettings, WorkspaceSpec, deserialize_patch_opt,
+    ApprovalDecision, BlobAttachment, DeliveryPriority, PeerRole, PromptMode, SessionId,
+    SessionPolicy, UserSettings, WorkspaceSpec, deserialize_patch_opt,
 };
 
 pub(super) async fn get_info(State(sup): State<Arc<Supervisor>>) -> impl IntoResponse {
@@ -50,6 +50,17 @@ pub(super) async fn list_peers(State(sup): State<Arc<Supervisor>>) -> Response {
     match sup.list_peers().await {
         Ok(peers) => Json(peers).into_response(),
         Err(e) => api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+pub(super) async fn revoke_peer(
+    State(sup): State<Arc<Supervisor>>,
+    Path(id): Path<String>,
+) -> Response {
+    match sup.revoke_peer(&id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => api_err(StatusCode::NOT_FOUND, format!("peer '{id}' not found")),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
 }
 
@@ -96,6 +107,59 @@ pub(super) async fn create_pair_ticket(
             })
             .into_response()
         }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct WebPairRequest {
+    #[serde(default = "default_client_role")]
+    role: PeerRole,
+    #[serde(default = "default_pair_ttl")]
+    ttl_secs: u64,
+    #[serde(default)]
+    web_app_url: Option<String>,
+}
+
+fn default_client_role() -> PeerRole {
+    PeerRole::Client
+}
+
+#[derive(Serialize)]
+struct WebPairResponse {
+    ticket: String,
+    pair_url: String,
+    qr_svg: String,
+    node_name: String,
+    role: PeerRole,
+    expires_at_ms: i64,
+}
+
+pub(super) async fn create_web_pair_link(
+    State(sup): State<Arc<Supervisor>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req = if body.is_empty() {
+        WebPairRequest::default()
+    } else {
+        match serde_json::from_slice::<WebPairRequest>(&body) {
+            Ok(r) => r,
+            Err(e) => return api_err(StatusCode::BAD_REQUEST, e),
+        }
+    };
+    match sup
+        .create_web_pair_link(req.role, req.ttl_secs, req.web_app_url.as_deref())
+        .await
+    {
+        Ok((ticket, pair_url, qr_svg, node_name, expires_at_ms)) => Json(WebPairResponse {
+            ticket,
+            pair_url,
+            qr_svg,
+            node_name,
+            role: req.role,
+            expires_at_ms,
+        })
+        .into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -389,6 +453,8 @@ pub(super) struct PromptRequest {
     mode: PromptMode,
     #[serde(default)]
     source: Option<String>,
+    #[serde(default)]
+    attachments: Vec<BlobAttachment>,
 }
 
 pub(super) async fn send_prompt(
@@ -397,8 +463,35 @@ pub(super) async fn send_prompt(
     Json(req): Json<PromptRequest>,
 ) -> Response {
     let source = req.source.unwrap_or_else(|| "operator".into());
-    match sup.send_prompt_routed(&id, req.text, req.mode, source).await {
+    match sup
+        .send_prompt_routed_with_attachments(&id, req.text, req.mode, source, req.attachments)
+        .await
+    {
         Ok(ev) => Json(ev).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct CompactRequest {
+    #[serde(default)]
+    instructions: Option<String>,
+}
+
+pub(super) async fn compact_session(
+    State(sup): State<Arc<Supervisor>>,
+    Path(id): Path<SessionId>,
+    body: axum::body::Bytes,
+) -> Response {
+    let instructions = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<CompactRequest>(&body)
+            .ok()
+            .and_then(|r| r.instructions)
+    };
+    match sup.compact_session_routed(&id, instructions).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -710,9 +803,45 @@ pub(super) async fn send_envelope(
 }
 
 #[derive(Deserialize)]
+pub(super) struct UploadBlobRequest {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    mime: String,
+    data_base64: String,
+}
+
+pub(super) async fn upload_blob(
+    State(sup): State<Arc<Supervisor>>,
+    Json(req): Json<UploadBlobRequest>,
+) -> Response {
+    match sup
+        .upload_blob_base64(&req.name, &req.mime, &req.data_base64)
+        .await
+    {
+        Ok(att) => (StatusCode::CREATED, Json(att)).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
 pub(super) struct BlobQuery {
     #[serde(default)]
     node: Option<String>,
+}
+
+fn sniff_safe_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        "image/jpeg"
+    } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        "image/gif"
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "application/octet-stream"
+    }
 }
 
 pub(super) async fn get_blob(
@@ -721,11 +850,18 @@ pub(super) async fn get_blob(
     Query(q): Query<BlobQuery>,
 ) -> Response {
     match sup.read_blob_bytes(&hash, q.node.as_deref()).await {
-        Ok(bytes) => (
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            bytes,
-        )
-            .into_response(),
+        Ok(bytes) => {
+            let mime = sniff_safe_image_mime(&bytes);
+            (
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
         Err(e) => api_err(StatusCode::NOT_FOUND, e),
     }
 }

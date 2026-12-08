@@ -84,6 +84,10 @@ pub fn draw_main_pane(f: &mut Frame, app: &mut App, area: Rect) {
             archived_at_ms: None,
             last_summary: None,
             turn_started_at_ms: None,
+            context_tokens: None,
+            context_window: None,
+            total_cost_usd: None,
+            plan_summary: None,
         };
         draw_composer(f, app, &dummy, rows[1]);
         return;
@@ -94,6 +98,16 @@ pub fn draw_main_pane(f: &mut Frame, app: &mut App, area: Rect) {
     let approval_h: u16 = if approvals.is_empty() { 0 } else { 5 };
     let thread_peers_len = app.thread_peers(&session).len();
     let thread_h: u16 = if thread_peers_len >= 2 { 1 } else { 0 };
+    let plan_h: u16 = match app.active_plan(&session.session_id) {
+        Some((_, items)) if !items.is_empty() => {
+            if app.plan_expanded {
+                (items.len().min(6) as u16) + 2
+            } else {
+                2
+            }
+        }
+        _ => 0,
+    };
 
     // Cap & center the editorial chat/approval/composer column on very wide terminals
     // (mirrors Web UI's max-width: 760px so short prompts don't stretch across 140 cols).
@@ -130,6 +144,7 @@ pub fn draw_main_pane(f: &mut Frame, app: &mut App, area: Rect) {
             Constraint::Length(3),          // 2-row editorial header + hairline
             Constraint::Length(thread_h),   // optional tinted thread participants strip
             Constraint::Min(5),             // borderless timeline or diff workbench
+            Constraint::Length(plan_h),     // docked collapsible plan/todo progress bar
             Constraint::Length(approval_h), // borderless warm amber approval card
             Constraint::Length(composer_h), // integrated composer card
         ])
@@ -145,11 +160,15 @@ pub fn draw_main_pane(f: &mut Frame, app: &mut App, area: Rect) {
         MainView::Diff => draw_diff_view(f, app, &session, chunks[2]),
     }
 
-    if let Some(first) = approvals.first() {
-        draw_approval_banner(f, app, first, approvals.len(), chat_col(chunks[3]));
+    if plan_h > 0 {
+        draw_plan_bar(f, app, &session, chat_col(chunks[3]));
     }
 
-    let composer_rect = chat_col(chunks[4]);
+    if let Some(first) = approvals.first() {
+        draw_approval_banner(f, app, first, approvals.len(), chat_col(chunks[4]));
+    }
+
+    let composer_rect = chat_col(chunks[5]);
     draw_composer(f, app, &session, composer_rect);
 
     // Live /slash, @session, and @file autocomplete popover anchored directly above composer
@@ -159,6 +178,81 @@ pub fn draw_main_pane(f: &mut Frame, app: &mut App, area: Rect) {
     {
         draw_completion_popover(f, app, composer_rect, area);
     }
+}
+
+fn draw_plan_bar(f: &mut Frame, app: &App, session: &SessionSummary, area: Rect) {
+    let Some((explanation, items)) = app.active_plan(&session.session_id) else {
+        return;
+    };
+    if items.is_empty() || area.height < 2 || area.width < 20 {
+        return;
+    }
+    let th = app.theme();
+    let card_h = area.height.saturating_sub(1).max(1);
+    let card = Rect::new(
+        area.x + 2,
+        area.y,
+        area.width.saturating_sub(4),
+        card_h,
+    );
+    let bg = th.card;
+    f.render_widget(Block::default().style(th.surface(bg)), card);
+
+    let total = items
+        .iter()
+        .filter(|i| i.status != wisp_proto::PlanItemStatus::Cancelled)
+        .count();
+    let done = items
+        .iter()
+        .filter(|i| i.status == wisp_proto::PlanItemStatus::Completed)
+        .count();
+    let active_txt = items
+        .iter()
+        .find(|i| i.status == wisp_proto::PlanItemStatus::InProgress)
+        .map(|i| i.active_form.as_deref().unwrap_or(i.content.as_str()))
+        .or(explanation)
+        .unwrap_or("All tasks complete");
+
+    let all_done = total > 0 && done == total;
+    let rail_col = if all_done { th.ok } else { th.accent };
+    let rail = Span::styled("▎ ", Style::default().fg(rail_col).bg(bg));
+    let arrow = if app.plan_expanded { "▾" } else { "▸" };
+    let hint = if app.plan_expanded { " [L] hide " } else { " [L] plan " };
+    let prefix = format!("{arrow} Plan {done}/{total}");
+    let budget = (card.width as usize)
+        .saturating_sub(2 + prefix.chars().count() + 3 + hint.chars().count())
+        .max(8);
+    let active_trunc = theme::truncate_chars(active_txt, budget);
+    let pad = (card.width as usize)
+        .saturating_sub(2 + prefix.chars().count() + 3 + active_trunc.chars().count() + hint.chars().count());
+
+    let mut rows = vec![Line::from(vec![
+        rail.clone(),
+        Span::styled(prefix, th.bold_on(bg)),
+        Span::styled(" · ", th.muted_on(bg)),
+        Span::styled(active_trunc, th.secondary_on(bg)),
+        Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+        Span::styled(hint, th.muted_on(bg)),
+    ])];
+
+    if app.plan_expanded && card_h > 1 {
+        let item_budget = (card.width as usize).saturating_sub(8).max(10);
+        for item in items.iter().take((card_h - 1) as usize) {
+            let (glyph, g_col, txt_st) = match item.status {
+                wisp_proto::PlanItemStatus::Completed => ("✓", th.ok, th.muted_on(bg)),
+                wisp_proto::PlanItemStatus::InProgress => ("◐", th.accent, th.text_on(bg)),
+                wisp_proto::PlanItemStatus::Cancelled => ("×", th.muted, th.muted_on(bg)),
+                wisp_proto::PlanItemStatus::Pending => ("○", th.muted, th.secondary_on(bg)),
+            };
+            rows.push(Line::from(vec![
+                rail.clone(),
+                Span::styled(format!("  {glyph} "), Style::default().fg(g_col).bg(bg)),
+                Span::styled(theme::truncate_chars(&item.content, item_budget), txt_st),
+            ]));
+        }
+    }
+
+    f.render_widget(Paragraph::new(rows).style(th.surface(bg)), card);
 }
 
 fn draw_thread_strip(f: &mut Frame, app: &mut App, active: &SessionSummary, area: Rect) {
@@ -264,7 +358,7 @@ fn draw_session_header(f: &mut Frame, app: &mut App, s: &SessionSummary, area: R
         Span::styled(meta_right, th.muted_on(bg)),
     ]);
 
-    // Line 2: Tonal config chips + diff stat pill on left, right-aligned token/cost readout
+    // Line 2: Tonal config chips + diff stat pill on left, right-aligned context/token/cost readout
     let desc = app.driver_desc_for(&s.owner_node, &s.driver);
     let model_lbl = theme::format_model_label(desc.as_ref(), s.model.as_deref());
     let effort_lbl = theme::format_effort(s.effort.as_deref());
@@ -336,9 +430,33 @@ fn draw_session_header(f: &mut Frame, app: &mut App, s: &SessionSummary, area: R
         );
     }
 
-    let (tot_in, tot_out, tot_cost, has_usage) = app.session_usage_totals(&s.session_id);
+    let (tot_in, tot_out, tot_cost, ctx_tokens, ctx_window, has_usage) =
+        app.session_context_usage(&s.session_id);
     if has_usage {
-        let mut usage_str = format!("{} tok", theme::format_tokens(tot_in + tot_out));
+        let (mut usage_str, usage_style) = match (ctx_tokens, ctx_window) {
+            (Some(ct), Some(cw)) if cw > 0 => {
+                let pct = ((ct as f64 / cw as f64) * 100.0).round().clamp(0.0, 100.0) as u64;
+                let st = if pct >= 85 {
+                    Style::default().fg(th.danger).bg(bg)
+                } else if pct >= 70 {
+                    Style::default().fg(th.warn).bg(bg)
+                } else {
+                    th.muted_on(bg)
+                };
+                (
+                    format!(
+                        "ctx {pct}% ({}/{})",
+                        theme::format_tokens(ct),
+                        theme::format_tokens(cw)
+                    ),
+                    st,
+                )
+            }
+            _ => (
+                format!("{} tok", theme::format_tokens(tot_in + tot_out)),
+                th.muted_on(bg),
+            ),
+        };
         if tot_cost > 0.0 {
             usage_str.push_str(&format!(" · ${tot_cost:.3}"));
         }
@@ -347,7 +465,7 @@ fn draw_session_header(f: &mut Frame, app: &mut App, s: &SessionSummary, area: R
             .saturating_sub(after_diff_w as usize + usage_str.chars().count());
         if pad2 >= 2 {
             line2.push(Span::styled(" ".repeat(pad2), th.surface(bg)));
-            line2.push(Span::styled(usage_str, th.muted_on(bg)));
+            line2.push(Span::styled(usage_str, usage_style));
         }
     }
 
@@ -381,6 +499,7 @@ fn draw_timeline(f: &mut Frame, app: &mut App, session: &SessionSummary, area: R
     let lines = build_wrapped_timeline(
         session,
         events,
+        app.tool_deltas.get(&session.session_id),
         &app.sessions,
         text_w,
         app.tick,
@@ -1023,10 +1142,16 @@ fn draw_approval_banner(
     let w = card.width as usize;
     let rail = Span::styled("▎ ", Style::default().fg(th.warn).bg(bg));
 
+    let kind_label = match apr.prompt_kind.as_ref() {
+        Some(wisp_proto::InteractivePromptKind::Questions { .. }) => "QUESTIONS",
+        Some(wisp_proto::InteractivePromptKind::PlanReview { .. }) => "PLAN REVIEW",
+        Some(wisp_proto::InteractivePromptKind::Form { .. }) => "INPUT FORM",
+        _ => "APPROVAL",
+    };
     let badge = if total_count > 1 {
-        format!("APPROVAL 1/{total_count}")
+        format!("{kind_label} 1/{total_count}")
     } else {
-        "APPROVAL".to_string()
+        kind_label.to_string()
     };
 
     let sum_budget = w.saturating_sub(badge.len() + apr.tool.len() + 10).max(8);
@@ -1048,13 +1173,39 @@ fn draw_approval_banner(
         ),
     ]);
 
-    let raw_cmd = apr
-        .args
-        .get("command")
-        .and_then(Value::as_str)
-        .map(|c| format!("$ {c}"))
-        .or_else(|| apr.args.get("message").and_then(Value::as_str).map(String::from))
-        .unwrap_or_else(|| crate::timeline::summarize_tool_input(&apr.tool, &apr.args));
+    let raw_cmd = match apr.prompt_kind.as_ref() {
+        Some(wisp_proto::InteractivePromptKind::Questions { questions }) => questions
+            .first()
+            .map(|q| {
+                let opts = q
+                    .options
+                    .iter()
+                    .map(|o| o.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                if opts.is_empty() {
+                    q.prompt.clone()
+                } else {
+                    format!("{}  [{}]", q.prompt, opts)
+                }
+            })
+            .unwrap_or_else(|| apr.summary.clone()),
+        Some(wisp_proto::InteractivePromptKind::PlanReview { plan_markdown, .. }) => plan_markdown
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("Review proposed implementation plan")
+            .to_string(),
+        Some(wisp_proto::InteractivePromptKind::Form { title, .. }) => title
+            .clone()
+            .unwrap_or_else(|| "Structured input form requested — [I] inspect".into()),
+        _ => apr
+            .args
+            .get("command")
+            .and_then(Value::as_str)
+            .map(|c| format!("$ {c}"))
+            .or_else(|| apr.args.get("message").and_then(Value::as_str).map(String::from))
+            .unwrap_or_else(|| crate::timeline::summarize_tool_input(&apr.tool, &apr.args)),
+    };
     let extra_lines = raw_cmd.lines().count().saturating_sub(1);
     let first_line = raw_cmd.lines().next().unwrap_or("");
     let preview_str = if extra_lines > 0 {

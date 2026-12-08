@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:wasm": "bash ./scripts/build-wasm.sh",
+    "build:app": "VITE_WISP_MODE=iroh vite build --outDir ../site/app/dist && cp public-app/_headers ../site/app/dist/_headers",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

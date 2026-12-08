@@ -1,18 +1,19 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import { formatWorkspaceTail } from "../api";
 import { useStore } from "../store";
+import type { PtyCallbacks, PtyConnection } from "../transport";
 import { RefreshCw } from "./Icons";
 
 export function XtermSessionView({
-  wsUrlBuilder,
+  openPty,
   bannerText,
   onExit,
 }: {
-  wsUrlBuilder: (cols: number, rows: number) => string;
+  openPty: (cols: number, rows: number, cb: PtyCallbacks) => PtyConnection;
   bannerText?: string;
   onExit?: (code: number) => void;
 }) {
@@ -20,7 +21,7 @@ export function XtermSessionView({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
+  const connRef = useRef<PtyConnection | null>(null);
   const [status, setStatus] = useState<"connecting" | "connected" | "exited" | "error">("connecting");
   const [reconnectTick, setReconnectTick] = useState(0);
 
@@ -63,49 +64,40 @@ export function XtermSessionView({
 
     const cols = Math.max(40, term.cols || 90);
     const rows = Math.max(12, term.rows || 24);
-    const ws = new WebSocket(wsUrlBuilder(cols, rows));
-    wsRef.current = ws;
+    let exitedOnce = false;
     setStatus("connecting");
 
-    ws.onopen = () => {
-      setStatus("connected");
-      term.focus();
-    };
-    ws.onmessage = (evt) => {
-      try {
-        const msg = JSON.parse(String(evt.data));
-        if (msg.type === "output" && typeof msg.data === "string") {
-          term.write(msg.data);
-        } else if (msg.type === "exited") {
-          setStatus("exited");
-          const code = Number(msg.code ?? 0);
-          term.writeln(`\r\n\x1b[90m[process exited with code ${code}]\x1b[0m`);
-          onExit?.(code);
-        } else if (msg.type === "error") {
-          setStatus("error");
-          term.writeln(`\r\n\x1b[31m${msg.message || "Terminal error"}\x1b[0m`);
-        }
-      } catch {
-        term.write(String(evt.data));
-      }
-    };
-    ws.onerror = () => setStatus("error");
-    ws.onclose = () => {
-      setStatus((cur) => (cur === "connected" ? "exited" : cur));
-    };
+    const conn = openPty(cols, rows, {
+      onOpen: () => {
+        setStatus("connected");
+        term.focus();
+      },
+      onOutput: (data) => {
+        setStatus((cur) => (cur === "connecting" ? "connected" : cur));
+        term.write(data);
+      },
+      onExited: (code) => {
+        if (exitedOnce) return;
+        exitedOnce = true;
+        setStatus("exited");
+        term.writeln(`\r\n\x1b[90m[process exited with code ${code}]\x1b[0m`);
+        onExit?.(code);
+      },
+      onError: (message) => {
+        setStatus("error");
+        term.writeln(`\r\n\x1b[31m${message || "Terminal error"}\x1b[0m`);
+      },
+    });
+    connRef.current = conn;
 
     const dataDisp = term.onData((data) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "input", data }));
-      }
+      conn.sendInput(data);
     });
 
     const ro = new ResizeObserver(() => {
       try {
         fit.fit();
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
-        }
+        conn.resize(term.cols, term.rows);
       } catch {
         // ignore
       }
@@ -116,17 +108,17 @@ export function XtermSessionView({
       ro.disconnect();
       dataDisp.dispose();
       try {
-        ws.close();
+        conn.close();
       } catch {
         // ignore
       }
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
-      wsRef.current = null;
+      connRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wsUrlBuilder, reconnectTick]);
+  }, [openPty, reconnectTick]);
 
   // Update xterm colors when theme toggles without killing PTY
   useEffect(() => {
@@ -184,21 +176,22 @@ export function XtermSessionView({
 }
 
 export function TerminalPanel() {
-  const { activeSession } = useStore();
-  if (!activeSession) return null;
+  const { activeSession, transport } = useStore();
+  const sid = activeSession?.session_id || "";
 
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const host = window.location.host;
-  const sid = activeSession.session_id;
+  const openPty = useCallback(
+    (cols: number, rows: number, cb: PtyCallbacks) => transport.openSessionPty(sid, cols, rows, cb),
+    [transport, sid]
+  );
+
+  if (!activeSession) return null;
 
   const wsTail = formatWorkspaceTail(activeSession.workspace_path);
 
   return (
     <XtermSessionView
       key={sid}
-      wsUrlBuilder={(cols, rows) =>
-        `${proto}//${host}/ws/terminal/${encodeURIComponent(sid)}?cols=${cols}&rows=${rows}`
-      }
+      openPty={openPty}
       bannerText={`\x1b[90m# @${activeSession.owner_name || "local"}${wsTail ? ` · ${wsTail}` : ""}\x1b[0m`}
     />
   );
