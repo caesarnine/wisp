@@ -405,6 +405,8 @@ struct CodexHandle {
     active_permission_mode: Arc<Mutex<Option<String>>>,
     pending_rpc: Arc<Mutex<HashMap<u64, RpcWaiter>>>,
     pending_approvals: Arc<Mutex<HashMap<String, PendingCodexApproval>>>,
+    pending_manual_compact: Arc<AtomicBool>,
+    intentional_shutdown: Arc<AtomicBool>,
     next_id: AtomicU64,
 }
 
@@ -744,12 +746,18 @@ impl DriverHandle for CodexHandle {
             .await
             .clone()
             .ok_or_else(|| anyhow!("codex thread is not initialized"))?;
-        self.call_rpc(
-            "thread/compact/start",
-            json!({ "threadId": thread_id }),
-            Duration::from_secs(30),
-        )
-        .await?;
+        self.pending_manual_compact.store(true, Ordering::Relaxed);
+        if let Err(err) = self
+            .call_rpc(
+                "thread/compact/start",
+                json!({ "threadId": thread_id }),
+                Duration::from_secs(30),
+            )
+            .await
+        {
+            self.pending_manual_compact.store(false, Ordering::Relaxed);
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -768,6 +776,7 @@ impl DriverHandle for CodexHandle {
     }
 
     async fn shutdown(&self) -> Result<()> {
+        self.intentional_shutdown.store(true, Ordering::Relaxed);
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
         Ok(())
@@ -1000,6 +1009,8 @@ impl AgentDriver for CodexDriver {
                 .filter(|s| !s.is_empty())
                 .map(String::from),
         ));
+        let pending_manual_compact = Arc::new(AtomicBool::new(false));
+        let intentional_shutdown = Arc::new(AtomicBool::new(false));
         let handle = CodexHandle {
             stdin: Arc::clone(&stdin),
             child: Arc::clone(&child),
@@ -1010,6 +1021,8 @@ impl AgentDriver for CodexDriver {
             active_permission_mode: Arc::clone(&active_permission_mode),
             pending_rpc: Arc::clone(&pending_rpc),
             pending_approvals: Arc::clone(&pending_approvals),
+            pending_manual_compact: Arc::clone(&pending_manual_compact),
+            intentional_shutdown: Arc::clone(&intentional_shutdown),
             next_id: AtomicU64::new(1),
         };
 
@@ -1155,12 +1168,15 @@ impl AgentDriver for CodexDriver {
         let child_out = Arc::clone(&child);
         let tail_out = Arc::clone(&stderr_tail);
         let emitted_out = Arc::clone(&emitted_error);
+        let compact_flag_out = Arc::clone(&pending_manual_compact);
+        let shutdown_out = Arc::clone(&intentional_shutdown);
 
         tokio::spawn(async move {
             let mut active_turn = new_turn_id();
             let mut streamed_agent_items: HashSet<String> = HashSet::new();
             let mut last_usage: Option<TokenUsage> = None;
             let mut compacted_via_item = false;
+            let mut last_rate_limit_sig: Option<(String, i64, Option<i64>)> = None;
 
             while let Ok(Some(line)) = reader.next_line().await {
                 let trimmed = line.trim();
@@ -1550,11 +1566,18 @@ impl AgentDriver for CodexDriver {
                                 }
                                 "contextCompaction" => {
                                     compacted_via_item = true;
+                                    let trigger = if compact_flag_out.load(Ordering::Relaxed) {
+                                        "manual"
+                                    } else {
+                                        "auto"
+                                    };
                                     let _ = tx_out
                                         .send(DriverEvent::CompactionEvent {
                                             phase: CompactionPhase::Started,
-                                            trigger: Some("auto".into()),
-                                            tokens_before: None,
+                                            trigger: Some(trigger.into()),
+                                            tokens_before: last_usage
+                                                .as_ref()
+                                                .and_then(|u| u.context_tokens),
                                             tokens_after: None,
                                             summary: None,
                                         })
@@ -1692,10 +1715,14 @@ impl AgentDriver for CodexDriver {
                                 }
                                 "contextCompaction" => {
                                     compacted_via_item = true;
+                                    let was_manual =
+                                        compact_flag_out.swap(false, Ordering::Relaxed);
                                     let _ = tx_out
                                         .send(DriverEvent::CompactionEvent {
                                             phase: CompactionPhase::Completed,
-                                            trigger: Some("auto".into()),
+                                            trigger: Some(
+                                                if was_manual { "manual" } else { "auto" }.into(),
+                                            ),
                                             tokens_before: item
                                                 .get("preTokens")
                                                 .and_then(Value::as_u64),
@@ -1794,7 +1821,11 @@ impl AgentDriver for CodexDriver {
                             let no_credits = rl
                                 .pointer("/credits/hasCredits")
                                 .and_then(Value::as_bool)
-                                == Some(false);
+                                == Some(false)
+                                && (primary_pct >= 100.0
+                                    || secondary_pct >= 100.0
+                                    || (rl.get("primary").is_none()
+                                        && rl.get("secondary").is_none()));
                             if primary_pct >= 90.0 || secondary_pct >= 90.0 || no_credits {
                                 let (status, pct, resets_at_s) = if no_credits {
                                     ("rejected".to_string(), 100.0, None)
@@ -1826,19 +1857,25 @@ impl AgentDriver for CodexDriver {
                                 let resets_at_ms = resets_at_s.map(|s| {
                                     if s > 1_000_000_000_000 { s } else { s * 1000 }
                                 });
-                                let message = if no_credits {
-                                    "Codex account has no remaining credits".to_string()
-                                } else {
-                                    format!("Codex rate limit at {pct:.0}% utilization")
-                                };
-                                let _ = tx_out
-                                    .send(DriverEvent::RateLimitNotice {
-                                        status,
-                                        message: Some(message),
-                                        resets_at_ms,
-                                        utilization: Some(pct / 100.0),
-                                    })
-                                    .await;
+                                let sig = (status.clone(), pct.round() as i64, resets_at_ms);
+                                if last_rate_limit_sig.as_ref() != Some(&sig) {
+                                    last_rate_limit_sig = Some(sig);
+                                    let message = if no_credits {
+                                        "Codex account has no remaining credits".to_string()
+                                    } else {
+                                        format!("Codex rate limit at {pct:.0}% utilization")
+                                    };
+                                    let _ = tx_out
+                                        .send(DriverEvent::RateLimitNotice {
+                                            status,
+                                            message: Some(message),
+                                            resets_at_ms,
+                                            utilization: Some(pct / 100.0),
+                                        })
+                                        .await;
+                                }
+                            } else {
+                                last_rate_limit_sig = None;
                             }
                         }
                     }
@@ -1907,7 +1944,9 @@ impl AgentDriver for CodexDriver {
                         .code()
                         .map(|c| format!("exit code {c}"))
                         .unwrap_or_else(|| format!("status {status}"));
-                    if !emitted_out.load(Ordering::Relaxed) {
+                    if !emitted_out.load(Ordering::Relaxed)
+                        && !shutdown_out.load(Ordering::Relaxed)
+                    {
                         let tail = tail_out.lock().await;
                         let msg = if tail.is_empty() {
                             format!("codex app-server exited unexpectedly ({code_desc})")

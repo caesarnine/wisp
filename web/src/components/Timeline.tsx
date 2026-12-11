@@ -591,7 +591,7 @@ function BlobImageThumb({
       style={{ borderColor: "var(--w-border)", background: "var(--w-bg)" }}
       title={`${attachment.name} (${formatBytes(attachment.bytes)}) — click to enlarge`}
     >
-      <img src={url} alt={attachment.name} className="w-24 h-20 object-cover block" />
+      <img src={url} alt={attachment.name} className="max-h-20 max-w-44 object-contain block" />
       <span
         className="absolute bottom-0 inset-x-0 px-1.5 py-0.5 text-[10px] truncate opacity-0 group-hover:opacity-100 transition-opacity"
         style={{ background: "rgba(0,0,0,0.65)", color: "#fff" }}
@@ -1232,6 +1232,15 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
   const [toolTabByKey, setToolTabByKey] = useState<Record<string, "output" | "input">>({});
   const [lightbox, setLightbox] = useState<{ url: string; name: string } | null>(null);
 
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightbox(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightbox]);
+
   const sessionId = activeSession?.session_id || "";
   const events = eventsBySession.get(sessionId) || [];
   const toolDeltas = toolDeltasBySession.get(sessionId);
@@ -1347,13 +1356,14 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
         </div>
       )}
 
-      {/* Main scrolling editorial thread */}
-      <div
-        ref={scrollRef}
-        onScroll={onScroll}
-        onClick={handleProseClick}
-        className={`flex-1 overflow-y-auto ${compactMobile ? "px-3.5 py-4" : "px-6 py-6"}`}
-      >
+      {/* Main scrolling editorial thread + Floating Jump to Latest anchored above ApprovalDock */}
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div
+          ref={scrollRef}
+          onScroll={onScroll}
+          onClick={handleProseClick}
+          className={`flex-1 overflow-y-auto ${compactMobile ? "px-3.5 py-4" : "px-6 py-6"}`}
+        >
         <div className="max-w-[760px] mx-auto space-y-4">
           {blocks.length === 0 && (
             <div className="py-16 text-center space-y-2">
@@ -2109,6 +2119,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
           <span>Jump to latest</span>
         </button>
       )}
+      </div>
 
       {/* Dormant Approval & Interactive Prompt Dock */}
       <ApprovalDock session={activeSession} approvals={approvals} />
@@ -2116,11 +2127,14 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
       {/* Image Lightbox */}
       {lightbox && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightbox.name}
           className="fixed inset-0 z-50 flex flex-col items-center justify-center p-6 w-backdrop"
           onClick={() => setLightbox(null)}
         >
           <div
-            className="max-w-[92vw] max-h-[86vh] flex flex-col items-center gap-2"
+            className="max-w-[92vw] max-h-[86vh] flex flex-col items-center gap-2.5"
             onClick={(e) => e.stopPropagation()}
           >
             <img
@@ -2129,7 +2143,14 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
               className="max-w-full max-h-[80vh] rounded-lg border object-contain"
               style={{ borderColor: "var(--w-border-strong)", background: "var(--w-bg-panel)" }}
             />
-            <div className="flex items-center gap-3 text-xs">
+            <div
+              className="flex items-center gap-3 text-xs px-3 py-1.5 rounded-full border"
+              style={{
+                background: "var(--w-bg-panel)",
+                borderColor: "var(--w-border-strong)",
+                boxShadow: "var(--w-shadow)",
+              }}
+            >
               <span className="w-mono">{lightbox.name}</span>
               <button type="button" onClick={() => setLightbox(null)} className="w-btn w-btn-xs">
                 Close

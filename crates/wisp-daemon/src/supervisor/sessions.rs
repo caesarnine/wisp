@@ -653,6 +653,23 @@ impl Supervisor {
                         tokens_after,
                         summary,
                     } => {
+                        if phase == wisp_proto::CompactionPhase::Completed {
+                            if let Some(after) = tokens_after {
+                                let usage = wisp_proto::TokenUsage {
+                                    input_tokens: 0,
+                                    output_tokens: 0,
+                                    cache_read_tokens: None,
+                                    cache_creation_tokens: None,
+                                    reasoning_tokens: None,
+                                    context_tokens: Some(after),
+                                    context_window: None,
+                                    cost_usd: None,
+                                };
+                                let _ = sup
+                                    .store
+                                    .update_session_telemetry(&session_id, &usage, false);
+                            }
+                        }
                         if let Ok((rec, sum)) = sup.store.append_event(
                             &session_id,
                             EventKind::CompactionEvent {

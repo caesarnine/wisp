@@ -3,31 +3,23 @@ import { formatTime } from "../api";
 import { useStore } from "../store";
 import { IS_IROH_MODE } from "../transport";
 import { parseTicketPreview, type DecodedTicketPreview } from "../transport/iroh";
+import {
+  captureJoinHashOnChange,
+  clearCapturedJoinHash,
+  peekCapturedJoinHash,
+} from "../transport/joinFragment";
 import { Globe, Lock, Shield, WispLogo, X } from "./Icons";
 
-/**
- * Synchronously capture & immediately scrub `#join=wisp2_...` (or `wisp1_...`) from the URL bar
- * BEFORE any async work so the single-use pairing secret never sits in browser history or logs.
- */
-function captureAndScrubJoinFragment(): DecodedTicketPreview | null {
-  if (typeof window === "undefined") return null;
-  const hash = window.location.hash || "";
-  if (!hash.includes("join=")) return null;
-
-  const preview = parseTicketPreview(hash);
-  try {
-    window.history.replaceState(null, "", window.location.pathname + window.location.search);
-  } catch {
-    // ignore restricted history environments
-  }
-  return preview;
+function readInitialJoinTicket(): DecodedTicketPreview | null {
+  const hash = peekCapturedJoinHash();
+  return hash ? parseTicketPreview(hash) : null;
 }
 
 export function IrohConnectGate() {
   const { transport, transportReady, irohPairedNodes, reloadControlPlane, showToast } = useStore();
 
   const [pendingTicket, setPendingTicket] = useState<DecodedTicketPreview | null>(() =>
-    IS_IROH_MODE ? captureAndScrubJoinFragment() : null
+    IS_IROH_MODE ? readInitialJoinTicket() : null
   );
   const [manualInput, setManualInput] = useState("");
   const [deviceLabel, setDeviceLabel] = useState("");
@@ -40,7 +32,8 @@ export function IrohConnectGate() {
   useEffect(() => {
     if (!IS_IROH_MODE) return;
     const onHash = () => {
-      const next = captureAndScrubJoinFragment();
+      const hash = captureJoinHashOnChange();
+      const next = hash ? parseTicketPreview(hash) : null;
       if (next) {
         setPendingTicket(next);
         setError(null);
@@ -65,6 +58,7 @@ export function IrohConnectGate() {
     try {
       await transport.iroh.setEphemeralKey(ephemeral);
       const paired = await transport.iroh.pairWithTicket(ticket.raw, deviceLabel.trim() || undefined);
+      clearCapturedJoinHash();
       setPendingTicket(null);
       setManualInput("");
       await reloadControlPlane();
@@ -111,6 +105,7 @@ export function IrohConnectGate() {
             <button
               type="button"
               onClick={() => {
+                clearCapturedJoinHash();
                 setPendingTicket(null);
                 setError(null);
               }}
@@ -201,6 +196,7 @@ export function IrohConnectGate() {
             <button
               type="button"
               onClick={() => {
+                clearCapturedJoinHash();
                 setPendingTicket(null);
                 setError(null);
               }}

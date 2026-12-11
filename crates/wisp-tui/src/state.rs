@@ -1493,6 +1493,14 @@ impl App {
                             }
                         }
                     }
+                    wisp_proto::EventKind::CompactionEvent {
+                        phase: wisp_proto::CompactionPhase::Completed,
+                        tokens_after: Some(after),
+                        ..
+                    } => {
+                        any = true;
+                        ctx_tokens = Some(*after);
+                    }
                     _ => {}
                 }
             }

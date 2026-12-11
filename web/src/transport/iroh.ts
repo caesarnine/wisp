@@ -1115,6 +1115,8 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
   }
 }
 
-export function createIrohTransport(): WispTransport {
-  return new IrohWasmTransport();
+export async function createIrohTransport(): Promise<WispTransport> {
+  const transport = new IrohWasmTransport();
+  await transport.ensureInitialized();
+  return transport;
 }

@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 
 declare module "#wisp-iroh-transport" {
-  export function createIrohTransport(): import("./transport/types").WispTransport;
+  export function createIrohTransport(): Promise<import("./transport/types").WispTransport>;
 }
 
 declare module "#wisp-iroh-gate" {

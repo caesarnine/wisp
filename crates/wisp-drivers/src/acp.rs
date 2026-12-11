@@ -136,10 +136,14 @@ struct AcpHandle {
     session_id: Arc<Mutex<Option<String>>>,
     active_turn_id: Arc<Mutex<Option<String>>>,
     prompt_rpc_ids: Arc<Mutex<HashSet<i64>>>,
+    compact_prompt_rpc_ids: Arc<Mutex<HashMap<i64, Option<u64>>>>,
     pending_requests: Arc<Mutex<HashMap<String, AcpPendingRequest>>>,
     rpc_waiters: RpcWaiterMap,
     available_modes: Arc<Mutex<Vec<String>>>,
     active_permission_mode: Arc<Mutex<Option<String>>>,
+    last_usage: Arc<Mutex<Option<TokenUsage>>>,
+    tx: mpsc::Sender<DriverEvent>,
+    intentional_shutdown: Arc<AtomicBool>,
     supports_images: Arc<AtomicBool>,
     mode_mapper: fn(&str) -> Option<&'static str>,
     bypass_requires_recycle: bool,
@@ -403,19 +407,24 @@ impl DriverHandle for AcpHandle {
             });
             self.write_json(&frame).await?;
         }
-        if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
-            let id = self.alloc_id();
-            let frame = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "session/set_config_option",
-                "params": {
-                    "sessionId": sid,
-                    "configId": "thought_level",
-                    "value": e,
-                }
-            });
-            self.write_json(&frame).await?;
+        let is_orchestrator = model
+            .map(|m| m.to_ascii_lowercase().contains("orchestrator"))
+            .unwrap_or(false);
+        if !is_orchestrator {
+            if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+                let id = self.alloc_id();
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": sid,
+                        "configId": "thought_level",
+                        "value": e,
+                    }
+                });
+                self.write_json(&frame).await?;
+            }
         }
         if let Some(pm) = permission_mode.map(str::trim).filter(|s| !s.is_empty()) {
             self.apply_mode_if_supported(&sid, pm).await?;
@@ -430,14 +439,60 @@ impl DriverHandle for AcpHandle {
             .await
             .clone()
             .ok_or_else(|| anyhow!("ACP session is not initialized"))?;
+        let clean_inst = instructions.map(str::trim).filter(|s| !s.is_empty());
         let mut params = json!({ "sessionId": sid });
-        if let Some(inst) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(inst) = clean_inst {
             params["instructions"] = Value::String(inst.to_string());
         }
-        self.call_rpc("session/compact", params, Duration::from_secs(30))
+        match self
+            .call_rpc("session/compact", params, Duration::from_secs(30))
             .await
-            .map(|_| ())
-            .map_err(|(_, msg)| anyhow!("ACP compaction failed: {msg}"))
+        {
+            Ok(_) => Ok(()),
+            Err((-32601, _)) => {
+                // Agent (e.g. `agy acp`) does not implement `session/compact` RPC directly,
+                // instead handling `/compact` as a slash command via `session/prompt`.
+                let tokens_before = self
+                    .last_usage
+                    .lock()
+                    .await
+                    .as_ref()
+                    .and_then(|u| u.context_tokens);
+                let _ = self
+                    .tx
+                    .send(DriverEvent::CompactionEvent {
+                        phase: CompactionPhase::Started,
+                        trigger: Some("manual".into()),
+                        tokens_before,
+                        tokens_after: None,
+                        summary: None,
+                    })
+                    .await;
+                let prompt_text = match clean_inst {
+                    Some(inst) => format!("/compact {inst}"),
+                    None => "/compact".to_string(),
+                };
+                let turn_id = new_turn_id();
+                *self.active_turn_id.lock().await = Some(turn_id);
+                let id = self.alloc_id();
+                self.prompt_rpc_ids.lock().await.insert(id);
+                self.compact_prompt_rpc_ids
+                    .lock()
+                    .await
+                    .insert(id, tokens_before);
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": sid,
+                        "prompt": [{ "type": "text", "text": prompt_text }],
+                    }
+                });
+                self.write_json(&frame).await
+            }
+            Err((_, msg)) => Err(anyhow!("ACP compaction failed: {msg}")),
+        }
     }
 
     async fn interrupt(&self) -> Result<()> {
@@ -456,6 +511,7 @@ impl DriverHandle for AcpHandle {
     }
 
     async fn shutdown(&self) -> Result<()> {
+        self.intentional_shutdown.store(true, Ordering::Relaxed);
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
         Ok(())
@@ -495,9 +551,12 @@ pub(crate) async fn start_acp_session(
     let session_id = Arc::new(Mutex::new(ctx.native_session_id.clone()));
     let active_turn_id = Arc::new(Mutex::new(None::<String>));
     let prompt_rpc_ids = Arc::new(Mutex::new(HashSet::<i64>::new()));
+    let compact_prompt_rpc_ids = Arc::new(Mutex::new(HashMap::<i64, Option<u64>>::new()));
     let pending_requests = Arc::new(Mutex::new(HashMap::<String, AcpPendingRequest>::new()));
     let rpc_waiters: RpcWaiterMap = Arc::new(Mutex::new(HashMap::new()));
     let available_modes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let last_usage_shared = Arc::new(Mutex::new(None::<TokenUsage>));
+    let intentional_shutdown = Arc::new(AtomicBool::new(false));
     let suppress_replay = Arc::new(AtomicBool::new(false));
     let supports_images = Arc::new(AtomicBool::new(true));
 
@@ -506,8 +565,11 @@ pub(crate) async fn start_acp_session(
     // Spawn stdout JSON-RPC reader BEFORE handshake so synchronous `call_rpc` works cleanly.
     let turn_ref = Arc::clone(&active_turn_id);
     let prompt_ids_ref = Arc::clone(&prompt_rpc_ids);
+    let compact_ids_ref = Arc::clone(&compact_prompt_rpc_ids);
     let req_ref = Arc::clone(&pending_requests);
     let waiters_ref = Arc::clone(&rpc_waiters);
+    let usage_ref = Arc::clone(&last_usage_shared);
+    let shutdown_ref = Arc::clone(&intentional_shutdown);
     let suppress_ref = Arc::clone(&suppress_replay);
     let child_reap = Arc::clone(&child_arc);
     let tx_out = tx.clone();
@@ -515,7 +577,7 @@ pub(crate) async fn start_acp_session(
 
     tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
-        let mut last_usage: Option<TokenUsage> = None;
+        let mut last_commands_sig: Option<String> = None;
 
         while let Ok(Some(line)) = lines.next_line().await {
             let trimmed = line.trim();
@@ -609,6 +671,16 @@ pub(crate) async fn start_acp_session(
                                         }
                                     }
                                 }
+                                if let Some(plan_items) =
+                                    extract_acp_tool_plan_items(update, &input)
+                                {
+                                    let _ = tx_out
+                                        .send(DriverEvent::PlanUpdated {
+                                            explanation: None,
+                                            items: plan_items,
+                                        })
+                                        .await;
+                                }
                                 let _ = tx_out
                                     .send(DriverEvent::ToolCallStarted {
                                         call_id,
@@ -666,7 +738,7 @@ pub(crate) async fn start_acp_session(
                             }
                             "usage_update" => {
                                 if let Some(usage) = parse_acp_usage(update) {
-                                    last_usage = Some(usage.clone());
+                                    *usage_ref.lock().await = Some(usage.clone());
                                     let _ = tx_out
                                         .send(DriverEvent::ContextUsageUpdated { usage })
                                         .await;
@@ -675,9 +747,13 @@ pub(crate) async fn start_acp_session(
                             "available_commands_update" => {
                                 let commands = parse_acp_commands(update);
                                 if !commands.is_empty() {
-                                    let _ = tx_out
-                                        .send(DriverEvent::CommandsUpdated { commands })
-                                        .await;
+                                    let sig = serde_json::to_string(&commands).ok();
+                                    if sig.is_none() || sig != last_commands_sig {
+                                        last_commands_sig = sig;
+                                        let _ = tx_out
+                                            .send(DriverEvent::CommandsUpdated { commands })
+                                            .await;
+                                    }
                                 }
                             }
                             "compaction_update" => {
@@ -884,15 +960,27 @@ pub(crate) async fn start_acp_session(
                         .to_string();
                     let _ = tx_out.send(DriverEvent::Error { message: msg }).await;
                     if prompt_ids_ref.lock().await.remove(&id_num) {
+                        if let Some(tokens_before) = compact_ids_ref.lock().await.remove(&id_num) {
+                            let _ = tx_out
+                                .send(DriverEvent::CompactionEvent {
+                                    phase: CompactionPhase::Failed,
+                                    trigger: Some("manual".into()),
+                                    tokens_before,
+                                    tokens_after: None,
+                                    summary: None,
+                                })
+                                .await;
+                        }
                         let turn_id = turn_ref
                             .lock()
                             .await
                             .take()
                             .unwrap_or_else(|| "acp_turn".into());
+                        let last_u = usage_ref.lock().await.clone();
                         let _ = tx_out
                             .send(DriverEvent::TurnCompleted {
                                 turn_id,
-                                usage: last_usage.take(),
+                                usage: last_u,
                                 stop_reason: "error".into(),
                                 raw: Some(val),
                             })
@@ -908,13 +996,48 @@ pub(crate) async fn start_acp_session(
                             .and_then(Value::as_str)
                             .unwrap_or("end_turn")
                             .to_string();
-                        let usage = result
-                            .get("usage")
-                            .and_then(parse_acp_usage)
-                            .or_else(|| last_usage.take());
+                        let prev_ctx = usage_ref.lock().await.clone();
+                        let had_live_ctx = prev_ctx
+                            .as_ref()
+                            .map(|u| u.context_window.is_some())
+                            .unwrap_or(false);
+                        let usage = match (result.get("usage").and_then(parse_acp_usage), prev_ctx)
+                        {
+                            (Some(mut turn_u), Some(live)) => {
+                                // `usage_update` carries exact live context window occupancy (`used`/`size`),
+                                // while `session/prompt` result carries cumulative multi-step turn tokens.
+                                if live.context_window.is_some() {
+                                    if turn_u.context_window.is_none() {
+                                        turn_u.context_window = live.context_window;
+                                    }
+                                    if live.context_tokens.is_some() {
+                                        turn_u.context_tokens = live.context_tokens;
+                                    }
+                                }
+                                Some(turn_u)
+                            }
+                            (Some(turn_u), None) => Some(turn_u),
+                            (None, Some(live)) => Some(live),
+                            (None, None) => None,
+                        };
                         if let Some(ref u) = usage {
+                            *usage_ref.lock().await = Some(u.clone());
+                            if !had_live_ctx {
+                                let _ = tx_out
+                                    .send(DriverEvent::ContextUsageUpdated { usage: u.clone() })
+                                    .await;
+                            }
+                        }
+                        if let Some(tokens_before) = compact_ids_ref.lock().await.remove(&id_num) {
+                            let tokens_after = usage.as_ref().and_then(|u| u.context_tokens);
                             let _ = tx_out
-                                .send(DriverEvent::ContextUsageUpdated { usage: u.clone() })
+                                .send(DriverEvent::CompactionEvent {
+                                    phase: CompactionPhase::Completed,
+                                    trigger: Some("manual".into()),
+                                    tokens_before,
+                                    tokens_after,
+                                    summary: None,
+                                })
                                 .await;
                         }
                         let turn_id = turn_ref
@@ -945,8 +1068,10 @@ pub(crate) async fn start_acp_session(
 
         let (err_opt, reason) =
             crate::process::reap_child_exit(&child_reap, &stderr_tail, &driver_label).await;
-        if let Some(message) = err_opt {
-            let _ = tx_out.send(DriverEvent::Error { message }).await;
+        if !shutdown_ref.load(Ordering::Relaxed) {
+            if let Some(message) = err_opt {
+                let _ = tx_out.send(DriverEvent::Error { message }).await;
+            }
         }
         let _ = tx_out.send(DriverEvent::Exited { reason }).await;
     });
@@ -958,10 +1083,14 @@ pub(crate) async fn start_acp_session(
         session_id,
         active_turn_id,
         prompt_rpc_ids,
+        compact_prompt_rpc_ids,
         pending_requests,
         rpc_waiters,
         available_modes,
         active_permission_mode: Arc::new(Mutex::new(ctx.permission_mode.clone())),
+        last_usage: last_usage_shared,
+        tx: tx.clone(),
+        intentional_shutdown,
         supports_images,
         mode_mapper: cfg.mode_mapper,
         bypass_requires_recycle: cfg.bypass_requires_recycle,
@@ -1305,11 +1434,11 @@ fn extract_acp_tool_delta(update: &Value) -> Option<String> {
 }
 
 fn normalize_acp_tool_output(update: &Value, status: &str) -> Value {
-    if let Some(raw_out) = update.get("rawOutput") {
-        if !raw_out.is_null() {
-            return raw_out.clone();
-        }
-    }
+    let raw_out = update.get("rawOutput").filter(|v| {
+        !v.is_null()
+            && !v.as_object().map(|m| m.is_empty()).unwrap_or(false)
+            && !v.as_str().map(|s| s.trim().is_empty()).unwrap_or(false)
+    });
     if let Some(arr) = update.get("content").and_then(Value::as_array) {
         // Convert ACP structured `{ type: "diff", path, oldText, newText }` blocks for rich UI diff rendering.
         let diffs: Vec<Value> = arr
@@ -1330,9 +1459,74 @@ fn normalize_acp_tool_output(update: &Value, status: &str) -> Value {
         if !diffs.is_empty() {
             return Value::Array(diffs);
         }
-        return Value::Array(arr.clone());
+        if let Some(ro) = raw_out {
+            return ro.clone();
+        }
+        if !arr.is_empty() {
+            return Value::Array(arr.clone());
+        }
+    }
+    if let Some(ro) = raw_out {
+        return ro.clone();
     }
     json!({ "status": status })
+}
+
+fn extract_acp_tool_plan_items(update: &Value, input: &Value) -> Option<Vec<PlanItem>> {
+    let raw_name = update
+        .get("name")
+        .or_else(|| update.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lower = raw_name.to_ascii_lowercase();
+    if !(lower.contains("update_steps") || lower == "todowrite" || lower == "update_plan") {
+        return None;
+    }
+    let arr = input
+        .get("steps")
+        .or_else(|| input.get("todos"))
+        .or_else(|| input.get("plan"))
+        .and_then(Value::as_array)?;
+    let items: Vec<PlanItem> = arr
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            let content = e
+                .get("title")
+                .or_else(|| e.get("content"))
+                .or_else(|| e.get("step"))
+                .and_then(Value::as_str)?
+                .trim()
+                .to_string();
+            if content.is_empty() {
+                return None;
+            }
+            let status = match e
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "in_progress" | "inprogress" | "running" => PlanItemStatus::InProgress,
+                "completed" | "done" => PlanItemStatus::Completed,
+                "cancelled" | "canceled" | "skipped" => PlanItemStatus::Cancelled,
+                _ => PlanItemStatus::Pending,
+            };
+            Some(PlanItem {
+                id: e
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .or_else(|| Some((idx + 1).to_string())),
+                content,
+                status,
+                priority: e.get("priority").and_then(Value::as_str).map(String::from),
+                active_form: None,
+            })
+        })
+        .collect();
+    if items.is_empty() { None } else { Some(items) }
 }
 
 fn parse_acp_plan_entries(update: &Value) -> Vec<PlanItem> {

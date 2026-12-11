@@ -220,6 +220,9 @@ fn humanize_antigravity_slug(id: &str) -> String {
         "gemini-4-argon" => "Gemini 4 Argon".into(),
         "gemini-pro-orchestrator-neon" => "Orchestrator (Neon)".into(),
         "gemini-pro-orchestrator" => "Orchestrator (Carbon)".into(),
+        "gemini-pro-orchestrator-argon" => "Orchestrator (Argon)".into(),
+        "claude-opus-5-5" => "Claude Opus 5.5".into(),
+        "claude-sonnet-5-5" => "Claude Sonnet 5.5".into(),
         "gemini-3.8-flash" => "Gemini 3.8 Flash".into(),
         "gemini-3.7-flash" => "Gemini 3.7 Flash".into(),
         "gemini-3.1-pro" => "Gemini 3.1 Pro".into(),
@@ -583,7 +586,7 @@ impl AgentDriver for AntigravityDriver {
         .map(|m| m.is_file() && m.len() > 2)
         .unwrap_or(false);
 
-        let models_probe = run_probe_cmd_env(&path_str, &["models"], &env_refs, 4000);
+        let models_probe = run_probe_cmd_env(&path_str, &["models"], &env_refs, 6000);
         let (probe_authed, live_slugs) = match models_probe {
             Some(ref out) if out.status.success() => {
                 let stdout = String::from_utf8_lossy(&out.stdout);

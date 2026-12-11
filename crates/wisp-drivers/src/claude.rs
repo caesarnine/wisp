@@ -224,6 +224,8 @@ struct ClaudeHandle {
     active_model: Arc<Mutex<Option<String>>>,
     active_effort: Arc<Mutex<Option<String>>>,
     active_permission_mode: Arc<Mutex<Option<String>>>,
+    pending_manual_compact: Arc<AtomicBool>,
+    intentional_shutdown: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -494,11 +496,16 @@ impl DriverHandle for ClaudeHandle {
     }
 
     async fn compact(&self, instructions: Option<&str>) -> Result<()> {
+        self.pending_manual_compact.store(true, Ordering::Relaxed);
         let cmd = match instructions.map(str::trim).filter(|s| !s.is_empty()) {
             Some(inst) => format!("/compact {inst}"),
             None => "/compact".to_string(),
         };
-        self.send_turn(&cmd, PromptMode::FollowUp, &[]).await
+        if let Err(err) = self.send_turn(&cmd, PromptMode::FollowUp, &[]).await {
+            self.pending_manual_compact.store(false, Ordering::Relaxed);
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn interrupt(&self) -> Result<()> {
@@ -516,6 +523,7 @@ impl DriverHandle for ClaudeHandle {
     }
 
     async fn shutdown(&self) -> Result<()> {
+        self.intentional_shutdown.store(true, Ordering::Relaxed);
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
         Ok(())
@@ -743,6 +751,8 @@ impl AgentDriver for ClaudeCodeDriver {
         let pending_permissions = Arc::new(Mutex::new(HashMap::new()));
         let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let emitted_error = Arc::new(AtomicBool::new(false));
+        let pending_manual_compact = Arc::new(AtomicBool::new(false));
+        let intentional_shutdown = Arc::new(AtomicBool::new(false));
 
         if let Some(stderr) = stderr {
             let err_tx = event_tx.clone();
@@ -782,6 +792,8 @@ impl AgentDriver for ClaudeCodeDriver {
         let perms_out = Arc::clone(&pending_permissions);
         let tail_out = Arc::clone(&stderr_tail);
         let emitted_out = Arc::clone(&emitted_error);
+        let compact_flag_out = Arc::clone(&pending_manual_compact);
+        let shutdown_out = Arc::clone(&intentional_shutdown);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             let mut state = ClaudeParseState::new();
@@ -794,7 +806,15 @@ impl AgentDriver for ClaudeCodeDriver {
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
-                parse_claude_frame(&val, &mut state, &perms_out, &emitted_out, &tx_out).await;
+                parse_claude_frame(
+                    &val,
+                    &mut state,
+                    &perms_out,
+                    &emitted_out,
+                    &compact_flag_out,
+                    &tx_out,
+                )
+                .await;
             }
 
             let exit_status = tokio::time::timeout(Duration::from_millis(300), async {
@@ -812,7 +832,9 @@ impl AgentDriver for ClaudeCodeDriver {
                         .code()
                         .map(|c| format!("exit code {c}"))
                         .unwrap_or_else(|| format!("status {status}"));
-                    if !emitted_out.load(Ordering::Relaxed) {
+                    if !emitted_out.load(Ordering::Relaxed)
+                        && !shutdown_out.load(Ordering::Relaxed)
+                    {
                         let tail = tail_out.lock().await;
                         let msg = if tail.is_empty() {
                             format!("claude exited unexpectedly ({code_desc})")
@@ -837,6 +859,8 @@ impl AgentDriver for ClaudeCodeDriver {
                 active_model: Arc::new(Mutex::new(ctx.model)),
                 active_effort: Arc::new(Mutex::new(ctx.effort)),
                 active_permission_mode: Arc::new(Mutex::new(ctx.permission_mode)),
+                pending_manual_compact,
+                intentional_shutdown,
             }),
             event_rx,
         ))
@@ -932,6 +956,7 @@ async fn parse_claude_frame(
     state: &mut ClaudeParseState,
     pending_permissions: &Arc<Mutex<HashMap<String, PendingClaudePermission>>>,
     emitted_error: &Arc<AtomicBool>,
+    pending_manual_compact: &Arc<AtomicBool>,
     tx: &mpsc::Sender<DriverEvent>,
 ) {
     let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
@@ -995,10 +1020,15 @@ async fn parse_claude_frame(
                 }
                 "status" => {
                     if val.get("status").and_then(Value::as_str) == Some("compacting") {
+                        let trigger = if pending_manual_compact.load(Ordering::Relaxed) {
+                            "manual"
+                        } else {
+                            "auto"
+                        };
                         let _ = tx
                             .send(DriverEvent::CompactionEvent {
                                 phase: CompactionPhase::Started,
-                                trigger: Some("auto".into()),
+                                trigger: Some(trigger.into()),
                                 tokens_before: state.last_context_tokens,
                                 tokens_after: None,
                                 summary: None,
@@ -1007,11 +1037,13 @@ async fn parse_claude_frame(
                     }
                 }
                 "compact_boundary" => {
+                    let was_manual = pending_manual_compact.swap(false, Ordering::Relaxed);
                     let meta = val.get("compact_metadata").unwrap_or(&Value::Null);
                     let trigger = meta
                         .get("trigger")
                         .and_then(Value::as_str)
-                        .map(String::from);
+                        .map(String::from)
+                        .or_else(|| Some(if was_manual { "manual" } else { "auto" }.into()));
                     let tokens_before = meta
                         .get("pre_tokens")
                         .or_else(|| meta.get("tokens_before"))
@@ -1026,6 +1058,9 @@ async fn parse_claude_frame(
                         .or_else(|| val.get("summary"))
                         .and_then(Value::as_str)
                         .map(String::from);
+                    if let Some(after) = tokens_after {
+                        state.last_context_tokens = Some(after);
+                    }
                     let _ = tx
                         .send(DriverEvent::CompactionEvent {
                             phase: CompactionPhase::Completed,
@@ -1035,6 +1070,22 @@ async fn parse_claude_frame(
                             summary,
                         })
                         .await;
+                    if let Some(after) = tokens_after {
+                        let _ = tx
+                            .send(DriverEvent::ContextUsageUpdated {
+                                usage: TokenUsage {
+                                    input_tokens: 0,
+                                    output_tokens: 0,
+                                    cache_read_tokens: None,
+                                    cache_creation_tokens: None,
+                                    reasoning_tokens: None,
+                                    context_tokens: Some(after),
+                                    context_window: state.known_context_window,
+                                    cost_usd: None,
+                                },
+                            })
+                            .await;
+                    }
                 }
                 "hook_response" => {
                     let out = val

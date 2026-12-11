@@ -144,7 +144,7 @@ export function ToastHost() {
 
   return (
     <div
-      className="fixed bottom-4 left-1/2 -translate-x-1/2 md:left-auto md:translate-x-0 md:right-4 z-50 flex items-center gap-2.5 px-3.5 py-2 rounded-lg text-xs border max-w-[92vw] md:max-w-sm"
+      className="fixed top-14 left-1/2 -translate-x-1/2 md:left-auto md:translate-x-0 md:right-4 z-50 flex items-center gap-2.5 px-3.5 py-2 rounded-lg text-xs border max-w-[92vw] md:max-w-sm"
       style={{
         background: "var(--w-bg-panel)",
         borderColor: "var(--w-border-strong)",

@@ -250,7 +250,7 @@ fn handle_leader_key(app: &mut App, key: KeyEvent, ctx: &InputCtx<'_>) -> bool {
                 api::spawn_hibernate(ctx.api.clone(), ctx.tx.clone(), sid);
             }
         }
-        KeyCode::Char('L') => {
+        KeyCode::Char('l') | KeyCode::Char('L') => {
             app.plan_expanded = !app.plan_expanded;
             app.set_toast(
                 if app.plan_expanded {
