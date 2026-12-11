@@ -81,6 +81,7 @@ pre {
 }
 
 .prose code,
+.workbench-item code,
 .subs-footnote code,
 .arch-item code,
 .moment-sub code,
@@ -171,7 +172,7 @@ pre {
 
 .page {
   width: 100%;
-  padding: 72px 24px 72px;
+  padding: 44px 24px 72px;
 }
 
 /* ── Hero ─────────────────────────────────────────────────────────────────── */
@@ -183,19 +184,19 @@ pre {
 
 .hero-copy {
   max-width: 680px;
-  margin: 0 auto 48px;
+  margin: 0 auto 28px;
   text-align: center;
 }
 
 .hero-mark {
   display: block;
-  margin: 0 auto 16px;
+  margin: 0 auto 12px;
   border-radius: 13px;
   box-shadow: 0 2px 6px rgba(20, 22, 26, 0.14), 0 8px 20px rgba(20, 22, 26, 0.08);
 }
 
 .hero-wordmark {
-  margin: 0 0 14px;
+  margin: 0 0 10px;
   font-size: 44px;
   font-weight: 700;
   letter-spacing: -0.04em;
@@ -204,7 +205,7 @@ pre {
 }
 
 .hero-subtitle {
-  margin: 0 auto 16px;
+  margin: 0 auto 12px;
   font-family: var(--font-mono);
   font-size: 14.5px;
   font-weight: 400;
@@ -215,10 +216,10 @@ pre {
 }
 
 .hero-desc {
-  margin: 0 auto 28px;
-  max-width: 600px;
+  margin: 0 auto 20px;
+  max-width: 610px;
   font-size: 15px;
-  line-height: 1.62;
+  line-height: 1.6;
   color: var(--ink-2);
   text-wrap: balance;
 }
@@ -285,6 +286,28 @@ pre {
 .agent-glyph {
   display: block;
   flex-shrink: 0;
+}
+
+.onboard-label {
+  white-space: nowrap;
+}
+
+.onboard-cue {
+  padding-left: 12px;
+  border-left: 1px solid var(--hair);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-3);
+  white-space: nowrap;
+  transition: color 140ms ease;
+}
+
+.onboard-pill:hover .onboard-cue {
+  color: var(--accent);
+}
+
+.onboard-pill.is-copied .onboard-cue {
+  color: var(--ok);
 }
 
 /* Quiet Inline Install Line */
@@ -547,6 +570,34 @@ pre {
   font-weight: 600;
 }
 
+/* ── Everyday Single-Machine Workbench Strip ──────────────────────────────── */
+
+.workbench-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 28px 36px;
+  padding: 36px 0;
+  border-top: 1px solid var(--hair);
+  border-bottom: 1px solid var(--hair);
+  margin-bottom: 84px;
+}
+
+.workbench-item h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
+.workbench-item p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.62;
+  color: var(--ink-2);
+}
+
 /* ── Section 1: Cross-Harness Screenshot + MCP Strip ──────────────────────── */
 
 .media-figure {
@@ -736,7 +787,7 @@ pre {
 
 .terminal-body {
   padding: 16px 18px 18px;
-  min-height: 368px;
+  min-height: 280px;
 }
 
 .terminal-panel[hidden] {
@@ -745,8 +796,8 @@ pre {
 
 .terminal-pre {
   margin: 0;
-  font-size: 11px;
-  line-height: 1.65;
+  font-size: 12px;
+  line-height: 1.62;
   overflow-x: auto;
   color: #e5e8f0;
 }
@@ -820,14 +871,6 @@ pre {
   padding: 28px 32px;
 }
 
-.subs-intro {
-  margin: 0 0 22px;
-  max-width: 660px;
-  font-size: 15px;
-  line-height: 1.65;
-  color: var(--ink-2);
-}
-
 .table-wrap {
   overflow-x: auto;
   margin: 0 -4px;
@@ -892,7 +935,7 @@ pre {
   color: var(--ink-2);
 }
 
-/* ── Section 6: Minimal Architecture Diagram & Notes ──────────────────────── */
+/* ── How It Works: Minimal Architecture Diagram & Notes ───────────────────── */
 
 .arch-moment {
   padding-top: 48px;
@@ -991,16 +1034,6 @@ pre {
 
 .arch-diagram .d-arrow-accent {
   fill: var(--accent);
-}
-
-.arch-diagram .d-link {
-  stroke: var(--ink-3);
-  stroke-width: 1.2;
-  stroke-dasharray: 4 3;
-}
-
-.arch-diagram .d-arrow {
-  fill: var(--ink-3);
 }
 
 .arch-notes {
@@ -1173,7 +1206,14 @@ pre {
   }
 
   .moments {
-    margin-top: 68px;
+    margin-top: 64px;
+  }
+
+  .workbench-strip {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 22px;
+    padding: 28px 0;
+    margin-bottom: 60px;
   }
 
   .moment + .moment {
@@ -1212,6 +1252,26 @@ pre {
   }
 }
 
+@media (max-width: 520px) {
+  .onboard-pill {
+    padding: 11px 15px;
+    gap: 10px;
+    font-size: 13.5px;
+  }
+
+  .agent-glyphs {
+    gap: 6px;
+  }
+
+  .onboard-cue {
+    padding-left: 10px;
+  }
+
+  .cue-extra {
+    display: none;
+  }
+}
+
 @media (max-width: 420px) {
   .page {
     padding: 48px 14px 48px;
@@ -1220,7 +1280,9 @@ pre {
   .onboard-pill {
     width: 100%;
     justify-content: space-between;
-    font-size: 14px;
+    padding: 11px 14px;
+    gap: 8px;
+    font-size: 13px;
   }
 
   .step-btn {

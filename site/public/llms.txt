@@ -1,12 +1,12 @@
 # wisp
 
-> Claude Code, Codex, Antigravity, Pi, and OpenCode, on one machine or many.
+> One inbox for Claude Code, Codex, Antigravity, Pi, and OpenCode across your laptop, servers, and phone.
 
-Bring your own subscriptions and local CLIs (Claude Pro/Max, ChatGPT Plus/Pro, Google AI / Gemini Enterprise, or provider API keys). Wisp is a single Rust binary backed by a local SQLite WAL event log per machine. Machines pair peer-to-peer over encrypted Iroh QUIC (https://www.iroh.computer/) using mutual Ed25519 keys, with end-to-end encrypted relay fallback for NAT traversal (or `--local-only` to stay strictly on LAN). There is no account, no central server, no port forwarding, and Wisp never proxies your API keys or model traffic.
+Bring your own subscriptions and local CLIs (Claude Pro/Max, ChatGPT Plus/Pro, Google AI / Gemini Enterprise, or provider API keys). Wisp is a single Rust binary backed by a local SQLite WAL event log per machine. Paired machines connect peer-to-peer over encrypted Iroh QUIC (https://www.iroh.computer/) using mutual Ed25519 keys, with end-to-end encrypted relay fallback for NAT traversal (or `--local-only` to stay strictly on LAN). There is no account, no central server, no port forwarding, and Wisp never proxies your API keys or model traffic.
 
 ## Install
 
-Prebuilt macOS / Linux (`arm64`, `x86_64`) binary with SHA-256 verification, installed to `~/.local/bin/wisp`:
+Prebuilt macOS and Linux binaries (`arm64`, `x86_64`) verified with SHA-256, installed to `~/.local/bin/wisp`:
 
 ```sh
 curl -fsSL https://wisp.binal.pub/install.sh | sh
@@ -24,31 +24,41 @@ cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
    ```sh
    wisp
    ```
-2. Inspect installed coding agents and auth status:
+2. Check installed coding agents, auth status, and reachable URLs:
    ```sh
    wisp doctor
    wisp setup
    ```
-3. Pair a remote Linux/GPU server over SSH (installs `wisp` if missing, starts the daemon, and pairs peer-to-peer):
+3. Pair a remote Linux or GPU server over SSH (installs `wisp` if missing, starts the daemon, and pairs peer-to-peer):
    ```sh
    wisp add-node ubuntu@gpu-box
    ```
 4. Pair a nearby machine on the same Wi-Fi:
-   - Run `wisp` on both machines, click the machine status button in the sidebar footer to open Machines, click `Pair`, and confirm the 6-digit SAS code (`wisp pair --approve <code>`).
-5. Enable phone or remote browser access:
-   - From any network (cellular or remote Wi-Fi): run `wisp pair --web` (or pass `--role viewer` for read-only access) to generate a one-time `https://app.wisp.binal.pub/#join=wisp2_...` link. The static page runs an Iroh WebAssembly client in your browser and connects end-to-end TLS 1.3 encrypted directly to your daemon, with no backend seeing your code, prompts, or keys. Revoke any paired browser immediately with `wisp peers --revoke <id>`.
-   - Over local Wi-Fi or Tailscale: click the `Phone` icon in the sidebar footer (or start with `wisp up --remote`) and scan the QR code to authenticate with a signed `HttpOnly` cookie or `0600` bearer token (`127.0.0.1` stays passwordless by default unless `--require-auth` is passed).
+   - Run `wisp` on both machines, click the machine status button in the sidebar footer, click `Pair`, and confirm the 6-digit SAS code (`wisp pair --approve <code>`).
+5. Connect from a phone or remote browser:
+   - Any network (cellular or remote Wi-Fi): run `wisp pair --web` (or pass `--role viewer` for read-only access) to generate a one-time `https://app.wisp.binal.pub/#join=wisp2_...` link. The static page scrubs `#join=...` immediately, runs an Iroh WebAssembly client in a Web Worker, and connects end-to-end TLS 1.3 encrypted directly to your daemon. Revoke any paired browser immediately with `wisp peers --revoke <id>`.
+   - Local Wi-Fi or Tailscale: click the `Phone` icon in the sidebar footer (or start with `wisp up --remote`) and scan the QR code to authenticate with a signed `HttpOnly` cookie or `0600` bearer token (`127.0.0.1` stays passwordless by default unless `--require-auth` is passed).
 
 ## Interfaces
 
-- Web UI (`127.0.0.1:7420`, or static browser Iroh client at `https://app.wisp.binal.pub`): `Inbox` (`Needs you`, `Ready`, `Working`, `Open`, `Archived`) with nested child rows for spawned/subagent runs, `Machines` view showing every session hosted on each server (with parent provenance), pinned collapsible Plan Bar, Context Window `%` gauge with breakdown popover and manual compaction, interactive question/plan-review/form approval dock, image attachments (`POST/GET /api/blobs` and `/wisp/blob/1`) with lightbox, live streaming tool output tails, word-level syntax-highlighted unified/split diffs with inline comment chips and reviewed marks, commit/push/PR/pull actions, integrated xterm.js terminal, dev-server previews, and Open in Editor.
-- Terminal UI (`wisp tui`, opt-in `wisp tui --vim`): start typing immediately to compose (`Enter` send, `Shift+Enter`/`Ctrl+J` newline, `/` and `@file` autocomplete), `Ctrl+K`/`Ctrl+P` palette everywhere, `Ctrl+X` leader chords + live Which-Key bar (`Ctrl+X L` / `[L]` docked Plan Bar, `/compact` manual compaction, header context `%` gauge), `Ctrl+G` `$EDITOR` prompt editing, 5-bucket Inbox with child rows, 3-tier responsive split workbench (inline diff comments `c`, reviewed marks `r`), Archive/Undo (`e`/`u`), OSC 11 auto-theme (`T` or `/theme`), Kitty keyboard protocol, and `$TMUX`-aware OSC 52 clipboard.
-- Mobile companion: connect from cellular via `https://app.wisp.binal.pub` (`wisp pair --web`) or over Wi-Fi/Tailscale via QR code, with `Inbox | Machines`, swipe-to-archive, tappable child rows, voice/text `+ New` dispatch, wrapped inline diffs, image uploads, live model/approval controls, and interactive approvals.
+### Web UI (`127.0.0.1:7420` or `https://app.wisp.binal.pub`)
+- **Inbox & Machines:** 5-bucket Inbox (`Needs you`, `Ready`, `Working`, `Open`, `Archived`) with nested child rows for spawned/subagent runs, plus a `Machines` view grouped by host with parent provenance.
+- **Session controls:** Pinned collapsible Plan Bar, Context Window `%` gauge with token breakdown and manual compaction, interactive question/plan-review/form approval dock, image uploads (`POST/GET /api/blobs` and `/wisp/blob/1`), and live streaming command output.
+- **Code review & tools:** Word-level syntax-highlighted unified and split diffs with inline diff comments and reviewed marks, commit/push/PR/pull actions, integrated xterm.js terminal, dev-server previews, and Open in Editor.
+
+### Terminal UI (`wisp tui`, opt-in `wisp tui --vim`)
+- **Direct composer:** Start typing immediately (`Enter` send, `Shift+Enter`/`Ctrl+J` newline, `/` slash commands, `@file` autocomplete, `Ctrl+G` `$EDITOR` prompt editing).
+- **Navigation & controls:** `Ctrl+K`/`Ctrl+P` palette everywhere, `Ctrl+X` leader chords with live Which-Key bar (`d` diff pane, `l`/`L` Plan Bar, `a`/`u` archive/undo, `m` config, `f` machines), `/compact` compaction, and header context `%` gauge.
+- **Layout & terminal features:** 5-bucket Inbox with nested child rows, responsive 3-pane layout with diff review (inline comments `c`, reviewed marks `r`), OSC 11 auto-theme (`T` or `/theme`), Kitty keyboard protocol, and `$TMUX`-aware OSC 52 clipboard.
+
+### Mobile companion
+- Connect over cellular via `https://app.wisp.binal.pub` (`wisp pair --web`) or over Wi-Fi/Tailscale via QR code.
+- `Inbox | Machines` switcher, swipe-to-archive, tappable child rows, `+ New` composer with voice or text input, wrapped inline diffs, image uploads, live model and permission controls, and interactive approvals.
 
 ## Commands
 
 - `wisp`: start (or attach to) the daemon and open the Web UI
-- `wisp tui [--vim]`: terminal client (direct composer by default, `--vim` for modal browsing, `Ctrl+K`/`Ctrl+P` palette, `Ctrl+X` chords, `[L]` plan bar, `/compact`, `Ctrl+G` `$EDITOR`, `T`/`/theme`, split diffs)
+- `wisp tui [--vim]`: full-screen terminal client backed by the same local daemon
 - `wisp up [--no-open] [--remote] [--local-only] [--require-auth]`: run daemon directly with network/auth flags
 - `wisp doctor`: inspect agent installs, auth status, and reachable phone URLs
 - `wisp agents [--check-updates] [--refresh]`: inspect agent health and versions across paired machines

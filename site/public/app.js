@@ -11,8 +11,8 @@
   };
 
   const SHOT_CAPTIONS = {
-    web: "Browser UI on 127.0.0.1:7420 (or direct over Iroh at app.wisp.binal.pub): Inbox & Machines views, live plan checklists, context usage and compaction, interactive questions, image uploads, inline diff comments, and integrated terminal.",
-    tui: "wisp tui (or wisp tui --vim): start typing immediately to compose, docked plan bar ([L] / Ctrl+X L), context usage and /compact, responsive split diffs, Ctrl+K palette, Ctrl+X chords, and Ctrl+G $EDITOR compose.",
+    web: "Inbox and Machines views on 127.0.0.1:7420 (or over Iroh at app.wisp.binal.pub): nested cross-machine threads, plan checklists, context usage, and inline git diffs.",
+    tui: "wisp tui on the same local daemon: start typing right away to compose, toggle the docked plan bar and git diff pane, or pass --vim for modal browsing.",
   };
 
   const AGENT_PROMPT = [
@@ -84,19 +84,19 @@
 
   // Primary CTA: Onboard your agent (copies llms.txt setup prompt)
   const onboardBtn = document.getElementById("btn-onboard-agent");
-  const onboardLabel = document.getElementById("onboard-label");
+  const onboardCue = document.getElementById("onboard-cue");
   let onboardTimer = null;
 
   if (onboardBtn) {
     onboardBtn.addEventListener("click", async () => {
       if (!(await copyText(AGENT_PROMPT))) return;
       onboardBtn.classList.add("is-copied");
-      if (onboardLabel) onboardLabel.textContent = "Copied";
-      showToast("Agent setup prompt copied");
+      if (onboardCue) onboardCue.textContent = "Copied";
+      showToast("Setup prompt copied");
       clearTimeout(onboardTimer);
       onboardTimer = setTimeout(() => {
         onboardBtn.classList.remove("is-copied");
-        if (onboardLabel) onboardLabel.textContent = "Onboard your agent";
+        if (onboardCue) onboardCue.innerHTML = 'Copy<span class="cue-extra"> prompt</span>';
       }, 1700);
     });
   }
