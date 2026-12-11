@@ -11,8 +11,8 @@
   };
 
   const SHOT_CAPTIONS = {
-    web: "Browser UI on 127.0.0.1:7420: Inbox & Machines views with nested child agents, isolated git worktrees, word-level diffs with inline comments, integrated terminal, and auto-approve by default.",
-    tui: "wisp tui (or wisp tui --vim): start typing immediately to compose, Inbox with child rows, responsive split diffs, Ctrl+K palette, Ctrl+X chords, and Ctrl+G $EDITOR compose.",
+    web: "Browser UI on 127.0.0.1:7420 (or direct over Iroh at app.wisp.binal.pub): Inbox & Machines views, live plan checklists, context usage and compaction, interactive questions, image uploads, inline diff comments, and integrated terminal.",
+    tui: "wisp tui (or wisp tui --vim): start typing immediately to compose, docked plan bar ([L] / Ctrl+X L), context usage and /compact, responsive split diffs, Ctrl+K palette, Ctrl+X chords, and Ctrl+G $EDITOR compose.",
   };
 
   const AGENT_PROMPT = [
@@ -20,7 +20,7 @@
     "1. Read https://wisp.binal.pub/llms.txt",
     "2. Run: curl -fsSL https://wisp.binal.pub/install.sh | sh",
     "3. Run: wisp doctor",
-    "4. Report installed coding agents (Claude Code, Codex, Pi, OpenCode) and whether any need authentication.",
+    "4. Report installed coding agents (Claude Code, Codex, Antigravity, Pi, OpenCode) and whether any need authentication.",
   ].join("\n");
 
   const toastEl = document.getElementById("toast");

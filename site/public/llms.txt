@@ -1,8 +1,8 @@
 # wisp
 
-> Claude Code, Codex, Pi, and OpenCode, on one machine or many.
+> Claude Code, Codex, Antigravity, Pi, and OpenCode, on one machine or many.
 
-Bring your own subscriptions and local CLIs (Claude Pro/Max, ChatGPT Plus/Pro, or provider API keys). Wisp is a single Rust binary backed by a local SQLite WAL event log per machine. Machines pair peer-to-peer over encrypted Iroh QUIC (https://www.iroh.computer/) using mutual Ed25519 keys, with end-to-end encrypted relay fallback for NAT traversal (or `--local-only` to stay strictly on LAN). There is no account, no central server, no port forwarding, and Wisp never proxies your API keys or model traffic.
+Bring your own subscriptions and local CLIs (Claude Pro/Max, ChatGPT Plus/Pro, Google AI / Gemini Enterprise, or provider API keys). Wisp is a single Rust binary backed by a local SQLite WAL event log per machine. Machines pair peer-to-peer over encrypted Iroh QUIC (https://www.iroh.computer/) using mutual Ed25519 keys, with end-to-end encrypted relay fallback for NAT traversal (or `--local-only` to stay strictly on LAN). There is no account, no central server, no port forwarding, and Wisp never proxies your API keys or model traffic.
 
 ## Install
 
@@ -35,38 +35,40 @@ cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
    ```
 4. Pair a nearby machine on the same Wi-Fi:
    - Run `wisp` on both machines, click the machine status button in the sidebar footer to open Machines, click `Pair`, and confirm the 6-digit SAS code (`wisp pair --approve <code>`).
-5. Enable phone access:
-   - Click the `Phone` icon in the sidebar footer (or start with `wisp up --remote`) and scan the QR code over Wi-Fi or Tailscale.
-   - Machine-to-machine sync runs peer-to-peer over Iroh QUIC; phone access connects directly to any daemon's HTTP/WS UI over Wi-Fi or Tailscale using a signed `HttpOnly` cookie or `0600` bearer token (`127.0.0.1` stays passwordless by default unless `--require-auth` is passed).
+5. Enable phone or remote browser access:
+   - From any network (cellular or remote Wi-Fi): run `wisp pair --web` (or pass `--role viewer` for read-only access) to generate a one-time `https://app.wisp.binal.pub/#join=wisp2_...` link. The static page runs an Iroh WebAssembly client in your browser and connects end-to-end TLS 1.3 encrypted directly to your daemon, with no backend seeing your code, prompts, or keys. Revoke any paired browser immediately with `wisp peers --revoke <id>`.
+   - Over local Wi-Fi or Tailscale: click the `Phone` icon in the sidebar footer (or start with `wisp up --remote`) and scan the QR code to authenticate with a signed `HttpOnly` cookie or `0600` bearer token (`127.0.0.1` stays passwordless by default unless `--require-auth` is passed).
 
 ## Interfaces
 
-- Web UI (`127.0.0.1:7420`): `Inbox` (`Needs you`, `Ready`, `Working`, `Open`, `Archived`) with nested child rows for spawned/subagent runs, `Machines` view showing every session hosted on each server (with parent provenance), auto-approve by default (approval bar appears only when a session asks), word-level syntax-highlighted unified/split diffs with inline comment chips and reviewed marks, commit/push/PR/pull actions, integrated xterm.js terminal, dev-server previews, and Open in Editor.
-- Terminal UI (`wisp tui`, opt-in `wisp tui --vim`): start typing immediately to compose (`Enter` send, `Shift+Enter`/`Ctrl+J` newline, `/` and `@file` autocomplete), `Ctrl+K`/`Ctrl+P` palette everywhere, `Ctrl+X` leader chords + live Which-Key bar, `Ctrl+G` `$EDITOR` prompt editing, 5-bucket Inbox with child rows, 3-tier responsive split workbench (inline diff comments `c`, reviewed marks `r`), Archive/Undo (`e`/`u`), OSC 11 auto-theme (`T` or `/theme`), Kitty keyboard protocol, and `$TMUX`-aware OSC 52 clipboard.
-- Mobile companion: QR-paired PWA over Wi-Fi or Tailscale with `Inbox | Machines`, swipe-to-archive, tappable child rows, voice/text `+ New` dispatch, wrapped inline diffs, live model/approval controls, and approval actions when needed.
+- Web UI (`127.0.0.1:7420`, or static browser Iroh client at `https://app.wisp.binal.pub`): `Inbox` (`Needs you`, `Ready`, `Working`, `Open`, `Archived`) with nested child rows for spawned/subagent runs, `Machines` view showing every session hosted on each server (with parent provenance), pinned collapsible Plan Bar, Context Window `%` gauge with breakdown popover and manual compaction, interactive question/plan-review/form approval dock, image attachments (`POST/GET /api/blobs` and `/wisp/blob/1`) with lightbox, live streaming tool output tails, word-level syntax-highlighted unified/split diffs with inline comment chips and reviewed marks, commit/push/PR/pull actions, integrated xterm.js terminal, dev-server previews, and Open in Editor.
+- Terminal UI (`wisp tui`, opt-in `wisp tui --vim`): start typing immediately to compose (`Enter` send, `Shift+Enter`/`Ctrl+J` newline, `/` and `@file` autocomplete), `Ctrl+K`/`Ctrl+P` palette everywhere, `Ctrl+X` leader chords + live Which-Key bar (`Ctrl+X L` / `[L]` docked Plan Bar, `/compact` manual compaction, header context `%` gauge), `Ctrl+G` `$EDITOR` prompt editing, 5-bucket Inbox with child rows, 3-tier responsive split workbench (inline diff comments `c`, reviewed marks `r`), Archive/Undo (`e`/`u`), OSC 11 auto-theme (`T` or `/theme`), Kitty keyboard protocol, and `$TMUX`-aware OSC 52 clipboard.
+- Mobile companion: connect from cellular via `https://app.wisp.binal.pub` (`wisp pair --web`) or over Wi-Fi/Tailscale via QR code, with `Inbox | Machines`, swipe-to-archive, tappable child rows, voice/text `+ New` dispatch, wrapped inline diffs, image uploads, live model/approval controls, and interactive approvals.
 
 ## Commands
 
 - `wisp`: start (or attach to) the daemon and open the Web UI
-- `wisp tui [--vim]`: terminal client (direct composer by default, `--vim` for modal browsing, `Ctrl+K`/`Ctrl+P` palette, `Ctrl+X` chords, `Ctrl+G` `$EDITOR`, `T`/`/theme`, split diffs)
+- `wisp tui [--vim]`: terminal client (direct composer by default, `--vim` for modal browsing, `Ctrl+K`/`Ctrl+P` palette, `Ctrl+X` chords, `[L]` plan bar, `/compact`, `Ctrl+G` `$EDITOR`, `T`/`/theme`, split diffs)
 - `wisp up [--no-open] [--remote] [--local-only] [--require-auth]`: run daemon directly with network/auth flags
 - `wisp doctor`: inspect agent installs, auth status, and reachable phone URLs
 - `wisp agents [--check-updates] [--refresh]`: inspect agent health and versions across paired machines
-- `wisp upgrade [claude|codex|pi|acp|all] [--node <machine|all>]`: run native agent upgrades across paired machines over P2P
-- `wisp setup [claude|codex|pi|acp] [--node <machine>]`: install, upgrade, or sign in to an agent locally or remotely
+- `wisp upgrade [claude|codex|antigravity|pi|acp|all] [--node <machine|all>]`: run native agent upgrades across paired machines over P2P
+- `wisp setup [claude|codex|antigravity|pi|acp] [--node <machine>]`: install, upgrade, or sign in to an agent locally or remotely
 - `wisp add-node user@host`: install, start, and pair a remote server over SSH
-- `wisp pair [--approve <code>]` / `wisp join <ticket>`: pair machines without SSH
-- `wisp spawn [--node <machine>] [--driver claude|codex|pi|acp] [--model <id>] [--effort <level>] [--mode auto|accept_edits|ask|plan|bypass] [--worktree]`: start a session (`bypass` is labeled `Full access` in the UI)
+- `wisp pair [--web] [--role owner|client|viewer] [--approve <code>]` / `wisp join <ticket>`: pair machines or generate a browser Iroh link without SSH
+- `wisp peers [--revoke <id>]`: list paired machines and browser clients, or immediately disconnect and revoke one
+- `wisp spawn [--node <machine>] [--driver claude|codex|antigravity|pi|acp] [--model <id>] [--effort <level>] [--mode auto|accept_edits|ask|plan|bypass] [--worktree]`: start a session (`bypass` is labeled `Full access` in the UI)
 - `wisp config <session_id> [--model <id|default>] [--effort <level|default>] [--mode <mode|default>]`: update model, effort, or approval mode live
+- `wisp compact <session_id> [instructions]`: trigger manual context compaction on a session
 - `wisp diff <session_id>` / `wisp commit <session_id> -m "..."` / `wisp pull <session_id>`: inspect, commit, or pull workspace changes
-- `wisp move <session_id> --to <machine>`: transfer a session (native Claude/Codex/Pi state + BLAKE3-verified git delta pack)
+- `wisp move <session_id> --to <machine>`: transfer a session (native Claude/Codex/Pi state + BLAKE3-verified git delta pack; transcript handoff for Antigravity/ACP)
 - `wisp drain <machine>`: move all local sessions to a paired server before closing your laptop
 - `wisp forward <machine> <port>`: preview a remote dev server locally or in the Web UI
 - `wisp service install`: install wisp as a LaunchAgent (macOS) or systemd user unit (Linux)
 
 ## Cross-Harness and Cross-Machine MCP Tools
 
-Every managed Claude Code, Codex, Pi, or OpenCode session receives a local stdio MCP bridge (`wisp mcp-bridge`) scoped to its session identity and thread. Different harnesses can discover, spawn, and message each other directly on one machine or across paired servers. Delivery runs over mutual-Ed25519 Iroh QUIC into a durable SQLite inbox with wake-on-message for hibernated sessions and per-thread hop budgets:
+Every managed Claude Code, Codex, Antigravity, Pi, or OpenCode session receives a local stdio MCP bridge (`wisp mcp-bridge`) scoped to its session identity and thread. Different harnesses can discover, spawn, and message each other directly on one machine or across paired servers. Delivery runs over mutual-Ed25519 Iroh QUIC into a durable SQLite inbox with wake-on-message for hibernated sessions and per-thread hop budgets:
 
 - `wisp_list_peers` (read-only): list paired machines, online status, drivers, and active sessions
 - `wisp_thread_status` (read-only): inspect peer sessions in the current thread and remaining hop budget
@@ -78,6 +80,7 @@ Every managed Claude Code, Codex, Pi, or OpenCode session receives a local stdio
 ## Links
 
 - Website: https://wisp.binal.pub
+- Static browser client (Iroh WASM): https://app.wisp.binal.pub
 - GitHub: https://github.com/caesarnine/wisp
 - Iroh (P2P QUIC transport): https://www.iroh.computer/
 - Installer: https://wisp.binal.pub/install.sh
