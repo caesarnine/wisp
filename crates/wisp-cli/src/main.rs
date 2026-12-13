@@ -2,6 +2,7 @@ mod client;
 mod commands;
 mod onboarding;
 mod service;
+mod work;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
@@ -183,6 +184,26 @@ enum Commands {
         /// Revoke a paired peer or browser client by EndpointId or name.
         #[arg(long)]
         revoke: Option<String>,
+    },
+    /// Inspect a machine profile or update its description and capabilities.
+    Profile {
+        #[arg(long, default_value = "local")]
+        node: String,
+        #[arg(long)]
+        description: Option<String>,
+        /// Replace all capability labels with a comma-separated list.
+        #[arg(long)]
+        capabilities: Option<String>,
+    },
+    /// Show or restrict a caller's permissions on this daemon. Use an ID from wisp peers or local.
+    Access {
+        caller: String,
+        /// Comma-separated operations to allow within the paired role.
+        #[arg(long, value_delimiter = ',')]
+        allow: Vec<String>,
+        /// Comma-separated operations to disable.
+        #[arg(long, value_delimiter = ',')]
+        deny: Vec<String>,
     },
     /// Print a pairing invite (`--web` for browser Iroh link) or approve a pending LAN code (`--approve <code>`).
     Pair {
@@ -462,6 +483,16 @@ async fn main() -> Result<()> {
         Commands::Tui { vim } => {
             wisp_tui::run_tui_with_opts(client.base, vim).await?;
         }
+        Commands::Profile {
+            node,
+            description,
+            capabilities,
+        } => work::profile(&client, node, description, capabilities).await?,
+        Commands::Access {
+            caller,
+            allow,
+            deny,
+        } => work::access(&client, caller, allow, deny).await?,
         Commands::Peers { revoke } => commands::cmd_peers(&client, revoke).await?,
         Commands::Pair {
             ttl,

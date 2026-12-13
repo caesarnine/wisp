@@ -7,6 +7,7 @@ mod remote_access;
 mod rpc;
 mod sessions;
 mod tunnels;
+mod work;
 mod workspace;
 
 pub use rpc::SupervisorRpc;
@@ -109,7 +110,9 @@ pub struct Supervisor {
     watched_peers: Mutex<HashSet<EndpointId>>,
     /// Active inbound `Subscribe` refcounts for passive client/viewer peers (browsers & mobile apps).
     client_subscribers: Mutex<HashMap<EndpointId, usize>>,
-    /// Active local TCP listeners forwarding traffic to remote nodes over `/wisp/tunnel/1`.
+    /// Commands live until both pipes drain and their final event has been recorded.
+    runs: Mutex<HashMap<String, (SessionId, Option<tokio::sync::oneshot::Sender<()>>)>>,
+    /// Local listeners forwarding traffic over Iroh port tunnels.
     tunnels: RwLock<HashMap<String, ActiveTunnel>>,
     /// Serializes tunnel check-and-open so concurrent preview requests never open duplicates.
     tunnel_open_lock: Mutex<()>,
@@ -187,6 +190,7 @@ impl Supervisor {
             online_peers: RwLock::new(HashSet::new()),
             watched_peers: Mutex::new(HashSet::new()),
             client_subscribers: Mutex::new(HashMap::new()),
+            runs: Mutex::new(HashMap::new()),
             tunnels: RwLock::new(HashMap::new()),
             tunnel_open_lock: Mutex::new(()),
             remote_auth: RwLock::new(None),
@@ -329,12 +333,20 @@ impl Supervisor {
     fn emit_local(&self, event: EventRecord, summary: SessionSummary) {
         let tagged = self.tag_local(summary);
         let _ = self.store.upsert_directory_summary(&tagged);
-        let ev_msg = WsServerMessage::Event { event };
+        // Deltas advance the cursor but do not change session metadata. Sending
+        // an entire summary per token dwarfs the actual text over a shared relay.
+        let streaming = matches!(event.kind, EventKind::MessageDelta { .. });
+        let mut remote = event.clone();
+        // The normalized event suffices for live rendering. Full vendor payloads
+        // remain in the event log, accessible through ListEvents and migration.
+        remote.raw_payload = None;
+        let _ = self.bus.send(WsServerMessage::Event { event });
+        let _ = self.local_origin_bus.send(WsServerMessage::Event { event: remote });
         let sum_msg = WsServerMessage::SessionUpdated { session: tagged };
-        let _ = self.bus.send(ev_msg.clone());
         let _ = self.bus.send(sum_msg.clone());
-        let _ = self.local_origin_bus.send(ev_msg);
-        let _ = self.local_origin_bus.send(sum_msg);
+        if !streaming {
+            let _ = self.local_origin_bus.send(sum_msg);
+        }
     }
 
     /// Broadcast an ephemeral live event (such as `ToolCallDelta`) to local and remote

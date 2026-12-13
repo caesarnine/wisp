@@ -174,6 +174,7 @@ export interface BlobAttachment {
 }
 
 export interface WorkspaceDeltaRef {
+  revision: string;
   source_node: string;
   kind: string;
   repo_url?: string | null;
@@ -477,7 +478,7 @@ export type InspectTarget =
   | { kind: "linked"; sessionId: string }
   | { kind: "subagent"; parentSessionId: string; callId: string };
 
-export type WorkbenchTab = "diff" | "terminal" | "preview" | "inspect";
+export type WorkbenchTab = "task" | "diff" | "terminal" | "preview" | "inspect";
 
 export interface InlineDiffComment {
   id: string;

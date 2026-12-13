@@ -20,7 +20,7 @@ impl Supervisor {
         }
         for remote in self.store.list_remote_directory_summaries(&self.node_id)? {
             match by_id.get(&remote.session_id) {
-                Some(existing) if existing.generation > remote.generation => {}
+                Some(_) => {}
                 _ => {
                     by_id.insert(remote.session_id.clone(), remote);
                 }
@@ -364,6 +364,11 @@ impl Supervisor {
             let mat = self
                 .materialize_incoming_delta(delta, &subdir, hint_opt)
                 .await?;
+            if mat.mode == "delta_bundle" {
+                bail!(
+                    "The target needs a Git checkout with the base commit. No agent was started."
+                );
+            }
             materialized_note = Some(mat.summary);
             mat.path
         } else if isolate_worktree {
@@ -438,25 +443,34 @@ impl Supervisor {
         Ok(tagged)
     }
 
-    async fn ensure_warm(
+    fn record_failure(&self, id: &str, message: String) -> Result<()> {
+        self.store
+            .set_last_summary(id, Some(&format!("Error: {message}")))?;
+        let (ev, sum) = self
+            .store
+            .append_event(id, EventKind::Error { message }, None)?;
+        self.emit_local(ev, sum);
+        let (ev, sum) = self.store.set_state(id, SessionState::Failed, None)?;
+        self.emit_local(ev, sum);
+        Ok(())
+    }
+
+    // Caller holds session_wake_lock across wake and dispatch.
+    async fn ensure_warm_locked(
         self: &Arc<Self>,
         session_id: &str,
-    ) -> Result<(Arc<Box<dyn DriverHandle>>, bool)> {
+    ) -> Result<Arc<Box<dyn DriverHandle>>> {
         if let Some(handle) = self.actors.read().await.get(session_id).cloned() {
-            return Ok((handle, false));
-        }
-
-        let lock = self.session_wake_lock(session_id).await;
-        let _guard = lock.lock().await;
-
-        if let Some(handle) = self.actors.read().await.get(session_id).cloned() {
-            return Ok((handle, false));
+            return Ok(handle);
         }
 
         let row = self
             .store
             .get_session(session_id)?
             .ok_or_else(|| anyhow!("session {session_id} not found"))?;
+        if row.summary.state == SessionState::Migrating {
+            bail!("handoff in progress");
+        }
         if row.summary.state == SessionState::Moved {
             bail!(
                 "session {session_id} moved to {:?}",
@@ -485,14 +499,11 @@ impl Supervisor {
         let (handle, rx) = match driver.start(ctx).await {
             Ok(pair) => pair,
             Err(err) => {
-                let (ev, sum) = self.store.append_event(
+                self.cleanup_mcp_session(session_id).await;
+                self.record_failure(
                     session_id,
-                    EventKind::Error {
-                        message: format!("failed to start driver '{}': {err}", row.summary.driver),
-                    },
-                    None,
+                    format!("Failed to start {}: {err}", row.summary.driver),
                 )?;
-                self.emit_local(ev, sum);
                 return Err(err);
             }
         };
@@ -503,14 +514,20 @@ impl Supervisor {
             .await
             .insert(session_id.to_string(), handle.clone());
 
-        self.spawn_driver_pump(session_id.to_string(), row.summary.driver.clone(), rx);
-        Ok((handle, true))
+        self.spawn_driver_pump(
+            session_id.to_string(),
+            row.summary.driver,
+            Arc::downgrade(&handle),
+            rx,
+        );
+        Ok(handle)
     }
 
     fn spawn_driver_pump(
         self: &Arc<Self>,
         session_id: SessionId,
         driver_name: String,
+        actor: std::sync::Weak<Box<dyn DriverHandle>>,
         mut rx: mpsc::Receiver<DriverEvent>,
     ) {
         let sup = Arc::clone(self);
@@ -519,10 +536,11 @@ impl Supervisor {
             while let Some(ev) = rx.recv().await {
                 match ev {
                     DriverEvent::NativeSessionBound { native_id } => {
-                        if let Ok((rec, sum)) =
-                            sup.store
-                                .bind_native_session(&session_id, driver_name.clone(), native_id)
-                        {
+                        if let Ok((rec, sum)) = sup.store.bind_native_session(
+                            &session_id,
+                            driver_name.clone(),
+                            native_id,
+                        ) {
                             sup.emit_local(rec, sum);
                         }
                         sup.sync_driver_catalogs_if_changed().await;
@@ -747,7 +765,10 @@ impl Supervisor {
                         stop_reason,
                         raw,
                     } => {
-                        if let Some(snippet) = extract_summary_snippet(&turn_assistant_buf) {
+                        let failed = matches!(stop_reason.as_str(), "failed" | "error");
+                        if !failed
+                            && let Some(snippet) = extract_summary_snippet(&turn_assistant_buf)
+                        {
                             let _ = sup.store.set_last_summary(&session_id, Some(&snippet));
                         }
                         if let Some(ref u) = usage {
@@ -765,10 +786,16 @@ impl Supervisor {
                         ) {
                             sup.emit_local(rec, sum);
                         }
-                        if let Ok((rec, sum)) =
-                            sup.store.set_state(&session_id, SessionState::Idle, None)
-                        {
+                        let next = if failed {
+                            SessionState::Failed
+                        } else {
+                            SessionState::Idle
+                        };
+                        if let Ok((rec, sum)) = sup.store.set_state(&session_id, next, None) {
                             sup.emit_local(rec, sum);
+                        }
+                        if failed {
+                            continue;
                         }
                         let sup_drain = Arc::clone(&sup);
                         let sid_drain = session_id.clone();
@@ -809,10 +836,47 @@ impl Supervisor {
                         }
                     }
                     DriverEvent::Exited { reason } => {
-                        sup.actors.write().await.remove(&session_id);
+                        // A recycled subprocess can close after its replacement has started.
+                        let lock = sup.session_wake_lock(&session_id).await;
+                        let _guard = lock.lock().await;
+                        {
+                            let mut actors = sup.actors.write().await;
+                            if !actors
+                                .get(&session_id)
+                                .is_some_and(|current| actor.ptr_eq(&Arc::downgrade(current)))
+                            {
+                                break;
+                            }
+                            actors.remove(&session_id);
+                        }
                         sup.cleanup_mcp_session(&session_id).await;
                         if let Ok(Some(row)) = sup.store.get_session(&session_id) {
-                            if row.summary.state != SessionState::Cold
+                            if matches!(
+                                row.summary.state,
+                                SessionState::Running | SessionState::WaitingApproval
+                            ) {
+                                if row
+                                    .summary
+                                    .last_summary
+                                    .as_deref()
+                                    .is_some_and(|s| s.starts_with("Error: "))
+                                {
+                                    if let Ok((ev, sum)) = sup.store.set_state(
+                                        &session_id,
+                                        SessionState::Failed,
+                                        Some(reason),
+                                    ) {
+                                        sup.emit_local(ev, sum);
+                                    }
+                                } else {
+                                    let _ = sup.record_failure(
+                                        &session_id,
+                                        format!("Driver exited during turn: {reason}"),
+                                    );
+                                }
+                            } else if row.summary.state != SessionState::Cold
+                                && row.summary.state != SessionState::Failed
+                                && row.summary.state != SessionState::Migrating
                                 && row.summary.state != SessionState::Moved
                             {
                                 if let Ok((rec, sum)) = sup.store.set_state(
@@ -918,15 +982,10 @@ impl Supervisor {
         source_label: String,
         attachments: Vec<BlobAttachment>,
     ) -> Result<EventRecord> {
-        let row = self
-            .store
-            .get_session(session_id)?
-            .ok_or_else(|| anyhow!("session {session_id} not found"))?;
-        if row.summary.state == SessionState::Moved {
-            bail!("session {session_id} has moved to another node");
-        }
-
-        let (handle, was_cold) = self.ensure_warm(session_id).await?;
+        let lock = self.session_wake_lock(session_id).await;
+        let _sending = lock.lock().await;
+        let session = self.local_work_session(session_id)?;
+        let was_cold = !self.actors.read().await.contains_key(session_id);
 
         // Resolve local disk paths for any uploaded blob attachments so drivers can pass them
         // natively as image blocks or localImage paths.
@@ -943,14 +1002,12 @@ impl Supervisor {
         // and no native session ID to resume — and build it BEFORE appending the new prompt
         // so the prompt isn't duplicated inside its own checkpoint.
         let effective_prompt =
-            if was_cold && row.summary.native_session_id.is_none() && row.summary.last_seq > 1 {
+            if was_cold && session.native_session_id.is_none() && session.last_seq > 1 {
                 let cp = self.build_tier2_checkpoint(session_id)?;
                 if cp.is_empty() {
                     text.clone()
                 } else {
-                    format!(
-                        "[Context checkpoint from prior events]\n{cp}\n\n[User prompt]\n{text}"
-                    )
+                    format!("[Context checkpoint from prior events]\n{cp}\n\n[User prompt]\n{text}")
                 }
             } else {
                 text.clone()
@@ -972,37 +1029,25 @@ impl Supervisor {
         )?;
         self.emit_local(prompt_ev.clone(), sum);
 
-        if row.summary.state != SessionState::Running {
+        // Keep the original prompt (including attachments) available for a manual
+        // retry even when starting the subprocess or initializing the thread fails.
+        if session.state == SessionState::Failed {
+            self.store.set_last_summary(session_id, None)?;
+        }
+        if session.state != SessionState::Running {
             let (st_ev, st_sum) = self
                 .store
                 .set_state(session_id, SessionState::Running, None)?;
             self.emit_local(st_ev, st_sum);
         }
 
+        let handle = self.ensure_warm_locked(session_id).await?;
         if let Err(err) = handle
             .send_turn(&effective_prompt, mode, &attachment_paths)
             .await
         {
             error!(session_id, ?err, "driver send_turn failed");
-            let (err_ev, err_sum) = self.store.append_event(
-                session_id,
-                EventKind::Error {
-                    message: format!("driver rejected turn: {err}"),
-                },
-                None,
-            )?;
-            self.emit_local(err_ev, err_sum);
-            let next_state = if self.actors.read().await.contains_key(session_id) {
-                SessionState::Idle
-            } else {
-                SessionState::Cold
-            };
-            if let Ok((st_ev, st_sum)) =
-                self.store
-                    .set_state(session_id, next_state, Some("turn_rejected".into()))
-            {
-                self.emit_local(st_ev, st_sum);
-            }
+            self.record_failure(session_id, format!("Driver rejected turn: {err}"))?;
             return Err(err);
         }
 
@@ -1035,7 +1080,9 @@ impl Supervisor {
         session_id: &str,
         instructions: Option<String>,
     ) -> Result<()> {
-        let (handle, _) = self.ensure_warm(session_id).await?;
+        let lock = self.session_wake_lock(session_id).await;
+        let _guard = lock.lock().await;
+        let handle = self.ensure_warm_locked(session_id).await?;
         handle.compact(instructions.as_deref()).await
     }
 
@@ -1173,6 +1220,9 @@ impl Supervisor {
     pub async fn hibernate(self: &Arc<Self>, session_id: &str) -> Result<SessionSummary> {
         let lock = self.session_wake_lock(session_id).await;
         let _wake_guard = lock.lock().await;
+        if self.local_work_session(session_id)?.pending_approvals > 0 {
+            bail!("resolve pending decisions before hibernating");
+        }
         if let Some(handle) = self.actors.write().await.remove(session_id) {
             let _ = handle.shutdown().await;
         }
@@ -1302,6 +1352,7 @@ impl Supervisor {
         let lock = self.session_wake_lock(session_id).await;
         let _wake_guard = lock.lock().await;
 
+        self.local_work_session(session_id)?;
         let (ev, sum) =
             self.store
                 .update_session_config(session_id, model, effort, permission_mode)?;
@@ -1326,11 +1377,14 @@ impl Supervisor {
             };
             // If the driver requires fresh startup flags (e.g. Claude `--effort` / `--permission-mode`)
             // and is idle, recycle the subprocess cleanly so the next prompt resumes with the updated config.
-            if !applied_live && tagged.state == SessionState::Idle {
+            if !applied_live && matches!(tagged.state, SessionState::Idle | SessionState::Failed) {
                 if let Some(removed) = self.actors.write().await.remove(session_id) {
                     let _ = removed.shutdown().await;
                 }
                 self.cleanup_mcp_session(session_id).await;
+                if tagged.state == SessionState::Failed {
+                    return Ok(tagged);
+                }
                 if let Ok((st_ev, st_sum)) = self.store.set_state(
                     session_id,
                     SessionState::Cold,
@@ -1376,6 +1430,22 @@ impl Supervisor {
     pub async fn delete_session(self: &Arc<Self>, session_id: &str) -> Result<bool> {
         let lock = self.session_wake_lock(session_id).await;
         let _wake_guard = lock.lock().await;
+        if self
+            .store
+            .get_session(session_id)?
+            .is_some_and(|s| s.summary.state == SessionState::Migrating)
+        {
+            bail!("cannot delete a session during a handoff");
+        }
+        if self
+            .runs
+            .lock()
+            .await
+            .values()
+            .any(|(sid, _)| sid == session_id)
+        {
+            bail!("stop running commands before deleting");
+        }
         if let Some(handle) = self.actors.write().await.remove(session_id) {
             let _ = handle.shutdown().await;
         }
@@ -1526,6 +1596,7 @@ impl Supervisor {
         let events = self.store.list_events_after(session_id, 0)?;
         let mut lines = Vec::new();
         let mut current_assistant = String::new();
+        let mut prompt_start = None;
         for ev in events {
             match ev.kind {
                 EventKind::PromptAccepted { source, text, .. } => {
@@ -1535,6 +1606,7 @@ impl Supervisor {
                             std::mem::take(&mut current_assistant)
                         ));
                     }
+                    prompt_start = Some(lines.len());
                     lines.push(format!("{}: {}", source.label, text));
                 }
                 EventKind::MessageDelta {
@@ -1544,7 +1616,20 @@ impl Supervisor {
                 } => {
                     current_assistant.push_str(&text);
                 }
+                EventKind::SessionStateChanged {
+                    state: SessionState::Failed,
+                    ..
+                } => {
+                    // A startup rejection did not process its input. Don't insert
+                    // it a second time as context on a subsequent manual retry.
+                    if let Some(start) = prompt_start.take()
+                        && current_assistant.is_empty()
+                    {
+                        lines.truncate(start);
+                    }
+                }
                 EventKind::TurnCompleted { .. } => {
+                    prompt_start = None;
                     if !current_assistant.is_empty() {
                         lines.push(format!(
                             "Assistant: {}",

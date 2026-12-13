@@ -51,6 +51,8 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
             "/api/drivers/updates",
             get(api::get_driver_updates).post(api::check_driver_updates),
         )
+        .route("/api/work", post(api::work))
+        .route("/api/access/{id}", get(api::access).put(api::update_access))
         .route("/api/peers", get(api::list_peers))
         .route("/api/peers/{id}", delete(api::revoke_peer))
         .route("/api/pair", post(api::create_pair_ticket))
@@ -287,6 +289,14 @@ async fn remote_auth_middleware(
 
     if exempt {
         return next.run(req).await;
+    }
+
+    if path.starts_with("/api/access/") && !request_peer_ip(&req).is_some_and(|ip| ip.is_loopback())
+    {
+        return api_err(
+            StatusCode::FORBIDDEN,
+            "edit peer access on the destination daemon's loopback interface",
+        );
     }
 
     if let Some(auth) = remote_auth {

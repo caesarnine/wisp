@@ -1,3 +1,4 @@
+import { Decisions, MachineInfo, Projects } from "../work/Navigation";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   driverShortTag,
@@ -256,11 +257,7 @@ export function Sidebar() {
     const isArchived = bucket === "archived";
     const events = eventsBySession.get(session.session_id) || [];
 
-    const fallbackSubtitle = inMachineView
-      ? repoName || formatStateLabel(session.state).toLowerCase()
-      : [repoName, session.owner_name ? `@${session.owner_name}` : ""].filter(Boolean).join(" · ") ||
-        formatStateLabel(session.state).toLowerCase();
-
+    const fallbackSubtitle = repoName || formatStateLabel(session.state).toLowerCase();
     const subtitle =
       bucket === "working"
         ? getLatestActivityLabel(session, events) || fallbackSubtitle
@@ -340,7 +337,7 @@ export function Sidebar() {
               )}
             </span>
             <span className="text-[10.5px] w-mono w-muted shrink-0 opacity-85">
-              {driverShortTag(session.driver)}
+              {!inMachineView && <span className="inline-block max-w-20 truncate align-bottom">@{session.owner_name} · </span>} {driverShortTag(session.driver)}
             </span>
           </div>
         </div>
@@ -568,7 +565,7 @@ export function Sidebar() {
         )}
 
         {/* Quiet Inbox | Machines view toggle */}
-        <div className="grid grid-cols-2 w-segment text-[12px]">
+        <div className="grid grid-cols-3 w-segment text-[12px]">
           <button
             type="button"
             onClick={() => setViewMode("status")}
@@ -577,6 +574,8 @@ export function Sidebar() {
           >
             Inbox
           </button>
+          <button type="button" onClick={() => setViewMode("project")}
+            data-active={viewMode === "project"} className="w-segment-item py-1">Projects</button>
           <button
             type="button"
             onClick={() => setViewMode("machine")}
@@ -590,8 +589,9 @@ export function Sidebar() {
 
       {/* Scrollable Session List */}
       <div className="flex-1 overflow-y-auto px-2 pb-3">
-        {viewMode === "status" ? (
+        {viewMode === "project" ? <Projects /> : viewMode === "status" ? (
           <>
+            <Decisions />
             {renderBucket("needs_you", "Needs you", inbox.buckets.needs_you, "var(--w-amber)")}
             {renderBucket("ready", "Ready", inbox.buckets.ready, "var(--w-blue)")}
             {renderBucket("working", "Working", inbox.buckets.working, "var(--w-green)")}
@@ -667,6 +667,7 @@ export function Sidebar() {
                       </span>
                     </div>
                   </div>
+                  <MachineInfo peer={peer} />
                   {entries.length > 0 ? (
                     <div className="space-y-0.5">
                       {entries.map((e) => renderSessionRow(e, true))}

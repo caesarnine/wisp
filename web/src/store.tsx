@@ -75,8 +75,8 @@ interface StoreContextValue {
   activeSessionId: string | null;
   activeSession: SessionSummary | null;
   unreadDoneIds: Set<string>;
-  viewMode: "status" | "machine";
-  setViewMode: (m: "status" | "machine") => void;
+  viewMode: "status" | "machine" | "project";
+  setViewMode: (m: "status" | "machine" | "project") => void;
   filterQuery: string;
   setFilterQuery: (q: string) => void;
   filterRepo: string | null;
@@ -242,6 +242,15 @@ function saveLastSeenSeq(m: Map<string, number>) {
 
 const MAX_TOOL_DELTA_CHARS = 16_000;
 
+// Capture the session key in each setter, including callbacks that finish after navigation.
+function useSessionValue<T>(key: string | null, initial: T) {
+  const [values, setValues] = useState(new Map<string | null, T>());
+  const set = useCallback((update: (previous: T) => T) => {
+    setValues(old => new Map(old).set(key, update(old.get(key) ?? initial)));
+  }, [key]);
+  return [values.get(key) ?? initial, set] as const;
+}
+
 export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [transport, setTransport] = useState<WispTransport>(() => getTransport());
   const [transportReady, setTransportReady] = useState(false);
@@ -275,8 +284,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [unreadDoneIds, setUnreadDoneIds] = useState<Set<string>>(() => loadJsonSet("wisp-unread-done"));
-  const [viewMode, setViewModeState] = useState<"status" | "machine">(() =>
-    localStorage.getItem("wisp-view-mode") === "machine" ? "machine" : "status"
+  const [viewMode, setViewModeState] = useState<"status" | "machine" | "project">(() =>
+    localStorage.getItem("wisp-view-mode") === "machine" ? "machine" : localStorage.getItem("wisp-view-mode") === "project" ? "project" : "status"
   );
   const [filterQuery, setFilterQuery] = useState("");
   const [filterRepo, setFilterRepo] = useState<string | null>(null);
@@ -319,8 +328,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [queuedPromptsBySession, setQueuedPromptsBySession] = useState<Map<string, QueuedPromptItem[]>>(
     () => new Map()
   );
-  const [composerComments, setComposerComments] = useState<InlineDiffComment[]>([]);
-  const [composerImages, setComposerImages] = useState<PastedImage[]>([]);
+  const [composerComments, setComposerComments] = useSessionValue<InlineDiffComment[]>(activeSessionId, []);
+  const [composerImages, setComposerImages] = useSessionValue<PastedImage[]>(activeSessionId, []);
   const [routeTarget, setRouteTarget] = useState<RouteTarget | null>(null);
   const [routeKind, setRouteKind] = useState<"direct" | "envelope">("direct");
   const [routeAttachWs, setRouteAttachWs] = useState(false);
@@ -434,7 +443,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const setViewMode = useCallback((m: "status" | "machine") => {
+  const setViewMode = useCallback((m: "status" | "machine" | "project") => {
     setViewModeState(m);
     localStorage.setItem("wisp-view-mode", m);
   }, []);
@@ -499,6 +508,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     const completedCalls: string[] = [];
 
     for (const ev of incoming) {
+      if (ev.session_id !== sessionId) continue;
       if (ev.kind.type === "tool_call_delta") {
         deltas.push({
           callId: ev.kind.call_id,
@@ -567,9 +577,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const approvalLoads = useRef(new Map<string, number>());
   const refreshApprovals = useCallback(async (sessionId: string) => {
+    const version = (approvalLoads.current.get(sessionId) ?? 0) + 1;
+    approvalLoads.current.set(sessionId, version);
     try {
       const list = await transportRef.current.listApprovals(sessionId);
+      if (approvalLoads.current.get(sessionId) !== version) return;
       setApprovalsBySession((prev) => {
         const next = new Map(prev);
         next.set(sessionId, Array.isArray(list) ? list : []);
@@ -580,12 +594,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const diffLoads = useRef(new Map<string, number>());
   const refreshDiff = useCallback(
     async (sessionId: string, scopeOverride?: "working" | "branch") => {
       const sc = scopeOverride || diffScope;
-      setDiffLoading(true);
+      const version = (diffLoads.current.get(sessionId) ?? 0) + 1;
+      diffLoads.current.set(sessionId, version);
+      if (activeSessionIdRef.current === sessionId) setDiffLoading(true);
       try {
         const res = await transportRef.current.getDiff(sessionId, sc);
+        if (diffLoads.current.get(sessionId) !== version) return null;
         setDiffBySession((prev) => {
           const next = new Map(prev);
           next.set(sessionId, res);
@@ -595,7 +613,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       } catch {
         return null;
       } finally {
-        setDiffLoading(false);
+        if (activeSessionIdRef.current === sessionId && diffLoads.current.get(sessionId) === version) {
+          setDiffLoading(false);
+        }
       }
     },
     [diffScope]
@@ -653,6 +673,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  // Both transports already subscribe to all live events. Fetch only the
+  // missing suffix once, including on reconnect, without a second WS replay.
+  const historyRef = useRef(eventsBySession);
+  useEffect(() => { historyRef.current = eventsBySession; }, [eventsBySession]);
+  const catchUp = useCallback((id: string) => {
+    let afterSeq = 0;
+    for (const event of historyRef.current.get(id) ?? []) {
+      if (event.seq !== afterSeq + 1) break;
+      afterSeq = event.seq;
+    }
+    void transportRef.current.listEvents(id, afterSeq)
+      .then(items => mergeEvents(id, items))
+      .catch(() => {});
+  }, [mergeEvents]);
+
   const selectSession = useCallback(
     async (sessionId: string | null) => {
       const prevId = activeSessionIdRef.current;
@@ -660,7 +695,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         markSessionSeen(prevId);
       }
 
+      activeSessionIdRef.current = sessionId;
       setActiveSessionId(sessionId);
+      setPromptMode("follow_up");
+      setRouteKind("direct");
+      setRouteAttachWs(false);
       setRouteTarget(null);
       setDiffFocusFile(null);
       setThreadSearchOpen(false);
@@ -676,14 +715,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setWorkbenchTab("diff");
       }
 
-      const existing = eventsBySession.get(sessionId) || [];
-      const afterSeq = existing.length > 0 ? existing[existing.length - 1].seq : 0;
-      transportRef.current.subscribeSession(sessionId, afterSeq);
-      transportRef.current
-        .listEvents(sessionId, afterSeq)
-        .then((evs) => mergeEvents(sessionId, evs))
-        .catch(() => {});
-
+      catchUp(sessionId);
       refreshApprovals(sessionId);
 
       refreshDiff(sessionId).then((diff) => {
@@ -699,7 +731,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
       });
     },
-    [eventsBySession, markSessionSeen, mergeEvents, refreshApprovals, refreshDiff, workbenchOpen, workbenchTab]
+    [catchUp, markSessionSeen, refreshApprovals, refreshDiff, workbenchOpen, workbenchTab]
   );
 
   const refreshPeers = useCallback(async () => {
@@ -805,6 +837,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setAuthRequired(false);
     }
 
+    const before = sessionsRef.current;
     const [nodeInfo, peerList, sessionList, tunnelList] = await Promise.all([
       t.getInfo().catch(() => null),
       t.listPeers().catch(() => [] as PeerInfo[]),
@@ -821,16 +854,25 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       for (const p of peerList) m.set(p.endpoint_id, p);
       return m;
     });
-    setSessions(() => {
-      const m = new Map<string, SessionSummary>();
-      for (const s of sessionList) m.set(s.session_id, s);
+    setSessions(old => {
+      const m = new Map(sessionList.map(s => [s.session_id,s]));
+      // Preserve events and deletions received while the snapshot was in flight.
+      for (const [id, current] of old) {
+        const incoming = m.get(id);
+        if (before.get(id) !== current && (!incoming || current.generation > incoming.generation ||
+          (current.generation === incoming.generation && current.last_seq >= incoming.last_seq))) m.set(id, current);
+      }
+      for (const id of before.keys()) if (!old.has(id)) m.delete(id);
       return m;
     });
+    for (const s of sessionList) {
+      if (s.pending_approvals || approvalLoads.current.has(s.session_id)) void refreshApprovals(s.session_id);
+    }
     setSessionsLoaded(true);
     setTunnels(tunnelList);
     refreshLanPeers();
     checkDriverUpdates(false);
-  }, [checkDriverUpdates, refreshLanPeers]);
+  }, [checkDriverUpdates, refreshLanPeers, refreshApprovals]);
 
   // Also demote unread Ready session on tab hide & catch up Iroh connections on foreground
   useEffect(() => {
@@ -841,17 +883,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         transportRef.current.iroh?.reconnectAll().catch(() => {});
         const sid = activeSessionIdRef.current;
         if (sid) {
-          transportRef.current
-            .listEvents(sid, 0)
-            .then((evs) => mergeEvents(sid, evs))
-            .catch(() => {});
+          catchUp(sid);
           refreshApprovals(sid);
         }
       }
     };
     document.addEventListener("visibilitychange", onVisChange);
     return () => document.removeEventListener("visibilitychange", onVisChange);
-  }, [markSessionSeen, mergeEvents, refreshApprovals]);
+  }, [markSessionSeen, catchUp, refreshApprovals]);
 
   const handleServerMessage = useCallback(
     (msg: WsServerMessage) => {
@@ -859,6 +898,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         case "session_updated": {
           const updated = msg.session;
           const prev = sessionsRef.current.get(updated.session_id);
+          if (prev && (updated.generation < prev.generation ||
+            (updated.generation === prev.generation && updated.last_seq < prev.last_seq))) return;
 
           if (
             prev &&
@@ -894,14 +935,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             });
           }
 
-          if (updated.pending_approvals > (prev?.pending_approvals || 0)) {
+          if (updated.pending_approvals !== (prev?.pending_approvals || 0)) {
             refreshApprovals(updated.session_id);
-            if (alertsRef.current.chime) playChime();
-            fireOsNotification(
-              `Approval needed · ${updated.title}`,
-              `${updated.driver} on @${updated.owner_name} is waiting for your decision`,
-              `appr:${updated.session_id}`
-            );
           }
 
           setSessions((old) => {
@@ -972,6 +1007,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           break;
         }
         case "peer_removed": {
+          setSessions(old => new Map([...old].filter(([,s]) => s.owner_node !== msg.endpoint_id)));
           setPeers((old) => {
             if (!old.has(msg.endpoint_id)) return old;
             const next = new Map(old);
@@ -1040,15 +1076,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     ]
   );
 
+  const connectedOnce = useRef(false);
   const connectEvents = useCallback(() => {
     eventsDisconnectRef.current?.();
     eventsDisconnectRef.current = transportRef.current.connectEvents({
       onOpen: () => {
         setWsConnected(true);
         setWsEverOpened(true);
+        if (connectedOnce.current) void reloadControlPlane();
+        connectedOnce.current = true;
         const sid = activeSessionIdRef.current;
         if (sid) {
-          transportRef.current.subscribeSession(sid, 0);
+          catchUp(sid);
+          void refreshApprovals(sid);
         }
       },
       onClose: () => {
@@ -1056,7 +1096,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       },
       onMessage: handleServerMessage,
     });
-  }, [handleServerMessage]);
+  }, [handleServerMessage, reloadControlPlane, refreshApprovals, catchUp]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1107,6 +1147,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       if (nodeId) {
         const p = peers.get(nodeId);
         if (p?.drivers && p.drivers.length > 0) return p.drivers;
+        if (nodeId !== info?.node_id) return [];
       }
       return info?.drivers || [];
     },
@@ -1117,6 +1158,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     async (req: SpawnSessionRequest) => {
       const created = await transportRef.current.spawnSession({
         node_id: req.node_id || null,
+        thread_id: req.thread_id,
+        workspace_delta: req.workspace_delta,
         title: req.title || null,
         driver: req.driver,
         model: req.model || null,
@@ -1131,6 +1174,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       recordRecentFolder(req.workspace.path);
       setSessions((old) => {
         const next = new Map(old);
+        // A fast remote launch can fail or finish before its spawn RPC returns.
+        const current = old.get(created.session_id);
+        if (current && (current.generation > created.generation ||
+          (current.generation === created.generation && current.last_seq > created.last_seq))) return old;
         next.set(created.session_id, created);
         return next;
       });
@@ -1237,7 +1284,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const archiveSession = useCallback(
     async (sessionId: string, archived: boolean) => {
-      const updated = await transportRef.current.archiveSession(sessionId, archived);
+      const updated = await transportRef.current.archiveSession(sessionId, archived).catch(err => {
+        showToast((err as Error).message);
+        return null;
+      });
+      if (!updated) return;
       setSessions((old) => {
         const next = new Map(old);
         next.set(updated.session_id, updated);
@@ -1249,7 +1300,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           const candidates = Array.from(sessionsRef.current.values())
             .filter((s) => s.session_id !== sessionId && !s.archived_at_ms && !s.parent_session_id)
             .sort((a, b) => b.updated_at_ms - a.updated_at_ms);
-          setActiveSessionId(candidates[0]?.session_id || null);
+          await selectSession(candidates[0]?.session_id || null);
         }
         showToast(`Archived "${updated.title}"`, {
           label: "Undo",
@@ -1261,7 +1312,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         showToast(`Restored "${updated.title}"`);
       }
     },
-    [markSessionSeen, showToast]
+    [markSessionSeen, showToast, selectSession]
   );
 
   const deleteSession = useCallback(
@@ -1321,8 +1372,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const resolveApproval = useCallback(
     async (sessionId: string, approvalId: string, decision: ApprovalDecision) => {
-      await transportRef.current.resolveApproval(sessionId, approvalId, decision);
-      await refreshApprovals(sessionId);
+      try {
+        await transportRef.current.resolveApproval(sessionId, approvalId, decision);
+      } finally {
+        await refreshApprovals(sessionId);
+      }
     },
     [refreshApprovals]
   );
@@ -1393,17 +1447,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setComposerComments((prev) => [...prev, { ...c, id }]);
       showToast(`Added comment on ${c.file.split("/").pop()}:${c.line}`);
     },
-    [showToast]
+    [showToast, setComposerComments]
   );
 
   const removeComposerComment = useCallback((id: string) => {
     setComposerComments((prev) => prev.filter((c) => c.id !== id));
-  }, []);
+  }, [setComposerComments]);
 
   const addComposerImage = useCallback((img: Omit<PastedImage, "id">) => {
     const id = `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setComposerImages((prev) => [...prev, { ...img, id }]);
-  }, []);
+  }, [setComposerImages]);
 
   const uploadComposerImage = useCallback(
     async (file: Blob, fileName?: string) => {
@@ -1428,7 +1482,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       ]);
 
       try {
-        const activeSid = activeSessionIdRef.current;
+        const activeSid = activeSessionId;
         const ownerNode = activeSid ? sessionsRef.current.get(activeSid)?.owner_node : null;
         const attachment = await transportRef.current.uploadBlob(name, mime, dataUrl, ownerNode);
         setComposerImages((prev) =>
@@ -1442,12 +1496,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         showToast(`Image upload failed: ${message}`);
       }
     },
-    [showToast]
+    [showToast, activeSessionId, setComposerImages]
   );
 
   const removeComposerImage = useCallback((id: string) => {
     setComposerImages((prev) => prev.filter((img) => img.id !== id));
-  }, []);
+  }, [setComposerImages]);
 
   const activeSession = activeSessionId ? sessions.get(activeSessionId) || null : null;
 

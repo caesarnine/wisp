@@ -267,6 +267,7 @@ pub(super) async fn list_sessions(State(sup): State<Arc<Supervisor>>) -> Respons
 
 #[derive(Deserialize)]
 pub(super) struct SpawnSessionRequest {
+    workspace_delta: Option<wisp_proto::WorkspaceDeltaRef>,
     #[serde(default)]
     node_id: Option<String>,
     #[serde(default)]
@@ -309,7 +310,7 @@ pub(super) async fn create_session(
             req.workspace,
             req.initial_prompt,
             req.policy,
-            None,
+            req.workspace_delta,
             req.isolate_worktree,
             req.branch,
             req.parent_session_id,
@@ -945,5 +946,37 @@ pub(super) async fn call_mcp_tool(
             };
             api_err(status, e)
         }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct WorkRequest {
+    node_id: String,
+    action: wisp_proto::work::WorkOp,
+}
+pub(super) async fn work(
+    State(sup): State<Arc<Supervisor>>,
+    Json(req): Json<WorkRequest>,
+) -> Response {
+    match sup.work_on(&req.node_id, req.action).await {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+pub(super) async fn access(State(sup): State<Arc<Supervisor>>, Path(id): Path<String>) -> Response {
+    match sup.access(&id) {
+        Ok(access) => Json(access).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
+    }
+}
+pub(super) async fn update_access(
+    State(sup): State<Arc<Supervisor>>,
+    Path(id): Path<String>,
+    Json(access): Json<wisp_proto::work::PeerAccess>,
+) -> Response {
+    match sup.save_access(&id, access).await {
+        Ok(()) => Json(access).into_response(),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, e),
     }
 }

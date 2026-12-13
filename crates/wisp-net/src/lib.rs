@@ -11,9 +11,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Mutex, broadcast, mpsc};
-use tracing::{debug, info, warn};
+use tokio::time::{Duration, Instant};
+use tracing::{debug, info};
 pub use wisp_proto::wire::PtyFrame;
 use wisp_proto::wire::{
     BLOB_CHUNK_BYTES, BlobRequest, BlobResponse, MAX_BLOB_TRANSFER_BYTES, MAX_FRAME_BYTES,
@@ -48,6 +48,10 @@ pub trait RpcHandler: Send + Sync + 'static {
         } else {
             None
         }
+    }
+
+    async fn peer_access(&self, _id: &str) -> wisp_proto::work::PeerAccess {
+        Default::default()
     }
 
     /// Passive presence hook invoked when an authorized peer opens a `Subscribe` stream.
@@ -184,21 +188,13 @@ impl ProtocolHandler for WispRpcProtocol {
                         let _ = send.finish();
                         return;
                     }
+                    let mut rx = handler.subscribe_local_bus();
                     if write_frame(&mut send, &RpcResponse::Ok).await.is_err() {
                         return;
                     }
                     handler.on_subscriber_connected(&remote).await;
-                    let mut rx = handler.subscribe_local_bus();
-                    loop {
-                        match rx.recv().await {
-                            Ok(msg) => {
-                                if write_frame(&mut send, &msg).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Err(RecvError::Lagged(_)) => continue,
-                            Err(RecvError::Closed) => break,
-                        }
+                    if let Err(err) = forward_subscription(&mut rx, &mut send).await {
+                        debug!(remote = %remote, ?err, "subscription ended");
                     }
                     handler.on_subscriber_disconnected(&remote).await;
                     let _ = send.finish();
@@ -249,7 +245,9 @@ impl ProtocolHandler for WispBlobProtocol {
             let remote = remote_id.clone();
 
             tokio::spawn(async move {
-                if !handler.authorize_subscriber(&remote).await {
+                if !handler.authorize_subscriber(&remote).await
+                    || !handler.peer_access(&remote).await.workspace
+                {
                     let _ = write_frame(
                         &mut send,
                         &BlobResponse::Error {
@@ -346,8 +344,11 @@ impl ProtocolHandler for WispTunnelProtocol {
             .await
             .map(|role| role.can_open_tunnel())
             .unwrap_or(false);
-        if !allowed {
-            debug!(remote_id, "rejecting unauthorized or viewer peer on /wisp/tunnel/1");
+        if !allowed || !self.handler.peer_access(&remote_id).await.tunnel {
+            debug!(
+                remote_id,
+                "rejecting unauthorized or viewer peer on /wisp/tunnel/1"
+            );
             if let Ok((mut send, mut recv)) = conn.accept_bi().await {
                 let _ = read_frame::<TunnelRequest>(&mut recv).await;
                 let _ = write_frame(
@@ -448,7 +449,11 @@ impl ProtocolHandler for WispPtyProtocol {
         let remote_id = peer_id.to_string();
         let role_opt = self.handler.authorize_peer_role(&remote_id).await;
         let deny_msg = match role_opt {
-            Some(role) if role.can_open_pty() => None,
+            Some(role)
+                if role.can_open_pty() && self.handler.peer_access(&remote_id).await.terminal =>
+            {
+                None
+            }
             Some(_) => Some(format!(
                 "viewer peers cannot run or open PTY shells on this node (peer {remote_id})"
             )),
@@ -534,11 +539,14 @@ impl ProtocolHandler for WispPtyProtocol {
     }
 }
 
+type PoolKey = (EndpointId, &'static [u8]);
+
 /// Live Iroh 1.6 networking node managing QUIC endpoint, RPC + Blob + Tunnel + PTY routers, and pooled connections.
 pub struct NetNode {
     endpoint: Endpoint,
     router: Router,
-    conns: Mutex<HashMap<(EndpointId, &'static [u8]), Connection>>,
+    conns: Mutex<HashMap<PoolKey, Connection>>,
+    dials: Mutex<HashMap<PoolKey, std::sync::Weak<Mutex<()>>>>,
     inbound_conns: InboundConnMap,
 }
 
@@ -610,6 +618,7 @@ impl NetNode {
             endpoint,
             router,
             conns: Mutex::new(HashMap::new()),
+            dials: Mutex::new(HashMap::new()),
             inbound_conns,
         }))
     }
@@ -674,6 +683,26 @@ impl NetNode {
         alpn: &'static [u8],
     ) -> Result<Connection> {
         let key = (addr.id, alpn);
+        if let Some(existing) = self.conns.lock().await.get(&key)
+            && existing.close_reason().is_none()
+        {
+            return Ok(existing.clone());
+        }
+        // A reconnect often races a UI refresh and outbox retries. Only one
+        // caller should dial a given endpoint/protocol at a time. Unrelated
+        // peers proceed independently, even when a dial hangs or is cancelled.
+        let dial = {
+            let mut dials = self.dials.lock().await;
+            dials.retain(|_, lock| lock.strong_count() != 0);
+            if let Some(lock) = dials.get(&key).and_then(std::sync::Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                dials.insert(key, Arc::downgrade(&lock));
+                lock
+            }
+        };
+        let _dialing = dial.lock().await;
         {
             let mut guard = self.conns.lock().await;
             if let Some(existing) = guard.get(&key) {
@@ -691,6 +720,24 @@ impl NetNode {
             .await
             .with_context(|| format!("dialing peer {id} over iroh"))?;
 
+        // The handshake often finishes on a relay just before hole punching
+        // succeeds. Give Iroh a bounded opportunity to select a direct route
+        // before exchanging whole driver catalogs, session snapshots or blobs.
+        if (alpn == WISP_RPC_ALPN || alpn == WISP_BLOB_ALPN)
+            && !conn.paths().iter().any(|p| p.is_selected() && p.is_ip())
+        {
+            let mut paths = conn.paths_stream();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(900),
+                paths.wait_any(|p| p.is_selected() && p.is_ip()),
+            )
+            .await;
+            debug!(
+                peer = %id,
+                direct = conn.paths().iter().any(|p| p.is_selected() && p.is_ip()),
+                "initial Iroh route"
+            );
+        }
         self.conns.lock().await.insert(key, conn.clone());
         Ok(conn)
     }
@@ -722,6 +769,10 @@ impl NetNode {
             Ok(resp) => Ok(resp),
             Err(first_err) => {
                 self.invalidate_conn(id, WISP_RPC_ALPN).await;
+                // A lost reply does not mean the mutation failed. Never replay a command, spawn or prompt.
+                if req.is_mutating() {
+                    return Err(first_err);
+                }
                 let fresh = self
                     .get_or_connect_alpn(addr, WISP_RPC_ALPN)
                     .await
@@ -981,12 +1032,11 @@ impl NetNode {
         Ok((in_tx, out_rx))
     }
 
-    pub async fn subscribe_peer(
+    pub async fn open_subscription(
         &self,
         endpoint_id: &str,
         addr_json: Option<&str>,
-        tx: mpsc::Sender<WsServerMessage>,
-    ) -> Result<()> {
+    ) -> Result<Subscription> {
         let addr = self.resolve_target_addr(endpoint_id, addr_json)?;
         let conn = self.get_or_connect_alpn(addr, WISP_RPC_ALPN).await?;
         let (mut send, mut recv) = conn
@@ -1003,20 +1053,7 @@ impl NetNode {
             other => bail!("unexpected subscribe ack: {other:?}"),
         }
 
-        loop {
-            match read_frame::<WsServerMessage>(&mut recv).await {
-                Ok(msg) => {
-                    if tx.send(msg).await.is_err() {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    warn!(peer = endpoint_id, ?err, "peer subscription stream ended");
-                    return Err(err);
-                }
-            }
-        }
-        Ok(())
+        Ok(Subscription(recv))
     }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -1027,16 +1064,66 @@ impl NetNode {
     }
 }
 
-async fn write_frame<T: Serialize>(send: &mut SendStream, value: &T) -> Result<()> {
-    let payload = serde_json::to_vec(value).context("serializing RPC frame")?;
-    if payload.len() > MAX_FRAME_BYTES {
-        bail!("RPC frame too large ({} bytes)", payload.len());
+pub struct Subscription(RecvStream);
+impl Subscription {
+    pub async fn next_message(&mut self) -> Result<WsServerMessage> {
+        read_frame(&mut self.0).await
     }
-    let len = (payload.len() as u32).to_be_bytes();
-    send.write_all(&len).await.context("writing frame length")?;
-    send.write_all(&payload)
-        .await
-        .context("writing frame payload")?;
+}
+
+// Preserve the existing length-prefixed wire format. A short bounded batch
+// reduces small QUIC writes without delaying decisions or state transitions.
+async fn forward_subscription(
+    rx: &mut broadcast::Receiver<WsServerMessage>,
+    send: &mut SendStream,
+) -> Result<()> {
+    let mut batch = Vec::with_capacity(4096);
+    loop {
+        let mut msg = rx.recv().await?;
+        let deadline = Instant::now() + Duration::from_millis(25);
+        loop {
+            append_frame(&mut batch, &msg)?;
+            if batch.len() >= 32 * 1024 || !is_stream_delta(&msg) || Instant::now() >= deadline {
+                break;
+            }
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(next)) => msg = next,
+                Ok(Err(err)) => {
+                    send.write_all(&batch).await?;
+                    return Err(err.into());
+                }
+                Err(_) => break,
+            }
+        }
+        send.write_all(&batch).await?;
+        batch.clear();
+        if batch.capacity() > 128 * 1024 {
+            batch.shrink_to(4096);
+        }
+    }
+}
+
+fn is_stream_delta(msg: &WsServerMessage) -> bool {
+    matches!(msg, WsServerMessage::Event { event } if matches!(event.kind,
+        wisp_proto::EventKind::MessageDelta { .. } | wisp_proto::EventKind::ToolCallDelta { .. }))
+}
+
+fn append_frame<T: Serialize>(buf: &mut Vec<u8>, value: &T) -> Result<()> {
+    let offset = buf.len();
+    buf.extend_from_slice(&[0; 4]);
+    serde_json::to_writer(&mut *buf, value).context("serializing RPC frame")?;
+    let len = buf.len() - offset - 4;
+    if len > MAX_FRAME_BYTES {
+        bail!("RPC frame too large ({len} bytes)");
+    }
+    buf[offset..offset + 4].copy_from_slice(&(len as u32).to_be_bytes());
+    Ok(())
+}
+
+async fn write_frame<T: Serialize>(send: &mut SendStream, value: &T) -> Result<()> {
+    let mut frame = Vec::new();
+    append_frame(&mut frame, value)?;
+    send.write_all(&frame).await.context("writing frame")?;
     Ok(())
 }
 

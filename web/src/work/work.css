@@ -1,0 +1,113 @@
+.w-task-bar, .w-agents, .w-agents button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.w-task-bar {
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--w-border);
+  background: var(--w-bg);
+  flex-shrink: 0;
+  min-width: 0;
+}
+.w-agents { flex-shrink: 1; overflow-x: auto; min-width: 0; scrollbar-width: thin; }
+.w-agents button {
+  color: var(--w-muted);
+  padding: 4px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+  border-radius: 6px;
+}
+.w-agents button:hover, .w-work-row:hover { background: var(--w-bg-hover); }
+.w-agents [aria-current=true], .w-task-bar [aria-pressed=true], .w-work-row[data-selected=true] {
+  color: var(--w-accent-text);
+  background: var(--w-accent-soft);
+}
+.w-work-dialog {
+  background: var(--w-bg-panel);
+  color: var(--w-text);
+  border: 1px solid var(--w-border-strong);
+  margin: auto;
+  width: min(540px, 94vw);
+  max-height: min(820px, 90dvh);
+  border-radius: 14px;
+  box-shadow: var(--w-shadow);
+  overflow-y: auto;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.w-work-dialog::backdrop { background: rgba(0,0,0,.5); }
+.w-work-dialog > header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 10px 16px;
+  background: var(--w-bg-panel);
+  border-bottom: 1px solid var(--w-border);
+}
+.w-work-body, .w-work-form { display: flex; flex-direction: column; gap: 12px; }
+.w-work-body { padding: 16px; gap: 16px; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.w-task-panel { flex: 1; overflow-y: auto; }
+.w-task-panel > section + section, .w-work-body > details {
+  padding-top: 14px;
+  border-top: 1px solid var(--w-border);
+}
+.w-work-body label { display: block; font-size: 12px; font-weight: 500; min-width: 0; }
+.w-work-body .w-input { width: 100%; font-weight: 400; margin-top: 4px; }
+.w-work-body textarea.w-input { height: auto; resize: vertical; line-height: 1.5; padding: 8px 10px; }
+.w-work-body .w-work-check { display: flex; gap: 7px; align-items: center; }
+.w-work-body summary { cursor: pointer; font-weight: 500; }
+.w-work-body [role=alert], .w-work-dialog [role=alert] { color: var(--w-red); }
+.w-work-block { padding: 10px; background: var(--w-bg-elev); border: 1px solid var(--w-border); border-radius: 8px; }
+.w-work-heading { color: var(--w-muted); line-height: 1.5; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; padding: 3px 0; }
+.w-work-heading .w-btn { text-transform: none; letter-spacing: normal; }
+.w-work-row { text-align: left; width: 100%; border-radius: 8px; padding: 7px 10px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.w-work-row strong { font-weight: 500; }
+.w-work-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.w-work-tags > span {
+  font-size: 11px;
+  color: var(--w-accent-text);
+  background: var(--w-accent-soft);
+  border: 1px solid var(--w-accent-border);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+.w-decisions { border-radius: 9px; border: 1px solid var(--w-amber-border); background: var(--w-amber-soft); margin: 4px 0 12px; }
+.w-decisions .w-work-heading { padding: 8px 10px 0; color: var(--w-amber); }
+.w-profile { border: 1px solid var(--w-border); margin-bottom: 6px; }
+@media (max-width: 767px) {
+  .w-task-bar { padding: 3px 8px; }
+  .w-task-bar button { min-height: 36px; }
+  .w-work-body .w-input { font-size: 16px; }
+  .w-work-body .w-btn { min-height: 38px; }
+  .w-work-row { font-size: 14px; padding: 10px; }
+}
+
+.w-approval-edit {
+  border: 1px solid var(--w-border);
+  border-radius: 7px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  background: var(--w-code-bg);
+}
+.w-approval-code { overflow: auto; overflow-wrap: anywhere; max-height: min(32dvh, 320px); }
+.w-approval-code > div {
+  display: grid;
+  grid-template-columns: 1.25em minmax(0,1fr);
+  white-space: pre-wrap;
+  padding: 4px 8px;
+  line-height: 1.55;
+}
+.w-approval-code .w-diff-row-add > :first-child { color: var(--w-diff-add-ink); }
+.w-approval-code .w-diff-row-del > :first-child { color: var(--w-diff-del-ink); }
+#approval-dock { max-height: 50dvh; overflow-y: auto; }
+.w-transfer { font-size: 12px; overflow-wrap: anywhere; }
+.w-transfer summary { cursor: pointer; padding: 5px 2px; }
+.w-transfer summary:hover { color: var(--w-text); }
+.w-transfer > div { padding: 10px; text-align: left; border-radius: 6px; background: var(--w-bg-elev); }
+@media (max-width: 767px) {
+  .w-work-dialog .w-btn, #approval-dock .w-btn { min-height: 38px; }
+  .w-approval-code { font-size: 12px; }
+}

@@ -58,7 +58,55 @@ Every managed Claude Code, Codex, Antigravity, Pi, or OpenCode session gets a lo
   <img alt="Wisp Machines view showing a Codex session spawned on @gpu-box with parent provenance, verifying a patch from Claude Code on @macbook and replying live over MCP" src="docs/img/agents-light.png" />
 </picture>
 
-Scoped MCP tools injected per session: `wisp_list_peers`, `wisp_spawn`, `wisp_send`, `wisp_reply`, `wisp_share_artifact`, `wisp_expose_port`, and `wisp_thread_status`.
+Wisp exposes the same tools across machines. Agents can discover peers with `wisp_list_peers`, delegate with `wisp_spawn`, exchange messages with `wisp_send` and `wisp_reply`, publish files with `wisp_share_artifact`, and inspect the task with `wisp_thread_status`. They can also record observations with `wisp_update_knowledge`, use `wisp_expose_port`, and request an explicitly enabled command with `wisp_run`.
+
+## Running a task across machines
+
+Starting an agent creates a task automatically. Linked agents share the durable thread ID. Each agent keeps its own timeline, workspace, approval mode and drafts. Open **Task → Edit task** to give the work a title, assign an optional project, pin it, or save the objective, findings, decisions and next steps. Task notes live on the root session’s machine and follow it during a move. Editing requires that machine to be reachable. Concurrent saves check the version.
+
+- **Inbox** shows decisions across the fleet, including nested agents. Review proposed edits and commands inline when the agent provides them. Use **Raw JSON** for the complete request. Respond without switching sessions. Press `!` to open the oldest decision when the cursor is outside a text field.
+- **Projects** groups tasks by name and keeps pins first. Use `Alt+[` and `Alt+]` to switch agents inside a task. The command palette searches task names, projects, machines and capabilities.
+- **Machines** shows where sessions run. Open a machine profile to edit its description and labels, or review observations attributed to a session, driver and time. Observations never change permissions or declared labels.
+
+When you choose **Continue with…**, the model picker follows the selected machine and agent. **Automatic** checks the signed-in Codex process at startup or resume. Wisp uses the configured model if available, then the provider default or the highest-ranked visible model. Older CLIs can fall back to the local catalog. Explicit choices stay explicit.
+
+A failed operator turn appears under **Needs you**. Review any completed tool calls before using **Retry prompt**. This sends the prompt and attachments again and can repeat side effects. You can change the model for this session in the error card. Wisp leaves the decision to retry a failed turn to you. After moving a session, expand **Moved from…** for the destination path and recovery details.
+
+### Example with a staging worker
+
+Run a paired daemon on the worker with the required repo and driver available. Keep the key, database and data directory on persistent storage if the worker can be replaced. On the worker, configure a profile that describes what it can do.
+
+```sh
+wisp profile --description "Staging worker" --capabilities staging-db-read,integration-tests
+wisp peers
+```
+
+On the laptop, inspect the worker with `wisp profile --node staging` (use its Wisp name). Start the task on that worker if most of it needs staging access. For a single check, use **Task → Continue with…**, select a capability, choose a ready driver, and review the editable handoff. The new agent starts in the same task with approvals set to Ask. Only the prompt and explicitly selected workspace changes are sent by this action. The agent can separately read shared task context through MCP. Database access stays on the worker.
+
+An agent can pass `required_capabilities` to `wisp_spawn`. All requested labels must match and the driver must be ready. With no explicit node, Wisp requires exactly one online match. Treat labels and observations as descriptive claims. Keep credentials and sensitive data out of profiles, prompts, artifacts and command arguments.
+
+### Access and commands
+
+On the destination, open the local daemon UI at a loopback address and choose **Machines → local machine profile → Access to this machine**. The same controls are available through `wisp access`. Use the peer ID printed by `wisp peers`.
+
+```sh
+wisp access "$PEER_ID"
+wisp access "$PEER_ID" --deny terminal,tunnel
+wisp access "$PEER_ID" --allow commands
+wisp access "$PEER_ID" --deny commands
+```
+
+The destination checks the paired role and the per-peer switches for `spawn`, `prompt`, `approve`, `manage`, `workspace`, `migrate`, `terminal`, `tunnel` and `commands`. Only commands are disabled by default for an otherwise authorized operator. To enable them for that daemon’s own operators and agents, use `wisp access local --allow commands`. The HTTP API acts as the daemon operator. Use authenticated access, protect the loopback interface and avoid exposing it through a trusted reverse proxy.
+
+These controls restrict individual operations. They provide no process sandbox. Terminals, agents and one-off commands can run code with the account’s privileges. Use a dedicated account or isolated worker with narrowly scoped credentials. Agents with spawn permission can use `wisp_run` for a session in their task, then pass its `session_id` and `run_id` to read the result. The task panel offers cancellation. Wisp executes argument arrays directly, limits each machine to eight concurrent commands and each command to five minutes, and records the arguments, caller and up to 64 KiB per output stream in the timeline.
+
+### Review, copy and move
+
+Publish files under **Task → Artifacts**. Use **Capture revision** before review or validation. Wisp checks the revision again when recording the result. Compare the history with a fresh capture on any agent in the task. A passing result is an operator’s report tied to that revision.
+
+**Copy current changes** transfers a Git patch relative to HEAD and non-ignored untracked files, or a bounded folder snapshot outside Git. Inspect untracked files for secrets before sending. Folder snapshots skip symlinks and build, dependency and cache directories. The destination creates an isolated workspace and checks the transferred content. For Git, supply a checkout with the base commit or a compatible checkout that can import the bundled commits. Worktree isolation requires a Git checkout with a commit. **Use destination folder directly** explicitly allows shared edits.
+
+**Move** changes the owner of one session. Finish the turn, resolve decisions and stop commands first. The destination checks driver readiness and the checkout. Wisp tries native resume where supported and otherwise uses a conversation checkpoint. The source records the pending move before sending. If confirmation is lost, retry the same move to the same destination to reconcile its receipt. The source stays frozen until the destination confirms or rejects the handoff. **Drain** skips archived sessions and lists failures individually. Use matching Wisp builds on both machines. A browser using the standalone Iroh app must pair directly with each target machine.
 
 ## Add servers when you need them
 
@@ -166,6 +214,8 @@ cd wisp
 cargo install --path crates/wisp-cli --force
 cargo test --workspace
 ```
+
+For the desktop and phone browser regression, build the UI and binary with `npm --prefix web run build` and `cargo build -p wisp-cli`, then run `node web/tests/workflows.cjs` with Playwright and Chromium available. Set `CHROME_BIN` to use an installed Chrome executable. The test starts two loopback daemons in temporary directories and uses the mock driver.
 
 Workspace crates:
 

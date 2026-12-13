@@ -151,6 +151,7 @@ async fn mcp_bridge_workspace_transfer_and_blob_acl_over_iroh() -> Result<()> {
     let laptop_repo = tmp.path().join("laptop_repo");
     std::fs::create_dir_all(&laptop_repo)?;
     run_git(&laptop_repo, &["init", "-q"])?;
+    run_git(&laptop_repo, &["config", "--local", "commit.gpgsign", "false"])?;
     run_git(&laptop_repo, &["config", "user.email", "dev@wisp.local"])?;
     run_git(&laptop_repo, &["config", "user.name", "Wisp Dev"])?;
     std::fs::write(laptop_repo.join(".gitignore"), "secret.env\n")?;
@@ -558,5 +559,221 @@ async fn mcp_bridge_workspace_transfer_and_blob_acl_over_iroh() -> Result<()> {
         "migrated workspace on server-1 should contain v4 uncommitted edit, got: {moved_auth}"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn distributed_task_capabilities_review_and_handoff() -> Result<()> {
+    use wisp_proto::work::{MachineProfile, PeerAccess, Task, WorkOp};
+
+    let tmp = TempDirGuard::new("task")?;
+    let (_, laptop) = spawn_http_node("laptop", tmp.path()).await?;
+    let (_, cluster) = spawn_http_node("cluster", tmp.path()).await?;
+    let (ticket, _) = laptop.create_pairing_ticket(PeerRole::Server, 300).await?;
+    cluster.join_pairing_ticket(&ticket).await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !laptop
+            .list_peers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.online && !p.is_local)
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await?;
+
+    let repo = tmp.path().join("source");
+    std::fs::create_dir_all(&repo)?;
+    run_git(&repo, &["init", "-q"])?;
+    run_git(&repo, &["config", "user.name", "Test"])?;
+    run_git(&repo, &["config", "user.email", "test@example.com"])?;
+    std::fs::write(repo.join("lib.txt"), "before")?;
+    run_git(&repo, &["add", "."])?;
+    run_git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+    )?;
+    let checkout = tmp.path().join("checkout");
+    run_git(tmp.path(), &["clone", "-q", "source", "checkout"])?;
+    let hint = checkout.display().to_string();
+    let root = laptop
+        .spawn_session(
+            Some("Investigate".into()),
+            None,
+            "mock".into(),
+            WorkspaceSpec {
+                path: repo.display().to_string(),
+                repo_url: None,
+            },
+            None,
+            SessionPolicy::default(),
+        )
+        .await?;
+    let sid = &root.session_id;
+    let token = laptop.issue_mcp_token(sid).await;
+    let local = |op| laptop.work_on("local", op);
+    let remote = |op| laptop.work_on("cluster", op);
+    let task = WorkOp::SaveTask {
+        session_id: sid.clone(),
+        task: Task {
+            title: "Investigate".into(),
+            project: "checkout".into(),
+            decisions: "Use staging".into(),
+            ..Default::default()
+        },
+    };
+    assert_eq!(local(task.clone()).await?["revision"], 1);
+    assert!(
+        local(task).await.is_err(),
+        "stale edits must not overwrite a task"
+    );
+    let profile = WorkOp::SaveProfile {
+        profile: MachineProfile {
+            capabilities: vec!["staging-read".into()],
+            ..Default::default()
+        },
+    };
+    remote(profile.clone()).await?;
+    let request =
+        json!({"driver":"mock","required_capabilities":["staging-read"],"workspace":hint});
+    assert!(
+        laptop
+            .execute_mcp_tool(
+                sid,
+                &token,
+                "wisp_spawn",
+                json!({"driver":"mock","required_capabilities":["missing"]})
+            )
+            .await
+            .is_err()
+    );
+    let child = laptop
+        .execute_mcp_tool(sid, &token, "wisp_spawn", request.clone())
+        .await?;
+    assert_eq!(child["owner_node"], cluster.node_id);
+    assert_eq!(child["thread_id"], root.thread_id);
+    local(profile).await?;
+    assert!(
+        laptop
+            .execute_mcp_tool(sid, &token, "wisp_spawn", request)
+            .await
+            .is_err(),
+        "ambiguous matches must not dispatch"
+    );
+    let cid = child["session_id"].as_str().unwrap();
+    let child_token = cluster.issue_mcp_token(cid).await;
+    cluster
+        .execute_mcp_tool(
+            cid,
+            &child_token,
+            "wisp_update_knowledge",
+            json!({"text":"Test fixture available"}),
+        )
+        .await?;
+    let observed = remote(WorkOp::Describe).await?;
+    assert_eq!(observed["profile"]["notes"][0]["session_id"], cid);
+    assert_eq!(observed["profile"]["capabilities"], json!(["staging-read"]));
+
+    let run = WorkOp::Run {
+        session_id: cid.into(),
+        argv: vec!["echo".into(), "test".into()],
+    };
+    assert!(
+        remote(run.clone()).await.is_err(),
+        "commands must start disabled"
+    );
+    cluster
+        .save_access(
+            &laptop.node_id,
+            PeerAccess {
+                commands: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    let cmd = remote(run).await?;
+    let rid = cmd["run_id"].as_str().unwrap().to_owned();
+    assert!(
+        wait_until(
+            || cluster.list_events_after(cid, 0).unwrap().iter().any(
+                |ev| matches!(&ev.kind,EventKind::ToolCallOutput{call_id,..} if call_id==&rid)
+            ),
+            3000
+        )
+        .await
+    );
+    let output = laptop
+        .execute_mcp_tool(
+            sid,
+            &token,
+            "wisp_run",
+            json!({"session_id":cid,"run_id":rid}),
+        )
+        .await?;
+    assert_eq!(output["output"]["stdout"], "test\n");
+    let sleep = remote(WorkOp::Run {
+        session_id: cid.into(),
+        argv: vec!["sleep".into(), "30".into()],
+    })
+    .await?;
+    let run_id = sleep["run_id"].as_str().unwrap().to_owned();
+    remote(WorkOp::Cancel {
+        run_id: run_id.clone(),
+    })
+    .await?;
+    assert!(wait_until(||cluster.list_events_after(cid,0).unwrap().iter().any(|ev|
+        matches!(&ev.kind,EventKind::ToolCallOutput{call_id,output,..} if call_id==&run_id && output["cancelled_or_timed_out"]==true)), 3000).await);
+
+    let capture = WorkOp::Revision {
+        session_id: sid.clone(),
+    };
+    let before = local(capture.clone()).await?;
+    std::fs::write(repo.join("lib.txt"), "after")?;
+    std::fs::write(repo.join("notes.txt"), "new")?;
+    let review = |snapshot: &Value| WorkOp::Review {
+        session_id: sid.clone(),
+        revision: snapshot["revision"].as_str().unwrap().into(),
+        result: "verified".into(),
+        notes: "smoke".into(),
+    };
+    assert!(
+        local(review(&before)).await.is_err(),
+        "changed files invalidate validation"
+    );
+    let current = local(capture.clone()).await?;
+    local(review(&current)).await?;
+    let published = laptop.publish_artifact(sid, "notes.txt").await?;
+    let err = laptop
+        .move_session(sid, "cluster", Some(tmp.path().display().to_string()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Git checkout"), "{err}");
+    assert_eq!(laptop.list_local_sessions()?[0].generation, 1);
+    let ack = laptop.move_session(sid, "cluster", Some(hint)).await?;
+    assert_eq!(ack.new_generation, 2);
+    assert_eq!(remote(capture).await?["revision"], current["revision"]);
+    assert_eq!(
+        cluster.read_blob_bytes(&published.blob_hash, None).await?,
+        b"new"
+    );
+    let overview = remote(WorkOp::Overview).await?;
+    assert_eq!(
+        overview["tasks"][&root.thread_id]["decisions"],
+        "Use staging"
+    );
+    assert_eq!(overview["reviews"][sid][0]["revision"], current["revision"]);
+    let receipt = remote(WorkOp::Receipt {
+        session_id: sid.clone(),
+        generation: 2,
+    })
+    .await?;
+    assert_eq!(receipt["workspace"], ack.workspace);
+    assert!(laptop.list_local_sessions()?.is_empty());
+    cluster.revoke_peer(&laptop.node_id).await?;
+    assert!(!cluster.access(&laptop.node_id)?.commands);
+    cluster.shutdown().await;
+    laptop.shutdown().await;
     Ok(())
 }

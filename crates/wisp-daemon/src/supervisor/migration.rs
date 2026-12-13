@@ -1,4 +1,5 @@
 use super::*;
+use wisp_proto::work::{Task, WorkOp};
 
 impl Supervisor {
     /// Migrate either a locally-owned session or ask a remote owner peer to migrate it to `target_node_query`.
@@ -53,7 +54,7 @@ impl Supervisor {
             .store
             .list_sessions()?
             .into_iter()
-            .filter(|s| s.state != SessionState::Moved)
+            .filter(|s| s.state != SessionState::Moved && s.archived_at_ms.is_none())
             .collect();
 
         let mut moved = Vec::new();
@@ -86,36 +87,167 @@ impl Supervisor {
         })
     }
 
+    pub(super) fn check_target(
+        &self,
+        driver: &str,
+        workspace: &str,
+        delta: &WorkspaceDeltaRef,
+    ) -> Result<Value> {
+        let ready = self
+            .drivers
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == driver)
+            .context("driver unavailable at destination")?;
+        if ready.health != DriverHealth::Ready {
+            bail!(
+                "{driver} is not ready on {} ({:?})",
+                self.node_name,
+                ready.health
+            );
+        }
+        let hint = resolve_workspace_path(workspace);
+        if delta.kind == "git_delta" {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&hint)
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .output()?;
+            if !out.status.success() || out.stdout != b"true\n" {
+                bail!(
+                    "{} needs a Git checkout at {}. Supply its repository path before moving.",
+                    self.node_name,
+                    hint.display()
+                );
+            }
+            if !delta.has_bundle {
+                let base = delta.base_commit.as_deref().context("missing Git base")?;
+                if !matches!(base.len(), 40 | 64)
+                    || !base.bytes().all(|b| b.is_ascii_hexdigit())
+                    || !std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&hint)
+                        .args(["cat-file", "-e", &format!("{base}^{{commit}}")])
+                        .output()?
+                        .status
+                        .success()
+                {
+                    bail!(
+                        "destination is missing the base commit. Sync the checkout before moving."
+                    );
+                }
+            }
+        }
+        Ok(
+            json!({"driver": driver, "target": self.node_name, "workspace":hint,
+            "kind": delta.kind,"base":delta.base_commit,"bytes":delta.bytes,"revision":delta.revision}),
+        )
+    }
+
+    async fn prepare_move(
+        &self,
+        session_id: &str,
+        peer: &PeerInfo,
+        workspace: Option<String>,
+    ) -> Result<(WorkspaceDeltaRef, Value)> {
+        let s = self.local_work_session(session_id)?;
+        if s.pending_approvals > 0
+            || matches!(
+                s.state,
+                SessionState::Running | SessionState::WaitingApproval
+            )
+        {
+            bail!("finish the active turn and resolve decisions before moving");
+        }
+        if self
+            .runs
+            .lock()
+            .await
+            .values()
+            .any(|(id, _)| id == session_id)
+        {
+            bail!("a command is still running");
+        }
+        let delta = self
+            .pack_local_workspace(Path::new(&s.workspace_path))
+            .await?;
+        let action = WorkOp::CheckTarget {
+            driver: s.driver,
+            workspace: workspace
+                .filter(|w| !w.trim().is_empty())
+                .unwrap_or(s.workspace_path),
+            delta: delta.clone(),
+        };
+        match self
+            .call_remote(&peer.endpoint_id, RpcRequest::Work { action })
+            .await?
+        {
+            RpcResponse::Work { result } => Ok((delta, result)),
+            _ => bail!("destination did not confirm readiness"),
+        }
+    }
+
+    pub(super) async fn preflight(
+        &self,
+        sid: &str,
+        target: &str,
+        hint: Option<String>,
+    ) -> Result<Value> {
+        let peer = self
+            .resolve_peer_query(target)
+            .await?
+            .context("already on this machine")?;
+        if let Some((pending, _)) = self
+            .store
+            .work_value::<(String, MigrationBundle)>(&format!("move:{sid}"))?
+        {
+            if pending != peer.endpoint_id {
+                bail!("retry pending handoff to {pending} first");
+            }
+            return Ok(json!({"target":peer.label,"kind":"resume pending handoff"}));
+        }
+        Ok(self.prepare_move(sid, &peer, hint).await?.1)
+    }
+
     pub async fn move_session(
         self: &Arc<Self>,
         session_id: &str,
         target_node_query: &str,
         target_workspace_hint: Option<String>,
     ) -> Result<MigrationAck> {
-        let Some(target_peer) = self.resolve_peer_query(target_node_query).await? else {
-            bail!("target node resolves to this same local node");
-        };
-
+        let target_peer = self
+            .resolve_peer_query(target_node_query)
+            .await?
+            .context("already on this machine")?;
         let lock = self.session_wake_lock(session_id).await;
         let _wake_guard = lock.lock().await;
-
-        if let Some(handle) = self.actors.write().await.remove(session_id) {
-            let _ = handle.shutdown().await;
+        if let Some((target, bundle)) = self
+            .store
+            .work_value::<(String, MigrationBundle)>(&format!("move:{session_id}"))?
+        {
+            if target != target_peer.endpoint_id {
+                bail!("retry pending handoff to {target} first");
+            }
+            let result = self
+                .work_on(
+                    &target,
+                    WorkOp::Receipt {
+                        session_id: session_id.to_owned(),
+                        generation: bundle.session.generation + 1,
+                    },
+                )
+                .await
+                .context("could not check destination receipt, retry when connected")?;
+            return self
+                .complete_move(&target_peer, bundle, serde_json::from_value(result)?)
+                .await;
         }
-        self.cleanup_mcp_session(session_id).await;
-        let _ = self.store.set_state(
-            session_id,
-            SessionState::Migrating,
-            Some(format!("migrating_to_{}", target_peer.label)),
-        );
-
+        let (delta, _) = self
+            .prepare_move(session_id, &target_peer, target_workspace_hint.clone())
+            .await?;
         let (row, events, pending_inbox) = self.store.export_session_for_migration(session_id)?;
         let ws_path = PathBuf::from(&row.summary.workspace_path);
-        let workspace_delta = if ws_path.exists() {
-            self.pack_local_workspace(&ws_path).await.ok()
-        } else {
-            None
-        };
+        let workspace_delta = Some(delta);
 
         // Tier-1 native state export (lossless driver transcript/session teleport over `/wisp/blob/1`)
         let native_state = if let Some(ref native_id) = row.summary.native_session_id {
@@ -137,7 +269,11 @@ impl Supervisor {
                     },
                     Ok(None) => None,
                     Err(err) => {
-                        warn!(session_id, ?err, "Tier-1 native export failed; falling back to Tier-2");
+                        warn!(
+                            session_id,
+                            ?err,
+                            "Tier-1 native export failed; falling back to Tier-2"
+                        );
                         None
                     }
                 }
@@ -149,6 +285,14 @@ impl Supervisor {
         };
 
         let bundle = MigrationBundle {
+            task: self
+                .store
+                .work_value::<Task>(&format!("task:{}", row.summary.thread_id))?
+                .filter(|t| t.anchor == session_id),
+            reviews: self
+                .store
+                .work_value(&format!("reviews:{session_id}"))?
+                .unwrap_or_default(),
             from_node: self.node_id.clone(),
             from_node_name: self.node_name.clone(),
             session: self.tag_local(row.summary.clone()),
@@ -160,47 +304,88 @@ impl Supervisor {
             native_state,
         };
 
-        let resp = match self
-            .call_remote(&target_peer.endpoint_id, RpcRequest::MigrateSession { bundle })
+        if serde_json::to_vec(&bundle)?.len() + 128 > wisp_proto::wire::MAX_FRAME_BYTES {
+            bail!(
+                "handoff exceeds the RPC size limit. Continue in a new session with task notes instead."
+            );
+        }
+        self.store.begin_move(&target_peer.endpoint_id, &bundle)?;
+        let mut frozen = bundle.session.clone();
+        frozen.state = SessionState::Migrating;
+        self.emit_summary_only(frozen, true);
+        if let Some(handle) = self.actors.write().await.remove(session_id) {
+            let _ = handle.shutdown().await;
+        }
+        self.cleanup_mcp_session(session_id).await;
+        self.complete_move(&target_peer, bundle, None).await
+    }
+
+    // The durable intent fences the source until acknowledgement. Retrying after a
+    // dropped connection reuses the immutable bundle and the destination receipt.
+    async fn complete_move(
+        &self,
+        peer: &PeerInfo,
+        bundle: MigrationBundle,
+        receipt: Option<MigrationAck>,
+    ) -> Result<MigrationAck> {
+        let sid = bundle.session.session_id.clone();
+        let session_id = sid.as_str();
+        let generation = bundle.session.generation + 1;
+        let result = if let Some(ack) = receipt {
+            RpcResponse::Migrated { ack }
+        } else {
+            let net = self
+                .net
+                .read()
+                .await
+                .clone()
+                .context("network unavailable")?;
+            net.call_peer(
+                &peer.endpoint_id,
+                peer.addr_json.as_deref(),
+                RpcRequest::MigrateSession { bundle },
+            )
             .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                let _ = self.store.set_state(
+            .with_context(|| {
+                format!(
+                    "handoff unconfirmed; retry move to {} to reconcile",
+                    peer.label
+                )
+            })?
+        };
+        let ack = match result {
+            RpcResponse::Migrated { ack }
+                if ack.session_id == session_id
+                    && ack.target_node == peer.endpoint_id
+                    && ack.new_generation == generation
+                    && !ack.workspace.is_empty() =>
+            {
+                ack
+            }
+            RpcResponse::Error { message } => {
+                self.store.abort_move(session_id)?;
+                let (ev, s) = self.store.set_state(
                     session_id,
                     SessionState::Cold,
-                    Some("migration_aborted".into()),
-                );
-                return Err(err);
+                    Some("handoff rejected".into()),
+                )?;
+                self.emit_local(ev, s);
+                bail!("{} rejected handoff: {message}", peer.label)
             }
+            _ => bail!("unverified handoff response; retry to reconcile"),
         };
 
-        let ack = match resp {
-            RpcResponse::Migrated { ack } => ack,
-            other => {
-                let _ = self.store.set_state(
-                    session_id,
-                    SessionState::Cold,
-                    Some("migration_aborted".into()),
-                );
-                bail!("unexpected MigrateSession response: {other:?}");
-            }
-        };
-
-        let mut moved_summary = self.store.tombstone_moved_session(
-            session_id,
-            &ack.target_node,
-            ack.new_generation,
-        )?;
+        let mut moved_summary =
+            self.store
+                .tombstone_moved_session(session_id, &ack.target_node, ack.new_generation)?;
+        moved_summary.workspace_path = ack.workspace.clone();
         moved_summary.state = SessionState::Cold;
         moved_summary.owner_node = ack.target_node.clone();
         moved_summary.owner_name = ack.target_node_name.clone();
         moved_summary.last_seq = ack.last_seq;
         moved_summary.moved_to_endpoint = None;
+        self.store.upsert_directory_summary(&moved_summary)?;
         self.emit_summary_only(moved_summary, false);
-
-        drop(_wake_guard);
-        self.wake_locks.lock().await.remove(session_id);
 
         Ok(ack)
     }
@@ -210,38 +395,64 @@ impl Supervisor {
         bundle: MigrationBundle,
     ) -> Result<MigrationAck> {
         if !is_safe_id(&bundle.session.session_id) {
-            bail!("invalid session_id '{}' in migration bundle", bundle.session.session_id);
-        }
-        let base_hint = match &bundle.target_workspace_hint {
-            Some(hint) if !hint.trim().is_empty() => Some(resolve_workspace_path(hint)),
-            _ => {
-                let orig = PathBuf::from(&bundle.session.workspace_path);
-                if orig.exists() { Some(orig) } else { None }
-            }
-        };
-
-        let resolved_ws = if let Some(ref delta) = bundle.workspace_delta {
-            let subdir = format!(
-                "mig_{}_g{}",
-                bundle.session.session_id,
-                bundle.session.generation + 1
+            bail!(
+                "invalid session_id '{}' in migration bundle",
+                bundle.session.session_id
             );
-            match self
-                .materialize_incoming_delta(delta, &subdir, base_hint.as_deref())
-                .await
-            {
-                Ok(mat) => mat.path,
-                Err(err) => {
-                    warn!(?err, "workspace delta transfer failed during migration; falling back to path");
-                    base_hint
-                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-                }
+        }
+        if bundle.session.owner_node != bundle.from_node
+            || bundle
+                .events
+                .iter()
+                .any(|ev| ev.session_id != bundle.session.session_id)
+            || bundle.workspace_delta.as_ref().is_some_and(|delta| {
+                delta.source_node != bundle.from_node || delta.revision.is_empty()
+            })
+            || bundle.native_state.as_ref().is_some_and(|ns| {
+                ns.source_node != bundle.from_node || ns.driver != bundle.session.driver
+            })
+        {
+            bail!("invalid source or revision in handoff");
+        }
+        let sid = &bundle.session.session_id;
+        let generation = bundle.session.generation + 1;
+        let lock = self.session_wake_lock(sid).await;
+        let _guard = lock.lock().await;
+        if let Some(receipt) = self
+            .store
+            .work_value::<MigrationAck>(&format!("receipt:{sid}:{generation}"))?
+        {
+            return Ok(receipt);
+        }
+        if let Some(old) = self.store.get_session(sid)? {
+            if old.summary.state != SessionState::Moved || old.summary.generation >= generation {
+                bail!("destination already has this session");
             }
-        } else {
-            base_hint
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-        };
-
+        }
+        let delta = bundle
+            .workspace_delta
+            .as_ref()
+            .context("missing workspace delta")?;
+        for ev in &bundle.events {
+            if let EventKind::ArtifactPublished { blob_hash, .. } = &ev.kind {
+                self.ensure_blob_local(&bundle.from_node, blob_hash).await?;
+            }
+        }
+        let hint = bundle
+            .target_workspace_hint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&bundle.session.workspace_path);
+        self.check_target(&bundle.session.driver, hint, delta)?;
+        let base_hint = resolve_workspace_path(hint);
+        let subdir = format!("mig_{sid}_g{generation}_{}", ulid::Ulid::new());
+        let mat = self
+            .materialize_incoming_delta(delta, &subdir, Some(&base_hint))
+            .await?;
+        if mat.mode == "delta_bundle" || !mat.path.is_dir() {
+            bail!("missing matching base commit; sync the destination repository and retry");
+        }
+        let resolved_ws = mat.path;
         let resolved_ws_str = resolved_ws.display().to_string();
 
         // Attempt Tier-1 native state teleport (fetch blob over `/wisp/blob/1` & remap paths)
@@ -249,7 +460,10 @@ impl Supervisor {
         let mut tier1_note: Option<String> = None;
         if let Some(ref ns) = bundle.native_state {
             if let Some(driver) = self.drivers.get(&ns.driver) {
-                match self.read_blob_bytes(&ns.blob_hash, Some(&ns.source_node)).await {
+                match self
+                    .read_blob_bytes(&ns.blob_hash, Some(&ns.source_node))
+                    .await
+                {
                     Ok(bytes) => {
                         match driver
                             .import_native_state(&bytes, Path::new(&ns.old_workspace), &resolved_ws)
@@ -270,7 +484,10 @@ impl Supervisor {
                                 imported_native_id = Some(new_native_id);
                             }
                             Err(err) => {
-                                warn!(?err, "Tier-1 import failed; using Tier-2 checkpoint fallback");
+                                warn!(
+                                    ?err,
+                                    "Tier-1 import failed; using Tier-2 checkpoint fallback"
+                                );
                                 tier1_note = Some(format!(
                                     "Tier-1 import fell back to Tier-2 checkpoint ({err})."
                                 ));
@@ -278,7 +495,10 @@ impl Supervisor {
                         }
                     }
                     Err(err) => {
-                        warn!(?err, "fetching Tier-1 native state blob failed; using Tier-2 fallback");
+                        warn!(
+                            ?err,
+                            "fetching Tier-1 native state blob failed; using Tier-2 fallback"
+                        );
                     }
                 }
             }
@@ -312,5 +532,4 @@ impl Supervisor {
 
         Ok(ack)
     }
-
 }

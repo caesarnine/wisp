@@ -17,6 +17,7 @@ import type {
   SessionSummary,
   UserSettings,
   WebPairLink,
+  WorkspaceDeltaRef,
   WorkspaceDiffStatus,
   WsServerMessage,
 } from "../types";
@@ -37,6 +38,8 @@ export interface PtyConnection {
 }
 
 export interface SpawnSessionRequest {
+  thread_id?: string | null;
+  workspace_delta?: WorkspaceDeltaRef | null;
   node_id?: string | null;
   title?: string | null;
   driver: string;
@@ -74,6 +77,7 @@ export interface IrohTransportExtras {
 
 export interface WispTransport {
   readonly mode: TransportMode;
+  work<T>(nodeId: string, action: Record<string, unknown>): Promise<T>;
   readonly iroh?: IrohTransportExtras;
 
   /* Control-plane queries */
@@ -118,7 +122,7 @@ export interface WispTransport {
   drainSessions(body: {
     target_node: string;
     workspace_hint?: string | null;
-  }): Promise<{ moved: unknown[]; failed: unknown[]; target_node_name: string }>;
+  }): Promise<{ moved: unknown[]; failed: { session_id: string; title: string; error: string }[]; target_node_name: string }>;
   sendEnvelope(body: {
     from_session_id: string;
     to_session_id: string;
@@ -193,7 +197,6 @@ export interface WispTransport {
     onClose: () => void;
     onMessage: (msg: WsServerMessage) => void;
   }): () => void;
-  subscribeSession(sessionId: string, afterSeq: number): void;
   openSessionPty(sessionId: string, cols: number, rows: number, cb: PtyCallbacks): PtyConnection;
   openSetupPty(
     opts: { driver: string; action: string; nodeId?: string | null; cols: number; rows: number },

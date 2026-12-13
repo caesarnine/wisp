@@ -128,6 +128,7 @@ function repoFromPath(rawPath: string | null | undefined): string {
   const wtIdx = parts.indexOf(".wisp-worktrees");
   const candidate = wtIdx > 0 ? parts[wtIdx - 1] : parts[parts.length - 1];
   if (!candidate || candidate === "." || candidate === ".." || candidate === "~") return "";
+  if (parts.at(-2) === "workspaces" && /^(?:mig_ses_|spawn_|wt_)/.test(candidate)) return "Isolated workspace";
   return candidate;
 }
 

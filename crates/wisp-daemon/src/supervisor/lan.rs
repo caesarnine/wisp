@@ -261,7 +261,7 @@ impl Supervisor {
                     label: node_name.clone(),
                     role,
                     is_local: false,
-                    online: true,
+                    online: false,
                     addr_json: Some(addr_json),
                     drivers: if drivers.is_empty() {
                         stored.remote_drivers
@@ -271,10 +271,9 @@ impl Supervisor {
                     last_seen_ms: Some(now_ms()),
                 };
                 self.store.upsert_peer(&peer)?;
-                self.online_peers.write().await.insert(node_id.clone());
-                let _ = self.bus.send(WsServerMessage::PeerUpdated {
-                    peer: peer.clone(),
-                });
+                let _ = self
+                    .bus
+                    .send(WsServerMessage::PeerUpdated { peer: peer.clone() });
                 let _ = self.bus.send(WsServerMessage::LanPairResolved {
                     request_id: stored.request.request_id,
                     approved: true,

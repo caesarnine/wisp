@@ -64,19 +64,24 @@ async fn iroh_mesh_pair_remote_spawn_envelope_and_live_migration() -> Result<()>
     assert_eq!(paired.label, "laptop");
 
     // Wait for mutual watchers to mark both peers online
-    let peers_ready = wait_until(
-        || {
-            laptop_store
-                .is_peer_authorized(&server.node_id)
-                .unwrap_or(false)
-                && server_store
-                    .is_peer_authorized(&laptop.node_id)
-                    .unwrap_or(false)
-        },
-        3000,
-    )
-    .await;
-    assert!(peers_ready, "both nodes should authorize each other");
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while !laptop
+            .list_peers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.endpoint_id == server.node_id && p.online)
+            || !server
+                .list_peers()
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.endpoint_id == laptop.node_id && p.online)
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await?;
 
     // Subscribe to laptop's live bus to verify remote streaming events arrive from server-1
     let mut laptop_bus = laptop.subscribe_bus();
@@ -110,7 +115,18 @@ async fn iroh_mesh_pair_remote_spawn_envelope_and_live_migration() -> Result<()>
         4000,
     )
     .await;
-    assert!(got_approval, "remote session should request approval on server-1");
+    assert!(
+        got_approval,
+        "remote session should request approval on server-1"
+    );
+    assert!(server
+        .archive_session(&remote_ses.session_id, true)
+        .is_err());
+    assert!(server.hibernate(&remote_ses.session_id).await.is_err());
+    assert!(server
+        .move_session(&remote_ses.session_id, "laptop", None)
+        .await
+        .is_err());
 
     // Query & resolve the remote approval from laptop transparently over Iroh
     let approvals = laptop.list_approvals_routed(&remote_ses.session_id).await?;
@@ -136,11 +152,14 @@ async fn iroh_mesh_pair_remote_spawn_envelope_and_live_migration() -> Result<()>
         4000,
     )
     .await;
-    assert!(remote_finished, "remote session should complete after remote approval");
+    assert!(
+        remote_finished,
+        "remote session should complete after remote approval"
+    );
 
     // Confirm laptop received at least one pushed remote Event over the Iroh subscribe stream
     let mut saw_remote_push = false;
-    while let Ok(msg) = laptop_bus.try_recv() {
+    while let Ok(Ok(msg)) = tokio::time::timeout(Duration::from_secs(2), laptop_bus.recv()).await {
         if let WsServerMessage::Event { event } = msg {
             if event.session_id == remote_ses.session_id {
                 saw_remote_push = true;
@@ -154,13 +173,17 @@ async fn iroh_mesh_pair_remote_spawn_envelope_and_live_migration() -> Result<()>
     );
 
     // 4. Cross-node inter-agent envelope: laptop session wakes a cold reviewer session on server-1
+    // Never migrate the developer's checkout or register worktrees in it.
+    let fixture = std::env::temp_dir().join(format!("wisp-mesh-{}", ulid::Ulid::new()));
+    std::fs::create_dir(&fixture)?;
+    std::fs::write(fixture.join("note.txt"), "portable")?;
     let laptop_ses = laptop
         .spawn_session(
             Some("Laptop Coder".into()),
             None,
             "mock".into(),
             WorkspaceSpec {
-                path: ".".into(),
+                path: fixture.to_string_lossy().into_owned(),
                 repo_url: None,
             },
             None,
@@ -251,11 +274,13 @@ async fn iroh_mesh_pair_remote_spawn_envelope_and_live_migration() -> Result<()>
 
     // Server copy must exist at generation 2 with SessionMigrated event
     let server_events = server.list_events_after(&laptop_ses.session_id, 0)?;
-    assert!(
-        server_events
-            .iter()
-            .any(|e| matches!(e.kind, EventKind::SessionMigrated { new_generation: 2, .. }))
-    );
+    assert!(server_events.iter().any(|e| matches!(
+        e.kind,
+        EventKind::SessionMigrated {
+            new_generation: 2,
+            ..
+        }
+    )));
 
     // Continuing the same session ID from laptop transparently routes over Iroh to server-1!
     let next_ev = laptop
@@ -306,6 +331,108 @@ async fn iroh_mesh_pair_remote_spawn_envelope_and_live_migration() -> Result<()>
     let _ = laptop_net.shutdown().await;
     let _ = server_net.shutdown().await;
     let _ = intruder_net.shutdown().await;
+    let final_folder = std::path::Path::new(&drain.moved[0].workspace);
+    assert_eq!(
+        std::fs::read_to_string(final_folder.join("note.txt"))?,
+        "portable"
+    );
+    std::fs::remove_dir_all(fixture)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_handoff_ack_reuses_receipt_after_restart_reconciliation() -> Result<()> {
+    use wisp_proto::{work::WorkOp, MigrationBundle};
+
+    let (source, store, source_net) = spawn_test_node("source").await?;
+    let (target, _, target_net) = spawn_test_node("target").await?;
+    let (ticket, _) = source.create_pairing_ticket(PeerRole::Server, 300).await?;
+    target.join_pairing_ticket(&ticket).await?;
+    let fixture = std::env::temp_dir().join(format!("wisp-mesh-{}", ulid::Ulid::new()));
+    std::fs::create_dir(&fixture)?;
+    std::fs::write(fixture.join("project.txt"), "unsaved")?;
+    let session = source
+        .spawn_session(
+            Some("Recovery".into()),
+            None,
+            "mock".into(),
+            WorkspaceSpec {
+                path: fixture.to_string_lossy().into_owned(),
+                repo_url: None,
+            },
+            None,
+            SessionPolicy::default(),
+        )
+        .await?;
+    let id = session.session_id.clone();
+    let delta = source
+        .work_on(
+            "local",
+            WorkOp::Revision {
+                session_id: id.clone(),
+            },
+        )
+        .await?;
+    let (row, events, pending_inbox) = store.export_session_for_migration(&id)?;
+    let bundle = MigrationBundle {
+        task: None,
+        reviews: vec![],
+        from_node: source.node_id.clone(),
+        from_node_name: source.node_name.clone(),
+        session,
+        policy: row.policy,
+        events,
+        pending_inbox,
+        target_workspace_hint: None,
+        workspace_delta: Some(serde_json::from_value(delta)?),
+        native_state: None,
+    };
+
+    // Deliver the request, then simulate the source exiting before recording the reply.
+    store.begin_move(&target.node_id, &bundle)?;
+    let response = source_net
+        .call_addr(
+            &target_net.addr_json()?,
+            RpcRequest::MigrateSession { bundle },
+        )
+        .await?;
+    let RpcResponse::Migrated { ack } = response else {
+        anyhow::bail!("migration failed: {response:?}");
+    };
+    store.reconcile_after_restart()?;
+    assert_eq!(
+        store.get_session(&id)?.unwrap().summary.state,
+        SessionState::Migrating
+    );
+    assert!(source
+        .send_prompt_routed(
+            &id,
+            "must stay frozen".into(),
+            PromptMode::FollowUp,
+            "test".into()
+        )
+        .await
+        .is_err());
+
+    // The source can finish even when the original workspace no longer exists.
+    std::fs::remove_dir_all(fixture)?;
+    let recovered = source
+        .move_session_routed(&id, &target.node_id, None)
+        .await?;
+    assert_eq!(recovered.workspace, ack.workspace);
+    assert_eq!(recovered.new_generation, 2);
+    assert_eq!(
+        store.get_session(&id)?.unwrap().summary.state,
+        SessionState::Moved
+    );
+    let migrations = target
+        .list_events_after(&id, 0)?
+        .into_iter()
+        .filter(|e| matches!(e.kind, EventKind::SessionMigrated { .. }))
+        .count();
+    assert_eq!(migrations, 1);
+    source.shutdown().await;
+    target.shutdown().await;
     Ok(())
 }
 
@@ -368,7 +495,11 @@ async fn iroh_remote_driver_refresh_and_setup_pty_security() -> Result<()> {
     viewer.join_pairing_ticket(&ticket_v).await?;
 
     let paired_ok = wait_until(
-        || laptop_store.is_peer_authorized(&server.node_id).unwrap_or(false),
+        || {
+            laptop_store
+                .is_peer_authorized(&server.node_id)
+                .unwrap_or(false)
+        },
         3000,
     )
     .await;
@@ -413,7 +544,10 @@ async fn iroh_remote_driver_refresh_and_setup_pty_security() -> Result<()> {
     let bad_action = laptop
         .open_setup_pty(Some("server"), "claude", "rm -rf /", 80, 24)
         .await;
-    assert!(bad_action.is_err(), "arbitrary setup action must be rejected");
+    assert!(
+        bad_action.is_err(),
+        "arbitrary setup action must be rejected"
+    );
 
     // 4. Viewer peer is blocked from opening a remote setup/upgrade PTY on server
     let viewer_attempt = viewer_net
@@ -477,7 +611,11 @@ async fn browser_client_and_viewer_role_acl_and_immediate_revocation() -> Result
 
     // 1. Viewer CAN execute read RPCs (NodeStatus, ListSessions)
     let v_info = viewer_net
-        .call_peer(&host.node_id, Some(&host_addr), wisp_proto::RpcRequest::NodeStatus)
+        .call_peer(
+            &host.node_id,
+            Some(&host_addr),
+            wisp_proto::RpcRequest::NodeStatus,
+        )
         .await?;
     assert!(matches!(v_info, wisp_proto::RpcResponse::NodeStatus { .. }));
 
@@ -543,7 +681,11 @@ async fn browser_client_and_viewer_role_acl_and_immediate_revocation() -> Result
     assert!(revoked, "revoke_peer should return true for paired client");
 
     let after_revoke = client_net
-        .call_peer(&host.node_id, Some(&host_addr), wisp_proto::RpcRequest::ListSessions)
+        .call_peer(
+            &host.node_id,
+            Some(&host_addr),
+            wisp_proto::RpcRequest::ListSessions,
+        )
         .await;
     match after_revoke {
         Err(_) => {}

@@ -262,6 +262,10 @@ impl WispIrohClient {
             Err(first_err) => {
                 // Retry once on stale/dropped QUIC connection after browser backgrounding
                 self.invalidate_conn(id, WISP_RPC_ALPN).await;
+                // A lost reply does not mean the mutation failed. Never replay a command, spawn or prompt.
+                if req.is_mutating() {
+                    return Err(first_err);
+                }
                 let fresh = self
                     .get_or_connect_alpn(addr, WISP_RPC_ALPN)
                     .await

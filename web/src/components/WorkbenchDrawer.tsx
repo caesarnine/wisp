@@ -1,5 +1,6 @@
 import React, { useRef } from "react";
 import { useStore } from "../store";
+import { TaskPanel } from "../work/TaskPanel";
 import { DiffPanel } from "./DiffPanel";
 import { InspectPanel } from "./InspectPanel";
 import { PreviewPanel } from "./PreviewPanel";
@@ -8,6 +9,7 @@ import { GitBranch, RefreshCw, X } from "./Icons";
 
 export function WorkbenchDrawer() {
   const {
+    openWorkbench, inspectTarget,
     workbenchOpen,
     workbenchTab,
     workbenchWidth,
@@ -49,7 +51,7 @@ export function WorkbenchDrawer() {
   };
 
   const tabTitle =
-    workbenchTab === "diff"
+    workbenchTab === "task" ? "Task" : workbenchTab === "diff"
       ? "Changes"
       : workbenchTab === "terminal"
         ? "Terminal"
@@ -147,8 +149,15 @@ export function WorkbenchDrawer() {
           </div>
         </div>
 
+        <nav className="w-agents shrink-0 px-3 py-1 border-b border-[var(--w-border)]" aria-label="Workbench">
+          {(["task", "diff", "terminal", "preview", "inspect"] as const).filter(t => t !== "inspect" || inspectTarget).map(t =>
+            <button key={t} className="capitalize" aria-current={workbenchTab === t} onClick={() => openWorkbench(t)}>
+              {t === "diff" ? "Changes" : t}
+            </button>)}
+        </nav>
         {/* Panel content */}
         <div className="flex-1 flex flex-col min-h-0">
+          {workbenchTab === "task" && <TaskPanel />}
           {workbenchTab === "diff" && <DiffPanel />}
           {workbenchTab === "terminal" && <TerminalPanel />}
           {workbenchTab === "preview" && <PreviewPanel />}

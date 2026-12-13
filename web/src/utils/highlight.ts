@@ -466,13 +466,23 @@ export function renderPairedWordDiffHtml(
 /* Build compact inline patch preview for Edit / MultiEdit / Write / Codex fileChange / ACP diff tool calls */
 export function buildEditInlineDiff(
   input: Record<string, unknown>,
-  output?: unknown
+  output?: unknown,
+  complete = false
 ): { filePath: string; lines: { kind: "del" | "add" | "ctx"; text: string }[] } | null {
   const lines: { kind: "del" | "add" | "ctx"; text: string }[] = [];
 
+  // Timeline previews are intentionally short. Never silently truncate an edit
+  // someone is being asked to authorize.
+  const limit = complete ? Infinity : 60;
   const parseUnifiedLines = (diffText: string) => {
     for (const raw of diffText.split("\n")) {
-      if (lines.length >= 60) break;
+      if (lines.length >= limit) break;
+      if (complete && raw) {
+        const kind = raw.startsWith("+") && !raw.startsWith("+++ ") ? "add"
+          : raw.startsWith("-") && !raw.startsWith("--- ") ? "del" : "ctx";
+        lines.push({ kind, text: kind === "ctx" ? raw : raw.slice(1) });
+        continue;
+      }
       if (raw.startsWith("+++") || raw.startsWith("---") || raw.startsWith("diff --git") || raw.startsWith("index ")) {
         continue;
       }
@@ -516,11 +526,11 @@ export function buildEditInlineDiff(
       const obj = ed as Record<string, unknown>;
       const oldS = typeof obj.old_string === "string" ? obj.old_string : typeof obj.old_str === "string" ? obj.old_str : "";
       const newS = typeof obj.new_string === "string" ? obj.new_string : typeof obj.new_str === "string" ? obj.new_str : "";
-      for (const l of oldS ? oldS.split("\n").slice(0, 12) : []) {
-        if (lines.length < 60) lines.push({ kind: "del", text: l });
+      for (const l of oldS ? oldS.split("\n").slice(0, complete ? undefined : 12) : []) {
+        if (lines.length < limit) lines.push({ kind: "del", text: l });
       }
-      for (const l of newS ? newS.split("\n").slice(0, 14) : []) {
-        if (lines.length < 60) lines.push({ kind: "add", text: l });
+      for (const l of newS ? newS.split("\n").slice(0, complete ? undefined : 14) : []) {
+        if (lines.length < limit) lines.push({ kind: "add", text: l });
       }
     }
     if (lines.length > 0) return { filePath, lines };
@@ -546,10 +556,10 @@ export function buildEditInlineDiff(
 
   if (filePath && (oldStr !== null || newStr !== null)) {
     if (oldStr) {
-      for (const l of oldStr.split("\n").slice(0, 20)) lines.push({ kind: "del", text: l });
+      for (const l of oldStr.split("\n").slice(0, complete ? undefined : 20)) lines.push({ kind: "del", text: l });
     }
     if (newStr) {
-      for (const l of newStr.split("\n").slice(0, 24)) lines.push({ kind: "add", text: l });
+      for (const l of newStr.split("\n").slice(0, complete ? undefined : 24)) lines.push({ kind: "add", text: l });
     }
     if (lines.length > 0) return { filePath, lines };
   }
@@ -561,7 +571,7 @@ export function buildEditInlineDiff(
 
   // 4. Write tool (`file_path` + `content`)
   if (filePath && typeof input.content === "string" && input.content.length > 0) {
-    for (const l of input.content.split("\n").slice(0, 24)) {
+    for (const l of input.content.split("\n").slice(0, complete ? undefined : 24)) {
       lines.push({ kind: "add", text: l });
     }
     if (lines.length > 0) return { filePath, lines };

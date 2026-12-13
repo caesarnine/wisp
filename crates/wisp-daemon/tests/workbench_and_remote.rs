@@ -110,6 +110,7 @@ async fn worktrees_diff_commit_pull_remote_pty_ws_hmr_and_remote_auth() -> Resul
     let server_repo = tmp.path().join("server_repo");
     std::fs::create_dir_all(&server_repo)?;
     run_git(&server_repo, &["init", "-q"])?;
+    run_git(&server_repo, &["config", "--local", "commit.gpgsign", "false"])?;
     run_git(&server_repo, &["config", "user.email", "dev@wisp.local"])?;
     run_git(&server_repo, &["config", "user.name", "Wisp Dev"])?;
     std::fs::write(server_repo.join("app.txt"), "line1\nline2\n")?;

@@ -1,3 +1,4 @@
+pub mod work;
 use serde::{Deserialize, Serialize};
 use web_time::{SystemTime, UNIX_EPOCH};
 
@@ -247,6 +248,11 @@ pub struct WorkspaceSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceDeltaRef {
+    /// BLAKE3 over the transferable content, excluding branch and remote metadata.
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
+    pub has_bundle: bool,
     #[serde(default)]
     pub source_node: EndpointId,
     #[serde(default)]
@@ -1047,6 +1053,10 @@ pub struct NativeStateRef {
 /// Complete durable payload streamed over Iroh when moving a session between nodes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MigrationBundle {
+    #[serde(default)]
+    pub task: Option<work::Task>,
+    #[serde(default)]
+    pub reviews: Vec<work::Review>,
     pub from_node: EndpointId,
     pub from_node_name: String,
     pub session: SessionSummary,
@@ -1063,6 +1073,8 @@ pub struct MigrationBundle {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MigrationAck {
+    #[serde(default)]
+    pub workspace: String,
     pub session_id: SessionId,
     pub new_generation: u64,
     pub last_seq: u64,
@@ -1285,6 +1297,9 @@ pub fn normalize_config_value(raw: Option<String>) -> Option<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcRequest {
+    Work {
+        action: work::WorkOp,
+    },
     Pair {
         token: String,
         node_name: String,
@@ -1511,6 +1526,7 @@ impl RpcRequest {
     /// Exhaustively classifies whether an authenticated RPC requires mutation permissions (`PeerRole::can_mutate`).
     pub fn is_mutating(&self) -> bool {
         match self {
+            Self::Work { action } => action.mutates(),
             Self::Pair { .. }
             | Self::LanPairPropose { .. }
             | Self::LanPairApprove { .. }
@@ -1558,6 +1574,9 @@ impl RpcRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcResponse {
+    Work {
+        result: serde_json::Value,
+    },
     Ok,
     Error {
         message: String,

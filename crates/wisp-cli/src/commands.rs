@@ -643,7 +643,7 @@ pub async fn cmd_move(
         )
         .await?;
     let mode = if ack.tier1_teleported {
-        "full context"
+        "native resume"
     } else {
         "transcript"
     };
@@ -676,7 +676,7 @@ pub async fn cmd_drain(
     } else {
         for ack in &report.moved {
             let mode = if ack.tier1_teleported {
-                "full context"
+                "native resume"
             } else {
                 "transcript"
             };
@@ -690,13 +690,13 @@ pub async fn cmd_drain(
         }
         if report.failed.is_empty() {
             println!(
-                "Moved {} session(s) from @{} -> @{}. Safe to close your laptop.",
+                "Moved {} session(s) from @{} -> @{}.",
                 report.moved.len(),
                 report.from_node_name,
                 report.target_node_name
             );
         } else {
-            println!(
+            anyhow::bail!(
                 "Moved {} session(s), {} failed.",
                 report.moved.len(),
                 report.failed.len()

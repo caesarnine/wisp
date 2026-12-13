@@ -250,6 +250,46 @@ impl Store {
         Ok(summary)
     }
 
+    /// Read/write versioned work records in the same WAL as the session data.
+    pub fn work_value<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let v: Option<String> = self
+            .lock_conn()
+            .query_row(
+                "SELECT value_json FROM kv_settings WHERE key=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v.map(|s| serde_json::from_str(&s)).transpose()?)
+    }
+
+    pub fn edit_work<T, F>(&self, key: &str, edit: F) -> Result<T>
+    where
+        T: Default + serde::Serialize + serde::de::DeserializeOwned,
+        F: FnOnce(&mut T) -> Result<()>,
+    {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prev: Option<String> = tx
+            .query_row(
+                "SELECT value_json FROM kv_settings WHERE key=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut value = prev
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or_default();
+        edit(&mut value)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO kv_settings(key,value_json) VALUES(?1,?2)",
+            params![key, serde_json::to_string(&value)?],
+        )?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     pub fn get_settings(&self) -> Result<UserSettings> {
         let conn = self.lock_conn();
         let raw: Option<String> = conn
@@ -283,9 +323,18 @@ impl Store {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ts = now_ms();
+        if archived
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM approvals WHERE session_id=?1 AND status='pending')",
+                [session_id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            bail!("Resolve pending decisions before archiving this session");
+        }
         let arch_val: Option<i64> = if archived { Some(ts) } else { None };
         let changed = tx.execute(
-            "UPDATE sessions SET archived_at_ms = ?1, updated_at_ms = ?2 WHERE session_id = ?3",
+            "UPDATE sessions SET archived_at_ms = ?1, updated_at_ms = ?2 WHERE session_id = ?3 AND state NOT IN ('migrating','moved')",
             params![arch_val, ts, session_id],
         )?;
         if changed == 0 {
@@ -329,7 +378,7 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ts = now_ms();
         let changed = tx.execute(
-            "UPDATE sessions SET title = ?1, updated_at_ms = ?2 WHERE session_id = ?3",
+            "UPDATE sessions SET title = ?1, updated_at_ms = ?2 WHERE session_id = ?3 AND state NOT IN ('migrating','moved')",
             params![title, ts, session_id],
         )?;
         if changed == 0 {
@@ -589,7 +638,7 @@ impl Store {
                      turn_started_at_ms = COALESCE(turn_started_at_ms, ?2),
                      archived_at_ms = NULL,
                      updated_at_ms = ?2
-                 WHERE session_id = ?3 AND state != 'moved'",
+                 WHERE session_id = ?3 AND state NOT IN ('moved','migrating')",
                 params![state.as_str(), ts, session_id],
             )?,
             SessionState::Idle | SessionState::Cold | SessionState::Failed | SessionState::Moved => {
@@ -598,12 +647,12 @@ impl Store {
                      SET state = ?1,
                          turn_started_at_ms = NULL,
                          updated_at_ms = ?2
-                     WHERE session_id = ?3 AND state != 'moved'",
+                     WHERE session_id = ?3 AND state NOT IN ('moved','migrating')",
                     params![state.as_str(), ts, session_id],
                 )?
             }
             _ => tx.execute(
-                "UPDATE sessions SET state = ?1, updated_at_ms = ?2 WHERE session_id = ?3 AND state != 'moved'",
+                "UPDATE sessions SET state = ?1, updated_at_ms = ?2 WHERE session_id = ?3 AND state NOT IN ('moved','migrating')",
                 params![state.as_str(), ts, session_id],
             )?,
         };
@@ -641,6 +690,43 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(res)
+    }
+
+    pub fn command_result(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let raw: Option<String> = self.lock_conn().query_row(
+            "SELECT payload_json FROM events WHERE session_id=?1 AND event_type='tool_call_output'
+             AND json_extract(payload_json,'$.call_id')=?2 ORDER BY seq DESC LIMIT 1",
+            params![session_id,run_id], |r|r.get(0)
+        ).optional()?;
+        match raw
+            .map(|s| serde_json::from_str::<EventKind>(&s))
+            .transpose()?
+        {
+            Some(EventKind::ToolCallOutput { output, .. }) => Ok(Some(output)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn task_artifacts(&self, thread_id: &str) -> Result<Vec<(String, EventKind)>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT e.session_id, e.payload_json FROM events e JOIN sessions s ON s.session_id=e.session_id
+             WHERE e.thread_id=?1 AND e.event_type='artifact_published' AND s.state!='moved'
+             ORDER BY e.timestamp_ms DESC LIMIT 200"
+        )?;
+        let mut rows = stmt.query([thread_id])?;
+        let mut artifacts = Vec::new();
+        while let Some(row) = rows.next()? {
+            artifacts.push((
+                row.get(0)?,
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+            ));
+        }
+        Ok(artifacts)
     }
 
     pub fn list_events_after(&self, session_id: &str, after_seq: u64) -> Result<Vec<EventRecord>> {
@@ -1084,7 +1170,7 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let mut stmt = tx.prepare(
-            "SELECT session_id, state FROM sessions WHERE state IN ('running', 'idle', 'waiting_approval', 'migrating')",
+            "SELECT session_id, state FROM sessions WHERE state IN ('running', 'idle', 'waiting_approval', 'migrating') AND NOT EXISTS (SELECT 1 FROM kv_settings WHERE key='move:' || sessions.session_id)",
         )?;
         let stale: Vec<(String, String)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1318,6 +1404,10 @@ impl Store {
             params![endpoint_id],
         )?;
         if deleted > 0 {
+            tx.execute(
+                "DELETE FROM kv_settings WHERE key=?1",
+                [format!("access:{endpoint_id}")],
+            )?;
             let _ = tx.execute(
                 "DELETE FROM session_directory WHERE owner_endpoint = ?1",
                 params![endpoint_id],
@@ -1329,25 +1419,33 @@ impl Store {
 
     // ── Session Directory (Multi-Node Location & Generation Routing) ─────────
 
-    /// Upsert a session's owner entry only if `generation` is >= the recorded generation.
+    /// Only remove a session still owned by the peer that announced its deletion.
+    pub fn forget_remote(&self, session_id: &str, owner: &str) -> Result<bool> {
+        Ok(self.lock_conn().execute(
+            "DELETE FROM session_directory WHERE session_id=?1 AND owner_endpoint=?2",
+            params![session_id, owner],
+        )? != 0)
+    }
+
     pub fn upsert_directory_summary(&self, summary: &SessionSummary) -> Result<()> {
         if summary.owner_node.is_empty() || summary.state == SessionState::Moved {
             return Ok(());
         }
         let conn = self.lock_conn();
-        let existing_gen: Option<i64> = conn
-            .query_row(
-                "SELECT generation FROM session_directory WHERE session_id = ?1",
-                params![summary.session_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(g) = existing_gen {
-            if (summary.generation as i64) < g {
+        let summary_json = serde_json::to_string(summary)?;
+        let previous: Option<(i64,i64,String)> = conn.query_row(
+            "SELECT generation, COALESCE(json_extract(summary_json,'$.last_seq'),0), owner_endpoint FROM session_directory WHERE session_id = ?1",
+            params![summary.session_id], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).optional()?;
+        if let Some((generation, seq, owner)) = previous {
+            if (summary.generation as i64) < generation
+                || (summary.generation as i64 == generation
+                    && (summary.owner_node != owner || (summary.last_seq as i64) < seq))
+            {
                 return Ok(());
             }
         }
-        let summary_json = serde_json::to_string(summary)?;
+
         conn.execute(
             "INSERT INTO session_directory (
                 session_id, owner_endpoint, generation, thread_id, driver, state, summary_json, updated_at_ms
@@ -1452,6 +1550,51 @@ impl Store {
         Ok((row, events, pending_inbox))
     }
 
+    pub fn begin_move(&self, target: &str, bundle: &MigrationBundle) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let s = &bundle.session;
+        if tx.execute(
+            "UPDATE sessions SET state='migrating' WHERE session_id=?1 AND generation=?2
+            AND last_seq=?3 AND updated_at_ms=?4 AND state IN ('idle','cold','failed')
+            AND NOT EXISTS(SELECT 1 FROM inbox WHERE session_id=?1 AND status='delivering')
+            AND NOT EXISTS(SELECT 1 FROM approvals WHERE session_id=?1 AND status='pending')",
+            params![
+                s.session_id,
+                s.generation as i64,
+                s.last_seq as i64,
+                s.updated_at_ms
+            ],
+        )? != 1
+        {
+            bail!("session changed during preflight, retry when idle");
+        }
+        tx.execute(
+            "INSERT INTO kv_settings(key,value_json) VALUES(?1,?2)",
+            params![
+                format!("move:{}", s.session_id),
+                serde_json::to_string(&(target, bundle))?
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn abort_move(&self, id: &str) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM kv_settings WHERE key=?1",
+            [format!("move:{id}")],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET state='cold' WHERE session_id=?1 AND state='migrating'",
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn tombstone_moved_session(
         &self,
         session_id: &str,
@@ -1466,6 +1609,14 @@ impl Store {
              SET state = 'moved', moved_to_endpoint = ?1, generation = ?2, updated_at_ms = ?3
              WHERE session_id = ?4",
             params![target_node, new_generation as i64, ts, session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM kv_settings WHERE key=?1",
+            [format!("move:{session_id}")],
+        )?;
+        tx.execute(
+            "DELETE FROM inbox WHERE session_id=?1 AND status='pending'",
+            [session_id],
         )?;
         let sum = fetch_summary_tx(&tx, session_id)?
             .ok_or_else(|| anyhow!("session {session_id} missing when tombstoning"))?;
@@ -1499,6 +1650,14 @@ impl Store {
             )
             .optional()?;
         if let Some(g) = existing_gen {
+            let previous: String = tx.query_row(
+                "SELECT state FROM sessions WHERE session_id=?1",
+                [&bundle.session.session_id],
+                |r| r.get(0),
+            )?;
+            if previous != "moved" {
+                bail!("destination already owns this session");
+            }
             if (new_generation as i64) <= g {
                 bail!(
                     "stale migration rejected: incoming gen {} <= existing gen {}",
@@ -1516,6 +1675,7 @@ impl Store {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'cold', NULL, ?12, ?13, ?14, ?15, ?16, ?17, NULL)
              ON CONFLICT(session_id) DO UPDATE SET
                 generation = excluded.generation,
+                title = excluded.title, thread_id = excluded.thread_id, driver = excluded.driver,
                 native_session_id = excluded.native_session_id,
                 model = excluded.model,
                 effort = excluded.effort,
@@ -1617,9 +1777,26 @@ impl Store {
         summary.owner_node = target_node_id.to_string();
         summary.owner_name = target_node_name.to_string();
 
-        tx.commit()?;
-
+        if let Some(task) = &bundle.task {
+            if task.anchor == summary.session_id {
+                tx.execute(
+                    "INSERT OR REPLACE INTO kv_settings(key,value_json) VALUES(?1,?2)",
+                    params![
+                        format!("task:{}", summary.thread_id),
+                        serde_json::to_string(task)?
+                    ],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO kv_settings(key,value_json) VALUES(?1,?2)",
+            params![
+                format!("reviews:{}", summary.session_id),
+                serde_json::to_string(&bundle.reviews)?
+            ],
+        )?;
         let ack = MigrationAck {
+            workspace: resolved_workspace.to_owned(),
             session_id: summary.session_id.clone(),
             new_generation,
             last_seq: summary.last_seq,
@@ -1627,6 +1804,14 @@ impl Store {
             target_node_name: target_node_name.to_string(),
             tier1_teleported: imported_native_id.is_some(),
         };
+        tx.execute(
+            "INSERT OR REPLACE INTO kv_settings(key,value_json) VALUES(?1,?2)",
+            params![
+                format!("receipt:{}:{new_generation}", summary.session_id),
+                serde_json::to_string(&ack)?
+            ],
+        )?;
+        tx.commit()?;
         Ok((ack, summary, emitted))
     }
 }
@@ -1666,6 +1851,9 @@ fn append_event_tx(
     let Some((thread_id, generation, last_seq, state)) = row else {
         bail!("session {session_id} not found");
     };
+    if state == "migrating" {
+        bail!("session {session_id} has a pending handoff");
+    }
     if state == "moved" {
         bail!("session {session_id} has moved to another node (read-only tombstone)");
     }

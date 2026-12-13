@@ -1,3 +1,6 @@
+import { useWork } from "../work/context";
+import { TaskPanel } from "../work/TaskPanel";
+import { Decisions, MachineInfo, Projects, TaskBar } from "../work/Navigation";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   driverShortTag,
@@ -80,10 +83,7 @@ function MobileInboxCard({
   const [swipeDx, setSwipeDx] = useState(0);
 
   const events = eventsBySession.get(session.session_id) || [];
-  const fallbackSubtitle = inMachineView
-    ? repoName || formatStateLabel(session.state).toLowerCase()
-    : [repoName, session.owner_name ? `@${session.owner_name}` : ""].filter(Boolean).join(" · ") ||
-      formatStateLabel(session.state).toLowerCase();
+  const fallbackSubtitle = repoName || formatStateLabel(session.state).toLowerCase();
   const subtitle =
     bucket === "working"
       ? getLatestActivityLabel(session, events) || fallbackSubtitle
@@ -163,7 +163,7 @@ function MobileInboxCard({
               )}
             </span>
             <span className="text-[11px] w-mono w-muted shrink-0">
-              {driverShortTag(session.driver)}
+              {!inMachineView && <span className="inline-block max-w-20 truncate align-bottom">@{session.owner_name} · </span>} {driverShortTag(session.driver)}
             </span>
           </div>
         </button>
@@ -219,6 +219,7 @@ function MobileInboxCard({
 
 /* Voice-First + New Dispatch Sheet (mounted at root so it never blind-dispatches) */
 export function MobileNewDispatchSheet() {
+  const { machines } = useWork();
   const {
     info,
     settings,
@@ -301,6 +302,7 @@ export function MobileNewDispatchSheet() {
   const launch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (launching || !resolvedDriver) return;
+    if (!hostPeers.some(p => p.endpoint_id === resolvedNode && (p.is_local || p.online))) return showToast("Select an online machine.");
     setLaunching(true);
     try {
       const trimmed = prompt.trim();
@@ -389,13 +391,13 @@ export function MobileNewDispatchSheet() {
         <div className="grid grid-cols-2 gap-2">
           <select
             value={resolvedNode}
-            onChange={(e) => setNodeId(e.target.value)}
+            onChange={(e) => {setNodeId(e.target.value); setWorkspace("");}}
             className="w-input h-10 text-[16px]"
             aria-label="Machine"
           >
             {hostPeers.map((p) => (
-              <option key={p.endpoint_id} value={p.endpoint_id}>
-                @{p.label}
+              <option key={p.endpoint_id} value={p.endpoint_id} disabled={!(p.online || p.is_local)}>
+                @{p.label}{p.online || p.is_local ? " " + (machines.get(p.endpoint_id)?.profile.capabilities.join(" · ") ?? "") : " · offline"}
               </option>
             ))}
           </select>
@@ -882,7 +884,8 @@ export function MobileShell() {
         )}
 
         {/* Thread Timeline */}
-        <Timeline compactMobile />
+        <TaskBar />
+        <Timeline key={"timeline-" + activeSession.session_id} compactMobile />
 
         {/* Thumb-Zone Utility Bar right above Composer */}
         <div
@@ -929,7 +932,7 @@ export function MobileShell() {
         </div>
 
         {/* 16px Mobile Composer */}
-        <Composer mobile />
+        <Composer key={"composer-" + activeSession.session_id} mobile />
 
         {configSheetOpen && <MobileConfigSheet onClose={() => setConfigSheetOpen(false)} />}
 
@@ -940,12 +943,12 @@ export function MobileShell() {
               className="flex items-center justify-between px-2.5 h-12 border-b shrink-0 safe-top"
               style={{ borderColor: "var(--w-border)", background: "var(--w-bg-elev)" }}
             >
-              <div className="flex items-center gap-1">
-                {(["diff", "terminal", "preview", "inspect"] as WorkbenchTab[]).map((t) => (
+              <div className="flex items-center gap-1 overflow-x-auto">
+                {(["task", "diff", "terminal", "preview", "inspect"] as WorkbenchTab[]).filter(t => t !== "inspect" || inspectTarget).map((t) => (
                   <button
                     key={t}
                     type="button"
-                    onClick={() => setToolsSheetTab(t)}
+                    onClick={() => { setToolsSheetTab(t); openWorkbench(t); }}
                     className="px-2.5 h-8 rounded-md text-xs font-medium capitalize"
                     style={{
                       background: toolsSheetTab === t ? "var(--w-bg-active)" : "transparent",
@@ -969,6 +972,7 @@ export function MobileShell() {
               </button>
             </div>
             <div className="flex-1 flex flex-col min-h-0">
+              {toolsSheetTab === "task" && <TaskPanel />}
               {toolsSheetTab === "diff" && <DiffPanel mobile />}
               {toolsSheetTab === "terminal" && <TerminalPanel />}
               {toolsSheetTab === "preview" && <PreviewPanel />}
@@ -1034,7 +1038,7 @@ export function MobileShell() {
           <div className="flex items-center gap-2">
             <WispLogo size={22} />
             <span className="text-base font-semibold tracking-tight">
-              {viewMode === "machine" ? "Machines" : "Inbox"}
+              {viewMode === "machine" ? "Machines" : viewMode === "project" ? "Projects" : "Inbox"}
             </span>
           </div>
           <div className="flex items-center gap-1">
@@ -1088,7 +1092,7 @@ export function MobileShell() {
           )}
         </div>
 
-        <div className="grid grid-cols-2 w-segment text-[12.5px]">
+        <div className="grid grid-cols-3 w-segment text-[12.5px]">
           <button
             type="button"
             onClick={() => setViewMode("status")}
@@ -1097,6 +1101,8 @@ export function MobileShell() {
           >
             Inbox
           </button>
+          <button type="button" onClick={() => setViewMode("project")}
+            data-active={viewMode === "project"} className="w-segment-item py-1">Projects</button>
           <button
             type="button"
             onClick={() => setViewMode("machine")}
@@ -1135,8 +1141,9 @@ export function MobileShell() {
 
       {/* Scrollable Inbox / Machines Feed */}
       <div className="flex-1 overflow-y-auto px-3.5 pt-3 pb-24 space-y-5">
-        {viewMode === "status" ? (
+        {viewMode === "project" ? <Projects /> : viewMode === "status" ? (
           <>
+            <Decisions />
             {renderSection("needs_you", "Needs you", inbox.buckets.needs_you, "var(--w-amber)")}
             {renderSection("ready", "Ready", inbox.buckets.ready, "var(--w-blue)")}
             {renderSection("working", "Working", inbox.buckets.working, "var(--w-green)")}
@@ -1196,6 +1203,7 @@ export function MobileShell() {
                     </div>
                     <span className="text-[11.5px] w-mono w-muted">{entries.length}</span>
                   </div>
+                  <MachineInfo peer={peer} />
                   {entries.length > 0 ? (
                     <div className="space-y-2">
                       {entries.map((entry) => (

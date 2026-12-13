@@ -106,8 +106,21 @@ export function getChildRowsForParent(
   const rows: ChildRowItem[] = [];
 
   // 1. Linked sessions spawned via wisp_spawn (parent_session_id === parentId)
+  const byId = new Map(allSessions.map(s => [s.session_id,s]));
   const linked = allSessions
-    .filter((s) => s.parent_session_id === parentId && !s.archived_at_ms)
+    .filter(s => {
+      if (s.archived_at_ms || s.session_id === parentId || byId.get(parentId)?.archived_at_ms) return false;
+      let parent = s.parent_session_id;
+      const seen = new Set<string>();
+      while (parent && !seen.has(parent)) {
+        if (parent === parentId) return true;
+        seen.add(parent);
+        const ancestor = byId.get(parent);
+        if (!ancestor || ancestor.archived_at_ms) break;
+        parent = ancestor.parent_session_id;
+      }
+      return false;
+    })
     .sort((a, b) => a.updated_at_ms - b.updated_at_ms);
 
   for (const s of linked) {
@@ -128,7 +141,8 @@ export function getChildRowsForParent(
     rows.push({ kind: "subagent", subagent: sub });
   }
 
-  return rows;
+  const priority = (child: ChildRowItem) => childNeedsAttention(child) ? 0 : childIsWorking(child) ? 1 : 2;
+  return rows.sort((a,b) => priority(a) - priority(b));
 }
 
 export function childNeedsAttention(child: ChildRowItem): boolean {
@@ -146,12 +160,10 @@ export function classifySessionBucket(
   children: ChildRowItem[],
   unreadDoneIds: Set<string>
 ): InboxBucket {
+  if (session.pending_approvals > 0 || session.state === "waiting_approval") return "needs_you";
   if (session.archived_at_ms) return "archived";
 
-  const selfNeeds =
-    session.pending_approvals > 0 ||
-    session.state === "waiting_approval" ||
-    session.state === "failed";
+  const selfNeeds = session.state === "failed";
   const anyChildNeeds = children.some(childNeedsAttention);
 
   if (selfNeeds || anyChildNeeds) return "needs_you";
@@ -164,7 +176,8 @@ export function classifySessionBucket(
     return "working";
   }
 
-  if (unreadDoneIds.has(session.session_id)) return "ready";
+  if (unreadDoneIds.has(session.session_id) ||
+      children.some(c => c.kind === "linked" && unreadDoneIds.has(c.session.session_id))) return "ready";
 
   return "open";
 }
@@ -222,7 +235,8 @@ export function buildInboxEntries(
 
   // Top-level sessions are those without a parent OR whose parent no longer exists
   const topLevel = all.filter(
-    (s) => !s.parent_session_id || !sessionIds.has(s.parent_session_id)
+    (s) => !s.parent_session_id || !sessionIds.has(s.parent_session_id) ||
+      Boolean(sessionsMap.get(s.parent_session_id)?.archived_at_ms) || Boolean(s.archived_at_ms)
   );
 
   const buckets: Record<InboxBucket, InboxGroupEntry[]> = {

@@ -87,6 +87,15 @@ impl Supervisor {
     }
 
     pub(super) async fn mark_client_subscriber_connected(&self, endpoint_id: &str) {
+        if self
+            .store
+            .get_peer_role(endpoint_id)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.hosts_sessions())
+        {
+            return;
+        }
         let mut counts = self.client_subscribers.lock().await;
         let entry = counts.entry(endpoint_id.to_string()).or_insert(0);
         *entry += 1;
@@ -94,7 +103,10 @@ impl Supervisor {
         drop(counts);
 
         if became_online {
-            self.online_peers.write().await.insert(endpoint_id.to_string());
+            self.online_peers
+                .write()
+                .await
+                .insert(endpoint_id.to_string());
             if let Ok(Some(mut peer)) = self.store.get_peer(endpoint_id) {
                 peer.online = true;
                 peer.last_seen_ms = Some(now_ms());
@@ -172,16 +184,15 @@ impl Supervisor {
                     label: node_name,
                     role,
                     is_local: false,
-                    online: true,
+                    online: false,
                     addr_json: Some(addr_json),
                     drivers,
                     last_seen_ms: Some(now_ms()),
                 };
                 self.store.upsert_peer(&peer)?;
-                self.online_peers.write().await.insert(node_id.clone());
-                let _ = self.bus.send(WsServerMessage::PeerUpdated {
-                    peer: peer.clone(),
-                });
+                let _ = self
+                    .bus
+                    .send(WsServerMessage::PeerUpdated { peer: peer.clone() });
                 if peer.role.hosts_sessions() {
                     self.ensure_peer_watcher(node_id).await;
                 }
@@ -193,18 +204,31 @@ impl Supervisor {
     }
 
     pub(super) async fn resolve_peer_query(&self, query: &str) -> Result<Option<PeerInfo>> {
-        if query.eq_ignore_ascii_case("local")
-            || query.eq_ignore_ascii_case(&self.node_name)
-            || query == self.node_id
-            || self.node_id.starts_with(query)
-        {
+        let query = query.trim();
+        if query.is_empty() {
+            bail!("empty machine name");
+        }
+        if query.eq_ignore_ascii_case("local") || query == self.node_id {
             return Ok(None);
         }
-        let peer = self
-            .store
-            .find_peer_by_name_or_id(query)?
-            .ok_or_else(|| anyhow!("unknown node/peer '{query}'"))?;
-        Ok(Some(peer))
+        let peers = self.store.list_peers()?;
+        if let Some(p) = peers.iter().find(|p| p.endpoint_id == query) {
+            return Ok(Some(p.clone()));
+        }
+        let local = query.eq_ignore_ascii_case(&self.node_name) || self.node_id.starts_with(query);
+        let mut found = peers
+            .into_iter()
+            .filter(|p| p.label.eq_ignore_ascii_case(query) || p.endpoint_id.starts_with(query));
+        let first = found.next();
+        if found.next().is_some() || (local && first.is_some()) {
+            bail!("ambiguous node '{query}', use its full ID");
+        }
+        if local {
+            return Ok(None);
+        }
+        first
+            .map(Some)
+            .ok_or_else(|| anyhow!("unknown node/peer '{query}'"))
     }
 
     pub(super) async fn call_remote(&self, peer_id: &str, req: RpcRequest) -> Result<RpcResponse> {
@@ -264,6 +288,7 @@ impl Supervisor {
         let sup = Arc::clone(self);
         tokio::spawn(async move {
             let mut shutdown = sup.subscribe_shutdown();
+            let mut retry_secs = 3;
             loop {
                 if *shutdown.borrow() {
                     break;
@@ -276,83 +301,103 @@ impl Supervisor {
                     break;
                 };
 
-                match net
-                    .call_peer(&peer.endpoint_id, peer.addr_json.as_deref(), RpcRequest::NodeStatus)
-                    .await
-                {
-                    Ok(RpcResponse::NodeStatus { info, sessions }) => {
+                // Subscribe first so that updates racing the snapshot are buffered on the stream.
+                let connect = async {
+                    let stream = net
+                        .open_subscription(&peer_id, peer.addr_json.as_deref())
+                        .await?;
+                    let status = net
+                        .call_peer(&peer_id, peer.addr_json.as_deref(), RpcRequest::NodeStatus)
+                        .await?;
+                    Ok::<_, anyhow::Error>((stream, status))
+                };
+                let connected = tokio::select! {
+                    _ = shutdown.changed() => break,
+                    res = tokio::time::timeout(Duration::from_secs(15), connect) => res,
+                };
+                match connected {
+                    Ok(Ok((mut stream, RpcResponse::NodeStatus { info, sessions }))) => {
+                        if !sup.store.is_peer_authorized(&peer_id).unwrap_or(false) {
+                            break;
+                        }
+                        retry_secs = 3;
                         peer.label = info.node_name;
                         peer.drivers = info.drivers;
                         peer.last_seen_ms = Some(now_ms());
                         peer.online = true;
                         let _ = sup.store.upsert_peer(&peer);
                         sup.online_peers.write().await.insert(peer_id.clone());
-                        let _ = sup.bus.send(WsServerMessage::PeerUpdated { peer: peer.clone() });
+                        let _ = sup
+                            .bus
+                            .send(WsServerMessage::PeerUpdated { peer: peer.clone() });
                         for s in sessions {
-                            if s.state != SessionState::Moved {
+                            if s.state != SessionState::Moved && s.owner_node == peer_id {
                                 let _ = sup.store.upsert_directory_summary(&s);
-                                let _ = sup.bus.send(WsServerMessage::SessionUpdated { session: s });
+                                let _ =
+                                    sup.bus.send(WsServerMessage::SessionUpdated { session: s });
                             }
                         }
 
-                        let (tx, mut rx) = mpsc::channel::<WsServerMessage>(256);
-                        let sup_fwd = Arc::clone(&sup);
-                        let peer_id_fwd = peer_id.clone();
-                        let fwd_task = tokio::spawn(async move {
-                            while let Some(msg) = rx.recv().await {
-                                match &msg {
-                                    WsServerMessage::SessionUpdated { session } => {
-                                        if session.state != SessionState::Moved {
-                                            let _ = sup_fwd.store.upsert_directory_summary(session);
-                                        }
-                                        let _ = sup_fwd.bus.send(msg);
+                        loop {
+                            let msg = tokio::select! {
+                                _ = shutdown.changed() => break,
+                                result = stream.next_message() => match result {
+                                    Ok(msg) => msg,
+                                    Err(_) => break,
+                                },
+                            };
+                            match &msg {
+                                WsServerMessage::SessionUpdated { session } => {
+                                    if session.owner_node != peer_id {
+                                        continue;
                                     }
-                                    WsServerMessage::SessionDeleted { session_id } => {
-                                        let _ = sup_fwd.store.delete_session(session_id);
-                                        let _ = sup_fwd.bus.send(msg);
+                                    if session.state != SessionState::Moved {
+                                        let _ = sup.store.upsert_directory_summary(session);
                                     }
-                                    WsServerMessage::DriversUpdated { drivers } => {
-                                        if let Ok(Some(mut p)) = sup_fwd.store.get_peer(&peer_id_fwd)
-                                        {
-                                            p.drivers = drivers.clone();
-                                            p.online = true;
-                                            p.last_seen_ms = Some(now_ms());
-                                            let _ = sup_fwd.store.upsert_peer(&p);
-                                            let _ = sup_fwd
-                                                .bus
-                                                .send(WsServerMessage::PeerUpdated { peer: p });
-                                        }
-                                    }
-                                    WsServerMessage::Event { .. } => {
-                                        let _ = sup_fwd.bus.send(msg);
-                                    }
-                                    _ => {}
+                                    let _ = sup.bus.send(msg);
                                 }
-                            }
-                        });
-
-                        tokio::select! {
-                            _ = shutdown.changed() => {
-                                fwd_task.abort();
-                                break;
-                            }
-                            _ = net.subscribe_peer(&peer.endpoint_id, peer.addr_json.as_deref(), tx) => {
-                                fwd_task.abort();
+                                WsServerMessage::SessionDeleted { session_id } => {
+                                    if sup
+                                        .store
+                                        .forget_remote(session_id, &peer_id)
+                                        .unwrap_or(false)
+                                    {
+                                        let _ = sup.bus.send(msg);
+                                    }
+                                }
+                                WsServerMessage::DriversUpdated { drivers } => {
+                                    if let Ok(Some(mut p)) = sup.store.get_peer(&peer_id) {
+                                        p.drivers = drivers.clone();
+                                        p.online = true;
+                                        p.last_seen_ms = Some(now_ms());
+                                        let _ = sup.store.upsert_peer(&p);
+                                        let _ =
+                                            sup.bus.send(WsServerMessage::PeerUpdated { peer: p });
+                                    }
+                                }
+                                WsServerMessage::Event { .. } => {
+                                    let _ = sup.bus.send(msg);
+                                }
+                                _ => {}
                             }
                         }
                     }
-                    Ok(_) | Err(_) => {
+                    _ => {
                         debug!(peer = %peer_id, "peer currently unreachable; will retry");
                     }
                 }
 
                 sup.online_peers.write().await.remove(&peer_id);
+                if !sup.store.is_peer_authorized(&peer_id).unwrap_or(false) {
+                    break;
+                }
                 peer.online = false;
                 let _ = sup.bus.send(WsServerMessage::PeerUpdated { peer });
                 tokio::select! {
                     _ = shutdown.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(retry_secs)) => {}
                 }
+                retry_secs = (retry_secs * 2).min(30);
             }
             sup.watched_peers.lock().await.remove(&peer_id);
         });
@@ -409,5 +454,4 @@ impl Supervisor {
             }
         });
     }
-
 }

@@ -73,10 +73,13 @@ export class HttpTransport implements WispTransport {
   private retryTimer: number | null = null;
   private retryDelay = 1000;
   private closedByCaller = false;
-  private activeSub: { sessionId: string; afterSeq: number } | null = null;
 
   getAuthStatus(): Promise<RemoteAuthStatus | null> {
     return api<RemoteAuthStatus>("/api/auth/status").catch(() => null);
+  }
+
+  work<T>(nodeId: string, action: Record<string, unknown>) {
+    return api<T>("/api/work", { method: "POST", body: JSON.stringify({node_id: nodeId, action}) });
   }
 
   getInfo(): Promise<NodeInfo> {
@@ -230,7 +233,7 @@ export class HttpTransport implements WispTransport {
   drainSessions(body: {
     target_node: string;
     workspace_hint?: string | null;
-  }): Promise<{ moved: unknown[]; failed: unknown[]; target_node_name: string }> {
+  }): Promise<{ moved: unknown[]; failed: { session_id: string; title: string; error: string }[]; target_node_name: string }> {
     return api("/api/drain", {
       method: "POST",
       body: JSON.stringify(body),
@@ -455,21 +458,14 @@ export class HttpTransport implements WispTransport {
       this.ws = ws;
 
       ws.onopen = () => {
+        if (this.ws !== ws || this.closedByCaller) return;
         this.retryDelay = 1000;
         ws.send(JSON.stringify({ type: "subscribe_all" }));
-        if (this.activeSub) {
-          ws.send(
-            JSON.stringify({
-              type: "subscribe_session",
-              session_id: this.activeSub.sessionId,
-              after_seq: this.activeSub.afterSeq,
-            })
-          );
-        }
         handlers.onOpen();
       };
 
       ws.onmessage = (evt) => {
+        if (this.ws !== ws || this.closedByCaller) return;
         try {
           const msg = JSON.parse(String(evt.data)) as WsServerMessage;
           handlers.onMessage(msg);
@@ -479,6 +475,7 @@ export class HttpTransport implements WispTransport {
       };
 
       ws.onclose = () => {
+        if (this.ws !== ws || this.closedByCaller) return;
         handlers.onClose();
         if (this.closedByCaller) return;
         const delay = this.retryDelay;
@@ -503,15 +500,6 @@ export class HttpTransport implements WispTransport {
         this.ws = null;
       }
     };
-  }
-
-  subscribeSession(sessionId: string, afterSeq: number): void {
-    this.activeSub = { sessionId, afterSeq };
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(
-        JSON.stringify({ type: "subscribe_session", session_id: sessionId, after_seq: afterSeq })
-      );
-    }
   }
 
   openSessionPty(sessionId: string, cols: number, rows: number, cb: PtyCallbacks): PtyConnection {

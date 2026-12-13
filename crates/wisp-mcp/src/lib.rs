@@ -194,7 +194,7 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "wisp_list_peers",
-            "description": "List all paired Iroh nodes (names, endpoint IDs, online status, available drivers) and active agent sessions across the fleet.",
+            "description": "List all paired Iroh nodes (names, endpoint IDs, online status, available drivers, declared capabilities, agent observations) and active agent sessions across the fleet.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -208,12 +208,23 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name":"wisp_update_knowledge",
+            "description":"Record a short observation about this machine for future agents. Do not include credentials or private data. Observations do not grant access.",
+            "inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}
+        }),
+        json!({
+            "name":"wisp_run",
+            "description":"Start one command in a session workspace in this task. Requires explicit destination command access. Pass its run_id instead of argv to retrieve status and output. Arguments are logged. Never pass secrets.",
+            "inputSchema":{"type":"object","properties":{"session_id":{"type":"string"},"argv":{"type":"array","items":{"type":"string"}},"run_id":{"type":"string"}},"required":["session_id"],"oneOf":[{"required":["argv"]},{"required":["run_id"]}],"additionalProperties":false}
+        }),
+        json!({
             "name": "wisp_spawn",
             "description": "Spawn a new durable peer agent session on the local node or any paired remote node. Set attach_workspace=true to pack and transfer your uncommitted git diff and untracked files peer-to-peer over Iroh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "node": { "type": "string", "description": "Target node name or EndpointId prefix (omit for local node)" },
+                    "node": { "type": "string", "description": "Target node name or EndpointId prefix (defaults to local unless capabilities are requested)" },
+                    "required_capabilities": { "type": "array", "items": {"type":"string"}, "description":"Require all declared labels and a ready driver. Omit node to choose a unique online match." },
                     "driver": { "type": "string", "description": "Agent driver: claude, codex, antigravity, pi, acp, or mock" },
                     "model": { "type": "string", "description": "Optional model ID or alias for the agent driver (e.g., sonnet, opus, gpt-5.4, gemini-4-neon, gemini-pro-orchestrator)" },
                     "effort": { "type": "string", "description": "Optional reasoning/thinking effort level (e.g., low, medium, high, max, xhigh)" },

@@ -5,6 +5,17 @@ pub struct SupervisorRpc(pub Arc<Supervisor>);
 
 #[async_trait]
 impl RpcHandler for SupervisorRpc {
+    async fn peer_access(&self, id: &str) -> wisp_proto::work::PeerAccess {
+        self.0
+            .access(id)
+            .unwrap_or_else(|_| wisp_proto::work::PeerAccess {
+                workspace: false,
+                terminal: false,
+                tunnel: false,
+                ..Default::default()
+            })
+    }
+
     async fn authorize_subscriber(&self, remote_id: &str) -> bool {
         self.0.store.is_peer_authorized(remote_id).unwrap_or(false)
     }
@@ -97,14 +108,15 @@ impl SupervisorRpc {
                     label: node_name,
                     role,
                     is_local: false,
-                    online: true,
+                    online: false,
                     addr_json: clean_addr,
                     drivers,
                     last_seen_ms: Some(now),
                 };
                 sup.store.upsert_peer(&peer)?;
-                sup.online_peers.write().await.insert(remote_id.clone());
-                let _ = sup.bus.send(WsServerMessage::PeerUpdated { peer: peer.clone() });
+                let _ = sup
+                    .bus
+                    .send(WsServerMessage::PeerUpdated { peer: peer.clone() });
                 // Only actively poll & subscribe to daemon peers that host sessions.
                 if peer.role.hosts_sessions() {
                     sup.ensure_peer_watcher(remote_id).await;
@@ -207,13 +219,12 @@ impl SupervisorRpc {
                     label: node_name.clone(),
                     role: PeerRole::Owner,
                     is_local: false,
-                    online: true,
+                    online: false,
                     addr_json: Some(addr_json),
                     drivers,
                     last_seen_ms: Some(now_ms()),
                 };
                 sup.store.upsert_peer(&peer)?;
-                sup.online_peers.write().await.insert(remote_id.clone());
                 let _ = sup.bus.send(WsServerMessage::PeerUpdated { peer });
                 let _ = sup.bus.send(WsServerMessage::LanPairResolved {
                     request_id,
@@ -249,9 +260,14 @@ impl SupervisorRpc {
                         "peer '{remote_id}' has read-only viewer role and cannot perform mutating operations"
                     );
                 }
-                sup.online_peers.write().await.insert(remote_id.clone());
+                if !sup.access(&remote_id)?.permits(&other) {
+                    bail!("operation denied by the destination machine's policy");
+                }
 
                 match other {
+                    RpcRequest::Work { action } => Ok(RpcResponse::Work {
+                        result: sup.work_local(&remote_id, action).await?,
+                    }),
                     RpcRequest::NodeStatus => Ok(RpcResponse::NodeStatus {
                         info: sup.node_info(),
                         sessions: sup.list_local_sessions()?,
@@ -420,9 +436,14 @@ impl SupervisorRpc {
                     } => Ok(RpcResponse::Blob {
                         attachment: sup.upload_blob_base64(&name, &mime, &data_base64).await?,
                     }),
-                    RpcRequest::MigrateSession { bundle } => Ok(RpcResponse::Migrated {
-                        ack: sup.accept_migrated_session(bundle).await?,
-                    }),
+                    RpcRequest::MigrateSession { bundle } => {
+                        if bundle.from_node != remote_id {
+                            bail!("invalid handoff sender");
+                        }
+                        Ok(RpcResponse::Migrated {
+                            ack: sup.accept_migrated_session(bundle).await?,
+                        })
+                    }
                     RpcRequest::RequestMove {
                         session_id,
                         target_node,

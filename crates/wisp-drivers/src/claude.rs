@@ -1529,12 +1529,15 @@ async fn parse_claude_frame(
                     cost_usd: val.get("total_cost_usd").and_then(Value::as_f64),
                 }
             });
-            let stop_reason = val
-                .get("stop_reason")
-                .and_then(Value::as_str)
-                .or_else(|| val.get("subtype").and_then(Value::as_str))
-                .unwrap_or("end_turn")
-                .to_string();
+            let stop_reason = if is_error {
+                "failed"
+            } else {
+                val.get("stop_reason")
+                    .and_then(Value::as_str)
+                    .or_else(|| val.get("subtype").and_then(Value::as_str))
+                    .unwrap_or("end_turn")
+            }
+            .to_string();
             let _ = tx
                 .send(DriverEvent::TurnCompleted {
                     turn_id: state.active_turn.clone(),

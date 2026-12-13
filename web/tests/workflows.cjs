@@ -1,0 +1,200 @@
+// Run with a current debug build of wisp and Playwright available to Node.
+const { chromium } = require("playwright");
+const { mkdtempSync, writeFileSync, mkdirSync, rmSync } = require("node:fs");
+const { spawn, execFileSync } = require("node:child_process");
+const { join, resolve } = require("node:path");
+const { tmpdir } = require("node:os");
+const { createServer } = require("node:net");
+const { setTimeout: delay } = require("node:timers/promises");
+const assert = require("node:assert/strict");
+const tmp = mkdtempSync(join(tmpdir(), "wisp-work-"));
+const repo = join(tmp, "repo");
+mkdirSync(repo);
+writeFileSync(join(repo, "report.txt"), "example");
+const children = [];
+const binary = resolve(__dirname, "../../target/debug/wisp");
+async function api(url, body) {
+  const response = await fetch(url, body ? {
+    method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body),
+  } : {});
+  if (!response.ok) throw new Error(url + " " + await response.text());
+  return response.json();
+}
+async function daemon(name) {
+  const server = createServer();
+  await new Promise(ok => server.listen(0, "127.0.0.1", ok));
+  const addr = "127.0.0.1:" + server.address().port;
+  await new Promise(ok => server.close(ok));
+  const home = join(tmp,name);
+  mkdirSync(home);
+  const proc = spawn(binary, ["daemon","--local-only","--bind",addr,"--node-name",name,"--db",join(home,"db")],
+    {cwd:repo, env:{HOME:home, PATH:"/usr/bin:/bin"},stdio:["ignore","ignore","inherit"]});
+  children.push(proc);
+  const url = "http://" + addr;
+  for (let i=0; i<150 && proc.exitCode === null; ++i) {
+    await delay(100);
+    const info = await api(url + "/api/info").catch(() => null);
+    if (info) return {url, ...info};
+  }
+  throw new Error("Could not start isolated daemon " + name);
+}
+let browser;
+let page;
+const shot = name => process.env.WISP_SHOTS && page.screenshot({path:join(process.env.WISP_SHOTS,name+".png")});
+async function exercise() {
+  const laptop = await daemon("laptop");
+  const cluster = await daemon("staging");
+  const { ticket } = await api(laptop.url+"/api/pair", {role:"server"});
+  await api(cluster.url+"/api/join", {ticket});
+  const cli = (...args) => JSON.parse(execFileSync(binary, ["--daemon", cluster.url, ...args],
+    {env:{HOME:tmp,PATH:"/usr/bin:/bin"},encoding:"utf8"}));
+  assert.equal(cli("profile","--description","Staging worker").profile.description,"Staging worker");
+  assert.equal(cli("access",laptop.node_id.slice(0,14)).commands,false);
+  assert.equal(cli("access",laptop.node_id,"--allow","commands").commands,true);
+  const create = props => api(laptop.url+"/api/sessions", {
+    driver:"mock", workspace:{path:repo}, permission_mode:"ask", ...props,
+  });
+  const root = await create({title:"Trace slow requests"});
+  const child = await create({title:"Inspect logs", thread_id:root.thread_id, parent_session_id:root.session_id});
+  const remote = await create({title:"Check database", thread_id:root.thread_id, parent_session_id:child.session_id,
+    node_id:cluster.node_id, initial_prompt:"Run a deploy check"});
+  browser = await chromium.launch({executablePath:process.env.CHROME_BIN, headless:true});
+  // Render a long edit against the pending test decision without authorizing
+  // the fixture. The unmodified request is handled in the desktop test below.
+  const phone = await browser.newPage({viewport:{width:393,height:852}, isMobile:true, hasTouch:true});
+  phone.setDefaultTimeout(8000);
+  const oldText = Array.from({length: 31}, (_, i) => "old line " + i).join("\n");
+  const newText = "a".repeat(240) + "\n" + Array.from({length:60}, (_, i) => "new line " + i).join("\n");
+  await phone.route("**/api/sessions/" + remote.session_id + "/approvals", async route => {
+    const response = await route.fetch();
+    const approvals = await response.json();
+    await route.fulfill({response, json: approvals.map(a => ({
+      ...a, tool:"Edit", summary:"report.txt", prompt_kind:{kind:"tool_permission"},
+      args:{ file_path:join(repo,"report.txt"), old_string:oldText, new_string:newText, replace_all:true },
+    }))});
+  });
+  await phone.goto(laptop.url);
+  await phone.locator(".w-decisions button").first().click();
+  const preview = phone.getByRole("region", {name:"Proposed changes"});
+  await preview.waitFor();
+  assert.match(await preview.textContent(), /Replace all matches/);
+  assert.match(await preview.textContent(), /old line 30/);
+  assert.match(await preview.textContent(), /new line 59/);
+  assert(await preview.evaluate(el => [el, ...el.querySelectorAll("div")].every(d => d.scrollWidth <= d.clientWidth + 1)));
+  await phone.getByRole("button",{name:"Raw JSON"}).click();
+  await phone.getByRole("button",{name:"Hide JSON"}).waitFor();
+  await phone.close();
+  page = await browser.newPage({viewport:{width:1440,height:900}});
+  const errors = [];
+  page.on("pageerror", err => { errors.push(err); console.error(err); });
+  page.setDefaultTimeout(8000);
+  const button = name => page.getByRole("button", {name,exact:true});
+  const text = name => page.getByText(name, {exact:true}).first();
+  await page.goto(laptop.url);
+  await text("Trace slow requests").click();
+  await page.locator(".w-decisions button").waitFor();
+  await shot("inbox");
+  await page.locator(".w-decisions button").click();
+  await page.locator("dialog").getByText("Allow once",{exact:true}).click();
+  await page.locator("dialog").waitFor({state:"detached"});
+  assert.match(await page.locator(".w-agents button[aria-current=true]").first().innerText(), /laptop/);
+  const tabs = page.locator(".w-task-bar .w-agents button");
+  const composer = page.locator("main textarea").last();
+  await composer.fill("local draft only");
+  const image = await page.locator("main").screenshot();
+  await page.locator('main input[type=file]').first().setInputFiles({name:"local.png",mimeType:"image/png",buffer:image});
+  await tabs.nth(1).click();
+  assert.equal(await composer.inputValue(),"");
+  assert.equal(await button("Remove image").count(),0);
+  await tabs.first().click();
+  await button("Remove image").waitFor();
+  assert.equal(await composer.inputValue(),"local draft only");
+  await button("Remove image").click();
+  await button("Machines").first().click();
+  await page.locator(".w-profile").last().click();
+  await page.getByLabel("Capabilities").fill("staging-db-read, arm64");
+  await button("Save profile").click();
+  await text("Saved").waitFor();
+  await page.keyboard.press("Escape");
+  await button("Task").first().click();
+  await button("Edit task").click();
+  await page.getByLabel("Project",{exact:true}).fill("Checkout");
+  await page.getByLabel("Next steps").fill("Compare traces");
+  await page.getByLabel("Pin in project").check();
+  await button("Save task").click();
+  await button("Capture revision").click();
+  await page.getByLabel("Review notes").fill("Reproduced on laptop");
+  await button("Record result").click();
+  await text("Reproduced on laptop").waitFor();
+  await page.getByLabel("Artifact file").fill("report.txt");
+  await button("Publish").click();
+  await text("report.txt").waitFor();
+  await button("Projects").click();
+  await page.waitForTimeout(200);
+  await shot("task");
+  await button("Continue with another agent").click();
+  await page.getByLabel("Required capability").selectOption("staging-db-read");
+  assert.equal(await page.getByRole("combobox",{name:"Machine",exact:true}).inputValue(), cluster.node_id);
+  const models = page.getByRole("combobox",{name:"Model",exact:true});
+  assert.match(await models.locator("option").first().innerText(), /Automatic.*Mock Balanced/);
+  await models.selectOption("mock-deep");
+  await page.getByLabel("Required capability").selectOption("");
+  await page.getByRole("combobox",{name:"Machine",exact:true}).selectOption(laptop.node_id);
+  assert.equal(await models.inputValue(), "");
+  await page.getByLabel("Required capability").selectOption("staging-db-read");
+  await models.selectOption("mock-fast");
+  assert.match(await page.getByLabel("Context and instructions").inputValue(),/Compare traces/);
+  await page.getByRole("combobox",{name:"Workspace",exact:true}).selectOption("copy");
+  await page.getByRole("textbox",{name:"Destination folder"}).fill(repo);
+  await page.getByLabel("Session name").fill("Remote validation");
+  await page.getByLabel("Context and instructions").fill("Compare traces");
+  await shot("continue");
+  await button("Start agent").click();
+  await page.locator("dialog").waitFor({state:"detached"});
+  const spawned = (await api(cluster.url+"/api/sessions")).find(s => s.title === "Remote validation");
+  assert.equal(spawned.model, "mock-fast");
+  assert.equal(spawned.thread_id,root.thread_id);
+  assert.equal(spawned.owner_node,remote.owner_node);
+  assert.notEqual(spawned.workspace_path, repo);
+  await tabs.first().click();
+  assert.equal(await composer.inputValue(), "local draft only");
+  assert.equal(await page.locator("main").getByText("Linked Sessions", {exact:true}).count(), 1);
+  assert.doesNotMatch(await page.locator("main").innerText(), /Compare traces/);
+  await button("More session actions").click();
+  await text("Move to machine…").click();
+  await button("Check destination").click();
+  await button("Move session").click();
+  await text('Move "Trace slow requests"').waitFor({state:"hidden"});
+  const moved = (await api(cluster.url+"/api/sessions")).find(s => s.session_id === root.session_id);
+  assert.equal(moved.generation,2);
+  const migration = page.locator(".w-transfer").filter({hasText:"Moved from laptop to staging"}).last();
+  await migration.locator("summary").waitFor();
+  assert.equal(await migration.locator("div").isVisible(),false);
+  await migration.locator("summary").click();
+  assert.match(await migration.innerText(),/Session migrated from/);
+  await page.setViewportSize({width:390,height:844});
+  await page.reload();
+  await text("Checkout").waitFor();
+  await text("Trace slow requests").click();
+  await shot("mobile");
+  await page.locator(".w-task-bar button").first().click();
+  await text("Compare traces").waitFor();
+  await shot("mobile-task");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  assert.deepEqual(errors,[]);
+  console.log("CLI profiles and permissions, nested decisions, draft isolation, task notes, reviews, artifacts, remote continuation, move and phone layout passed");
+}
+exercise().catch(async err => {
+  console.error(err);
+  if (page) {
+    console.error((await page.locator("body").innerText()).slice(-1200));
+    await shot("failure");
+  }
+  process.exitCode=1;
+}).finally(async () => {
+  await browser?.close();
+  for (const child of children) {
+    if (child.exitCode === null && child.kill()) await new Promise(ok => child.once("exit",ok));
+  }
+  rmSync(tmp,{recursive:true,force:true});
+});

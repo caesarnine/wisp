@@ -52,6 +52,12 @@ impl Supervisor {
             materialize_workspace_delta(&blobs, &delta_clone, &dest, hint_owned.as_deref())
         })
         .await??;
+        if !delta.revision.is_empty() && mat.mode != "delta_bundle" {
+            let received = self.pack_local_workspace(&mat.path).await?;
+            if received.revision != delta.revision {
+                bail!("workspace content differs after transfer, refusing to start an agent");
+            }
+        }
         if let Ok(canon) = std::fs::canonicalize(&mat.path) {
             mat.path = canon;
         }
@@ -80,11 +86,9 @@ impl Supervisor {
         rel_or_abs_path: &str,
         confine_to_workspace: bool,
     ) -> Result<BlobAttachment> {
-        let row = self
-            .store
-            .get_session(session_id)?
-            .ok_or_else(|| anyhow!("session {session_id} not found locally"))?;
-        let ws_root = PathBuf::from(&row.summary.workspace_path);
+        let lock = self.session_wake_lock(session_id).await;
+        let _guard = lock.lock().await;
+        let ws_root = PathBuf::from(self.local_work_session(session_id)?.workspace_path);
         let raw_path = PathBuf::from(rel_or_abs_path);
         let full_path = if raw_path.is_absolute() {
             raw_path
@@ -193,11 +197,9 @@ impl Supervisor {
         &self,
         session_id: &str,
     ) -> Result<WorkspacePushResult> {
-        let row = self
-            .store
-            .get_session(session_id)?
-            .ok_or_else(|| anyhow!("session {session_id} not found"))?;
-        let ws = PathBuf::from(row.summary.workspace_path);
+        let lock = self.session_wake_lock(session_id).await;
+        let _guard = lock.lock().await;
+        let ws = PathBuf::from(self.local_work_session(session_id)?.workspace_path);
         tokio::task::spawn_blocking(move || push_workspace_branch(&ws)).await?
     }
 
@@ -237,13 +239,13 @@ impl Supervisor {
         body: Option<String>,
         draft: bool,
     ) -> Result<WorkspacePrResult> {
-        let row = self
-            .store
-            .get_session(session_id)?
-            .ok_or_else(|| anyhow!("session {session_id} not found"))?;
-        let ws = PathBuf::from(row.summary.workspace_path);
-        tokio::task::spawn_blocking(move || create_workspace_pr(&ws, &title, body.as_deref(), draft))
-            .await?
+        let lock = self.session_wake_lock(session_id).await;
+        let _guard = lock.lock().await;
+        let ws = PathBuf::from(self.local_work_session(session_id)?.workspace_path);
+        tokio::task::spawn_blocking(move || {
+            create_workspace_pr(&ws, &title, body.as_deref(), draft)
+        })
+        .await?
     }
 
     pub async fn workspace_files_routed(
@@ -319,11 +321,9 @@ impl Supervisor {
         message: String,
         paths: Vec<String>,
     ) -> Result<WorkspaceCommitResult> {
-        let row = self
-            .store
-            .get_session(session_id)?
-            .ok_or_else(|| anyhow!("session {session_id} not found"))?;
-        let ws = PathBuf::from(row.summary.workspace_path);
+        let lock = self.session_wake_lock(session_id).await;
+        let _guard = lock.lock().await;
+        let ws = PathBuf::from(self.local_work_session(session_id)?.workspace_path);
         tokio::task::spawn_blocking(move || commit_workspace_changes(&ws, &message, &paths)).await?
     }
 
@@ -357,11 +357,9 @@ impl Supervisor {
         session_id: &str,
         path: Option<String>,
     ) -> Result<()> {
-        let row = self
-            .store
-            .get_session(session_id)?
-            .ok_or_else(|| anyhow!("session {session_id} not found"))?;
-        let ws = PathBuf::from(row.summary.workspace_path);
+        let lock = self.session_wake_lock(session_id).await;
+        let _guard = lock.lock().await;
+        let ws = PathBuf::from(self.local_work_session(session_id)?.workspace_path);
         tokio::task::spawn_blocking(move || revert_workspace_changes(&ws, path.as_deref())).await?
     }
 

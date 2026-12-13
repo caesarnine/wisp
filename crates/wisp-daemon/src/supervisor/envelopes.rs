@@ -80,7 +80,7 @@ impl Supervisor {
             workspace_ref,
             attachments: vec![],
             hop_count: 1,
-            expires_at_ms: now_ms() + 15 * 60 * 1000,
+            expires_at_ms: now_ms() + 24 * 60 * 60 * 1000,
         };
 
         self.store
@@ -140,12 +140,18 @@ impl Supervisor {
             TargetRef::Role { .. } => bail!("role-based routing not yet implemented"),
         };
 
+        let lock = self.session_wake_lock(&target_session).await;
+        let receiving = lock.lock().await;
         let target = self
             .store
             .get_session(&target_session)?
             .ok_or_else(|| anyhow!("target session {target_session} not found"))?;
+        if target.summary.state == SessionState::Migrating {
+            bail!("handoff in progress");
+        }
         if target.summary.state == SessionState::Moved {
             if let Some(new_owner) = target.summary.moved_to_endpoint {
+                drop(receiving);
                 self.call_remote(&new_owner, RpcRequest::DeliverEnvelope { envelope })
                     .await?;
                 return Ok(());
@@ -188,7 +194,11 @@ impl Supervisor {
         )?;
         self.emit_local(recv_ev, recv_sum);
 
-        if matches!(target.summary.state, SessionState::Cold | SessionState::Idle) {
+        drop(receiving);
+        if matches!(
+            target.summary.state,
+            SessionState::Cold | SessionState::Idle
+        ) {
             self.drain_inbox(&target_session).await?;
         }
         Ok(())
@@ -201,7 +211,11 @@ impl Supervisor {
             .ok_or_else(|| anyhow!("session {session_id} not found"))?;
         if matches!(
             row.summary.state,
-            SessionState::Running | SessionState::WaitingApproval | SessionState::Moved
+            SessionState::Running
+                | SessionState::Failed
+                | SessionState::WaitingApproval
+                | SessionState::Moved
+                | SessionState::Migrating
         ) {
             return Ok(());
         }

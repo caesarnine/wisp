@@ -495,7 +495,10 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
           label: k.label || null,
         });
         break;
-      case "error":
+      case "error": {
+        // Older Codex sessions can contain both notifications for the same failure.
+        const last = raw.at(-1);
+        if (last?.kind === "error" && last.message === k.message) break;
         raw.push({
           key: `err:${ev.seq}`,
           kind: "error",
@@ -504,6 +507,7 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
         });
         prevSignificantType = "error";
         break;
+      }
       case "migration_note":
         raw.push({
           key: `note:${ev.seq}`,
@@ -603,7 +607,7 @@ function BlobImageThumb({
 }
 
 /* Transport-aware artifact download link */
-function ArtifactLink({
+export function ArtifactLink({
   name,
   blobHash,
   mime,
@@ -1045,7 +1049,93 @@ function SchemaFormCard({
   );
 }
 
-function ApprovalDock({ session, approvals }: { session: SessionSummary; approvals: PendingApproval[] }) {
+function ApprovalPreview({ approval, workspace }: { approval: PendingApproval; workspace: string }) {
+  const args = approval.args;
+  const diff = useMemo(() => args && typeof args === "object"
+    ? buildEditInlineDiff(args as Record<string, unknown>, undefined, true) : null, [args]);
+  if (!args || typeof args !== "object") return null;
+  if ("command" in args) {
+    const cmd = typeof args.command === "string" ? args.command
+      : Array.isArray(args.command) ? JSON.stringify(args.command) : "";
+    if (cmd) return <div className="w-approval-edit" role="region" aria-label="Proposed command">
+      <pre tabIndex={0} className="w-approval-code w-mono whitespace-pre-wrap p-2.5">{cmd}</pre>
+      {"cwd" in args && typeof args.cwd === "string" && <div className="px-2 pb-2 w-muted">{args.cwd}</div>}
+    </div>;
+  }
+  if (!diff) return null;
+  const prefix = workspace.replace(/\/$/, "") + "/";
+  const path = diff.filePath.startsWith(prefix) ? diff.filePath.slice(prefix.length) : diff.filePath;
+  const replaceAll = "replace_all" in args && args.replace_all === true;
+  return <div className="w-approval-edit" role="region" aria-label="Proposed changes">
+    {(path !== approval.summary || replaceAll) && <div className="px-2 py-1.5 font-medium w-text-secondary">
+      {path}{replaceAll ? " · Replace all matches" : ""}
+    </div>}
+    <div className="w-approval-code w-mono" tabIndex={0}>
+      {diff.lines.map(({kind, text}, i) =>
+        <div key={i} className={"w-diff-row-" + kind}>
+          <span aria-hidden="true">{kind === "del" ? "−" : kind === "add" ? "+" : " "}</span>
+          <span>{text}</span>
+        </div>)}
+    </div>
+  </div>;
+}
+
+function MigrationNote({ text }: { text: string }) {
+  // Keep diagnostics and historical notes available, including fallback reasons.
+  const moved = /^Session migrated from '(.+?)' to '(.+?)' \(gen \d+\)/.exec(text);
+  let summary = "";
+  if (moved) summary = "Moved from " + moved[1] + " to " + moved[2];
+  else if (text.startsWith("Materialized git worktree at ")) summary = "Received workspace changes";
+  else if (text.startsWith("Isolated git worktree created at ")) summary = "Created isolated workspace";
+  if (!summary) return <span>{text}</span>;
+  const resumed = text.includes("native session restored");
+  return <details className="w-transfer">
+    <summary>{summary}{resumed ? " · Session restored" : moved ? " · Checkpoint" : ""}</summary>
+    <div>{text}</div>
+  </details>;
+}
+
+function RetryTurn({ session, events }: { session: SessionSummary; events: EventRecord[] }) {
+  const { getPeerDrivers, updateSessionConfig, sendPrompt, showToast } = useStore();
+  const [busy, setBusy] = useState(false);
+  const [model, setModel] = useState(session.model ?? "");
+  const driver = getPeerDrivers(session.owner_node).find(d => d.name === session.driver);
+  const prompt = events.findLast(e => e.kind.type === "prompt_accepted")?.kind;
+  // A received agent message must never be re-sent as an operator instruction.
+  if (prompt?.type !== "prompt_accepted" || prompt.source.session_id ||
+    prompt.source.label !== "operator" || parseInjectedEnvelopePrompt(prompt.text) || session.pending_approvals) return null;
+  const options = driver?.models ?? [];
+  const automatic = options.find(m => m.is_default);
+  async function retry() {
+    if (busy || prompt?.type !== "prompt_accepted") return;
+    setBusy(true);
+    try {
+      if (model !== (session.model ?? "")) {
+        await updateSessionConfig(session.session_id, { model: model || null, effort: null });
+      } else if (!model && session.driver === "codex") {
+        // Refresh an automatic choice after login or account changes.
+        await updateSessionConfig(session.session_id, { model: null });
+      }
+      await sendPrompt(session.session_id, prompt.text, "follow_up", prompt.attachments);
+    } catch (err) {
+      showToast((err as Error).message);
+    } finally { setBusy(false); }
+  }
+  return <div className="mt-3 flex flex-wrap gap-2 items-center text-[var(--w-text)]">
+    {options.length > 0 && <select aria-label="Retry model" className="w-input min-w-0 max-w-full"
+      disabled={busy} value={model} onChange={e => setModel(e.target.value)}>
+      <option value="">Automatic{automatic ? " · " + formatModelDisplay(driver, automatic.id) : ""}</option>
+      {session.model && !options.some(m => m.id === session.model) && <option value={session.model}>{session.model}</option>}
+      {options.map(m => <option key={m.id} value={m.id}>{formatModelDisplay(driver, m.id)}</option>)}
+    </select>}
+    <button type="button" className="w-btn w-btn-primary" disabled={busy} onClick={retry}>
+      {busy ? "Retrying…" : "Retry prompt"}
+    </button>
+  </div>;
+}
+
+export function ApprovalDock({ session, approvals, standalone }: { session: SessionSummary; approvals: PendingApproval[]; standalone?: boolean }) {
+  const [error, setError] = useState("");
   const { resolveApproval, showToast } = useStore();
   const [denyNoteId, setDenyNoteId] = useState<string | null>(null);
   const [denyReason, setDenyReason] = useState("");
@@ -1061,7 +1151,8 @@ function ApprovalDock({ session, approvals }: { session: SessionSummary; approva
       setDenyNoteId(null);
       setDenyReason("");
     } catch (err) {
-      showToast(`Approval failed: ${(err as Error).message}`);
+      if (standalone) setError((err as Error).message);
+      else showToast(`Approval failed: ${(err as Error).message}`);
     } finally {
       setBusyId(null);
     }
@@ -1073,13 +1164,14 @@ function ApprovalDock({ session, approvals }: { session: SessionSummary; approva
 
   return (
     <div
-      id="approval-dock"
+      id={standalone ? undefined : "approval-dock"}
       className="px-4 py-2.5 space-y-2 border-t shrink-0"
       style={{
         borderColor: hasInteractiveOnly ? "var(--w-accent-border)" : "var(--w-amber-border)",
         background: hasInteractiveOnly ? "var(--w-accent-soft)" : "var(--w-amber-soft)",
       }}
     >
+      {error && <p role="alert">{error}</p>}
       {approvals.map((a) => {
         const pk = a.prompt_kind;
         const borderCol =
@@ -1134,9 +1226,10 @@ function ApprovalDock({ session, approvals }: { session: SessionSummary; approva
                   </button>
                 </div>
 
+                <ApprovalPreview approval={a} workspace={session.workspace_path} />
                 {rawOpenId === a.approval_id && (
                   <pre
-                    className="text-[11.5px] w-mono p-2.5 rounded overflow-x-auto max-h-40 border"
+                    className="text-[11.5px] w-mono p-2.5 rounded whitespace-pre-wrap [overflow-wrap:anywhere] overflow-auto max-h-40 border"
                     style={{ background: "var(--w-code-bg)", borderColor: "var(--w-border)" }}
                   >
                     {JSON.stringify(a.args, null, 2)}
@@ -1247,6 +1340,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
   const approvals = approvalsBySession.get(sessionId) || [];
 
   const blocks = useMemo(() => buildTimelineBlocks(events), [events]);
+  const failure = activeSession?.state === "failed" ? blocks.findLast(b => b.kind === "error") : null;
   const usage = useMemo(() => computeSessionUsage(events, activeSession), [events, activeSession]);
   const childRows = useMemo(
     () =>
@@ -2009,14 +2103,18 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
                   className="rounded-lg border px-3.5 py-2.5 text-xs whitespace-pre-wrap flex items-start gap-2"
                 >
                   <AlertTriangle size={13} className="shrink-0 mt-0.5" />
-                  <span className="min-w-0 break-words">{b.message}</span>
+                  <div className="min-w-0 [overflow-wrap:anywhere]">
+                    {failure === b && <strong className="block mb-1">Turn failed</strong>}
+                    {b.message}
+                    {failure === b && <RetryTurn key={sessionId} session={activeSession} events={events} />}
+                  </div>
                 </div>
               );
             }
 
             return (
               <div key={b.key} style={dimStyle} className="text-xs w-muted text-center py-1">
-                {b.text}
+                <MigrationNote text={b.text} />
               </div>
             );
           })}

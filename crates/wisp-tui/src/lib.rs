@@ -485,7 +485,7 @@ fn handle_action_result(app: &mut App, act: ActionResult, ctx: &InputCtx<'_>) {
                         app.select_session_id(next_id.clone());
                         input::load_if_needed(app, &next_id, ctx);
                     } else {
-                        app.active_session_id = None;
+                        app.clear_selection();
                     }
                 }
                 app.set_toast(format!("Archived \"{title}\" · ^X u to undo"), false);
@@ -609,12 +609,7 @@ fn handle_ws_notice(app: &mut App, notice: WsNotice, ctx: &InputCtx<'_>) {
                     }
                 }
                 if is_apr {
-                    let after_seq = app
-                        .events
-                        .get(&sid)
-                        .and_then(|v| v.last())
-                        .map(|e| e.seq)
-                        .unwrap_or(0);
+                    let after_seq = app.history_cursor(&sid);
                     api::spawn_load_session_details(ctx.api.clone(), ctx.tx.clone(), sid, after_seq);
                 }
             }
@@ -1806,6 +1801,22 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
                 assert!(content.contains("src/lib.rs"));
             }
         }
+    }
+
+    #[test]
+    fn session_switch_preserves_private_drafts() {
+        let mut app = App::new("http://127.0.0.1:7420".into());
+        app.select_session_id("local".into());
+        app.composer = state::TextInput::new("local only");
+        app.composer_comments.push(state::DiffCommentChip {
+            file: "a".into(), line: 1, snippet: String::new(), note: "review".into(),
+        });
+        app.select_session_id("remote".into());
+        assert!(app.composer_comments.is_empty());
+        assert!(app.composer.text.is_empty());
+        app.select_session_id("local".into());
+        assert_eq!(app.composer.text, "local only");
+        assert_eq!(app.composer_comments.len(), 1);
     }
 
     #[test]

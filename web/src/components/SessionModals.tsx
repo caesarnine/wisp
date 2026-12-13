@@ -62,6 +62,8 @@ export function SessionModals() {
   const [val3, setVal3] = useState("");
   const [flag, setFlag] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [check, setCheck] = useState<{target:string;kind:string;workspace?:string;base?:string;bytes?:number;revision?:string}>();
+  const [report, setReport] = useState("");
 
   const session = useMemo(() => {
     if (!activeModal) return null;
@@ -73,6 +75,8 @@ export function SessionModals() {
   useEffect(() => {
     setBusy(false);
     setFlag(false);
+    setCheck(undefined);
+    setReport("");
     if (!activeModal) return;
     if (activeModal.kind === "rename" && session) {
       setVal1(session.title);
@@ -107,7 +111,7 @@ export function SessionModals() {
       setVal1(activeModal.toSessionId || others[0]?.session_id || "");
       setVal2("");
     }
-  }, [activeModal, diffBySession, session, sessions, hostPeers]);
+  }, [activeModal]);
 
   if (!activeModal) return null;
   const close = () => setActiveModal(null);
@@ -204,6 +208,12 @@ export function SessionModals() {
             if (!val1 || busy) return;
             setBusy(true);
             try {
+              if (!check) {
+                setCheck(await transport.work(session.owner_node, {
+                  op:"preflight", session_id:session.session_id, target:val1, workspace:val2.trim() || null,
+                }));
+                return;
+              }
               const ack = await transport.moveSession(session.session_id, {
                 target_node: val1,
                 workspace_hint: val2.trim() || null,
@@ -214,6 +224,7 @@ export function SessionModals() {
               );
               close();
             } catch (err) {
+              setCheck(undefined);
               showToast(`Move failed: ${(err as Error).message}`);
             } finally {
               setBusy(false);
@@ -227,7 +238,7 @@ export function SessionModals() {
             <>
               <div className="space-y-1">
                 <label className="text-xs w-muted block">Target machine</label>
-                <select value={val1} onChange={(e) => setVal1(e.target.value)} className="w-input">
+                <select value={val1} disabled={busy} onChange={(e) => { setCheck(undefined); setVal1(e.target.value); }} className="w-input">
                   {candidates.map((p) => (
                     <option key={p.endpoint_id} value={p.endpoint_id}>
                       @{p.label} {p.is_local || p.online ? "(online)" : "(offline)"}
@@ -245,8 +256,8 @@ export function SessionModals() {
                   </div>
                   <div className="w-muted">
                     {tier1
-                      ? `${session.driver} native state + git delta will transfer losslessly to @${targetPeer.label}.`
-                      : `Conversation transcript + git delta will transfer to @${targetPeer.label}.`}
+                      ? `${session.driver} will try native resume with workspace changes on @${targetPeer.label}.`
+                      : `A conversation checkpoint and workspace changes will transfer to @${targetPeer.label}.`}
                   </div>
                 </div>
               )}
@@ -255,19 +266,25 @@ export function SessionModals() {
                 <input
                   type="text"
                   value={val2}
-                  onChange={(e) => setVal2(e.target.value)}
-                  placeholder="Auto-resolve or specify remote directory…"
+                  disabled={busy} onChange={(e) => { setCheck(undefined); setVal2(e.target.value); }}
+                  placeholder={session.workspace_path}
                   className="w-input w-mono"
                 />
               </div>
             </>
           )}
+          {check && <div className="w-work-block text-xs break-all" role="status">
+            <strong>Checked @{check.target} · {check.kind}</strong>
+            <p>{check.workspace}</p>
+            {check.bytes != null && <p>{(check.bytes/1024).toFixed(1)} KiB · {check.base?.slice(0,10) || "Folder"} · {check.revision?.slice(0,12)}</p>}
+            <p className="w-muted">Includes untracked files. Wisp checks the latest workspace again before moving.</p>
+          </div>}
           <div className="flex justify-end gap-2">
             <button type="button" onClick={close} className="w-btn w-btn-ghost">
               Cancel
             </button>
             <button type="submit" disabled={busy || !val1} className="w-btn w-btn-primary">
-              {busy ? "Moving…" : "Move session"}
+              {busy ? "Working…" : check ? "Move session" : "Check destination"}
             </button>
           </div>
         </form>
@@ -290,6 +307,11 @@ export function SessionModals() {
                 workspace_hint: val2.trim() || null,
               });
               await reloadControlPlane();
+              if (rep.failed.length) {
+                setReport([`Moved ${rep.moved.length} · ${rep.failed.length} need attention`,
+                  ...rep.failed.map(f => f.title + " — " + f.error)].join("\n"));
+                return;
+              }
               showToast(`Moved ${rep.moved.length} session(s) to @${rep.target_node_name}`);
               close();
             } catch (err) {
@@ -301,8 +323,9 @@ export function SessionModals() {
           className="space-y-3"
         >
           <p className="text-xs w-muted">
-            Hand off all active local sessions to a paired remote machine before closing your laptop.
+            Move unarchived sessions one at a time. Running agents and sessions waiting for a decision will stay here. Workspace transfers include untracked files.
           </p>
+          {report && <pre className="whitespace-pre-wrap overflow-auto max-h-48 text-xs" role="status">{report}</pre>}
           <select value={val1} onChange={(e) => setVal1(e.target.value)} className="w-input">
             {targets.map((p) => (
               <option key={p.endpoint_id} value={p.endpoint_id}>
@@ -564,6 +587,8 @@ export function SessionModals() {
       ["⌘F", "Search inside current thread"],
       ["e", "Archive active session (when not typing)"],
       ["Esc", "Close modal or stop active turn"],
+      ["!", "Review oldest pending decision"],
+      ["Alt + [ / ]", "Previous or next agent in task"],
       ["?", "Open this keyboard shortcut guide"],
     ];
     return (

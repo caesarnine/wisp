@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { driverShortTag, fuzzyScore } from "../api";
+import { useWork } from "../work/context";
 import { useStore } from "../store";
 import {
   Archive,
@@ -43,6 +44,7 @@ export function CommandPalette() {
     theme,
   } = useStore();
 
+  const { groups, pending, open, machines } = useWork();
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
 
@@ -56,6 +58,18 @@ export function CommandPalette() {
   const items = useMemo<PaletteItem[]>(() => {
     const out: PaletteItem[] = [];
 
+    for (const {session,approval} of pending) {
+      if (query && fuzzyScore([approval.summary,session.title,session.owner_name].join(" "), query) === null) continue;
+      out.push({id:"decision:" + approval.approval_id, label:approval.summary || approval.tool,
+        group:"Decisions", meta:"@" + session.owner_name, icon:<StatusGlyph kind="needs_you" size={13} />,
+        run:() => { setPaletteOpen(false); open({kind:"decision",id:approval.approval_id}); }});
+    }
+    if (query) for (const machine of machines.values()) {
+      if (fuzzyScore([machine.name,...machine.profile.capabilities].join(" "),query) === null) continue;
+      out.push({id:"machine:" + machine.node_id, group:"Machines", label:"@" + machine.name,
+        meta:machine.profile.capabilities.join(" · "), icon:<Server size={13} />,
+        run:() => { setPaletteOpen(false); open({kind:"machine",id:machine.node_id}); }});
+    }
     // Sessions (including linked child sessions!)
     const sorted = Array.from(sessions.values()).sort((a, b) => {
       const aArch = a.archived_at_ms ? 1 : 0;
@@ -65,7 +79,8 @@ export function CommandPalette() {
     });
 
     for (const s of sorted) {
-      const hay = `${s.title} ${s.driver} ${s.owner_name} ${s.session_id} ${s.workspace_path}`;
+      const task = groups.get(s.thread_id)?.task;
+      const hay = `${task?.title || ""} ${task?.project || ""} ${s.title} ${s.driver} ${s.owner_name} ${s.session_id} ${s.workspace_path}`;
       if (query && fuzzyScore(hay, query) === null) continue;
       const kind = s.archived_at_ms
         ? "archived"
@@ -194,14 +209,20 @@ export function CommandPalette() {
       },
     ];
 
+    if (activeSession) actions.unshift(
+      {id:"task",label:"Task overview",icon:<Server size={13} />,
+        run:() => {setPaletteOpen(false); toggleWorkbenchTab("task");}},
+      {id:"continue",label:"Continue with another agent",icon:<Plus size={13} />,
+        run:() => {setPaletteOpen(false); open({kind:"continue",id:activeSession.session_id});}},
+    );
     for (const a of actions) {
       if (query && fuzzyScore(`${a.label} ${a.meta || ""}`, query) === null) continue;
       out.push({ ...a, group: "Actions" });
     }
 
-    return out.slice(0, 18);
+    return out;
   }, [
-    activeSession,
+    activeSession, groups, pending, open, machines,
     archiveSession,
     compactSession,
     query,

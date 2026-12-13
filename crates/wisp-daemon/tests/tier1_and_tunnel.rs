@@ -102,6 +102,8 @@ const path = require("path");
 const readline = require("readline");
 
 const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("2.0.0 (Claude Code)"); process.exit(0); }
+if (args[0] === "auth") { console.log(JSON.stringify({loggedIn:true})); process.exit(0); }
 const resumeIdx = args.indexOf("--resume");
 const resumed = resumeIdx >= 0;
 const sessionId = resumed ? args[resumeIdx + 1] : "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -185,6 +187,7 @@ rl.on("line", (line) => {
     let laptop_repo = tmp.path().join("laptop_repo");
     std::fs::create_dir_all(&laptop_repo)?;
     run_git(&laptop_repo, &["init", "-q"])?;
+    run_git(&laptop_repo, &["config", "--local", "commit.gpgsign", "false"])?;
     run_git(&laptop_repo, &["config", "user.email", "dev@wisp.local"])?;
     run_git(&laptop_repo, &["config", "user.name", "Wisp Dev"])?;
     std::fs::write(laptop_repo.join("index.html"), "<h1>v1</h1>\n")?;

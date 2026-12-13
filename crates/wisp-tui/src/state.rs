@@ -680,6 +680,7 @@ pub struct App {
 
     pub composer: TextInput,
     pub composer_comments: Vec<DiffCommentChip>,
+    drafts: HashMap<SessionId, (TextInput, Vec<DiffCommentChip>)>,
     pub queued_prompts: HashMap<SessionId, Vec<String>>,
     pub last_archived: Option<(SessionId, String, Instant)>,
     pub pending_editor_launch: bool,
@@ -772,6 +773,7 @@ impl App {
             show_archived_sidebar: false,
             composer: TextInput::default(),
             composer_comments: Vec::new(),
+            drafts: HashMap::new(),
             queued_prompts: HashMap::new(),
             last_archived: None,
             pending_editor_launch: false,
@@ -872,7 +874,7 @@ impl App {
         if summary.state == SessionState::Moved {
             self.sessions.retain(|s| s.session_id != summary.session_id);
             if self.active_session_id.as_deref() == Some(summary.session_id.as_str()) {
-                self.active_session_id = self.sessions.first().map(|s| s.session_id.clone());
+                self.select_first();
             }
             return;
         }
@@ -881,13 +883,17 @@ impl App {
             .iter_mut()
             .find(|s| s.session_id == summary.session_id)
         {
+            if summary.generation < slot.generation ||
+                (summary.generation == slot.generation && summary.last_seq < slot.last_seq) {
+                return;
+            }
             *slot = summary;
         } else {
             self.sessions.push(summary);
         }
         self.sort_sessions();
         if self.active_session_id.is_none() {
-            self.active_session_id = self.sessions.first().map(|s| s.session_id.clone());
+            self.select_first();
         }
     }
 
@@ -900,11 +906,12 @@ impl App {
         self.diffs.remove(session_id);
         self.loaded_sessions.remove(session_id);
         if self.active_session_id.as_deref() == Some(session_id) {
-            self.active_session_id = self.sessions.first().map(|s| s.session_id.clone());
+            self.select_first();
             self.scroll_offset = 0;
             self.auto_follow = true;
             self.unseen_below = false;
         }
+        self.drafts.remove(session_id);
     }
 
     pub fn upsert_peer(&mut self, peer: PeerInfo) {
@@ -1051,9 +1058,28 @@ impl App {
 
     pub fn child_rows_for_parent(&self, parent_id: &str) -> Vec<SidebarRow> {
         let mut children: Vec<(InspectTarget, String, String, ChildStatus)> = Vec::new();
+        let parents: HashMap<_, _> = self
+            .sessions
+            .iter()
+            .filter(|s| s.archived_at_ms.is_none())
+            .map(|s| (s.session_id.as_str(), s.parent_session_id.as_deref()))
+            .collect();
         for s in &self.sessions {
-            if s.parent_session_id.as_deref() == Some(parent_id) && s.archived_at_ms.is_none() {
-                let status = if s.pending_approvals > 0 || s.state == SessionState::WaitingApproval {
+            let mut parent = s.parent_session_id.as_deref();
+            let mut seen = HashSet::new();
+            while let Some(id) = parent {
+                if id == parent_id || !seen.insert(id) {
+                    break;
+                }
+                parent = parents.get(id).copied().flatten();
+            }
+            if parent == Some(parent_id)
+                && s.session_id != parent_id
+                && s.archived_at_ms.is_none()
+                && parents.contains_key(parent_id)
+            {
+                let status = if s.pending_approvals > 0 || s.state == SessionState::WaitingApproval
+                {
                     ChildStatus::NeedsYou
                 } else if s.state == SessionState::Failed {
                     ChildStatus::Error
@@ -1073,7 +1099,11 @@ impl App {
                 children.push((
                     InspectTarget::Linked(s.session_id.clone()),
                     s.title.clone(),
-                    format!("⇄ {short_drv}"),
+                    if self.sessions.iter().any(|p| p.session_id == parent_id && p.owner_node != s.owner_node) {
+                        format!("⇄ {short_drv} @{}", s.owner_name.chars().take(8).collect::<String>())
+                    } else {
+                        format!("⇄ {short_drv}")
+                    },
                     status,
                 ));
             }
@@ -1104,7 +1134,18 @@ impl App {
         }
 
         let mut out = Vec::new();
-        let cap = 3usize;
+        children.sort_by_key(|(_, _, _, s)| match s {
+            ChildStatus::NeedsYou => 0,
+            ChildStatus::Error => 1,
+            ChildStatus::Working => 2,
+            ChildStatus::Done => 3,
+        });
+        let cap = 3usize.max(
+            children
+                .iter()
+                .filter(|(_, _, _, s)| matches!(s, ChildStatus::NeedsYou))
+                .count(),
+        );
         for (target, title, tag, status) in children.iter().take(cap) {
             out.push(SidebarRow::Child {
                 target: target.clone(),
@@ -1157,15 +1198,20 @@ impl App {
     /// Build grouped visual rows (Async Inbox, Machines, or Recent) with state-driven 1-row child trees.
     pub fn build_sidebar_rows(&self) -> Vec<SidebarRow> {
         let filtered = self.filtered_sessions();
-        let all_ids: HashSet<&str> = self.sessions.iter().map(|s| s.session_id.as_str()).collect();
+        let all_ids: HashSet<&str> = filtered
+            .iter()
+            .filter(|s| s.archived_at_ms.is_none())
+            .map(|s| s.session_id.as_str())
+            .collect();
         let top_level: Vec<&SessionSummary> = filtered
             .iter()
             .copied()
             .filter(|s| {
-                s.parent_session_id
-                    .as_deref()
-                    .map(|pid| !all_ids.contains(pid))
-                    .unwrap_or(true)
+                s.archived_at_ms.is_some()
+                    || s.parent_session_id
+                        .as_deref()
+                        .map(|pid| !all_ids.contains(pid))
+                        .unwrap_or(true)
             })
             .collect();
 
@@ -1179,7 +1225,7 @@ impl App {
                 let mut archived: Vec<&SessionSummary> = Vec::new();
 
                 for s in top_level {
-                    if s.archived_at_ms.is_some() {
+                    if s.archived_at_ms.is_some() && s.pending_approvals == 0 {
                         archived.push(s);
                         continue;
                     }
@@ -1575,12 +1621,46 @@ impl App {
         if out.trim().is_empty() { None } else { Some(out) }
     }
 
+    pub fn history_cursor(&self, session_id: &str) -> u64 {
+        let mut cursor = 0;
+        if let Some(events) = self.events.get(session_id) {
+            for event in events {
+                if event.seq != cursor + 1 { break; }
+                cursor = event.seq;
+            }
+        }
+        cursor
+    }
+
+    pub fn clear_selection(&mut self) {
+        if let Some(previous) = self.active_session_id.take() {
+            let draft = (std::mem::take(&mut self.composer), std::mem::take(&mut self.composer_comments));
+            if !draft.0.text.is_empty() || !draft.1.is_empty() {
+                self.drafts.insert(previous, draft);
+            }
+        }
+        self.history_idx = None;
+        self.history_draft.clear();
+        self.prompt_mode = PromptMode::FollowUp;
+        self.completion.close();
+    }
+
+    fn select_first(&mut self) {
+        if let Some(first) = self.sessions.first() {
+            self.select_session_id(first.session_id.clone());
+        } else {
+            self.clear_selection();
+        }
+    }
+
     pub fn select_session_id(&mut self, session_id: SessionId) {
         if self.active_session_id.as_deref() != Some(session_id.as_str()) {
             // Demote the previous session smoothly on switch-away so rows never jump mid-click.
             if let Some(prev) = self.active_session_id.clone() {
                 self.mark_session_seen(&prev, None);
             }
+            self.clear_selection();
+            (self.composer, self.composer_comments) = self.drafts.remove(&session_id).unwrap_or_default();
             self.active_session_id = Some(session_id.clone());
             self.scroll_offset = 0;
             self.auto_follow = true;

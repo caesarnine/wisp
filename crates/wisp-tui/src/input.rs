@@ -2674,12 +2674,7 @@ fn trigger_forward_latest_port(app: &mut App, ctx: &InputCtx<'_>) {
 }
 
 pub fn load_if_needed(app: &mut App, session_id: &str, ctx: &InputCtx<'_>) {
-    let after_seq = app
-        .events
-        .get(session_id)
-        .and_then(|evs| evs.last())
-        .map(|e| e.seq)
-        .unwrap_or(0);
+    let after_seq = app.history_cursor(session_id);
     api::spawn_load_session_details(
         ctx.api.clone(),
         ctx.tx.clone(),

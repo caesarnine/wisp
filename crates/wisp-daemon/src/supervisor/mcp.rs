@@ -16,7 +16,10 @@ impl Supervisor {
         }
     }
 
-    pub(crate) async fn prepare_mcp_injection(&self, session_id: &str) -> Option<McpInjectionContext> {
+    pub(crate) async fn prepare_mcp_injection(
+        &self,
+        session_id: &str,
+    ) -> Option<McpInjectionContext> {
         if !is_safe_id(session_id) {
             return None;
         }
@@ -53,8 +56,28 @@ impl Supervisor {
         })
     }
 
-
     // ── Scoped MCP Tool Execution (Called by `wisp mcp-bridge`) ──────────────
+
+    async fn online_profiles(self: &Arc<Self>, peers: &[PeerInfo]) -> Vec<Value> {
+        futures_util::future::join_all(
+            peers
+                .iter()
+                .filter(|p| p.online && p.role.hosts_sessions())
+                .map(|peer| async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        self.work_on(&peer.endpoint_id, wisp_proto::work::WorkOp::Describe),
+                    )
+                    .await
+                    .ok()?
+                    .ok()
+                }),
+        )
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+    }
 
     pub async fn execute_mcp_tool(
         self: &Arc<Self>,
@@ -81,22 +104,106 @@ impl Supervisor {
             "wisp_list_peers" => {
                 let peers = self.list_peers().await?;
                 let sessions = self.list_sessions()?;
+                let profiles = self.online_profiles(&peers).await;
                 Ok(json!({
+                    "profiles":profiles,
                     "local_node": self.node_name,
                     "peers": peers,
                     "sessions": sessions,
                 }))
             }
+            "wisp_update_knowledge" => Ok(json!(self.learn(
+                &caller.summary,
+                args["text"].as_str().context("text required")?
+            )?)),
+            "wisp_run" => {
+                if !caller.policy.can_spawn {
+                    bail!("this session cannot start peer commands");
+                }
+                let sid = args["session_id"]
+                    .as_str()
+                    .context("target session_id required")?;
+                let target = self
+                    .list_sessions()?
+                    .into_iter()
+                    .find(|s| s.session_id == sid && s.thread_id == caller.summary.thread_id)
+                    .context("select a session in the same task")?;
+                if let Some(id) = args["run_id"].as_str() {
+                    return self
+                        .work_on(
+                            &target.owner_node,
+                            wisp_proto::work::WorkOp::RunStatus {
+                                session_id: sid.into(),
+                                run_id: id.into(),
+                            },
+                        )
+                        .await;
+                }
+                let argv = serde_json::from_value(args["argv"].clone())?;
+                self.work_on(
+                    &target.owner_node,
+                    wisp_proto::work::WorkOp::Run {
+                        session_id: sid.into(),
+                        argv,
+                    },
+                )
+                .await
+            }
             "wisp_spawn" => {
                 if !caller.policy.can_spawn {
                     bail!("session policy forbids spawning peer sessions (`can_spawn = false`)");
                 }
-                let node = args.get("node").and_then(Value::as_str).map(String::from);
+                let mut node = args.get("node").and_then(Value::as_str).map(String::from);
                 let driver = args
                     .get("driver")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("missing required argument 'driver'"))?
                     .to_string();
+                let required: Vec<String> = args
+                    .get("required_capabilities")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?
+                    .unwrap_or_default();
+                if !required.is_empty() {
+                    let requested = match node.as_deref() {
+                        Some(n) => Some(
+                            self.resolve_peer_query(n)
+                                .await?
+                                .map(|p| p.endpoint_id)
+                                .unwrap_or_else(|| self.node_id.clone()),
+                        ),
+                        None => None,
+                    };
+                    let peers = self.list_peers().await?;
+                    let profiles = self.online_profiles(&peers).await;
+                    let mut matches = peers.iter().filter(|p| {
+                        requested.as_ref().is_none_or(|id| id == &p.endpoint_id)
+                            && p.drivers
+                                .iter()
+                                .any(|d| d.name == driver && d.health == DriverHealth::Ready)
+                            && profiles.iter().any(|m| {
+                                m["endpoint_id"] == p.endpoint_id
+                                    && m["profile"]["capabilities"].as_array().is_some_and(
+                                        |labels| {
+                                            required
+                                                .iter()
+                                                .all(|tag| labels.iter().any(|l| l == tag))
+                                        },
+                                    )
+                            })
+                    });
+                    node = Some(
+                        matches
+                            .next()
+                            .context("no online machine matches those capabilities and driver")?
+                            .endpoint_id
+                            .clone(),
+                    );
+                    if matches.next().is_some() {
+                        bail!("multiple matching machines; specify node explicitly");
+                    }
+                }
                 let title = args.get("title").and_then(Value::as_str).map(String::from);
                 let model = args.get("model").and_then(Value::as_str).map(String::from);
                 let effort = args.get("effort").and_then(Value::as_str).map(String::from);
@@ -185,7 +292,11 @@ impl Supervisor {
                     .get("attach_workspace")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let priority = if args.get("interrupt").and_then(Value::as_bool).unwrap_or(false) {
+                let priority = if args
+                    .get("interrupt")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
                     DeliveryPriority::Interrupt
                 } else {
                     DeliveryPriority::Normal
@@ -227,10 +338,7 @@ impl Supervisor {
                     .and_then(|p| u16::try_from(p).ok())
                     .filter(|&p| p > 0)
                     .ok_or_else(|| anyhow!("missing or invalid 'port' (1..=65535)"))?;
-                let label = args
-                    .get("label")
-                    .and_then(Value::as_str)
-                    .map(String::from);
+                let label = args.get("label").and_then(Value::as_str).map(String::from);
                 let ev = self.expose_session_port(session_id, port, label.clone())?;
                 Ok(json!({
                     "status": "exposed",
@@ -248,7 +356,9 @@ impl Supervisor {
                     .into_iter()
                     .filter(|s| s.thread_id == caller.summary.thread_id)
                     .collect();
-                let used_turns = self.store.count_thread_envelopes(&caller.summary.thread_id)?;
+                let used_turns = self
+                    .store
+                    .count_thread_envelopes(&caller.summary.thread_id)?;
                 let status = ThreadStatus {
                     thread_id: caller.summary.thread_id,
                     session_id: caller.summary.session_id,
@@ -258,10 +368,37 @@ impl Supervisor {
                     max_hops: caller.policy.max_hops,
                     can_spawn: caller.policy.can_spawn,
                 };
-                Ok(serde_json::to_value(status)?)
+                let mut response = serde_json::to_value(&status)?;
+                let mut owners = HashSet::new();
+                let mut reviews = vec![];
+                for session in &status.sessions {
+                    if !owners.insert(&session.owner_node) {
+                        continue;
+                    }
+                    if let Ok(Ok(data)) = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        self.work_on(&session.owner_node, wisp_proto::work::WorkOp::Overview),
+                    )
+                    .await
+                    {
+                        if !data["tasks"][&status.thread_id].is_null() {
+                            response["task"] = data["tasks"][&status.thread_id].clone();
+                        }
+                        for s in status
+                            .sessions
+                            .iter()
+                            .filter(|s| s.owner_node == session.owner_node)
+                        {
+                            if let Some(list) = data["reviews"][&s.session_id].as_array() {
+                                reviews.extend(list.iter().take(3).cloned());
+                            }
+                        }
+                    }
+                }
+                response["reviews"] = json!(reviews);
+                Ok(response)
             }
             other => bail!("unknown MCP tool '{other}'"),
         }
     }
-
 }

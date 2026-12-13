@@ -78,7 +78,9 @@ async fn handle_ws(socket: WebSocket, sup: Arc<Supervisor>) {
                             break;
                         }
                     }
-                    Err(RecvError::Lagged(_)) => continue,
+                    // A subscriber that fell behind must replay from its last
+                    // contiguous sequence. Reconnect instead of leaving a gap.
+                    Err(RecvError::Lagged(_)) => break,
                     Err(RecvError::Closed) => break,
                 }
             }

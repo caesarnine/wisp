@@ -102,7 +102,12 @@ impl CodexDriver {
 
     fn build_catalog(&self) -> DriverModelCatalog {
         let codex_home = self.effective_codex_home();
-        let (cfg_model, cfg_effort) = read_codex_config_defaults(&codex_home.join("config.toml"));
+        let (cfg_model, cfg_effort, custom_provider) =
+            read_codex_config_defaults(&codex_home.join("config.toml"));
+        // A different provider may have its own names and authentication.
+        if custom_provider {
+            return default_codex_catalog(cfg_model.as_deref(), cfg_effort.as_deref());
+        }
         if let Some(cat) = parse_codex_models_cache(
             &codex_home.join("models_cache.json"),
             cfg_model.as_deref(),
@@ -114,12 +119,13 @@ impl CodexDriver {
     }
 }
 
-fn read_codex_config_defaults(path: &Path) -> (Option<String>, Option<String>) {
+fn read_codex_config_defaults(path: &Path) -> (Option<String>, Option<String>, bool) {
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return (None, None);
+        return (None, None, false);
     };
     let mut model = None;
     let mut effort = None;
+    let mut custom_provider = false;
     // Only scan top-level keys before the first `[section]` header.
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -144,12 +150,14 @@ fn read_codex_config_defaults(path: &Path) -> (Option<String>, Option<String>) {
             }
             if key == "model" {
                 model = Some(val.to_string());
+            } else if key == "model_provider" {
+                custom_provider = val != "openai";
             } else if key == "model_reasoning_effort" {
                 effort = Some(val.to_string());
             }
         }
     }
-    (model, effort)
+    (model, effort, custom_provider)
 }
 
 fn parse_codex_models_cache(
@@ -159,6 +167,14 @@ fn parse_codex_models_cache(
 ) -> Option<DriverModelCatalog> {
     let raw = std::fs::read_to_string(path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
+    parse_codex_models(&val, cfg_model, cfg_effort)
+}
+
+fn parse_codex_models(
+    val: &Value,
+    cfg_model: Option<&str>,
+    cfg_effort: Option<&str>,
+) -> Option<DriverModelCatalog> {
     let arr = val
         .get("models")
         .or_else(|| val.get("data"))
@@ -229,12 +245,11 @@ fn parse_codex_models_cache(
             .map(String::from)
             .or_else(|| cfg_effort.map(String::from));
 
-        let is_default = cfg_model.map(|c| c == id).unwrap_or_else(|| {
-            item.get("is_default")
-                .or_else(|| item.get("isDefault"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        });
+        let is_default = item
+            .get("is_default")
+            .or_else(|| item.get("isDefault"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         let priority = item
             .get("priority")
@@ -255,10 +270,20 @@ fn parse_codex_models_cache(
     }
 
     ranked.sort_by_key(|(prio, idx, _)| (*prio, *idx));
-    let models: Vec<ModelOption> = ranked.into_iter().map(|(_, _, m)| m).collect();
+    let mut models: Vec<ModelOption> = ranked.into_iter().map(|(_, _, m)| m).collect();
 
     if models.is_empty() {
         return None;
+    }
+    // Config can survive a login/account change. Only honor a configured default
+    // still offered by this account. Older caches have priority but no default flag.
+    let preferred = models
+        .iter()
+        .position(|m| Some(m.id.as_str()) == cfg_model)
+        .or_else(|| models.iter().position(|m| m.is_default))
+        .unwrap_or(0);
+    for (i, model) in models.iter_mut().enumerate() {
+        model.is_default = i == preferred;
     }
     if all_efforts.is_empty() {
         all_efforts = vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()];
@@ -278,65 +303,18 @@ fn default_codex_catalog(cfg_model: Option<&str>, cfg_effort: Option<&str>) -> D
         "high".to_string(),
         "xhigh".to_string(),
     ];
-    let std_efforts = vec!["low".to_string(), "medium".to_string(), "high".to_string()];
-    let def_eff = cfg_effort.map(String::from).or_else(|| Some("medium".into()));
-    let mut models = vec![
-        ModelOption {
-            id: "gpt-5.4".into(),
-            label: "GPT-5.4".into(),
-            description: Some("Flagship coding & reasoning".into()),
+    // No trustworthy catalog yet. Let the CLI choose instead of guessing a model ID.
+    let models = cfg_model
+        .into_iter()
+        .map(|id| ModelOption {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            description: Some("Configured in Codex".into()),
             effort_levels: full_efforts.clone(),
-            default_effort: def_eff.clone(),
-            is_default: cfg_model.map(|m| m == "gpt-5.4").unwrap_or(true),
-        },
-        ModelOption {
-            id: "gpt-5.3-codex".into(),
-            label: "GPT-5.3 Codex".into(),
-            description: Some("Agentic software engineering".into()),
-            effort_levels: full_efforts.clone(),
-            default_effort: def_eff.clone(),
-            is_default: cfg_model == Some("gpt-5.3-codex"),
-        },
-        ModelOption {
-            id: "gpt-5.2-codex".into(),
-            label: "GPT-5.2 Codex".into(),
-            description: Some("Balanced coding & tool use".into()),
-            effort_levels: full_efforts.clone(),
-            default_effort: def_eff.clone(),
-            is_default: cfg_model == Some("gpt-5.2-codex"),
-        },
-        ModelOption {
-            id: "gpt-5.1-codex-mini".into(),
-            label: "GPT-5.1 Codex Mini".into(),
-            description: Some("Fast & lightweight".into()),
-            effort_levels: std_efforts.clone(),
-            default_effort: Some("low".into()),
-            is_default: cfg_model == Some("gpt-5.1-codex-mini"),
-        },
-        ModelOption {
-            id: "o3".into(),
-            label: "o3".into(),
-            description: Some("Deep analytical reasoning".into()),
-            effort_levels: std_efforts,
-            default_effort: def_eff.clone(),
-            is_default: cfg_model == Some("o3"),
-        },
-    ];
-    if let Some(cm) = cfg_model {
-        if !models.iter().any(|m| m.id == cm) {
-            models.insert(
-                0,
-                ModelOption {
-                    id: cm.to_string(),
-                    label: cm.to_string(),
-                    description: Some("Configured in ~/.codex/config.toml".into()),
-                    effort_levels: full_efforts.clone(),
-                    default_effort: def_eff,
-                    is_default: true,
-                },
-            );
-        }
-    }
+            default_effort: cfg_effort.map(str::to_owned),
+            is_default: true,
+        })
+        .collect();
     DriverModelCatalog {
         models,
         effort_levels: full_efforts,
@@ -1049,6 +1027,43 @@ impl AgentDriver for CodexDriver {
         .await?;
         handle.send_notification("initialized").await?;
 
+        // A desktop app and the CLI can share CODEX_HOME but offer different
+        // models. Validate automatic choices against this very process before
+        // opening a thread. Never probe by sending a prompt or replaying a turn.
+        if active_model.lock().await.is_none() {
+            let home = self.effective_codex_home();
+            let (model, effort, custom) = read_codex_config_defaults(&home.join("config.toml"));
+            if !custom {
+                let request = handle
+                    .send_rpc_only(
+                        "model/list",
+                        json!({
+                            "limit": 100, "includeHidden": false
+                        }),
+                    )
+                    .await?;
+                let catalog = wait_handshake_response(
+                    &mut reader,
+                    request,
+                    "model/list",
+                    &child,
+                    &stderr_tail,
+                    Duration::from_secs(3),
+                )
+                .await
+                .ok()
+                .and_then(|response| {
+                    parse_codex_models(&response, model.as_deref(), effort.as_deref())
+                })
+                .unwrap_or_else(|| self.build_catalog());
+                *active_model.lock().await = catalog
+                    .models
+                    .into_iter()
+                    .find(|m| m.is_default)
+                    .map(|m| m.id);
+            }
+        }
+
         // Step 2: Open or resume the Codex thread synchronously so `threadId` is guaranteed ready
         // before `send_turn` sends `turn/start`.
         let clean_cwd = std::fs::canonicalize(&ctx.workspace_path)
@@ -1176,6 +1191,8 @@ impl AgentDriver for CodexDriver {
             let mut streamed_agent_items: HashSet<String> = HashSet::new();
             let mut last_usage: Option<TokenUsage> = None;
             let mut compacted_via_item = false;
+            let mut turn_error: Option<String> = None;
+            let mut file_changes = HashMap::<String, Value>::new();
             let mut last_rate_limit_sig: Option<(String, i64, Option<i64>)> = None;
 
             while let Ok(Some(line)) = reader.next_line().await {
@@ -1254,6 +1271,18 @@ impl AgentDriver for CodexDriver {
                         };
                         let (tool, summary, prompt_kind) =
                             describe_codex_approval(method_str, &params);
+                        // Recent app-server versions send the diff on item/started,
+                        // then ask for approval with only the corresponding itemId.
+                        let mut args = params.clone();
+                        if method_str == "item/fileChange/requestApproval"
+                            && args.get("changes").is_none()
+                            && let Some(changes) = params
+                                .get("itemId")
+                                .and_then(Value::as_str)
+                                .and_then(|id| file_changes.get(id))
+                        {
+                            args["changes"] = changes.clone();
+                        }
                         apr_ref.lock().await.insert(
                             req_key.clone(),
                             PendingCodexApproval {
@@ -1267,7 +1296,7 @@ impl AgentDriver for CodexDriver {
                                 vendor_request_id: req_key,
                                 tool,
                                 summary,
-                                args: params,
+                                args,
                                 prompt_kind: Some(prompt_kind),
                             })
                             .await;
@@ -1294,6 +1323,9 @@ impl AgentDriver for CodexDriver {
                 // 3. Server-initiated Notifications (`method` only)
                 match method_str {
                     "turn/started" => {
+                        turn_error = None;
+                        file_changes.clear();
+                        emitted_out.store(false, Ordering::Relaxed);
                         if let Some(tid) = params.pointer("/turn/id").and_then(Value::as_str) {
                             *turn_ref.lock().await = Some(tid.to_string());
                         }
@@ -1485,6 +1517,9 @@ impl AgentDriver for CodexDriver {
                                 "fileChange" => {
                                     let changes =
                                         item.get("changes").cloned().unwrap_or(Value::Null);
+                                    if changes.is_array() && item.get("id").is_some() {
+                                        file_changes.insert(call_id.clone(), changes.clone());
+                                    }
                                     let first_path = changes
                                         .as_array()
                                         .and_then(|arr| arr.first())
@@ -1595,6 +1630,7 @@ impl AgentDriver for CodexDriver {
                                 .and_then(Value::as_str)
                                 .unwrap_or("call")
                                 .to_string();
+                            file_changes.remove(&call_id);
                             match kind {
                                 "agentMessage" | "plan" => {
                                     if !streamed_agent_items.contains(&call_id) {
@@ -1886,26 +1922,31 @@ impl AgentDriver for CodexDriver {
                             .unwrap_or(false);
                         if !will_retry {
                             let msg = format_codex_turn_error(params.get("error"));
-                            emitted_out.store(true, Ordering::Relaxed);
-                            let _ = tx_out.send(DriverEvent::Error { message: msg }).await;
+                            if turn_error.as_ref() != Some(&msg) {
+                                turn_error = Some(msg.clone());
+                                emitted_out.store(true, Ordering::Relaxed);
+                                let _ = tx_out.send(DriverEvent::Error { message: msg }).await;
+                            }
                         }
                     }
                     "turn/completed" => {
                         *turn_ref.lock().await = None;
-                        if let Some(err_val) = params
-                            .pointer("/turn/error")
-                            .filter(|v| !v.is_null())
-                        {
-                            let msg = format_codex_turn_error(Some(err_val));
+                        let status = params.pointer("/turn/status").and_then(Value::as_str);
+                        let error = params.pointer("/turn/error").filter(|v| !v.is_null());
+                        // Codex normally repeats the terminal error in both notifications.
+                        let failed =
+                            error.is_some() || status == Some("failed") || turn_error.is_some();
+                        if failed && turn_error.take().is_none() {
+                            let msg = format_codex_turn_error(error);
                             emitted_out.store(true, Ordering::Relaxed);
                             let _ = tx_out.send(DriverEvent::Error { message: msg }).await;
                         }
-                        let stop_reason = params
-                            .pointer("/turn/status")
-                            .and_then(Value::as_str)
-                            .map(|s| if s == "completed" { "end_turn" } else { s })
-                            .unwrap_or("end_turn")
-                            .to_string();
+                        let stop_reason = match status {
+                            _ if failed => "failed",
+                            Some("completed") | None => "end_turn",
+                            Some(status) => status,
+                        }
+                        .to_string();
                         let _ = tx_out
                             .send(DriverEvent::TurnCompleted {
                                 turn_id: active_turn.clone(),
@@ -2072,7 +2113,11 @@ async fn wait_handshake_response(
     match tokio::time::timeout(timeout, wait_fut).await {
         Ok(res) => res,
         Err(_) => {
-            let _ = child.lock().await.kill().await;
+            // Listing models is optional on older CLIs. Keep the stream alive
+            // for thread/start, which matches replies by their own request IDs.
+            if method != "model/list" {
+                let _ = child.lock().await.kill().await;
+            }
             let tail = stderr_tail.lock().await;
             if tail.is_empty() {
                 bail!("timed out waiting for codex app-server `{method}` response");

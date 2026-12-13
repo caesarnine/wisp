@@ -10,6 +10,9 @@ import { SessionModals } from "./components/SessionModals";
 import { Sidebar } from "./components/Sidebar";
 import { Timeline } from "./components/Timeline";
 import { WorkbenchDrawer } from "./components/WorkbenchDrawer";
+import { WorkProvider } from "./work/context";
+import { WorkDialogs } from "./work/Dialogs";
+import { TaskBar, WorkShortcuts } from "./work/Navigation";
 import { StoreProvider, useStore } from "./store";
 import { IS_IROH_MODE } from "./transport";
 
@@ -73,6 +76,7 @@ function WispShell() {
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector("dialog[open]")) return;
       const target = e.target as HTMLElement | null;
       const inEditable = Boolean(
         target &&
@@ -175,8 +179,9 @@ function WispShell() {
             {activeSession ? (
               <>
                 <SessionHeader />
-                <Timeline />
-                <Composer />
+                <TaskBar />
+                <Timeline key={"timeline-" + activeSession.session_id} />
+                <Composer key={"composer-" + activeSession.session_id} />
               </>
             ) : (
               <NewSessionCanvas />
@@ -205,7 +210,11 @@ function WispShell() {
 export function App() {
   return (
     <StoreProvider>
-      <WispShell />
+      <WorkProvider>
+        <WispShell />
+        <WorkShortcuts />
+        <WorkDialogs />
+      </WorkProvider>
     </StoreProvider>
   );
 }

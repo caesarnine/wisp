@@ -10,6 +10,7 @@ import {
   getRecentFolders,
   pickDefaultDriver,
 } from "../api";
+import { useWork } from "../work/context";
 import { useStore } from "../store";
 import {
   ArrowUp,
@@ -41,6 +42,7 @@ export function NewSessionCanvas() {
     showToast,
   } = useStore();
 
+  const { machines } = useWork();
   const [nodeId, setNodeId] = useState<string>("");
   const [driver, setDriver] = useState<string>("");
   const [workspace, setWorkspace] = useState<string>("");
@@ -96,7 +98,7 @@ export function NewSessionCanvas() {
     [peerDrivers, driver]
   );
   const selectedPeer = useMemo(
-    () => hostPeers.find((p) => p.endpoint_id === nodeId) || hostPeers[0] || null,
+    () => hostPeers.find((p) => p.endpoint_id === nodeId) || null,
     [hostPeers, nodeId]
   );
 
@@ -119,6 +121,7 @@ export function NewSessionCanvas() {
   const handleLaunch = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (launching || !driver) return;
+    if (!(selectedPeer?.is_local || selectedPeer?.online)) return showToast("Select an online machine.");
     setLaunching(true);
     try {
       const trimmed = prompt.trim();
@@ -388,6 +391,7 @@ export function NewSessionCanvas() {
                             key={p.endpoint_id}
                             type="button"
                             onClick={() => {
+                              if (p.endpoint_id !== nodeId) { setWorkspace(""); setBranch(""); setModel(""); setEffort(""); }
                               setNodeId(p.endpoint_id);
                               setOpenMenu(null);
                             }}
@@ -399,7 +403,11 @@ export function NewSessionCanvas() {
                                 className="w-1.5 h-1.5 rounded-full shrink-0"
                                 style={{ background: online ? "var(--w-green)" : "var(--w-muted)" }}
                               />
-                              <span className="truncate font-medium">@{p.label}</span>
+                              <span className="truncate font-medium">@{p.label}
+                                <span className="block text-[11px] w-muted truncate">
+                                  {online ? machines.get(p.endpoint_id)?.profile.capabilities.join(" · ") : "Offline"}
+                                </span>
+                              </span>
                             </span>
                             {active && <Check size={12} />}
                           </button>

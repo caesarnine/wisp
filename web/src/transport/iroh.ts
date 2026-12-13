@@ -54,7 +54,7 @@ interface RpcResponseEnvelope {
   status?: WorkspaceDiffStatus;
   result?: unknown;
   ack?: { target_node_name: string; tier1_teleported?: boolean };
-  report?: { moved: unknown[]; failed: unknown[]; target_node_name: string };
+  report?: { moved: unknown[]; failed: { session_id: string; title: string; error: string }[]; target_node_name: string };
 }
 
 export interface DecodedTicketPreview {
@@ -188,6 +188,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
     onMessage: (msg: WsServerMessage) => void;
   }>();
   private ptyListeners = new Map<string, PtyCallbacks>();
+  private ownerGeneration = new Map<string, number>();
   private sessionOwners = new Map<string, string>(); // sessionId -> paired daemon endpointId
   private blobUrlCache = new Map<string, string>(); // `${nodeId}:${hash}` -> objectURL
 
@@ -240,7 +241,15 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       if (msg.type === "ws_event") {
         const wsMsg = msg.msg as WsServerMessage;
         if (wsMsg?.type === "session_updated" && wsMsg.session) {
-          this.sessionOwners.set(wsMsg.session.session_id, msg.endpointId);
+          const s = wsMsg.session;
+          if ((s.owner_node && s.owner_node !== msg.endpointId) ||
+            s.generation < (this.ownerGeneration.get(s.session_id) ?? 0)) return;
+          this.ownerGeneration.set(s.session_id,s.generation);
+          this.sessionOwners.set(s.session_id,msg.endpointId);
+        } else if (wsMsg?.type === "session_deleted") {
+          if (this.sessionOwners.get(wsMsg.session_id) !== msg.endpointId) return;
+          this.sessionOwners.delete(wsMsg.session_id);
+          this.ownerGeneration.delete(wsMsg.session_id);
         } else if (wsMsg?.type === "event" && wsMsg.event) {
           if (!this.sessionOwners.has(wsMsg.event.session_id)) {
             this.sessionOwners.set(wsMsg.event.session_id, msg.endpointId);
@@ -335,6 +344,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
     if (preferredNodeId) {
       const exact = this.pairedNodes.find((n) => n.endpoint_id === preferredNodeId);
       if (exact) return exact;
+      throw new Error("Pair directly with the selected machine before using it.");
     }
     const online = this.pairedNodes.find((n) => n.connected);
     if (online) return online;
@@ -344,6 +354,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
 
   private resolveNodeForSession(sessionId: string): PairedIrohNode {
     const owner = this.sessionOwners.get(sessionId);
+    if (!owner) throw new Error("Session owner unknown. Refresh or pair with its machine.");
     return this.resolveTargetNode(owner);
   }
 
@@ -444,6 +455,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
     }
     this.blobUrlCache.clear();
     this.sessionOwners.clear();
+    this.ownerGeneration.clear();
     this.pairedNodes = [];
     const freshKey = await rotateSecretKeyAndClearNodes();
     const customRelay =
@@ -526,7 +538,8 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
           for (const p of peersRes.value.peers) {
             // Skip self (this browser's own client entry) and normalize is_local -> false
             if (p.endpoint_id === this.clientEndpointId) continue;
-            out.push({ ...p, is_local: false });
+            if (this.pairedNodes.some(peer => peer.endpoint_id === p.endpoint_id)) continue;
+            out.push({ ...p, label: p.label + " · pair directly", is_local: false, online: false, drivers: [] });
           }
         }
         return out;
@@ -556,10 +569,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       this.pairedNodes.map(async (node) => {
         const resp = await this.rpc(node, { type: "list_sessions" });
         const list = resp.sessions || [];
-        for (const s of list) {
-          this.sessionOwners.set(s.session_id, node.endpoint_id);
-        }
-        return list;
+        return list.map(s => ({ ...s, owner_node: s.owner_node || node.endpoint_id }));
       })
     );
     const byId = new Map<string, SessionSummary>();
@@ -567,7 +577,11 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       if (r.status !== "fulfilled") continue;
       for (const s of r.value) {
         const prev = byId.get(s.session_id);
-        if (!prev || s.updated_at_ms >= prev.updated_at_ms) {
+        if (!prev || s.generation > prev.generation ||
+            (s.generation === prev.generation && s.updated_at_ms >= prev.updated_at_ms)) {
+          if (s.generation < (this.ownerGeneration.get(s.session_id) ?? 0)) continue;
+          this.ownerGeneration.set(s.session_id, s.generation);
+          this.sessionOwners.set(s.session_id, s.owner_node);
           byId.set(s.session_id, s);
         }
       }
@@ -631,10 +645,17 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
 
   /* ---- Session mutations ---- */
 
+  async work<T>(nodeId: string, action: Record<string, unknown>) {
+    const resp = await this.rpc(this.resolveTargetNode(nodeId), {type: "work", action});
+    return resp.result as T;
+  }
+
   async spawnSession(req: SpawnSessionRequest): Promise<SessionSummary> {
     const node = this.resolveTargetNode(req.node_id);
     const resp = await this.rpc(node, {
       type: "spawn_session",
+      thread_id: req.thread_id,
+      workspace_delta: req.workspace_delta,
       title: req.title ?? null,
       driver: req.driver,
       model: req.model ?? null,
@@ -647,6 +668,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       parent_session_id: req.parent_session_id ?? null,
     });
     if (!resp.session) throw new Error("Spawn returned empty session");
+    this.ownerGeneration.set(resp.session.session_id,resp.session.generation);
     this.sessionOwners.set(resp.session.session_id, node.endpoint_id);
     return resp.session;
   }
@@ -784,7 +806,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
   async drainSessions(body: {
     target_node: string;
     workspace_hint?: string | null;
-  }): Promise<{ moved: unknown[]; failed: unknown[]; target_node_name: string }> {
+  }): Promise<{ moved: unknown[]; failed: { session_id: string; title: string; error: string }[]; target_node_name: string }> {
     const node = this.resolveTargetNode();
     const resp = await this.rpc(node, {
       type: "drain_sessions",
@@ -1027,11 +1049,6 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
     return () => {
       this.eventHandlers.delete(handlers);
     };
-  }
-
-  subscribeSession(): void {
-    // Persistent `/wisp/rpc/1` Subscribe streams push all session events automatically;
-    // explicit replay is handled via `listEvents(sessionId, afterSeq)`.
   }
 
   private openPtyInternal(
