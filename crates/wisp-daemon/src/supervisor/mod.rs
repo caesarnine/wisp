@@ -1,3 +1,4 @@
+mod automation;
 mod envelopes;
 mod lan;
 mod mcp;
@@ -333,6 +334,7 @@ impl Supervisor {
     fn emit_local(&self, event: EventRecord, summary: SessionSummary) {
         let tagged = self.tag_local(summary);
         let _ = self.store.upsert_directory_summary(&tagged);
+        self.automation_event(&event);
         // Deltas advance the cursor but do not change session metadata. Sending
         // an entire summary per token dwarfs the actual text over a shared relay.
         let streaming = matches!(event.kind, EventKind::MessageDelta { .. });

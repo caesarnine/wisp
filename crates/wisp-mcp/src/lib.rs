@@ -194,7 +194,7 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "wisp_list_peers",
-            "description": "List all paired Iroh nodes (names, endpoint IDs, online status, available drivers, declared capabilities, agent observations) and active agent sessions across the fleet.",
+            "description": "List all paired Iroh nodes (names, endpoint IDs, online status, available drivers, declared capabilities, agent observations), named agents in profiles[].agents and active agent sessions across the fleet.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -206,6 +206,40 @@ pub fn tool_definitions() -> Vec<Value> {
                 "idempotentHint": true,
                 "openWorldHint": false
             }
+        }),
+        json!({
+            "name":"wisp_schedule",
+            "description":"Wake this session on the selected owner with a message. Use exactly one of after (30s, 15m, 2h, 1d), at (RFC3339), or cron (five fields, IANA timezone defaults to UTC). Returns a cancellable id.",
+            "inputSchema":{"type":"object","properties":{
+                "node":{"type":"string","description":"Scheduler host, defaults to local."},"message":{"type":"string"},"after":{"type":"string"},"at":{"type":"string"},
+                "cron":{"type":"string"},"timezone":{"type":"string"}
+            },"required":["message"],"additionalProperties":false}
+        }),
+        json!({
+            "name":"wisp_subscribe",
+            "description":"Wake this session on an owner topic or prefix/* match. Optional exact JSON field filter, message and once. Built-ins include wisp/command/exited (run_id), wisp/session/idle (session_id), wisp/machine/online (machine) and wisp/artifact/published. Self-publications and own idle do not wake you.",
+            "inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Owner machine, defaults to local."},"topic":{"type":"string"},"filter":{"type":"object"},"message":{"type":"string"},"once":{"type":"boolean"}},"required":["topic"],"additionalProperties":false}
+        }),
+        json!({
+            "name":"wisp_publish",
+            "description":"Publish JSON to a topic on the selected owner, e.g. ml/experiments/completed. May wake subscribers. wisp/ is reserved.",
+            "inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Owner machine, defaults to local."},"topic":{"type":"string"},"data":{"type":"object"}},"required":["topic","data"],"additionalProperties":false}
+        }),
+        json!({
+            "name":"wisp_cancel",
+            "description":"Cancel your own schedule or subscription on the selected owner by id.",
+            "inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Owner machine, defaults to local."},"id":{"type":"string"}},"required":["id"],"additionalProperties":false}
+        }),
+        json!({
+            "name":"wisp_list_automations",
+            "description":"List this session's own rules, pending deliveries and recent trigger history on the selected owner.",
+            "inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Owner machine, defaults to local."}},"additionalProperties":false},
+            "annotations":{"readOnlyHint":true}
+        }),
+        json!({
+            "name":"wisp_set_status",
+            "description":"Update the short visible status of your named agent. Do not include private data.",
+            "inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Address owner, defaults to local."},"status":{"type":"string"}},"required":["status"],"additionalProperties":false}
         }),
         json!({
             "name":"wisp_update_knowledge",
@@ -245,7 +279,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "wisp_send",
-            "description": "Send an asynchronous durable message (AgentEnvelope) to another session on any node, waking it automatically if idle or hibernated. Set attach_workspace=true to transfer your uncommitted changes to the recipient.",
+            "description": "Send an asynchronous durable message (AgentEnvelope) to another session by ID or @name on any node, waking it automatically if idle or hibernated. Set attach_workspace=true to transfer your uncommitted changes to the recipient.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

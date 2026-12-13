@@ -326,7 +326,9 @@ impl Supervisor {
                         peer.last_seen_ms = Some(now_ms());
                         peer.online = true;
                         let _ = sup.store.upsert_peer(&peer);
-                        sup.online_peers.write().await.insert(peer_id.clone());
+                        if sup.online_peers.write().await.insert(peer_id.clone()) {
+                            sup.machine_event("online", &peer);
+                        }
                         let _ = sup
                             .bus
                             .send(WsServerMessage::PeerUpdated { peer: peer.clone() });
@@ -387,7 +389,9 @@ impl Supervisor {
                     }
                 }
 
-                sup.online_peers.write().await.remove(&peer_id);
+                if sup.online_peers.write().await.remove(&peer_id) {
+                    sup.machine_event("offline", &peer);
+                }
                 if !sup.store.is_peer_authorized(&peer_id).unwrap_or(false) {
                     break;
                 }

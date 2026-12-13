@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { ControlCenter, Switcher } from "./ControlCenter";
 import { X } from "lucide-react";
 import { api, formatModelDisplay, isLocalhostOrigin } from "../api";
 import { ApprovalDock } from "../components/Timeline";
@@ -35,6 +36,10 @@ export function WorkDialogs() {
     if (panel?.kind === "machine" && !peers.has(panel.id)) open(null);
   }, [decision, panel, open, sessions, peers]);
   if (!panel) return null;
+  if (panel.kind === "control") return <Dialog title={panel.page}>
+    <ControlCenter key={panel.page} page={panel.page} session={panel.session} />
+  </Dialog>;
+  if (panel.kind === "switcher") return <Dialog title="Conversations"><Switcher /></Dialog>;
   if (decision) {
     const { session, approval } = decision;
     return <Dialog title={"Decision · " + session.driver + " @" + session.owner_name}>

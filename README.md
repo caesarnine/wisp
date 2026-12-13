@@ -60,6 +60,32 @@ Every managed Claude Code, Codex, Antigravity, Pi, or OpenCode session gets a lo
 
 Wisp exposes the same tools across machines. Agents can discover peers with `wisp_list_peers`, delegate with `wisp_spawn`, exchange messages with `wisp_send` and `wisp_reply`, publish files with `wisp_share_artifact`, and inspect the task with `wisp_thread_status`. They can also record observations with `wisp_update_knowledge`, use `wisp_expose_port`, and request an explicitly enabled command with `wisp_run`.
 
+## Named agents and automations
+
+Open **Agents** in the sidebar or phone Inbox to give a conversation an optional address. Use **Automations** to schedule messages or subscribe to topics. **Activity → Trigger history** shows which rule fired, which machine queued it, and whether the receiving inbox accepted it. Expand a row to see the creator and delivery history. Click the conversation to see what the agent actually did.
+
+A name belongs to one owner daemon. Moving a session keeps its ID. Editing the address can switch future messages to another conversation without moving its history. Already queued messages keep their original recipient. Direct messages resolve names across reachable hosts and reject ambiguous matches. Use the exact session ID when the address owner is offline or names collide. Address instructions are optional context included in automated messages sent to that name.
+
+For example, use `wisp ls` to find a session ID, then run these on your scheduler host.
+
+```sh
+wisp bind research "$SESSION_ID" --description "Reviews training runs"
+wisp send @research "Which experiments are still running?"
+wisp schedule @research "Check progress" --after 30m
+wisp schedule @research "Summarize overnight runs" --cron '0 8 * * 1-5' --timezone America/New_York
+wisp subscribe @research 'ml/runs/*' --filter '{"project":"demo"}' --once --message "Review the result"
+wisp publish ml/runs/finished --json '{"project":"demo","accuracy":94}'
+wisp automations
+```
+
+- Choose the same owner with `--node <machine>` when binding, scheduling, subscribing and publishing remotely. The owner needs a directory entry for the target, which can run on another paired machine. Topics are scoped to one owner. A publication matches current subscribers only.
+- Use `--after` with a positive integer and `s`, `m`, `h` or `d`, `--at` with an RFC 3339 timestamp, or `--cron` with five fields and an optional IANA time zone (UTC by default). An owner returning from downtime sends one catch-up for missed times. Paused topic rules skip events. Paused timers catch up once on resume.
+- Manage a rule by ID with `wisp pause-rule`, `wisp resume-rule` or `wisp cancel`. Cancellation removes pending deliveries. Messages already in flight or accepted by an inbox can still run. Use `wisp bind … --revision N` to replace a binding, or `wisp unbind research --revision N` to remove it after cancelling its rules.
+- Built-ins include `wisp/machine/online` and `offline` (fields `machine`, `endpoint_id`), `wisp/session/created`, `idle` and `failed` (`session_id`), `wisp/command/exited` (`run_id`, `exit_code`), `wisp/artifact/published` and `wisp/approval/requested`. Machine events reflect the owner's view of other machines. A trailing `/*` matches a topic prefix. Filters compare top-level JSON fields exactly.
+- Use `wisp_list_peers` to discover names in `profiles[].agents`. Agents can use `wisp_send` with an address, `wisp_set_status` to report progress, and `wisp_schedule`, `wisp_subscribe`, `wisp_publish`, `wisp_list_automations` and `wisp_cancel` with an optional `node`. The MCP tools create rules for the calling session ID and can only manage that session's own rules. Operators can choose another recipient or a persistent name. Remote management requires both prompt and manage access.
+- Automatic deliveries can consume tokens. Each owner limits a recipient to 20 deliveries per rolling hour, spaces them by at least five seconds and pauses the offending rule at the limit. An agent's own publications and idle events cannot wake it directly. Dispatch retries use the same message ID for up to 24 hours. A delivery receipt covers inbox acceptance only. Check the conversation for model or tool failures before retrying actions.
+- Use trusted topics. Event data is included in the agent's context. Keep credentials and sensitive data out of names, descriptions, instructions, prompts, filters and publications.
+
 ## Running a task across machines
 
 Starting an agent creates a task automatically. Linked agents share the durable thread ID. Each agent keeps its own timeline, workspace, approval mode and drafts. Open **Task → Edit task** to give the work a title, assign an optional project, pin it, or save the objective, findings, decisions and next steps. Task notes live on the root session’s machine and follow it during a move. Editing requires that machine to be reachable. Concurrent saves check the version.

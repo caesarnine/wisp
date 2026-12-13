@@ -20,7 +20,48 @@ export interface Profile {
   notes: { text: string; session_id: string; driver: string; at_ms: number }[];
 }
 
+export interface Agent {
+  name: string;
+  session_id: string;
+  status: string;
+  description: string;
+  instructions: string;
+  revision: number;
+}
+export interface Rule {
+  id: string;
+  target: string;
+  message: string;
+  creator: string;
+  paused: boolean;
+  kind: "schedule" | "subscribe";
+  next_ms?: number;
+  cron?: string;
+  timezone?: string;
+  topic?: string;
+  filter?: Record<string, unknown>;
+  once?: boolean;
+}
+export interface Delivery {
+  message_id: string;
+  target: string;
+  session_id: string;
+  cause: string;
+  status: string;
+  at_ms: number;
+  creator: string;
+  rule_id: string;
+  detail: string;
+}
+export interface ControlState {
+  agents: Agent[];
+  rules: Rule[];
+  pending: {id:string; session_id:string; target:string; message_id:string; cause:string; attempts:number; retry_ms:number}[];
+  history: Delivery[];
+}
+
 export interface Overview {
+  control?: ControlState;
   node_id: string;
   name: string;
   os: string;

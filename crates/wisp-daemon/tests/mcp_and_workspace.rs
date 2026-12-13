@@ -777,3 +777,200 @@ async fn distributed_task_capabilities_review_and_handoff() -> Result<()> {
     laptop.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn named_agents_and_automations_on_two_daemons() -> Result<()> {
+    use wisp_proto::work::WorkOp;
+    let tmp = TempDirGuard::new("automations")?;
+    let (_, host) = spawn_http_node("owner", tmp.path()).await?;
+    let (_, worker) = spawn_http_node("gpu", tmp.path()).await?;
+    let (invite, _) = host.create_pairing_ticket(PeerRole::Server, 300).await?;
+    worker.join_pairing_ticket(&invite).await?;
+    let spawn = |s: &Arc<Supervisor>| {
+        let s = s.clone();
+        let path = tmp.path().display().to_string();
+        async move {
+            s.spawn_session(
+                None,
+                None,
+                "mock".into(),
+                WorkspaceSpec {
+                    path,
+                    repo_url: None,
+                },
+                None,
+                SessionPolicy::default(),
+            )
+            .await
+        }
+    };
+    let a = spawn(&host).await?.session_id;
+    let b = spawn(&worker).await?.session_id;
+    let token = host.issue_mcp_token(&a).await;
+    let mcp = |name: &'static str, args| host.execute_mcp_tool(&a, &token, name, args);
+    let run = |request: Value| {
+        host.work_on(
+            "local",
+            WorkOp::Control {
+                request: serde_json::from_value(request).unwrap(),
+            },
+        )
+    };
+    assert!(
+        wait_until(
+            || host
+                .list_sessions()
+                .unwrap()
+                .iter()
+                .any(|s| s.session_id == b),
+            10000
+        )
+        .await
+    );
+    let bind =
+        json!({"kind":"bind","name":"@gpu","session_id":b,"instructions":"Check the baseline"});
+    run(bind.clone()).await?;
+    assert!(run(bind).await.is_err());
+    assert!(
+        mcp(
+            "wisp_schedule",
+            json!({"target":b,"after":"10s","message":"not allowed"})
+        )
+        .await
+        .is_err()
+    );
+    let timer = mcp("wisp_schedule", json!({"after":"1h","message":"later"})).await?;
+    let listed = mcp("wisp_list_automations", json!({})).await?;
+    assert_eq!(timer["id"], listed["rules"][0]["id"]);
+    mcp("wisp_cancel", json!({"id":timer["id"]})).await?;
+    let remote_timer = mcp(
+        "wisp_schedule",
+        json!({"node":"gpu","after":"1h","message":"remote reminder"}),
+    )
+    .await?;
+    let remote_rules = mcp("wisp_list_automations", json!({"node":"gpu"})).await?;
+    assert_eq!(remote_rules["rules"][0]["id"], remote_timer["id"]);
+    mcp("wisp_cancel", json!({"node":"gpu","id":remote_timer["id"]})).await?;
+    let receipt = mcp(
+        "wisp_send",
+        json!({"target_session":"@gpu","message":"hello"}),
+    )
+    .await?;
+    assert_eq!(receipt["status"], "dispatched");
+    let sub = run(
+        json!({"kind":"subscribe","target":"@gpu","topic":"ml/*","filter":{"run":5},"once":true}),
+    )
+    .await?;
+    let publish = || mcp("wisp_publish", json!({"topic":"ml/done","data":{"run":5}}));
+    assert!(mcp("wisp_cancel", json!({"id":sub["id"]})).await.is_err());
+    assert!(
+        mcp(
+            "wisp_publish",
+            json!({"topic":"wisp/session/idle","data":{}})
+        )
+        .await
+        .is_err()
+    );
+    run(json!({"kind":"pause","id":sub["id"],"paused":true})).await?;
+    assert_eq!(publish().await?["queued"], 0);
+    run(json!({"kind":"pause","id":sub["id"],"paused":false})).await?;
+    assert_eq!(
+        mcp("wisp_publish", json!({"topic":"ml/done","data":{"run":6}})).await?["queued"],
+        0
+    );
+    assert_eq!(publish().await?["queued"], 1);
+    assert_eq!(publish().await?["queued"], 0);
+    let received = |s: &Supervisor, id: &str, expected: &str| {
+        s.list_events_after(id,0).unwrap().iter()
+        .filter(|e|matches!(&e.kind,EventKind::EnvelopeReceived{envelope} if envelope.body.contains(expected))).count()
+    };
+    assert!(wait_until(|| received(&worker, &b, "Check the baseline") == 1, 15000).await);
+    assert_eq!(received(&worker, &b, "hello"), 1);
+    run(json!({"kind":"schedule","target":"@gpu","after":"2s","message":"new context"})).await?;
+    run(json!({"kind":"bind","name":"gpu","session_id":a,"revision":1})).await?;
+    mcp("wisp_set_status", json!({"status":"verifying results"})).await?;
+    assert!(wait_until(|| received(&host, &a, "new context") == 1, 10000).await);
+    assert_eq!(received(&worker, &b, "new context"), 0);
+    assert!(wait_until(||host.list_events_after(&a,0).unwrap().iter().any(|e|matches!(&e.kind,EventKind::PromptAccepted{text,..} if text.contains("new context"))),6000).await);
+    let list = run(json!({"kind":"list"})).await?;
+    assert_eq!(list["rules"], json!([]));
+    assert_eq!(list["agents"][0]["status"], "verifying results");
+    assert_eq!(list["history"][0]["status"], "delivered");
+    worker.shutdown().await;
+    host.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn automation_survives_daemon_restart_and_suppresses_self_wakes() -> Result<()> {
+    let tmp = TempDirGuard::new("restart")?;
+    let (_, first) = spawn_http_node("scheduler", tmp.path()).await?;
+    let sid = first
+        .spawn_session(
+            None,
+            None,
+            "mock".into(),
+            WorkspaceSpec {
+                path: tmp.path().display().to_string(),
+                repo_url: None,
+            },
+            None,
+            SessionPolicy::default(),
+        )
+        .await?
+        .session_id;
+    let token = first.issue_mcp_token(&sid).await;
+    first
+        .execute_mcp_tool(
+            &sid,
+            &token,
+            "wisp_schedule",
+            json!({"after":"2s","message":"restart reminder"}),
+        )
+        .await?;
+    first
+        .execute_mcp_tool(
+            &sid,
+            &token,
+            "wisp_subscribe",
+            json!({"topic":"wisp/session/idle","once":true}),
+        )
+        .await?;
+    first.shutdown().await;
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let (_, second) = spawn_http_node("scheduler", tmp.path()).await?;
+    let received = |s: &Supervisor| {
+        s.list_events_after(&sid, 0)
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::EnvelopeReceived { .. }))
+            .count()
+    };
+    assert!(wait_until(|| received(&second) == 1, 5000).await);
+    assert!(
+        wait_until(
+            || second
+                .list_events_after(&sid, 0)
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })),
+            5000
+        )
+        .await
+    );
+    let token = second.issue_mcp_token(&sid).await;
+    let list = second
+        .execute_mcp_tool(&sid, &token, "wisp_list_automations", json!({}))
+        .await?;
+    assert_eq!(list["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(list["rules"][0]["topic"], "wisp/session/idle");
+    assert_eq!(list["pending"], json!([]));
+    second.shutdown().await;
+    drop(second);
+    let (_, third) = spawn_http_node("scheduler", tmp.path()).await?;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(received(&third), 1);
+    third.shutdown().await;
+    Ok(())
+}

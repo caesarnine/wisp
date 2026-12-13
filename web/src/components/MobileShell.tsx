@@ -1,5 +1,6 @@
 import { useWork } from "../work/context";
 import { TaskPanel } from "../work/TaskPanel";
+import { AgentLinks, ControlLinks, useAddresses } from "../work/ControlCenter";
 import { Decisions, MachineInfo, Projects, TaskBar } from "../work/Navigation";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -705,6 +706,7 @@ export function MobileShell() {
     [filterQuery, filterRepo, filterMachine]
   );
 
+  const addresses = useAddresses();
   const inbox = useMemo(
     () =>
       buildInboxEntries(
@@ -1139,15 +1141,18 @@ export function MobileShell() {
         )}
       </header>
 
+      <ControlLinks />
       {/* Scrollable Inbox / Machines Feed */}
       <div className="flex-1 overflow-y-auto px-3.5 pt-3 pb-24 space-y-5">
         {viewMode === "project" ? <Projects /> : viewMode === "status" ? (
           <>
             <Decisions />
+            <AgentLinks />
             {renderSection("needs_you", "Needs you", inbox.buckets.needs_you, "var(--w-amber)")}
             {renderSection("ready", "Ready", inbox.buckets.ready, "var(--w-blue)")}
             {renderSection("working", "Working", inbox.buckets.working, "var(--w-green)")}
-            {renderSection("open", "Open", inbox.buckets.open)}
+            {renderSection("open", "Recent", inbox.buckets.open.filter(e=> e.children.length || filterRepo || filterQuery ||
+              !addresses.some(a=>a.agent.session_id===e.session.session_id)))}
 
             {inbox.totalActive === 0 && (
               <div className="py-14 text-center space-y-3">

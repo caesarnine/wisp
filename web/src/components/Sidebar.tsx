@@ -1,3 +1,4 @@
+import { AgentLinks, ControlLinks, useAddresses } from "../work/ControlCenter";
 import { Decisions, MachineInfo, Projects } from "../work/Navigation";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -96,6 +97,7 @@ export function Sidebar() {
     [filterQuery, filterRepo, filterMachine]
   );
 
+  const addresses = useAddresses();
   const inbox = useMemo(
     () =>
       buildInboxEntries(
@@ -592,10 +594,12 @@ export function Sidebar() {
         {viewMode === "project" ? <Projects /> : viewMode === "status" ? (
           <>
             <Decisions />
+            <AgentLinks />
             {renderBucket("needs_you", "Needs you", inbox.buckets.needs_you, "var(--w-amber)")}
             {renderBucket("ready", "Ready", inbox.buckets.ready, "var(--w-blue)")}
             {renderBucket("working", "Working", inbox.buckets.working, "var(--w-green)")}
-            {renderBucket("open", "Open", inbox.buckets.open)}
+            {renderBucket("open", "Recent", inbox.buckets.open.filter(e=> e.children.length || filterRepo || filterQuery ||
+              !addresses.some(a=>a.agent.session_id===e.session.session_id)))}
 
             {inbox.totalActive === 0 && (
               <div className="px-3 py-10 text-center text-xs w-muted">
@@ -684,6 +688,7 @@ export function Sidebar() {
         )}
       </div>
 
+      <ControlLinks />
       {/* Interactive Footer: Machines | Global Default Approvals | Phone | Theme */}
       <div
         className="px-2.5 py-2 border-t flex items-center justify-between gap-1 shrink-0"

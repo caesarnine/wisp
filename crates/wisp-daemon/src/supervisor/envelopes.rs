@@ -23,6 +23,13 @@ impl Supervisor {
         body: String,
         opts: EnvelopeOptions,
     ) -> Result<AgentEnvelope> {
+        let resolved;
+        let to_session_id = if to_session_id.starts_with('@') {
+            resolved = self.resolve_address(to_session_id).await?;
+            resolved.as_str()
+        } else {
+            to_session_id
+        };
         let (thread_id, from_label, from_is_local, from_workspace) =
             if let Some(row) = self.store.get_session(from_session_id)? {
                 (
@@ -146,6 +153,9 @@ impl Supervisor {
             .store
             .get_session(&target_session)?
             .ok_or_else(|| anyhow!("target session {target_session} not found"))?;
+        if envelope.thread_id.starts_with("wake_") && target.summary.archived_at_ms.is_some() {
+            bail!("automations cannot wake archived sessions");
+        }
         if target.summary.state == SessionState::Migrating {
             bail!("handoff in progress");
         }

@@ -1,3 +1,4 @@
+mod automation;
 mod client;
 mod commands;
 mod onboarding;
@@ -109,6 +110,8 @@ impl DaemonArgs {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(flatten)]
+    Automation(automation::Action),
     /// Start (or attach to) wisp and open the web UI in your browser (default when running `wisp`).
     Up {
         #[command(flatten)]
@@ -416,6 +419,7 @@ async fn main() -> Result<()> {
     });
 
     match command {
+        Commands::Automation(action) => action.run(&client).await?,
         Commands::Up {
             daemon,
             remote,

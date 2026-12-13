@@ -86,8 +86,24 @@ impl Supervisor {
 
     pub(super) async fn work_local(self: &Arc<Self>, actor: &str, action: WorkOp) -> Result<Value> {
         match action {
+            WorkOp::Control { request } => self.control(request, actor, None),
+            WorkOp::AgentControl {
+                session_id,
+                request,
+            } => {
+                let owner = self.route_owner(&session_id)?;
+                let authorized = match owner {
+                    SessionOwner::Local => actor == self.node_id,
+                    SessionOwner::Remote(peer) => actor == peer,
+                };
+                if !authorized {
+                    bail!("agent must be on the requesting host");
+                }
+                self.control(request, actor, Some(&session_id))
+            }
             WorkOp::Describe => Ok(json!({
                 "node": self.node_name, "endpoint_id": self.node_id, "profile": self.machine_profile()?,
+                "agents":self.addresses()? ,
                 "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
                 "can_run":self.access(actor)?.commands && (actor==self.node_id || self.store.get_peer_role(actor)?.is_some_and(|r|r.can_mutate()))
             })),
@@ -139,7 +155,7 @@ impl Supervisor {
                     .map(|(k, (v, _))| (k.clone(), v.clone()))
                     .collect();
                 Ok(
-                    json!({"tasks":tasks,"reviews":reviews,"profile":self.machine_profile()?,
+                    json!({"control":self.control_view(None)?, "tasks":tasks,"reviews":reviews,"profile":self.machine_profile()?,
                     "os":std::env::consts::OS,"arch":std::env::consts::ARCH,
                     "node_id":self.node_id,"name":self.node_name,"runs":runs,
                     "can_run":self.access(actor)?.commands && (actor==self.node_id || self.store.get_peer_role(actor)?.is_some_and(|r|r.can_mutate()))}),

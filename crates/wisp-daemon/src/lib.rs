@@ -130,6 +130,7 @@ async fn boot_daemon(config: &DaemonConfig, drivers: Arc<DriverRegistry>) -> Res
     }
 
     let app = http::build_router(supervisor.clone());
+    supervisor.start_automations();
 
     info!(
         addr = %local_addr,

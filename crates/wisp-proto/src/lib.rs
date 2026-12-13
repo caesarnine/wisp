@@ -1,4 +1,5 @@
 pub mod work;
+pub mod control;
 use serde::{Deserialize, Serialize};
 use web_time::{SystemTime, UNIX_EPOCH};
 

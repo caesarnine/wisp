@@ -70,6 +70,12 @@ export function CommandPalette() {
         meta:machine.profile.capabilities.join(" · "), icon:<Server size={13} />,
         run:() => { setPaletteOpen(false); open({kind:"machine",id:machine.node_id}); }});
     }
+    for (const machine of machines.values()) for (const agent of machine.control?.agents ?? []) {
+      if (query && fuzzyScore([agent.name, agent.status, agent.description].join(" "),query) === null) continue;
+      out.push({id:"named:" + machine.node_id + agent.name, group:"Named agents", label:agent.name,
+        meta:agent.status || agent.description || machine.name, icon:<Server size={13} />,
+        run:() => { setPaletteOpen(false); void selectSession(agent.session_id); }});
+    }
     // Sessions (including linked child sessions!)
     const sorted = Array.from(sessions.values()).sort((a, b) => {
       const aArch = a.archived_at_ms ? 1 : 0;
@@ -108,6 +114,10 @@ export function CommandPalette() {
 
     // Actions
     const actions: Omit<PaletteItem, "group">[] = [
+      ...(["Agents","Activity","Automations"] as const).map(page => ({
+        id:"page:" + page, label:page, icon:<Server size={13} />,
+        run:() => { setPaletteOpen(false); open({kind:"control", page}); },
+      })),
       {
         id: "act:new",
         label: "New agent session",

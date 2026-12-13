@@ -47,6 +47,13 @@ pub struct Review {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkOp {
+    Control {
+        request: crate::control::Control,
+    },
+    AgentControl {
+        session_id: String,
+        request: crate::control::Control,
+    },
     Overview,
     Describe,
     RunStatus {
@@ -99,7 +106,9 @@ impl WorkOp {
     pub fn mutates(&self) -> bool {
         !matches!(
             self,
-            Self::Describe
+            Self::Control {
+                request: crate::control::Control::List
+            } | Self::Describe
                 | Self::RunStatus { .. }
                 | Self::Overview
                 | Self::Artifacts { .. }
@@ -144,6 +153,10 @@ impl PeerAccess {
         use RpcRequest::*;
         match req {
             Work { action } => match action {
+                WorkOp::Control {
+                    request: crate::control::Control::List,
+                } => true,
+                WorkOp::Control { .. } | WorkOp::AgentControl { .. } => self.manage && self.prompt,
                 WorkOp::Describe
                 | WorkOp::Overview
                 | WorkOp::Artifacts { .. }

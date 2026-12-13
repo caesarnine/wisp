@@ -1,3 +1,4 @@
+import { useAddresses } from "./ControlCenter";
 import React, { useEffect } from "react";
 import { ChevronRight, ClipboardList, Pin, Plus, BellDot, Settings2 } from "lucide-react";
 import { formatRepoName } from "../api";
@@ -116,6 +117,8 @@ export function WorkShortcuts() {
 }
 
 export function TaskBar() {
+  const addresses = useAddresses();
+  const agentName = (id:string) => addresses.find(a=>a.agent.session_id===id)?.agent.name;
   const { current, pending, open } = useWork();
   const { activeSession, toggleWorkbenchTab, selectSession, workbenchTab, workbenchOpen } = useStore();
   useEffect(() => {
@@ -129,14 +132,18 @@ export function TaskBar() {
       <span className="truncate">Task</span>
     </button>
     <div className="w-agents">
-      {current.active.map((s,i,all) => <button key={s.session_id} title={s.title + " · " + s.state}
+      {current.active.map(s => <button key={s.session_id} title={s.title + " · " + s.state}
         aria-current={s.session_id === activeSession.session_id}
         onClick={() => selectSession(s.session_id)}>
         {!!s.pending_approvals && <BellDot size={13} style={{color:"var(--w-amber)"}} />}
-        {s.driver}{all.some((t,j) => j !== i && s.driver === t.driver && s.owner_node === t.owner_node) && " " + (i+1)}
-        <span className="opacity-80">@{s.owner_name}</span>
+        <span className="truncate max-w-44 font-medium">{agentName(s.session_id) ?? (current.active.length===1?s.driver:s.title)}</span>
+        <span className="opacity-80">{(current.active.length>1||agentName(s.session_id)) && s.driver+" · "}{s.owner_name}</span>
       </button>)}
     </div>
+    <button className="w-mobile-switch w-btn w-btn-ghost min-w-0" onClick={()=>open({kind:"switcher"})}>
+      <span className="truncate">{agentName(activeSession.session_id) ?? activeSession.driver} · {activeSession.owner_name}</span>
+      {current.active.length>1 && <><span className="w-muted">· {current.active.length}</span><ChevronRight size={14}/></>}
+    </button>
     <button aria-label="Continue with another agent" title="Continue with another agent"
       className="w-btn w-btn-ghost w-btn-icon shrink-0" onClick={() => open({kind:"continue", id: activeSession.session_id})}>
       <Plus size={15} />

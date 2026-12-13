@@ -79,6 +79,26 @@ impl Supervisor {
         .collect()
     }
 
+    pub(super) async fn resolve_address(self: &Arc<Self>, name: &str) -> Result<String> {
+        let profiles = self.online_profiles(&self.list_peers().await?).await;
+        let mut found = profiles
+            .iter()
+            .flat_map(|p| p["agents"].as_array().into_iter().flatten())
+            .filter(|a| {
+                a["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })
+            .filter_map(|a| a["session_id"].as_str());
+        let id = found
+            .next()
+            .context("unknown @address on reachable hosts")?;
+        if found.next().is_some() {
+            bail!("ambiguous @address, use an explicit session ID");
+        }
+        Ok(id.into())
+    }
+
     pub async fn execute_mcp_tool(
         self: &Arc<Self>,
         session_id: &str,
@@ -111,6 +131,42 @@ impl Supervisor {
                     "peers": peers,
                     "sessions": sessions,
                 }))
+            }
+            "wisp_schedule"
+            | "wisp_subscribe"
+            | "wisp_publish"
+            | "wisp_cancel"
+            | "wisp_list_automations"
+            | "wisp_set_status" => {
+                let mut input = args.as_object().cloned().context("expected arguments")?;
+                let node = input
+                    .remove("node")
+                    .map(serde_json::from_value::<String>)
+                    .transpose()?
+                    .unwrap_or_else(|| "local".into());
+                let kind = match tool_name {
+                    "wisp_list_automations" => "list",
+                    "wisp_set_status" => "status",
+                    _ => &tool_name[5..],
+                };
+                input.insert("kind".into(), json!(kind));
+                if kind == "schedule" || kind == "subscribe" {
+                    if let Some(id) = input.get("target") {
+                        if id != "self" && id != session_id {
+                            bail!("target must be self");
+                        }
+                    }
+                    input.insert("target".into(), json!(session_id));
+                }
+                let request = serde_json::from_value(Value::Object(input))?;
+                self.work_on(
+                    &node,
+                    wisp_proto::work::WorkOp::AgentControl {
+                        session_id: session_id.into(),
+                        request,
+                    },
+                )
+                .await
             }
             "wisp_update_knowledge" => Ok(json!(self.learn(
                 &caller.summary,

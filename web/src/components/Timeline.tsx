@@ -9,6 +9,7 @@ import {
   formatToolDisplayName,
 } from "../api";
 import { useStore } from "../store";
+import { useAddresses } from "../work/ControlCenter";
 import type {
   ApprovalDecision,
   BlobAttachment,
@@ -98,7 +99,7 @@ type TimelineBlock =
       body: string;
       timestampMs: number;
     }
-  | { key: string; kind: "envelope"; direction: "sent" | "received"; from: string; body: string; timestampMs: number }
+  | { key: string; kind: "envelope"; direction: "sent" | "received"; peerId?: string; from: string; body: string; timestampMs: number }
   | { key: string; kind: "artifact"; name: string; blobHash: string; mime: string; bytes: number; timestampMs: number }
   | { key: string; kind: "port"; port: number; label: string | null }
   | { key: string; kind: "error"; message: string; timestampMs: number }
@@ -303,6 +304,7 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
           kind: "envelope",
           direction: "received",
           from: env.from.label,
+          peerId: env.from.session_id ?? undefined,
           body: env.body,
           timestampMs: ev.timestamp_ms,
         });
@@ -471,6 +473,7 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
           kind: "envelope",
           direction: "sent",
           from: k.envelope.from.label,
+          peerId: k.envelope.to.kind === "session" ? k.envelope.to.session_id : undefined,
           body: k.envelope.body,
           timestampMs: ev.timestamp_ms,
         });
@@ -1305,7 +1308,9 @@ export function ApprovalDock({ session, approvals, standalone }: { session: Sess
 }
 
 export function Timeline({ compactMobile = false }: { compactMobile?: boolean }) {
+  const addresses = useAddresses();
   const {
+    selectSession,
     activeSession,
     sessions,
     eventsBySession,
@@ -2021,6 +2026,11 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
 
             /* Cross-agent envelope card */
             if (b.kind === "envelope") {
+              const label=(id:string) => addresses.find(({agent})=>agent.session_id===id)?.agent.name ?? sessions.get(id)?.title;
+              const peer = b.peerId && label(b.peerId);
+              const from = b.from.startsWith("Wisp · ") ? b.from.split(" · ").slice(1).map(part=>label(part) ?? part).join(" · ") : b.from;
+              const heading = b.direction==="sent" ? "Sent to "+(peer||"agent") :
+                b.from.startsWith("Wisp · ") ? from : "Message from "+(peer||from);
               return (
                 <div
                   key={b.key}
@@ -2042,9 +2052,9 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
                       ) : (
                         <ArrowDownLeft size={12} className="shrink-0" />
                       )}
-                      <span className="truncate">
-                        {b.direction === "sent" ? "Sent to agent" : `Message from ${b.from}`}
-                      </span>
+                      {b.peerId && sessions.has(b.peerId) ?
+                        <button className="truncate hover:underline" title={heading} onClick={()=>selectSession(b.peerId!)}>{heading}</button> :
+                        <span className="truncate" title={b.from}>{heading}</span>}
                     </span>
                     <span className="w-mono w-muted text-[11px] shrink-0">{formatTime(b.timestampMs)}</span>
                   </div>
@@ -2121,10 +2131,10 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
 
           {/* Linked child sessions card strip */}
           {childRows.filter((c) => c.kind === "linked").length > 0 && (
-            <div className="pt-2 space-y-2">
-              <div className="text-[10.5px] uppercase tracking-[0.07em] w-muted font-semibold">
-                Linked Sessions
-              </div>
+            <details className="pt-2 space-y-2">
+              <summary className="text-xs w-muted cursor-pointer">
+                <span>Linked Sessions</span> · {childRows.filter(c => c.kind === "linked").length}
+              </summary>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {childRows
                   .filter((c): c is Extract<typeof c, { kind: "linked" }> => c.kind === "linked")
@@ -2164,7 +2174,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
                     </button>
                   ))}
               </div>
-            </div>
+            </details>
           )}
 
           {/* Working pulse indicator */}
