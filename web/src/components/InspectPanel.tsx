@@ -1,3 +1,4 @@
+import { cleanStandaloneEnvelopePrompt } from "../utils/messages";
 import React, { useEffect, useMemo, useState } from "react";
 import { driverShortTag, formatTime, formatToolDisplayName } from "../api";
 import { useStore } from "../store";
@@ -237,7 +238,7 @@ export function InspectPanel() {
   const messages: { role: "user" | "assistant" | "error"; text: string }[] = [];
   for (const ev of events) {
     if (ev.kind.type === "prompt_accepted") {
-      messages.push({ role: "user", text: ev.kind.text });
+      messages.push({ role: "user", text: cleanStandaloneEnvelopePrompt(ev.kind.text) });
     } else if (ev.kind.type === "message_delta" && ev.kind.channel === "assistant") {
       const prev = messages[messages.length - 1];
       if (prev && prev.role === "assistant") prev.text += ev.kind.text;
@@ -289,6 +290,7 @@ export function InspectPanel() {
         <button
           type="button"
           onClick={() => {
+            closeWorkbench();
             selectSession(linked.session_id);
           }}
           className="w-btn w-btn-sm shrink-0"

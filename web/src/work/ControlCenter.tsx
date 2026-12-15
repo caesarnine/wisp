@@ -1,23 +1,11 @@
 import React, { useEffect, useState } from "react";
-import {
-  Activity,
-  AtSign,
-  CalendarClock,
-  Check,
-  ChevronRight,
-  Clock,
-  Pause,
-  Play,
-  Plus,
-  Radio,
-  Trash2,
-} from "lucide-react";
+import { Activity, CalendarClock, Check, Clock, Pause, Play, Plus, Radio, Trash2 } from "lucide-react";
 import { useStore } from "../store";
 import { type ControlPage, useWork } from "./context";
-import type { Agent, Overview, Rule } from "./model";
+import type { ControlState, Rule } from "./model";
 import type { SessionSummary } from "../types";
 
-const pages = { Agents: AtSign, Activity, Automations: CalendarClock };
+const pages = { Activity, Automations: CalendarClock };
 const stamp = (ms: number) =>
   new Date(ms).toLocaleString([], {
     month: "short",
@@ -30,17 +18,10 @@ function sessionName(s: SessionSummary) {
   return s.title + " · " + s.driver + " · " + s.owner_name;
 }
 
-export function useAddresses() {
-  const { machines } = useWork();
-  return [...machines.values()].flatMap((owner) =>
-    (owner.control?.agents ?? []).map((agent) => ({ agent, owner })),
-  );
-}
-
 export function ControlLinks() {
   const { open } = useWork();
   return (
-    <nav aria-label="Agent management" className="w-control-links">
+    <nav aria-label="Session tools" className="w-control-links">
       {(Object.keys(pages) as ControlPage[]).map((page) => {
         const Icon = pages[page];
         return (
@@ -72,57 +53,9 @@ function Dot({ session }: { session?: SessionSummary }) {
   );
 }
 
-export function AgentLinks() {
-  const agents = useAddresses();
-  const { sessions, activeSession, selectSession, filterMachine, filterQuery, filterRepo } = useStore();
-  const { open } = useWork();
-  const rows = agents.filter(({ agent }) => {
-    const s = sessions.get(agent.session_id);
-    return (
-      s &&
-      !s.archived_at_ms &&
-      (!filterMachine || s.owner_name === filterMachine) &&
-      [s.title, agent.name, agent.description, agent.status, s.owner_name]
-        .join(" ")
-        .toLowerCase()
-        .includes(filterQuery.trim().toLowerCase())
-    );
-  });
-  if (!rows.length || filterRepo) return null;
-  return (
-    <section className="mb-4">
-      <button
-        className="w-work-heading flex items-center gap-1 ml-2"
-        onClick={() => open({ kind: "control", page: "Agents" })}
-      >
-        Named agents <ChevronRight size={12} />
-      </button>
-      {rows.map(({ agent: a, owner }) => {
-        const s = sessions.get(a.session_id)!;
-        return (
-          <button
-            key={owner.node_id + a.name}
-            className="w-work-row"
-            data-selected={activeSession?.session_id === a.session_id}
-            onClick={() => selectSession(a.session_id)}
-          >
-            <span className="flex items-center gap-2">
-              <Dot session={s} />
-              <strong className="truncate">{a.name}</strong>
-              <span className="ml-auto text-xs w-muted truncate">{s.owner_name}</span>
-            </span>
-            <span className="block truncate pl-4 text-xs w-muted">{a.status || a.description || s.title}</span>
-          </button>
-        );
-      })}
-    </section>
-  );
-}
-
 export function Switcher() {
   const { current, open } = useWork();
   const { selectSession, activeSession } = useStore();
-  const agents = useAddresses();
   return (
     <div className="p-2">
       {current?.active.map((s) => (
@@ -135,7 +68,7 @@ export function Switcher() {
             void selectSession(s.session_id);
           }}
         >
-          <strong>{agents.find((a) => a.agent.session_id === s.session_id)?.agent.name ?? s.title}</strong>
+          <strong>{s.title}</strong>
           <span className="block text-xs w-muted">
             {s.driver} · {s.owner_name} · {s.state}
           </span>
@@ -146,33 +79,15 @@ export function Switcher() {
 }
 
 type Send = (request: Record<string, unknown>) => Promise<void>;
-function TargetSelect({
-  owner,
-  session,
-  named,
-  value,
-  change,
-}: {
-  owner: Overview;
-  session?: string;
-  named: boolean;
-  value: string;
-  change: (s: string) => void;
-}) {
+function TargetSelect({ value, change }: { value: string; change: (s: string) => void }) {
   const { sessions } = useStore();
   return (
     <label>
-      {named ? "Deliver to" : "Conversation"}
+      Deliver to
       <select className="w-input" required value={value} onChange={(e) => change(e.target.value)}>
         <option value="">Choose a conversation</option>
-        {named &&
-          owner.control?.agents.map((a) => (
-            <option key={a.name} value={a.name}>
-              {a.name} · follows the address
-            </option>
-          ))}
         {[...sessions.values()]
-          .filter((s) => s.session_id === session || (!s.archived_at_ms && s.state !== "moved"))
+          .filter((s) => !s.archived_at_ms && s.state !== "moved")
           .map((s) => (
             <option key={s.session_id} value={s.session_id}>
               {sessionName(s)}
@@ -183,100 +98,9 @@ function TargetSelect({
   );
 }
 
-function AgentForm({
-  agent,
-  owner,
-  initial,
-  send,
-}: {
-  agent?: Agent;
-  owner: Overview;
-  initial?: string;
-  send: Send;
-}) {
-  const [session, setSession] = useState(agent?.session_id ?? initial ?? "");
-  const [remove, setRemove] = useState(false);
-  return (
-    <form
-      className="w-work-form"
-      onSubmit={(e) => {
-        e.preventDefault();
-        const f = new FormData(e.currentTarget);
-        void send({
-          kind: "bind",
-          name: agent?.name ?? f.get("name"),
-          session_id: session,
-          description: f.get("description"),
-          instructions: f.get("instructions"),
-          revision: agent?.revision ?? 0,
-        });
-      }}
-    >
-      <label>
-        Agent address
-        <input
-          className="w-input"
-          required
-          name="name"
-          placeholder="@research"
-          maxLength={49}
-          defaultValue={agent?.name}
-          disabled={!!agent}
-        />
-      </label>
-      <TargetSelect owner={owner} named={false} session={agent?.session_id} value={session} change={setSession} />
-      <label>
-        Description
-        <input
-          className="w-input"
-          name="description"
-          placeholder="Runs training experiments"
-          defaultValue={agent?.description}
-          maxLength={512}
-        />
-      </label>
-      <label>
-        Instructions for automatic messages
-        <textarea
-          rows={3}
-          className="w-input"
-          name="instructions"
-          placeholder="Optional context for schedules and subscriptions"
-          defaultValue={agent?.instructions}
-        />
-      </label>
-      <p className="text-xs w-muted">
-        {agent && agent.session_id !== session
-          ? "Future messages and rules for " +
-            agent.name +
-            " will follow the new conversation. Queued messages keep their original recipient."
-          : "The address stays on " +
-            owner.name +
-            " when the conversation moves. Paired hosts can discover it. Keep private information out."}
-      </p>
-      <div className="flex gap-2 items-center">
-        <button className="w-btn w-btn-primary">Save agent</button>
-        {agent && (
-          <button
-            type="button"
-            className="w-btn w-btn-ghost"
-            onClick={() =>
-              remove ? void send({ kind: "unbind", name: agent.name, revision: agent.revision }) : setRemove(true)
-            }
-          >
-            {remove ? "Confirm removal" : "Remove address"}
-          </button>
-        )}
-      </div>
-    </form>
-  );
-}
-
-function RuleForm({ owner, initial, send }: { owner: Overview; initial?: string; send: Send }) {
+function RuleForm({ owner, initial, send }: { owner: string; initial?: string; send: Send }) {
   const [mode, setMode] = useState("Once");
-  const [target, setTarget] = useState(
-    owner.control?.agents.find((a) => a.session_id === initial)?.name ?? initial ?? "",
-  );
+  const [target, setTarget] = useState(initial ?? "");
   const [error, setError] = useState("");
   const [timing, setTiming] = useState("delay");
   const [cron, setCron] = useState("0 8 * * 1-5");
@@ -319,7 +143,7 @@ function RuleForm({ owner, initial, send }: { owner: Overview; initial?: string;
           </button>
         ))}
       </div>
-      <TargetSelect owner={owner} named value={target} change={setTarget} />
+      <TargetSelect value={target} change={setTarget} />
       {subscribe ? (
         <>
           <label>
@@ -415,7 +239,7 @@ function RuleForm({ owner, initial, send }: { owner: Overview; initial?: string;
         />
       </label>
       <p className="text-xs w-muted">
-        {owner.name} must be online to {subscribe ? "receive this topic" : "run the schedule"}. Delivery can wake a
+        {owner} must be online to {subscribe ? "receive this topic" : "run the schedule"}. Delivery can wake a
         sleeping agent and use tokens.
       </p>
       {error && <p role="alert">{error}</p>}
@@ -433,7 +257,7 @@ function RuleRow({ rule: r, send, title }: { rule: Rule; send: Send; title: (s: 
       <div className="flex-1 min-w-0">
         <strong>{r.message || r.topic}</strong>
         <p className="text-xs w-muted">
-          {title(r.target)} ·{" "}
+          {r.target ? title(r.target) : "Missing conversation"} ·{" "}
           {r.paused ? "Paused" : r.next_ms ? "Next " + stamp(r.next_ms) : r.once ? "First match" : "Every match"}
         </p>
         <details className="text-xs mt-1">
@@ -451,6 +275,7 @@ function RuleRow({ rule: r, send, title }: { rule: Rule; send: Send; title: (s: 
       </div>
       <button
         className="w-btn w-btn-ghost w-btn-icon"
+        disabled={!r.target}
         aria-label={r.paused ? "Resume rule" : "Pause rule"}
         title={r.paused ? "Resume" : "Pause"}
         onClick={() => send({ kind: "pause", id: r.id, paused: !r.paused })}
@@ -473,11 +298,7 @@ function ActivityFeed() {
   const { machines, open } = useWork();
   const { sessions, selectSession } = useStore();
   const [eventsOnly, setEventsOnly] = useState(false);
-  const addresses = useAddresses();
-  const nameFor = (id: string) =>
-    addresses.find(({ agent }) => agent.session_id === id)?.agent.name ??
-    sessions.get(id)?.title ??
-    machines.get(id)?.name;
+  const nameFor = (id: string) => sessions.get(id)?.title ?? machines.get(id)?.name;
   // Keep the full delivery trail one click away, with a single row per message.
   const seen = new Set<string>();
   const events = [...machines.values()].flatMap((m) =>
@@ -491,7 +312,7 @@ function ActivityFeed() {
         time: e.at_ms,
         key: e.message_id + e.status,
         session: sessions.get(e.session_id),
-        title: e.target.startsWith("@") ? e.target : (nameFor(e.session_id) ?? e.target),
+        title: nameFor(e.session_id) ?? e.session_id,
         detail: e.status + " · " + m.name,
         event: e,
       })),
@@ -577,19 +398,17 @@ function ActivityFeed() {
 
 export function ControlCenter({ page, session }: { page: ControlPage; session?: string }) {
   const { machines, errors, refresh, open } = useWork();
-  const { transport, sessions, activeSession, selectSession, hostPeers } = useStore();
+  const { transport, sessions, activeSession, hostPeers } = useStore();
   const active = session ?? activeSession?.session_id;
-  const [id, setId] = useState(
-    () => hostPeers.find((p) => p.is_local)?.endpoint_id ?? sessions.get(active ?? "")?.owner_node ?? "",
-  );
-  const owner = machines.get(id || hostPeers[0]?.endpoint_id);
-  const [edit, setEdit] = useState<Agent | "new" | null>(null);
+  const [filter, setFilter] = useState("");
+  const defaultOwner = sessions.get(active ?? "")?.owner_node ??
+    hostPeers.find(p => p.is_local)?.endpoint_id ?? hostPeers[0]?.endpoint_id ?? "";
+  // Keep the list filter independent of the host chosen for a new rule.
+  const [editing, setEditing] = useState<string | null>(session ? defaultOwner : null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const activity = page === "Activity";
-  const agents = page === "Agents";
-  const state = owner?.control;
   const live = hostPeers
     .filter((p) => p.is_local || p.online)
     .map((p) => p.endpoint_id)
@@ -603,31 +422,30 @@ export function ControlCenter({ page, session }: { page: ControlPage; session?: 
     return () => window.clearInterval(timer);
   }, [live, refresh]);
   function reset() {
-    setEdit(null);
+    setEditing(null);
     setError("");
     setNotice("");
   }
-  const send: Send = async (request) => {
-    if (!owner || busy) return;
+  const sendTo = (node: string): Send => async (request) => {
+    if (busy || !available(node)) return;
     setError("");
     setBusy(true);
     setNotice("");
     try {
-      await transport.work(owner.node_id, { op: "control", request });
-      await refresh(owner.node_id);
-      setEdit(null);
+      await transport.work(node, { op: "control", request });
+      await refresh(node);
+      if (editing !== null && filter && node !== filter) setFilter("");
+      setEditing(null);
       setNotice(
-        request.kind === "bind"
-          ? "Agent saved"
-          : request.kind === "schedule"
-            ? "Schedule saved"
-            : request.kind === "subscribe"
-              ? "Subscribed"
-              : request.kind === "pause"
-                ? request.paused
-                  ? "Paused"
-                  : "Resumed"
-                : "Removed",
+        request.kind === "schedule"
+          ? "Schedule saved"
+          : request.kind === "subscribe"
+            ? "Subscribed"
+            : request.kind === "pause"
+              ? request.paused
+                ? "Paused"
+                : "Resumed"
+              : "Removed",
       );
     } catch (e) {
       setError((e as Error).message);
@@ -636,7 +454,15 @@ export function ControlCenter({ page, session }: { page: ControlPage; session?: 
     }
   };
   const title = (sid: string) => sessions.get(sid)?.title ?? machines.get(sid)?.name ?? sid;
-  const disabled = !owner || !state || errors.has(owner.node_id) || !live.split(",").includes(owner.node_id);
+  function available(id: string) {
+    return !!machines.get(id)?.control && !errors.has(id) && live.split(",").includes(id);
+  }
+  const visible = hostPeers.filter(peer => !filter || peer.endpoint_id === filter);
+  const owner = hostPeers.find(p => p.endpoint_id === editing);
+  const hasRules = (state?: ControlState) => !!(state?.rules.length || state?.pending.length);
+  const empty = visible.length > 0 && visible.every(p =>
+    available(p.endpoint_id) && !hasRules(machines.get(p.endpoint_id)?.control)
+  );
   return (
     <div className="w-work-body w-control">
       {activity ? (
@@ -645,164 +471,98 @@ export function ControlCenter({ page, session }: { page: ControlPage; session?: 
         <>
           <div className="flex items-end justify-between gap-3">
             <label className="min-w-0 flex-1">
-              Owner machine
-              <select
-                className="w-input"
-                value={id}
-                disabled={busy || !!edit}
-                onChange={(e) => {
-                  setId(e.target.value);
-                  reset();
-                }}
-              >
-                {hostPeers.map((p) => (
+              {editing === null ? "Show rules on" : "Owner machine"}
+              <select className="w-input" disabled={busy} value={editing ?? filter}
+                onChange={e => {
+                  setError("");
+                  setNotice("");
+                  if (editing === null) setFilter(e.target.value);
+                  else setEditing(e.target.value);
+                }}>
+                {editing === null && <option value="">All machines</option>}
+                {hostPeers.map(p => (
                   <option key={p.endpoint_id} value={p.endpoint_id}>
-                    {p.label}
-                    {p.is_local ? " · local" : p.online ? "" : " · offline"}
+                    {p.label}{p.is_local ? " · local" : p.online ? "" : " · offline"}
                   </option>
                 ))}
               </select>
             </label>
-            {edit ? (
-              <button className="w-btn" onClick={reset}>
-                Back
-              </button>
+            {editing !== null ? (
+              <button className="w-btn" disabled={busy} onClick={reset}>Back</button>
             ) : (
-              <button
-                className="w-btn w-btn-primary"
-                disabled={disabled || busy || !sessions.size}
-                onClick={() => {
-                  reset();
-                  setEdit("new");
-                }}
-              >
-                <Plus size={14} />
-                {agents ? "Name agent" : "New rule"}
+              <button className="w-btn w-btn-primary" disabled={busy || !sessions.size || !hostPeers.length}
+                onClick={() => { reset(); setEditing(filter || defaultOwner); }}>
+                <Plus size={14} /> New rule
               </button>
             )}
           </div>
-          {disabled && (
-            <p className="text-xs w-muted">
-              {owner && !state
-                ? "Update Wisp on this machine to enable automations."
-                : "Waiting for the owner machine…"}
-            </p>
-          )}
-          {notice && (
-            <p role="status" className="text-xs" style={{ color: "var(--w-green)" }}>
-              {notice}
-            </p>
-          )}
-          <fieldset disabled={busy || disabled} className="min-w-0">
-            {edit && owner ? (
-              agents ? (
-                <AgentForm owner={owner} initial={active} agent={edit === "new" ? undefined : edit} send={send} />
-              ) : (
-                <RuleForm owner={owner} initial={active} send={send} />
-              )
-            ) : (
-              state &&
-              (agents ? (
-                <>
-                  {!state.agents.length && (
-                    <div className="w-control-empty">
-                      <AtSign size={22} />
-                      <strong>Keep an address across conversations</strong>
-                      <p>
-                        {sessions.size
-                          ? "Give a conversation a name like @research so other agents can find it."
-                          : "Start a conversation to give it an address."}
+          {notice && <p role="status" className="text-xs" style={{ color: "var(--w-green)" }}>{notice}</p>}
+          {editing !== null ? (
+            <>
+              {!available(editing) && <p className="text-xs w-muted">Owner unavailable. Choose an online machine or wait for it to reconnect.</p>}
+              <fieldset disabled={busy || !available(editing)} className="min-w-0">
+                <RuleForm owner={owner?.label ?? "The owner"} initial={active} send={sendTo(editing)} />
+              </fieldset>
+            </>
+          ) : (
+            <>
+              {empty && (
+                <div className="w-control-empty">
+                  <CalendarClock size={23} />
+                  <strong>Wake an agent when it matters</strong>
+                  <p>{sessions.size ? "Send a reminder, schedule a recurring check or listen for a topic."
+                    : "Start a conversation to schedule a message."}</p>
+                </div>
+              )}
+              {visible.map(peer => {
+                const id = peer.endpoint_id;
+                const state = machines.get(id)?.control;
+                const online = available(id);
+                if (online && !hasRules(state)) return null;
+                const send = sendTo(id);
+                return (
+                  <section key={id} aria-label={peer.label + " automations"}>
+                    <h3 className="font-semibold">{peer.label}</h3>
+                    {!online && (
+                      <p className="text-xs w-muted">
+                        {!peer.online && !peer.is_local ? "Offline" : errors.has(id) ? "Could not refresh" :
+                          machines.has(id) ? "Update Wisp to enable automations" : "Loading rules…"}
+                        {hasRules(state) && " · Last known rules"}
                       </p>
-                    </div>
-                  )}
-                  {state.agents.map((a) => {
-                    const s = sessions.get(a.session_id);
-                    return (
-                      <article className="w-control-row" key={a.name}>
-                        <Dot session={s} />
-                        <div className="flex-1 min-w-0">
-                          <button
-                            className="text-left font-semibold hover:underline"
-                            disabled={!s}
-                            onClick={() => {
-                              open(null);
-                              void selectSession(a.session_id);
-                            }}
-                          >
-                            {a.name}
+                    )}
+                    {state && <fieldset className="min-w-0" disabled={busy || !online}>
+                      {state.pending.map(p => (
+                        <div className="w-control-row" key={p.message_id}>
+                          <div className="flex-1 min-w-0">
+                            <strong>{title(p.session_id)}</strong>
+                            <p className="text-xs w-muted">{p.cause}</p>
+                            <span className="text-xs">{p.attempts ? "Retrying · " + stamp(p.retry_ms) : "Queued"}</span>
+                          </div>
+                          <button className="w-btn w-btn-sm" onClick={() => send({ kind: "cancel", id: p.id })}>
+                            Cancel rule
                           </button>
-                          <p className="text-xs w-muted">{s ? sessionName(s) : "Conversation unavailable"}</p>
-                          {a.description && <p className="mt-1">{a.description}</p>}
-                          {a.status && <p className="text-xs w-muted">Reported · {a.status}</p>}
                         </div>
-                        <button
-                          className="w-btn w-btn-sm"
-                          onClick={() => {
-                            reset();
-                            setEdit(a);
-                          }}
-                        >
-                          Edit
-                        </button>
-                      </article>
-                    );
-                  })}
-                </>
-              ) : (
-                <>
-                  {!state.rules.length && !state.pending.length && (
-                    <div className="w-control-empty">
-                      <CalendarClock size={23} />
-                      <strong>Wake an agent when it matters</strong>
-                      <p>
-                        {sessions.size
-                          ? "Send a reminder, schedule a recurring check or listen for a topic."
-                          : "Start a conversation to schedule a message."}
-                      </p>
-                    </div>
-                  )}
-                  {state.pending.map((p) => (
-                    <div className="w-control-row" key={p.message_id}>
-                      <div className="flex-1 min-w-0">
-                        <strong>{title(p.session_id)}</strong>
-                        <p className="text-xs w-muted">{p.cause}</p>
-                        <span className="text-xs">
-                          {p.attempts ? "Retrying · " + stamp(p.retry_ms) : "Queued"}
-                        </span>
-                      </div>
-                      <button className="w-btn w-btn-sm" onClick={() => send({ kind: "cancel", id: p.id })}>
-                        Cancel rule
-                      </button>
-                    </div>
-                  ))}
-                  {(["schedule", "subscribe"] as const).map((kind) => {
-                    const rules = state.rules
-                      .filter((r) => r.kind === kind)
-                      .sort((a, b) => (a.next_ms ?? 0) - (b.next_ms ?? 0));
-                    return (
-                      rules.length > 0 && (
-                        <section key={kind} className="mb-3">
-                          <h3 className="w-work-heading">
+                      ))}
+                      {(["schedule", "subscribe"] as const).map(kind => {
+                        const rules = state.rules.filter(r => r.kind === kind)
+                          .sort((a,b) => (a.next_ms ?? 0) - (b.next_ms ?? 0));
+                        if (!rules.length) return null;
+                        return <div key={kind} className="mt-2">
+                          <h4 className="w-work-heading">
                             {kind === "schedule" ? "Schedules" : "Subscriptions"} · {rules.length}
-                          </h3>
-                          {rules.map((r) => (
-                            <RuleRow title={title} key={r.id} rule={r} send={send} />
-                          ))}
-                        </section>
-                      )
-                    );
-                  })}
-                  <button
-                    className="w-btn w-btn-ghost w-btn-sm"
-                    onClick={() => open({ kind: "control", page: "Activity" })}
-                  >
-                    <Activity size={14} />
-                    View activity
-                  </button>
-                </>
-              ))
-            )}
-          </fieldset>
+                          </h4>
+                          {rules.map(r => <RuleRow title={title} key={r.id} rule={r} send={send} />)}
+                        </div>;
+                      })}
+                    </fieldset>}
+                  </section>
+                );
+              })}
+              <button className="w-btn w-btn-ghost w-btn-sm self-start" onClick={() => open({ kind: "control", page: "Activity" })}>
+                <Activity size={14} /> View activity
+              </button>
+            </>
+          )}
           {error && <p role="alert">{error}</p>}
         </>
       )}

@@ -1,3 +1,5 @@
+import { useWork } from "../work/context";
+import { CalendarClock } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   copyText,
@@ -34,6 +36,7 @@ import {
 } from "./Icons";
 
 export function SessionHeader() {
+  const { open } = useWork();
   const {
     info,
     activeSession,
@@ -531,6 +534,14 @@ export function SessionHeader() {
                 boxShadow: "var(--w-shadow)",
               }}
             >
+              {!isArchived && <button type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  open({ kind: "control", page: "Automations", session: activeSession.session_id });
+                }}
+                className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left">
+                <CalendarClock size={13} className="w-muted" /> Remind me…
+              </button>}
               {canCompact && (
                 <button
                   type="button"

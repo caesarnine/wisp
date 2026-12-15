@@ -7,33 +7,12 @@ use wisp_proto::{control::Control, work::WorkOp};
 /// All commands operate on one explicit owner. The target can be remote.
 #[derive(Subcommand)]
 pub enum Action {
-    /// List named sessions, schedules, subscriptions, queue and recent history.
+    /// List session schedules, subscriptions, queue and recent history.
     Automations {
         #[arg(long, default_value = "local")]
         node: String,
     },
-    /// Give a session an address, or replace an existing binding using its revision.
-    Bind {
-        name: String,
-        session_id: String,
-        #[arg(long, default_value = "")]
-        description: String,
-        #[arg(long, default_value = "")]
-        instructions: String,
-        #[arg(long, default_value_t = 0)]
-        revision: u64,
-        #[arg(long, default_value = "local")]
-        node: String,
-    },
-    /// Remove an address without affecting its session.
-    Unbind {
-        name: String,
-        #[arg(long)]
-        revision: u64,
-        #[arg(long, default_value = "local")]
-        node: String,
-    },
-    /// Wake a session ID or @name after a delay, at an RFC3339 time or on a cron schedule.
+    /// Wake a session ID after a delay, at an RFC3339 time or on a cron schedule.
     Schedule {
         target: String,
         message: String,
@@ -48,7 +27,7 @@ pub enum Action {
         #[arg(long, default_value = "local")]
         node: String,
     },
-    /// Subscribe a session ID or @name to an exact topic or prefix/* on a node.
+    /// Subscribe a session ID to an exact topic or prefix/* on a node.
     Subscribe {
         target: String,
         topic: String,
@@ -95,28 +74,6 @@ impl Action {
     pub async fn run(self, client: &DaemonClient) -> Result<()> {
         let (node, request) = match self {
             Self::Automations { node } => (node, Control::List),
-            Self::Bind {
-                node,
-                name,
-                session_id,
-                description,
-                instructions,
-                revision,
-            } => (
-                node,
-                Control::Bind {
-                    name,
-                    session_id,
-                    description,
-                    instructions,
-                    revision,
-                },
-            ),
-            Self::Unbind {
-                node,
-                name,
-                revision,
-            } => (node, Control::Unbind { name, revision }),
             Self::Schedule {
                 node,
                 target,

@@ -109,8 +109,7 @@ where
                         "serverInfo": {
                             "name": "wisp-mcp",
                             "version": env!("CARGO_PKG_VERSION"),
-                        },
-                        "instructions": "Use wisp_* tools to inspect paired mesh nodes, spawn peer agents on remote servers, send async inter-agent messages (with optional workspace diff transfer), and share artifacts."
+                        }
                     })),
                     error: None,
                 }
@@ -128,11 +127,7 @@ where
                 error: None,
             },
             "tools/call" => {
-                let name = req
-                    .params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = req
                     .params
                     .get("arguments")
@@ -141,8 +136,12 @@ where
 
                 match dispatch_tool(&http, &base, &cfg, name, args).await {
                     Ok(payload) => {
-                        let text = serde_json::to_string_pretty(&payload)
-                            .unwrap_or_else(|_| payload.to_string());
+                        let text = if name == "wisp_list_peers" {
+                            payload.to_string()
+                        } else {
+                            serde_json::to_string_pretty(&payload)
+                                .unwrap_or_else(|_| payload.to_string())
+                        };
                         JsonRpcResponse {
                             jsonrpc: "2.0",
                             id,
@@ -182,7 +181,10 @@ where
     Ok(())
 }
 
-async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, resp: &JsonRpcResponse) -> Result<()> {
+async fn write_json_line<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    resp: &JsonRpcResponse,
+) -> Result<()> {
     let mut out = serde_json::to_string(resp)?;
     out.push('\n');
     writer.write_all(out.as_bytes()).await?;
@@ -194,10 +196,13 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "wisp_list_peers",
-            "description": "List all paired Iroh nodes (names, endpoint IDs, online status, available drivers, declared capabilities, agent observations), named agents in profiles[].agents and active agent sessions across the fleet.",
+            "description": "Discover machines, online status, driver health and declared capabilities. Request details for model catalogs and machine observations.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "node": { "type": "string", "description": "Limit the lookup to one machine name, endpoint ID or local." },
+                    "details": { "type": "boolean", "default": false, "description": "Include driver details, models and observations." }
+                },
                 "additionalProperties": false
             },
             "annotations": {
@@ -206,6 +211,18 @@ pub fn tool_definitions() -> Vec<Value> {
                 "idempotentHint": true,
                 "openWorldHint": false
             }
+        }),
+        json!({
+            "name":"wisp_list_sessions",
+            "description":"Find conversations by title, workspace, machine or driver. Returns session IDs and metadata, newest first. Does not read messages or wake sessions. Use next_offset for another page.",
+            "inputSchema":{"type":"object","properties":{
+                "node":{"type":"string","description":"Optional machine name, endpoint ID or local."},
+                "query":{"type":"string","description":"Case-insensitive substring."},
+                "include_archived":{"type":"boolean","default":false},
+                "offset":{"type":"integer","minimum":0,"default":0},
+                "limit":{"type":"integer","minimum":1,"maximum":100,"default":25}
+            },"additionalProperties":false},
+            "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}
         }),
         json!({
             "name":"wisp_schedule",
@@ -235,11 +252,6 @@ pub fn tool_definitions() -> Vec<Value> {
             "description":"List this session's own rules, pending deliveries and recent trigger history on the selected owner.",
             "inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Owner machine, defaults to local."}},"additionalProperties":false},
             "annotations":{"readOnlyHint":true}
-        }),
-        json!({
-            "name":"wisp_set_status",
-            "description":"Update the short visible status of your named agent. Do not include private data.",
-            "inputSchema":{"type":"object","properties":{"node":{"type":"string","description":"Address owner, defaults to local."},"status":{"type":"string"}},"required":["status"],"additionalProperties":false}
         }),
         json!({
             "name":"wisp_update_knowledge",
@@ -279,7 +291,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "wisp_send",
-            "description": "Send an asynchronous durable message (AgentEnvelope) to another session by ID or @name on any node, waking it automatically if idle or hibernated. Set attach_workspace=true to transfer your uncommitted changes to the recipient.",
+            "description": "Send an asynchronous durable message (AgentEnvelope) to another session by session_id on any node, waking it automatically if idle or hibernated. Set attach_workspace=true to transfer your uncommitted changes to the recipient.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

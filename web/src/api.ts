@@ -336,7 +336,7 @@ export function formatToolDisplayName(rawName: string): {
   raw: string;
 } {
   const raw = (rawName || "").trim();
-  const mcp = raw.match(/^mcp__([a-z0-9_-]+?)__(.+)$/i);
+  const mcp = raw.match(/^mcp__([a-z0-9_-]+?)__(.+)$/i) ?? raw.match(/^(wisp)\/(wisp_.+)$/i);
   if (mcp) {
     const server = mcp[1];
     let tool = mcp[2];

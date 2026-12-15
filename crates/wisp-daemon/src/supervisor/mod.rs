@@ -163,6 +163,7 @@ impl Supervisor {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        automation::migrate_targets(&store)?;
         let reconciled = store.reconcile_after_restart()?;
         if !reconciled.is_empty() {
             info!(

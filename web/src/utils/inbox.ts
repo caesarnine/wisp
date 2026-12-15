@@ -1,4 +1,5 @@
 import { formatRepoName, formatToolDisplayName, peerHostsSessions } from "../api";
+import type { Group, Overview } from "../work/model";
 import type {
   ChildRowItem,
   EventRecord,
@@ -158,27 +159,22 @@ export function childIsWorking(child: ChildRowItem): boolean {
 export function classifySessionBucket(
   session: SessionSummary,
   children: ChildRowItem[],
-  unreadDoneIds: Set<string>
+  unreadDoneIds: Set<string>,
+  displayedDecisions?: ReadonlySet<string>
 ): InboxBucket {
-  if (session.pending_approvals > 0 || session.state === "waiting_approval") return "needs_you";
+  // The inbox already shows actionable approvals in Decisions. Keep the
+  // conversation in its usual group. Fall back to Needs you while loading.
+  if ((session.pending_approvals > 0 || session.state === "waiting_approval") &&
+      !displayedDecisions?.has(session.session_id)) return "needs_you";
   if (session.archived_at_ms) return "archived";
 
-  const selfNeeds = session.state === "failed";
-  const anyChildNeeds = children.some(childNeedsAttention);
-
-  if (selfNeeds || anyChildNeeds) return "needs_you";
-
-  if (
-    session.state === "running" ||
-    session.state === "migrating" ||
-    children.some(childIsWorking)
-  ) {
-    return "working";
-  }
-
-  if (unreadDoneIds.has(session.session_id) ||
-      children.some(c => c.kind === "linked" && unreadDoneIds.has(c.session.session_id))) return "ready";
-
+  if (session.state === "failed") return "needs_you";
+  // Only this session can produce its Ready row. A sibling may still be working.
+  if (unreadDoneIds.has(session.session_id) && (session.state === "idle" || session.state === "cold")) return "ready";
+  if (children.some(child => childNeedsAttention(child) &&
+    !(child.kind === "linked" && child.status === "needs_you" && displayedDecisions?.has(child.session.session_id))
+  )) return "needs_you";
+  if (session.state === "running" || session.state === "migrating" || children.some(childIsWorking)) return "working";
   return "open";
 }
 
@@ -194,6 +190,32 @@ export interface InboxFilters {
   query: string;
   repo: string | null;
   machine: string | null;
+  machines: Map<string, Overview>;
+  groups: Map<string, Group>;
+}
+
+export function hasFilters(filters: InboxFilters) {
+  return !!(filters.query.trim() || filters.repo || filters.machine);
+}
+
+// Apply all facets to the same session, including nested conversations.
+export function matchesSession(s: SessionSummary, repo: string, filters: InboxFilters, children: ChildRowItem[] = []) {
+  if (filters.repo && repo !== filters.repo) return false;
+  if (filters.machine && s.owner_name !== filters.machine) return false;
+  const query = filters.query.trim().toLowerCase();
+  if (!query) return true;
+  const task = filters.groups.get(s.thread_id)?.task;
+  const profile = filters.machines.get(s.owner_node)?.profile;
+  return [
+    s.title, s.session_id, s.driver, "@" + s.owner_name, repo, s.workspace_path, s.last_summary,
+    task?.title, task?.project, task?.objective, task?.summary, profile?.description, ...(profile?.capabilities ?? []),
+  ].some(field => field?.toLowerCase().includes(query)) ||
+    children.some(c => c.kind === "subagent" && c.subagent.title.toLowerCase().includes(query));
+}
+
+function nativeRows(s: SessionSummary, events: Map<string, EventRecord[]>): ChildRowItem[] {
+  return extractNativeSubagents(s.session_id, events.get(s.session_id) ?? [])
+    .map(subagent => ({ kind: "subagent", subagent }));
 }
 
 export interface MachineGroup {
@@ -206,6 +228,7 @@ export function buildInboxEntries(
   eventsBySession: Map<string, EventRecord[]>,
   unreadDoneIds: Set<string>,
   filters: InboxFilters,
+  displayedDecisions: ReadonlySet<string>,
   localNodeId?: string | null,
   localCwd?: string | null
 ): {
@@ -218,7 +241,7 @@ export function buildInboxEntries(
   workingCount: number;
 } {
   const all = Array.from(sessionsMap.values());
-  const sessionIds = new Set(all.map((s) => s.session_id));
+  const filtered = hasFilters(filters);
 
   const repoFor = (s: SessionSummary) =>
     formatRepoName(s.workspace_path, s.repo_url, localNodeId && s.owner_node === localNodeId ? localCwd : null);
@@ -233,11 +256,11 @@ export function buildInboxEntries(
     if (s.owner_name) machineSet.add(s.owner_name);
   }
 
-  // Top-level sessions are those without a parent OR whose parent no longer exists
-  const topLevel = all.filter(
-    (s) => !s.parent_session_id || !sessionIds.has(s.parent_session_id) ||
-      Boolean(sessionsMap.get(s.parent_session_id)?.archived_at_ms) || Boolean(s.archived_at_ms)
-  );
+  // While searching, show matching conversations directly. During normal
+  // browsing, pull unread results out of the tree until each is opened.
+  const ready = new Set(all.filter(s =>
+    unreadDoneIds.has(s.session_id) && classifySessionBucket(s, [], unreadDoneIds) === "ready"
+  ).map(s => s.session_id));
 
   const buckets: Record<InboxBucket, InboxGroupEntry[]> = {
     needs_you: [],
@@ -247,33 +270,18 @@ export function buildInboxEntries(
     archived: [],
   };
 
-  const q = filters.query.trim().toLowerCase();
-
-  for (const s of topLevel) {
+  for (const s of all) {
+    const parentSession = s.parent_session_id ? sessionsMap.get(s.parent_session_id) : undefined;
+    const nested = parentSession && !parentSession.archived_at_ms && !s.archived_at_ms;
+    if (nested && !filtered && !ready.has(s.session_id)) continue;
     const repoName = repoFor(s);
-    const children = getChildRowsForParent(s.session_id, all, eventsBySession);
-
-    if (filters.repo && repoName !== filters.repo) continue;
-    if (filters.machine) {
-      const childOnMachine = children.some(
-        (c) => c.kind === "linked" && c.session.owner_name === filters.machine
-      );
-      if (s.owner_name !== filters.machine && !childOnMachine) continue;
-    }
-    if (q) {
-      const childHay = children
-        .map((c) =>
-          c.kind === "linked"
-            ? `${c.session.title} ${c.session.driver} ${c.session.owner_name}`
-            : c.subagent.title
-        )
-        .join(" ");
-      const hay = `${s.title} ${s.driver} ${s.owner_name} ${repoName} ${s.workspace_path} ${s.last_summary || ""} ${childHay}`.toLowerCase();
-      if (!hay.includes(q)) continue;
-    }
-
-    const bucket = classifySessionBucket(s, children, unreadDoneIds);
-    buckets[bucket].push({ session: s, bucket, children, repoName });
+    const children = filtered || nested
+      ? nativeRows(s, eventsBySession)
+      : getChildRowsForParent(s.session_id, all, eventsBySession)
+          .filter(c => c.kind !== "linked" || !ready.has(c.session.session_id));
+    if (!matchesSession(s, repoName, filters, children)) continue;
+    const bucket = classifySessionBucket(s, children, unreadDoneIds, displayedDecisions);
+    buckets[bucket].push({ session: s, bucket, children, repoName, parentSession });
   }
 
   const byRecent = (a: InboxGroupEntry, b: InboxGroupEntry) =>
@@ -318,7 +326,6 @@ export function buildMachineGroups(
   localCwd?: string | null
 ): MachineGroup[] {
   const all = Array.from(sessionsMap.values());
-  const q = filters.query.trim().toLowerCase();
   const repoFor = (s: SessionSummary) =>
     formatRepoName(s.workspace_path, s.repo_url, localNodeId && s.owner_node === localNodeId ? localCwd : null);
 
@@ -331,16 +338,8 @@ export function buildMachineGroups(
 
     // In Machines view every linked session has its own first-class row under its host machine,
     // so only attach in-harness native subagents as child rows to avoid duplicating linked children.
-    const nativeSubs = extractNativeSubagents(s.session_id, eventsBySession.get(s.session_id) || []);
-    const children: ChildRowItem[] = nativeSubs.map((subagent) => ({ kind: "subagent", subagent }));
-
-    if (filters.repo && repoName !== filters.repo) continue;
-    if (filters.machine && s.owner_name !== filters.machine) continue;
-    if (q) {
-      const parentHay = parentSession ? parentSession.title : "";
-      const hay = `${s.title} ${s.driver} ${s.owner_name} ${repoName} ${s.workspace_path} ${s.last_summary || ""} ${parentHay}`.toLowerCase();
-      if (!hay.includes(q)) continue;
-    }
+    const children = nativeRows(s, eventsBySession);
+    if (!matchesSession(s, repoName, filters, children)) continue;
 
     const bucket = classifySessionBucket(s, children, unreadDoneIds);
     const entry: InboxGroupEntry = { session: s, bucket, children, repoName, parentSession };

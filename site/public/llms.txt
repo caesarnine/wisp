@@ -42,7 +42,7 @@ cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
 ## Interfaces
 
 ### Web UI (`127.0.0.1:7420` or `https://app.wisp.binal.pub`)
-- **Inbox & Machines:** 5-bucket Inbox (`Needs you`, `Ready`, `Working`, `Open`, `Archived`) with nested child rows for spawned/subagent runs, plus a `Machines` view grouped by host with parent provenance.
+- **Inbox and Machines** group linked sessions by parent or host. Each unread result in Ready opens the session that finished. Search matches nested sessions and machine capabilities. Automations lists rules across machines by default.
 - **Session controls:** Pinned collapsible Plan Bar, Context Window `%` gauge with token breakdown and manual compaction, interactive question/plan-review/form approval dock, image uploads (`POST/GET /api/blobs` and `/wisp/blob/1`), and live streaming command output.
 - **Code review & tools:** Word-level syntax-highlighted unified and split diffs with inline diff comments and reviewed marks, commit/push/PR/pull actions, integrated xterm.js terminal, dev-server previews, and Open in Editor.
 
@@ -53,7 +53,7 @@ cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
 
 ### Mobile companion
 - Connect over cellular via `https://app.wisp.binal.pub` (`wisp pair --web`) or over Wi-Fi/Tailscale via QR code.
-- `Inbox | Machines` switcher, swipe-to-archive, tappable child rows, `+ New` composer with voice or text input, wrapped inline diffs, image uploads, live model and permission controls, and interactive approvals.
+- Switch between Inbox, Projects and Machines. Tap a Ready result to open the session that finished. Choose Remind me… from the conversation menu to schedule a follow-up.
 
 ## Commands
 
@@ -74,18 +74,36 @@ cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
 - `wisp move <session_id> --to <machine>`: transfer a session (native Claude/Codex/Pi state + BLAKE3-verified git delta pack; transcript handoff for Antigravity/ACP)
 - `wisp drain <machine>`: move all local sessions to a paired server before closing your laptop
 - `wisp forward <machine> <port>`: preview a remote dev server locally or in the Web UI
+- `wisp ls` lists session IDs. Use `wisp send <session_id> "Check progress"` for an immediate message.
+- `wisp schedule <session_id> "Check progress" --after 30m` sets a reminder. Replace `--after` with `--at` or `--cron` for a specific time or recurring schedule.
+- `wisp automations --node <machine>` lists rules, pending deliveries and history on that machine. The CLI defaults to the local machine.
 - `wisp service install`: install wisp as a LaunchAgent (macOS) or systemd user unit (Linux)
 
 ## Cross-Harness and Cross-Machine MCP Tools
 
-Every managed Claude Code, Codex, Antigravity, Pi, or OpenCode session receives a local stdio MCP bridge (`wisp mcp-bridge`) scoped to its session identity and thread. Different harnesses can discover, spawn, and message each other directly on one machine or across paired servers. Delivery runs over mutual-Ed25519 Iroh QUIC into a durable SQLite inbox with wake-on-message for hibernated sessions and per-thread hop budgets:
+Every managed Claude Code, Codex, Antigravity, Pi, or OpenCode session receives a local stdio MCP bridge (`wisp mcp-bridge`) scoped to its session identity and thread. Different harnesses can discover, spawn, and message each other directly on one machine or across paired servers. Delivery runs over mutual-Ed25519 Iroh QUIC into a durable SQLite inbox with wake-on-message for hibernated sessions and per-thread hop budgets.
 
-- `wisp_list_peers` (read-only): list paired machines, online status, drivers, and active sessions
+Machine and session details are available on demand through tools. Wisp does not inject a directory into prompts. Use session IDs for messages, schedules and subscriptions.
+
+- `wisp_list_peers` returns machines, online status, driver health and declared capabilities. Use `node` to select a machine and `details: true` to include model catalogs and observations.
+- `wisp_list_sessions` returns paginated session metadata with optional `node`, `query`, `include_archived`, `limit` and `offset` filters. It does not read transcripts or wake sessions.
 - `wisp_thread_status` (read-only): inspect peer sessions in the current thread and remaining hop budget
 - `wisp_spawn`: start a linked child session on any paired machine, with optional `model`, `effort`, `permission_mode`, and `attach_workspace: true` (transfers uncommitted git diff + untracked files)
-- `wisp_send` / `wisp_reply`: durable async messaging with `correlation_id`, optional `attach_workspace: true`, and optional `interrupt: true` (mid-turn steer)
+- `wisp_send` sends a message to `target_session`. Use `interrupt: true` only to steer a running turn. For an answer, call `wisp_reply` with the incoming `from_session` as `target_session`, `msg_id` as `correlation_id` and the reply text as `message`. Both tools support `attach_workspace: true`.
+- The UI links correlated messages and lets an operator review a pending reply from the original conversation when the driver supplies its arguments. A `dispatched` response can mean a message is queued for an offline machine. Check the receiving session for the actual result.
+- `wisp_update_knowledge` records an observation on the current machine. Observations do not grant access or change declared capabilities.
+- `wisp_run` starts a command in a session workspace in this task with explicit destination command access. Use `run_id` to retrieve status and output.
 - `wisp_share_artifact`: publish a workspace file into the content-addressed BLAKE3 blob store
 - `wisp_expose_port`: expose a local loopback dev server over an authenticated Iroh tunnel
+
+## Schedules and topics
+
+Each MCP automation tool accepts an optional `node`. The default is local. Use the same owner for a subscription and its publications. An agent manages rules for its own session.
+
+- `wisp_schedule` with `{"after":"30m","message":"Check validation progress"}` wakes this session once. Use `at` for an RFC 3339 timestamp or `cron` for a five-field schedule with an optional IANA `timezone`.
+- `wisp_subscribe` with `{"topic":"ml/runs/*","filter":{"project":"demo"},"once":true}` wakes this session on the first matching event. Filters match top-level fields exactly.
+- `wisp_publish` with `{"topic":"ml/runs/finished","data":{"project":"demo","accuracy":94}}` notifies current subscribers. The publishing session cannot wake itself.
+- `wisp_list_automations` shows this session's rules, pending deliveries and recent history. Use `wisp_cancel` with the rule `id` on its owner to cancel it.
 
 ## Links
 

@@ -103,7 +103,6 @@ impl Supervisor {
             }
             WorkOp::Describe => Ok(json!({
                 "node": self.node_name, "endpoint_id": self.node_id, "profile": self.machine_profile()?,
-                "agents":self.addresses()? ,
                 "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
                 "can_run":self.access(actor)?.commands && (actor==self.node_id || self.store.get_peer_role(actor)?.is_some_and(|r|r.can_mutate()))
             })),

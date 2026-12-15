@@ -19,7 +19,7 @@
   border-radius: 6px;
 }
 .w-agents button:hover, .w-work-row:hover { background: var(--w-bg-hover); }
-.w-agents [aria-current=true], .w-task-bar [aria-pressed=true], .w-work-row[data-selected=true] {
+.w-agents [aria-current=true], .w-task-bar [aria-pressed=true], .w-work-row[data-selected=true], .w-inbox-child[data-selected=true] {
   color: var(--w-accent-text);
   background: var(--w-accent-soft);
 }
@@ -150,3 +150,13 @@
   .w-task-bar .w-mobile-switch { display:flex; flex:1; }
 }
 .w-trigger-label { color:var(--w-accent-text); font-weight:500; }
+
+.w-message:focus { outline: 2px solid var(--w-envelope-accent); outline-offset: 2px; }
+.w-message-link { color: var(--w-envelope-accent); display: block; font-size: 12px; font-weight: 500; }
+.w-message-link:hover { text-decoration: underline; }
+.w-reply-decisions {
+  flex-shrink: 0; overflow-y: auto; max-height: 24dvh; font-size: 12px;
+  border-top: 1px solid var(--w-amber-border); background: var(--w-amber-soft); overflow-wrap: anywhere;
+}
+.w-reply-decisions > div { max-width: 792px; margin: auto; padding: 10px 16px; }
+.w-reply-decisions .w-btn { border-color: var(--w-amber-border); min-height: 34px; }

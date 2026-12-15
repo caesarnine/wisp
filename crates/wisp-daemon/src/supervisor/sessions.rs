@@ -27,7 +27,12 @@ impl Supervisor {
             }
         }
         let mut all: Vec<SessionSummary> = by_id.into_values().collect();
-        all.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        // Stable pagination even when sessions were updated in the same millisecond.
+        all.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
         Ok(all)
     }
 
@@ -914,13 +919,9 @@ impl Supervisor {
         source_label: String,
         attachments: Vec<BlobAttachment>,
     ) -> Result<EventRecord> {
-        let resolved;
-        let session_id = if session_id.starts_with('@') {
-            resolved = self.resolve_address(session_id).await?;
-            resolved.as_str()
-        } else {
-            session_id
-        };
+        if !is_safe_id(session_id) {
+            bail!("expected a session ID");
+        }
         match self.route_owner(session_id)? {
             SessionOwner::Local => {
                 self.send_prompt_with_attachments(session_id, text, mode, source_label, attachments)

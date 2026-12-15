@@ -690,11 +690,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const selectSession = useCallback(
     async (sessionId: string | null) => {
-      const prevId = activeSessionIdRef.current;
-      if (prevId && prevId !== sessionId) {
-        markSessionSeen(prevId);
-      }
-
       activeSessionIdRef.current = sessionId;
       setActiveSessionId(sessionId);
       setPromptMode("follow_up");
@@ -731,7 +726,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
       });
     },
-    [catchUp, markSessionSeen, refreshApprovals, refreshDiff, workbenchOpen, workbenchTab]
+    [catchUp, refreshApprovals, refreshDiff, workbenchOpen, workbenchTab]
   );
 
   const refreshPeers = useCallback(async () => {
@@ -874,12 +869,26 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     checkDriverUpdates(false);
   }, [checkDriverUpdates, refreshLanPeers, refreshApprovals]);
 
-  // Also demote unread Ready session on tab hide & catch up Iroh connections on foreground
+  // A selection alone may still be loading, especially on a remote host.
+  // Clear only the result actually visible after the transcript has caught up.
+  const unreadActive = activeSessionId && unreadDoneIds.has(activeSessionId) ? sessions.get(activeSessionId) : null;
+  const loadedSeq = activeSessionId ? eventsBySession.get(activeSessionId)?.at(-1)?.seq : undefined;
+  useEffect(() => {
+    if (!unreadActive || loadedSeq === undefined || loadedSeq < unreadActive.last_seq) return;
+    function markVisible() {
+      if (document.visibilityState === "visible" && unreadActive && activeSessionIdRef.current === unreadActive.session_id) {
+        markSessionSeen(unreadActive.session_id);
+      }
+    }
+    markVisible();
+    document.addEventListener("visibilitychange", markVisible);
+    return () => document.removeEventListener("visibilitychange", markVisible);
+  }, [unreadActive, loadedSeq, markSessionSeen]);
+
+  // Catch up Iroh connections on foreground.
   useEffect(() => {
     const onVisChange = () => {
-      if (document.visibilityState === "hidden" && activeSessionIdRef.current) {
-        markSessionSeen(activeSessionIdRef.current);
-      } else if (document.visibilityState === "visible" && transportRef.current.mode === "iroh") {
+      if (document.visibilityState === "visible" && transportRef.current.mode === "iroh") {
         transportRef.current.iroh?.reconnectAll().catch(() => {});
         const sid = activeSessionIdRef.current;
         if (sid) {
@@ -890,7 +899,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     };
     document.addEventListener("visibilitychange", onVisChange);
     return () => document.removeEventListener("visibilitychange", onVisChange);
-  }, [markSessionSeen, catchUp, refreshApprovals]);
+  }, [catchUp, refreshApprovals]);
 
   const handleServerMessage = useCallback(
     (msg: WsServerMessage) => {

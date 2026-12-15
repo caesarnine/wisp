@@ -1,4 +1,6 @@
-import { AgentLinks, ControlLinks, useAddresses } from "../work/ControlCenter";
+import { SessionPreview } from "./SessionPreview";
+import { useInbox } from "../work/useInbox";
+import { ControlLinks } from "../work/ControlCenter";
 import { Decisions, MachineInfo, Projects } from "../work/Navigation";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -7,16 +9,12 @@ import {
   formatPermissionDesc,
   formatPermissionLabel,
   formatRelativeTime,
-  formatStateLabel,
 } from "../api";
 import { useStore } from "../store";
 import type { ChildRowItem, InboxBucket } from "../types";
 import {
-  buildInboxEntries,
-  buildMachineGroups,
   childIsWorking,
   childNeedsAttention,
-  getLatestActivityLabel,
   type InboxGroupEntry,
 } from "../utils/inbox";
 import {
@@ -46,9 +44,6 @@ export function Sidebar() {
     info,
     settings,
     hostPeers,
-    sessions,
-    eventsBySession,
-    unreadDoneIds,
     activeSessionId,
     selectSession,
     viewMode,
@@ -92,38 +87,7 @@ export function Sidebar() {
     return () => document.removeEventListener("mousedown", onDown);
   }, []);
 
-  const filters = useMemo(
-    () => ({ query: filterQuery, repo: filterRepo, machine: filterMachine }),
-    [filterQuery, filterRepo, filterMachine]
-  );
-
-  const addresses = useAddresses();
-  const inbox = useMemo(
-    () =>
-      buildInboxEntries(
-        sessions,
-        eventsBySession,
-        unreadDoneIds,
-        filters,
-        info?.node_id,
-        info?.cwd
-      ),
-    [sessions, eventsBySession, unreadDoneIds, filters, info?.node_id, info?.cwd]
-  );
-
-  const machineGroups = useMemo(
-    () =>
-      buildMachineGroups(
-        sessions,
-        eventsBySession,
-        unreadDoneIds,
-        hostPeers,
-        filters,
-        info?.node_id,
-        info?.cwd
-      ),
-    [sessions, eventsBySession, unreadDoneIds, hostPeers, filters, info?.node_id, info?.cwd]
-  );
+  const { inbox, machineGroups, filtered, decisions } = useInbox();
 
   const onlineMachines = hostPeers.filter((p) => p.is_local || p.online).length;
   const totalMachines = Math.max(1, hostPeers.length);
@@ -162,7 +126,9 @@ export function Sidebar() {
 
     const isFocused = activeSessionId === session.session_id;
     const manuallyExpanded = expandedChildParents.has(session.session_id);
-    const hasActiveChild = children.some((c) => childIsWorking(c) || childNeedsAttention(c));
+    const hasActiveChild = children.some(c =>
+      childIsWorking(c) || childNeedsAttention(c) || (c.kind === "linked" && c.session.session_id === activeSessionId)
+    );
 
     if (!isFocused && !manuallyExpanded && !hasActiveChild) {
       return (
@@ -181,7 +147,8 @@ export function Sidebar() {
       );
     }
 
-    const cap = manuallyExpanded ? children.length : 5;
+    const cap = manuallyExpanded || children.some(c => c.kind === "linked" && c.session.session_id === activeSessionId)
+      ? children.length : 5;
     const visible = children.slice(0, cap);
     const remaining = children.length - visible.length;
 
@@ -214,7 +181,8 @@ export function Sidebar() {
                 e.stopPropagation();
                 handleInspectChild(session.session_id, child);
               }}
-              className="group flex items-center gap-1.5 w-full px-2 py-1 rounded-md text-left text-[12px] w-row-hover transition-colors"
+              className="w-inbox-child group flex items-center gap-1.5 w-full px-2 py-1 rounded-md text-left text-[12px] w-row-hover transition-colors"
+              data-selected={child.kind === "linked" && child.session.session_id === activeSessionId}
               title={
                 isLinked
                   ? `Linked session on @${child.session.owner_name} (${child.session.driver})`
@@ -254,17 +222,9 @@ export function Sidebar() {
   };
 
   const renderSessionRow = (entry: InboxGroupEntry, inMachineView = false) => {
-    const { session, bucket, repoName, parentSession } = entry;
+    const { session, bucket } = entry;
     const isActive = activeSessionId === session.session_id;
     const isArchived = bucket === "archived";
-    const events = eventsBySession.get(session.session_id) || [];
-
-    const fallbackSubtitle = repoName || formatStateLabel(session.state).toLowerCase();
-    const subtitle =
-      bucket === "working"
-        ? getLatestActivityLabel(session, events) || fallbackSubtitle
-        : session.last_summary || fallbackSubtitle;
-
     const timeBadge =
       bucket === "working" && session.turn_started_at_ms
         ? formatElapsed(session.turn_started_at_ms, nowMs)
@@ -325,23 +285,7 @@ export function Sidebar() {
             </button>
           </div>
 
-          <div className="flex items-center gap-1.5 pl-5 min-w-0">
-            <span className="truncate flex-1 text-[11.5px] w-muted">
-              {inMachineView && parentSession ? (
-                <span className="inline-flex items-center gap-1 truncate max-w-full">
-                  <CornerDownRight size={10} className="shrink-0 opacity-80" />
-                  <span className="truncate">
-                    from {parentSession.title}
-                  </span>
-                </span>
-              ) : (
-                subtitle
-              )}
-            </span>
-            <span className="text-[10.5px] w-mono w-muted shrink-0 opacity-85">
-              {!inMachineView && <span className="inline-block max-w-20 truncate align-bottom">@{session.owner_name} · </span>} {driverShortTag(session.driver)}
-            </span>
-          </div>
+          <SessionPreview entry={entry} inMachineView={inMachineView} />
         </div>
         {renderChildTree(entry)}
       </div>
@@ -351,7 +295,7 @@ export function Sidebar() {
   const renderBucket = (key: InboxBucket, label: string, entries: InboxGroupEntry[], toneColor?: string) => {
     if (entries.length === 0) return null;
     return (
-      <div className="mb-3.5">
+      <div role="region" aria-label={label} className="mb-3.5">
         <div className="flex items-center justify-between px-2.5 mb-1.5">
           <span
             className="text-[10.5px] font-semibold uppercase tracking-[0.07em]"
@@ -425,7 +369,7 @@ export function Sidebar() {
               type="text"
               value={filterQuery}
               onChange={(e) => setFilterQuery(e.target.value)}
-              placeholder="Search sessions…"
+              placeholder="Search sessions or tags…"
               className="w-input pl-8 pr-6 py-1 text-[12.5px] h-[30px]"
               aria-label="Filter sessions"
             />
@@ -593,13 +537,11 @@ export function Sidebar() {
       <div className="flex-1 overflow-y-auto px-2 pb-3">
         {viewMode === "project" ? <Projects /> : viewMode === "status" ? (
           <>
-            <Decisions />
-            <AgentLinks />
+            <Decisions decisions={decisions} />
             {renderBucket("needs_you", "Needs you", inbox.buckets.needs_you, "var(--w-amber)")}
             {renderBucket("ready", "Ready", inbox.buckets.ready, "var(--w-blue)")}
             {renderBucket("working", "Working", inbox.buckets.working, "var(--w-green)")}
-            {renderBucket("open", "Recent", inbox.buckets.open.filter(e=> e.children.length || filterRepo || filterQuery ||
-              !addresses.some(a=>a.agent.session_id===e.session.session_id)))}
+            {renderBucket("open", "Recent", inbox.buckets.open)}
 
             {inbox.totalActive === 0 && (
               <div className="px-3 py-10 text-center text-xs w-muted">
@@ -678,7 +620,7 @@ export function Sidebar() {
                     </div>
                   ) : (
                     <div className="px-2.5 py-1.5 text-[11.5px] w-muted opacity-80">
-                      No active sessions
+                      {filtered ? "No matching sessions" : "No active sessions"}
                     </div>
                   )}
                 </div>

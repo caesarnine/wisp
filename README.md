@@ -38,9 +38,12 @@ wisp setup
 
 ## One inbox for parallel work
 
-Wisp is built for kicking off several coding agents at once and checking back when they need you or finish:
+Start several sessions and check back when one finishes or needs a decision. In the browser and on your phone, the Inbox groups linked sessions under their parent.
 
-- **Five-bucket Inbox:** Sessions sort into `Needs you`, `Ready`, `Working`, `Open`, and `Archived`. Child agents stay nested under their parent in `Inbox` and grouped by host server in `Machines`. Clear finished runs with `e` (and undo with `u` in the TUI or the toast in the Web UI) without deleting history.
+- **Ready** shows a separate row for each unread result, including the machine and a preview. Open a row to go straight to the session that finished. Its siblings stay unread until you open them.
+- **Search** finds nested conversations directly. Try a session title, task, project, host, or machine capability such as `gpu`. Switch to **Machines** to see the matches grouped by host.
+- **Decisions** lets you review a pending action without leaving your conversation. If a remote agent needs permission to reply, **Review reply** shows its proposed message and destination when the agent supplies the original message ID.
+
 - **Git worktrees and inline diff review:** Isolate parallel runs on separate branches (`--worktree`), read unified or split diffs across uncommitted edits or the whole branch, click any line to attach a comment to your next prompt, and commit, push, or open a PR.
 - **Plans, context, and compaction:** Follow multi-step checklists in a pinned Plan Bar, watch live context window usage in the header, and compact long sessions on demand (`wisp compact <id>` or `/compact`).
 - **Interactive prompts, images, and live output:** Answer structured agent questions and plan reviews inline, attach screenshots directly in the composer, and watch streaming command output and nested subagents as they run.
@@ -48,7 +51,7 @@ Wisp is built for kicking off several coding agents at once and checking back wh
 
 ## Let different agents talk to each other
 
-Most multi-agent setups stay locked inside one harness's own subagent loop. With Wisp, you can start a patch in Claude Code on your laptop, have it spawn Codex on a remote server with your uncommitted diff attached (`attach_workspace: true`), and read Codex's reply straight back in the original thread.
+Ask Claude Code on your laptop to find a machine with a GPU, check whether a validation session already exists there, and request its latest result. Claude can send a question to that session or start a new one. It can also share your uncommitted changes with `attach_workspace: true`.
 
 Every managed Claude Code, Codex, Antigravity, Pi, or OpenCode session gets a local stdio MCP bridge (`wisp mcp-bridge`) scoped to its session identity and thread. `wisp_spawn`, `wisp_send`, and `wisp_reply` work the same way on one machine or across paired servers. Messages land in a durable SQLite inbox, wake hibernated sessions automatically, share files via a BLAKE3 blob store, and cap runaway loops with per-thread hop budgets.
 
@@ -58,43 +61,49 @@ Every managed Claude Code, Codex, Antigravity, Pi, or OpenCode session gets a lo
   <img alt="Wisp Machines view showing a Codex session spawned on @gpu-box with parent provenance, verifying a patch from Claude Code on @macbook and replying live over MCP" src="docs/img/agents-light.png" />
 </picture>
 
-Wisp exposes the same tools across machines. Agents can discover peers with `wisp_list_peers`, delegate with `wisp_spawn`, exchange messages with `wisp_send` and `wisp_reply`, publish files with `wisp_share_artifact`, and inspect the task with `wisp_thread_status`. They can also record observations with `wisp_update_knowledge`, use `wisp_expose_port`, and request an explicitly enabled command with `wisp_run`.
+Wisp advertises a fixed set of tools. Agents look up machines, capabilities, other sessions and task notes on demand. Wisp keeps that directory out of the starting prompt.
 
-## Named agents and automations
+- `wisp_list_peers` returns machines, availability, driver health and declared capabilities. Pass `{"node":"gpu-box","details":true}` to include model catalogs and observations for that machine. Use `wisp_update_knowledge` to record an observation.
+- `wisp_list_sessions` searches conversation metadata by title, workspace, machine or driver. For example, `{"node":"gpu-box","query":"baseline"}` finds matching sessions on that host. Results exclude archived sessions by default. Pass `next_offset` back as `offset` to continue. The lookup reads metadata only and leaves sleeping sessions idle.
+- `wisp_reply` links an answer to the original question. Use the incoming `from_session` as `target_session` and `msg_id` as `correlation_id`. In the timeline, **View reply** and **View original message** jump between them.
+- `wisp_thread_status` inspects the current task. Use `wisp_send` with a session ID to follow up, or `wisp_spawn` to start a separate conversation. An agent can also share a file with `wisp_share_artifact`, expose a port with `wisp_expose_port` or request an explicitly enabled command with `wisp_run`.
 
-Open **Agents** in the sidebar or phone Inbox to give a conversation an optional address. Use **Automations** to schedule messages or subscribe to topics. **Activity → Trigger history** shows which rule fired, which machine queued it, and whether the receiving inbox accepted it. Expand a row to see the creator and delivery history. Click the conversation to see what the agent actually did.
+## Automations
 
-A name belongs to one owner daemon. Moving a session keeps its ID. Editing the address can switch future messages to another conversation without moving its history. Already queued messages keep their original recipient. Direct messages resolve names across reachable hosts and reject ambiguous matches. Use the exact session ID when the address owner is offline or names collide. Address instructions are optional context included in automated messages sent to that name.
+In a conversation, open **… → Remind me…** to schedule a follow-up. Wisp fills in the conversation and its current machine. You can change either before saving.
 
-For example, use `wisp ls` to find a session ID, then run these on your scheduler host.
+**Automations** opens on **All machines**. Filter by owner to find a schedule or topic subscription on one machine. In the CLI, `wisp automations` lists the local machine's rules and `wisp automations --node gpu-box` lists the rules owned by `gpu-box`. **Activity → Trigger history** shows which rule fired and whether the receiving inbox accepted the message.
+
+Messages and rules target a session ID. Renaming or moving the conversation preserves that ID. On upgrade, Wisp converts rules that used old agent names to the session IDs they pointed to. If a name cannot be resolved, the rule is paused. Queued deliveries keep their original recipient.
+
+Use `wisp ls` to find the session ID, then set `SESSION_ID` and run these on the scheduler host.
 
 ```sh
-wisp bind research "$SESSION_ID" --description "Reviews training runs"
-wisp send @research "Which experiments are still running?"
-wisp schedule @research "Check progress" --after 30m
-wisp schedule @research "Summarize overnight runs" --cron '0 8 * * 1-5' --timezone America/New_York
-wisp subscribe @research 'ml/runs/*' --filter '{"project":"demo"}' --once --message "Review the result"
+wisp send "$SESSION_ID" "Which experiments are still running?"
+wisp schedule "$SESSION_ID" "Check progress" --after 30m
+wisp schedule "$SESSION_ID" "Summarize overnight runs" --cron '0 8 * * 1-5' --timezone America/New_York
+wisp subscribe "$SESSION_ID" 'ml/runs/*' --filter '{"project":"demo"}' --once --message "Review the result"
 wisp publish ml/runs/finished --json '{"project":"demo","accuracy":94}'
 wisp automations
 ```
 
-- Choose the same owner with `--node <machine>` when binding, scheduling, subscribing and publishing remotely. The owner needs a directory entry for the target, which can run on another paired machine. Topics are scoped to one owner. A publication matches current subscribers only.
+- Choose the same owner with `--node <machine>` when scheduling, subscribing and publishing remotely. The owner needs a directory entry for the target, which can run on another paired machine. Topics are scoped to one owner. A publication matches current subscribers only.
 - Use `--after` with a positive integer and `s`, `m`, `h` or `d`, `--at` with an RFC 3339 timestamp, or `--cron` with five fields and an optional IANA time zone (UTC by default). An owner returning from downtime sends one catch-up for missed times. Paused topic rules skip events. Paused timers catch up once on resume.
-- Manage a rule by ID with `wisp pause-rule`, `wisp resume-rule` or `wisp cancel`. Cancellation removes pending deliveries. Messages already in flight or accepted by an inbox can still run. Use `wisp bind … --revision N` to replace a binding, or `wisp unbind research --revision N` to remove it after cancelling its rules.
+- Manage a rule by ID with `wisp pause-rule`, `wisp resume-rule` or `wisp cancel`. Cancellation removes pending deliveries. Messages already in flight or accepted by an inbox can still run.
 - Built-ins include `wisp/machine/online` and `offline` (fields `machine`, `endpoint_id`), `wisp/session/created`, `idle` and `failed` (`session_id`), `wisp/command/exited` (`run_id`, `exit_code`), `wisp/artifact/published` and `wisp/approval/requested`. Machine events reflect the owner's view of other machines. A trailing `/*` matches a topic prefix. Filters compare top-level JSON fields exactly.
-- Use `wisp_list_peers` to discover names in `profiles[].agents`. Agents can use `wisp_send` with an address, `wisp_set_status` to report progress, and `wisp_schedule`, `wisp_subscribe`, `wisp_publish`, `wisp_list_automations` and `wisp_cancel` with an optional `node`. The MCP tools create rules for the calling session ID and can only manage that session's own rules. Operators can choose another recipient or a persistent name. Remote management requires both prompt and manage access.
+- Agents can use `wisp_schedule`, `wisp_subscribe`, `wisp_publish`, `wisp_list_automations` and `wisp_cancel` with an optional `node`. The MCP tools create and manage rules for the calling session only. Operators can choose another session. Remote management requires both prompt and manage access.
 - Automatic deliveries can consume tokens. Each owner limits a recipient to 20 deliveries per rolling hour, spaces them by at least five seconds and pauses the offending rule at the limit. An agent's own publications and idle events cannot wake it directly. Dispatch retries use the same message ID for up to 24 hours. A delivery receipt covers inbox acceptance only. Check the conversation for model or tool failures before retrying actions.
-- Use trusted topics. Event data is included in the agent's context. Keep credentials and sensitive data out of names, descriptions, instructions, prompts, filters and publications.
+- Use trusted topics. Event data is included in the agent's context. Keep credentials and sensitive data out of prompts, filters and publications.
 
 ## Running a task across machines
 
 Starting an agent creates a task automatically. Linked agents share the durable thread ID. Each agent keeps its own timeline, workspace, approval mode and drafts. Open **Task → Edit task** to give the work a title, assign an optional project, pin it, or save the objective, findings, decisions and next steps. Task notes live on the root session’s machine and follow it during a move. Editing requires that machine to be reachable. Concurrent saves check the version.
 
-- **Inbox** shows decisions across the fleet, including nested agents. Review proposed edits and commands inline when the agent provides them. Use **Raw JSON** for the complete request. Respond without switching sessions. Press `!` to open the oldest decision when the cursor is outside a text field.
+- **Inbox** shows proposed edits and commands when the agent provides them. Use **Raw JSON** for the complete request. Press `!` outside a text field to open the oldest decision matching your filters. Archive a finished session with `e` and use the undo action to restore it.
 - **Projects** groups tasks by name and keeps pins first. Use `Alt+[` and `Alt+]` to switch agents inside a task. The command palette searches task names, projects, machines and capabilities.
 - **Machines** shows where sessions run. Open a machine profile to edit its description and labels, or review observations attributed to a session, driver and time. Observations never change permissions or declared labels.
 
-When you choose **Continue with…**, the model picker follows the selected machine and agent. **Automatic** checks the signed-in Codex process at startup or resume. Wisp uses the configured model if available, then the provider default or the highest-ranked visible model. Older CLIs can fall back to the local catalog. Explicit choices stay explicit.
+In **Continue with…**, the prompt starts empty. Use **Insert task notes and reviews** to include that context, then edit it before sending. The model picker follows the selected machine and agent. **Automatic** checks the signed-in Codex process at startup or resume. Wisp uses the configured model if available, then the provider default or the highest-ranked visible model. Older CLIs can fall back to the local catalog. Explicit choices stay explicit.
 
 A failed operator turn appears under **Needs you**. Review any completed tool calls before using **Retry prompt**. This sends the prompt and attachments again and can repeat side effects. You can change the model for this session in the error card. Wisp leaves the decision to retry a failed turn to you. After moving a session, expand **Moved from…** for the destination path and recovery details.
 
@@ -161,7 +170,7 @@ Without SSH access, run `wisp pair` to print a one-time `wisp join <ticket>` com
 
 ## Terminal UI (`wisp tui`)
 
-Run `wisp tui` for a full-screen terminal client backed by the same local daemon. Start typing right away to compose prompts, or pass `wisp tui --vim` for modal Vim-style browsing. It shares the same five-bucket Inbox and child trees, opens a 3-pane responsive split on wide terminals (thread + diff or child inspector), detects light and dark terminal backgrounds via OSC 11 (`T` or `/theme` to override), negotiates Kitty keyboard input, and copies over `$TMUX` via OSC 52.
+Run `wisp tui` for a full-screen terminal client backed by the same local daemon. Start typing right away to compose prompts, or pass `wisp tui --vim` for modal Vim-style browsing. It groups sessions into five Inbox sections with nested child rows, opens a three-pane layout on wide terminals (thread + diff or child inspector), detects light and dark terminal backgrounds via OSC 11 (`T` or `/theme` to override), negotiates Kitty keyboard input, and copies over `$TMUX` via OSC 52.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/tui-dark.png" />
@@ -178,7 +187,14 @@ Key shortcuts:
 
 ## Check in from your phone
 
-Check on runs, answer agent questions, or review diffs from cellular or any remote network with no VPN or port forwarding:
+Tap a result in **Ready** to open the session that finished or **Review reply** to inspect an outgoing message before approving it. These phone-sized captures show two paired Wisp nodes running Claude Code and Codex with sample data.
+
+<p>
+  <img src="docs/img/mobile-ready.png" width="280" alt="Ready lists two completed Claude sessions on Atlas, each with its result and parent conversation." />
+  <img src="docs/img/mobile-reply.png" width="280" alt="Review reply appears under the original question in the Codex session on the laptop." />
+</p>
+
+Run `wisp pair --web` on the machine you want to reach. Choose a viewer link for read-only access.
 
 ```sh
 wisp pair --web                 # full control (role: client)

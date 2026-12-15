@@ -110,16 +110,10 @@ async function exercise() {
   await button("Remove image").waitFor();
   assert.equal(await composer.inputValue(),"local draft only");
   await button("Remove image").click();
-  await button("Agents").click();
-  await button("Name agent").click();
-  await page.getByLabel("Agent address").fill("@main");
-  await page.getByLabel("Description",{exact:true}).fill("Coordinates the investigation");
-  await button("Save agent").click();
-  await text("Agent saved").waitFor();
-  await page.keyboard.press("Escape");
-  await page.locator(".w-agents").getByText("@main").first().waitFor();
+  assert.equal(await button("Agents").count(),0);
   await button("Automations").click();
   await button("New rule").click();
+  assert.equal(await page.getByLabel("Deliver to").inputValue(),root.session_id);
   await button("Recurring").click();
   await page.getByLabel("Message",{exact:true}).fill("Summarize overnight traces");
   await button("Save schedule").click();
@@ -180,11 +174,19 @@ async function exercise() {
   assert.equal(await models.inputValue(), "");
   await page.getByLabel("Required capability").selectOption("staging-db-read");
   await models.selectOption("mock-fast");
-  assert.match(await page.getByLabel("Context and instructions").inputValue(),/Compare traces/);
+  assert.equal(await page.getByLabel("Context and instructions").inputValue(),"");
+  await button("Insert task notes and reviews").click();
+  const handoff = await page.getByLabel("Context and instructions").inputValue();
+  assert.match(handoff,/Compare traces/);
+  assert.doesNotMatch(handoff,/Inspect logs|Check database|@staging/);
   await page.getByRole("combobox",{name:"Workspace",exact:true}).selectOption("copy");
   await page.getByRole("textbox",{name:"Destination folder"}).fill(repo);
-  await page.getByLabel("Session name").fill("Remote validation");
+  await page.getByLabel("Session title").fill("Remote validation");
   await page.getByLabel("Context and instructions").fill("Compare traces");
+  await page.locator("dialog").evaluate(el => el.scrollTop = 0);
+  assert.ok(await button("Start agent").evaluate(el =>
+    el.getBoundingClientRect().bottom <= el.closest("dialog").getBoundingClientRect().bottom
+  ), "Start agent should be fully visible on desktop");
   await shot("continue");
   await button("Start agent").click();
   await page.locator("dialog").waitFor({state:"detached"});
@@ -214,14 +216,138 @@ async function exercise() {
   await text("Checkout").waitFor();
   await text("Trace slow requests").click();
   await page.locator(".w-mobile-switch").click();
-  await page.getByRole("dialog",{name:"Conversations"}).getByText("@main").click();
+  await page.getByRole("dialog",{name:"Conversations"}).getByText("Trace slow requests",{exact:true}).click();
   await shot("mobile");
   await page.locator(".w-task-bar button").first().click();
   await text("Compare traces").waitFor();
   await shot("mobile-task");
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  await page.close();
+  await exerciseInbox(laptop, cluster, create, errors);
   assert.deepEqual(errors,[]);
   console.log("CLI profiles and permissions, nested decisions, draft isolation, task notes, reviews, artifacts, remote continuation, move and phone layout passed");
+}
+async function exerciseInbox(laptop, cluster, create, errors) {
+  const root = await create({title:"Improve classification"});
+  const linked = {thread_id:root.thread_id, node_id:cluster.node_id};
+  const child = await create({...linked, title:"Evaluate checkpoints", parent_session_id:root.session_id});
+  const remote = await create({...linked, title:"Plan validation split", parent_session_id:child.session_id});
+  page = await browser.newPage({viewport:{width:1440,height:900}});
+  const phone = await browser.newPage({viewport:{width:393,height:852}, isMobile:true, hasTouch:true});
+  for (const client of [page,phone]) {
+    client.on("pageerror", err => { errors.push(err); console.error(err); });
+    client.setDefaultTimeout(15000);
+    await client.goto(laptop.url);
+    await client.getByText(root.title,{exact:true}).first().waitFor();
+  }
+  const button = (name, client=page) => client.getByRole("button",{name,exact:true});
+  const ready = client => client.getByRole("region",{name:"Ready",exact:true});
+  const sidebar = page.locator("aside").first();
+  const result = (session, client=page) => ready(client).getByText(session.title,{exact:true});
+  const selected = session => page.locator(".w-agents button[aria-current=true]").filter({hasText:session.title}).first().waitFor();
+  const search = page.getByLabel("Filter sessions");
+  await search.fill(child.title);
+  await sidebar.getByText(child.title,{exact:true}).waitFor();
+  assert.equal(await sidebar.getByText(remote.title,{exact:true}).count(),0);
+  await shot("search");
+  await search.fill("staging-db-read");
+  await sidebar.getByText(remote.title,{exact:true}).waitFor();
+  await button("Machines").first().click();
+  await sidebar.getByText(remote.title,{exact:true}).waitFor();
+  assert.equal(await sidebar.getByText(root.title,{exact:true}).count(),0);
+  await shot("capabilities");
+  await button("Inbox").first().click();
+  await search.fill("");
+
+  // Two completions in a single tree must remain independently actionable.
+  for (const session of [child,remote]) {
+    await api(laptop.url+"/api/sessions/"+session.session_id+"/prompt",{text:"Compare validation metrics"});
+    for (const client of [page,phone]) await result(session,client).waitFor();
+  }
+  await shot("ready");
+  if (process.env.WISP_SHOTS) await phone.screenshot({path:join(process.env.WISP_SHOTS,"phone-ready.png")});
+  await result(remote).click();
+  await selected(remote);
+  await result(remote).waitFor({state:"hidden"});
+  await result(child).waitFor();
+  await page.getByText("Automatic model",{exact:true}).waitFor();
+  await page.getByText("Auto effort",{exact:true}).waitFor();
+  await shot("result");
+  await result(remote,phone).click();
+  await phone.locator("header").getByText(remote.title,{exact:true}).first().waitFor();
+  await button("More options",phone).click();
+  await button("Remind me…",phone).click();
+  assert.equal(await phone.getByLabel("Deliver to").inputValue(),remote.session_id);
+  await phone.keyboard.press("Escape");
+  await button("Back to Inbox",phone).click();
+  await result(remote,phone).waitFor({state:"hidden"});
+  await result(child,phone).waitFor();
+  await phone.close();
+  await button("More session actions").click();
+  await button("Remind me…").click();
+  assert.equal(await page.getByLabel("Owner machine").inputValue(),cluster.node_id);
+  assert.equal(await page.getByLabel("Deliver to").inputValue(),remote.session_id);
+  await page.getByLabel("Message",{exact:true}).fill("Compare the second split");
+  await button("Save schedule").click();
+  await page.getByText("Schedule saved",{exact:true}).waitFor();
+  await page.keyboard.press("Escape");
+  await button("Automations").click();
+  assert.equal(await page.getByLabel("Show rules on").inputValue(),"");
+  const rules = page.getByRole("region",{name:"staging automations"});
+  await rules.getByText("Compare the second split",{exact:true}).waitFor();
+  await shot("reminder");
+  await button("Pause rule",rules).click();
+  await button("Resume rule",rules).waitFor();
+  await button("Cancel rule",rules).click();
+  await button("Confirm removal",rules).click();
+  await page.getByText("Wake an agent when it matters").waitFor();
+  await page.keyboard.press("Escape");
+  await result(child).click();
+  await selected(child);
+  await result(child).waitFor({state:"hidden"});
+  // Use a real cross-node envelope and pending decision. Only the browser
+  // sees a synthetic Claude tool request. Deny the original mock request.
+  const approvals = "/api/sessions/"+remote.session_id+"/approvals";
+  const reply = "Validation accuracy was 93%.";
+  let ask;
+  await page.route("**"+approvals, async route => {
+    const response = await route.fetch();
+    const original = await response.json();
+    const receipt = await ask;
+    await route.fulfill({response,json:original.map(a => ({
+      ...a, tool:"mcp__wisp__wisp_reply", summary:"Reply via Wisp",
+      args:{target_session:root.session_id,correlation_id:receipt.msg_id,message:reply},
+    }))});
+  });
+  ask = api(laptop.url+"/api/envelopes", {
+    from_session_id:root.session_id, to_session_id:remote.session_id, body:"Check the deploy plan",
+  });
+  const receipt = await ask;
+  await page.locator(".w-decisions").getByText("Reply to "+root.title+" · @laptop").waitFor();
+  assert.equal(await button("Review reply").count(),0);
+  await page.locator(".w-agents button").filter({hasText:root.title}).click();
+  await button("Review reply").waitFor();
+  assert.equal(await page.getByRole("region",{name:"Needs you"}).count(),0);
+  assert.equal(await page.locator(".w-task-bar").getByRole("button",{name:"Review 1"}).count(),0);
+  await shot("reply-pending");
+  await page.setViewportSize({width:393,height:852});
+  await button("Review reply").waitFor();
+  await shot("phone-reply");
+  await button("Review reply").click();
+  await page.getByRole("region",{name:"Proposed message"}).getByText(reply,{exact:true}).waitFor();
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({width:1440,height:900});
+  const [pending] = await api(cluster.url+approvals);
+  await api(cluster.url+approvals+"/"+pending.approval_id, {decision:{type:"deny",reason:"Test only"}});
+  await button("Review reply").waitFor({state:"hidden"});
+  await api(cluster.url+"/api/envelopes", {
+    from_session_id:remote.session_id, to_session_id:root.session_id, body:reply, correlation_id:receipt.msg_id,
+  });
+  await page.getByRole("button",{name:/^View reply/}).click();
+  await page.getByRole("button",{name:/^View original message/}).click();
+  await shot("replied");
+  console.log("Approval routing, sender and recipient preview, two-way reply links passed");
+  console.log("Direct nested Ready results, independent read state, capability and child search, remote reminders passed");
 }
 exercise().catch(async err => {
   console.error(err);

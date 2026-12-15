@@ -189,12 +189,13 @@ function Continue({ source, group }: {source: SessionSummary; group: Group}) {
   const [model, setModel] = useState("");
   const [path, setPath] = useState(source.workspace_path);
   const [title, setTitle] = useState("");
-  const [text, setText] = useState(() => {
+  const [text, setText] = useState("");
+  function insertNotes() {
     const reviews = group.members.flatMap(s => machines.get(s.owner_node)?.reviews[s.session_id] ?? [])
       .sort((a,b) => b.at_ms - a.at_ms).slice(0,4);
     const report = reviews.map(r => r.result + " · " + r.revision.slice(0,12) + " · " + r.notes.slice(0,600));
-    return handoffText(group, source, report);
-  });
+    setText(current => [current, handoffText(group, report)].filter(Boolean).join("\n\n"));
+  }
   const [mode, setMode] = useState("isolate");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -264,7 +265,7 @@ function Continue({ source, group }: {source: SessionSummary; group: Group}) {
         {models.map(m => <option key={m.id} value={m.id}>{formatModelDisplay(selected, m.id)}</option>)}
       </select>
     </label>}
-    <label>Session name<input className="w-input" value={title} onChange={e => setTitle(e.target.value)} placeholder={group.task.title} /></label>
+    <label>Session title<input className="w-input" value={title} onChange={e => setTitle(e.target.value)} placeholder={group.task.title} /></label>
     <label>Workspace<select className="w-input" value={mode} onChange={e => setMode(e.target.value)}>
       <option value="isolate">New Git worktree at destination HEAD</option>
       <option value="copy">Copy current changes into an isolated workspace</option>
@@ -273,7 +274,14 @@ function Continue({ source, group }: {source: SessionSummary; group: Group}) {
     {mode === "copy" && <p className="w-muted text-xs">Includes untracked files. For Git, choose a checkout containing the same base commit. Both machines must be paired.</p>}
     <label>Destination folder<input required className="w-input w-mono" value={path} onChange={e => setPath(e.target.value)}
       placeholder="/workspace/repo" /></label>
-    <label>Context and instructions<textarea className="w-input" rows={5} required value={text} onChange={e => setText(e.target.value)} /></label>
+    <div>
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <label htmlFor="handoff-prompt">Context and instructions</label>
+        <button type="button" className="w-btn w-btn-sm" onClick={insertNotes}>Insert task notes and reviews</button>
+      </div>
+      <textarea id="handoff-prompt" placeholder="What should this session do?" className="w-input block"
+        rows={4} required value={text} onChange={e => setText(e.target.value)} />
+    </div>
     {error && <p role="alert">{error}</p>}
     <div className="flex items-center gap-2 justify-between">
       <span className="w-muted text-xs">Ask for approvals</span>

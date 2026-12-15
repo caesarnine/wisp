@@ -677,7 +677,7 @@ impl AgentDriver for MockDriver {
                             )
                         } else {
                             format!(
-                                "Here's a quick look at what you can do in **wisp** (`{}`){attach_suffix}:\n\n- **Run real agents:** Switch to Claude Code, Codex, Antigravity, or Pi from **+ New Session** (or set them up in **Agents**).\n- **Review & ship code:** Open **Changes** to view live git diffs, revert files, or commit.\n- **Terminal & preview:** Open a shell in **Terminal**, or preview a local dev server in **Preview**.\n- **Try an approval prompt:** Ask me to run `bash` or `deploy` (or try `wisp:plan` / `wisp:ask`) to see approvals and plans across desktop and phone.{steer_suffix}",
+                                "Here's a quick look at what you can do in **wisp** (`{}`){attach_suffix}:\n\n- **Run real agents:** Switch to Claude Code, Codex, Antigravity, or Pi from **+ New Session** (or check setup in **Machines & coding agents**).\n- **Review & ship code:** Open **Changes** to view live git diffs, revert files, or commit.\n- **Terminal & preview:** Open a shell in **Terminal**, or preview a local dev server in **Preview**.\n- **Try an approval prompt:** Ask me to run `bash` or `deploy` (or try `wisp:plan` / `wisp:ask`) to see approvals and plans across desktop and phone.{steer_suffix}",
                                 ctx.workspace_path.display()
                             )
                         };

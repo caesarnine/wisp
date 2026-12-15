@@ -981,7 +981,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   aria-expanded={openPicker === "model"}
                 >
                   <Sparkles size={11} className="w-muted shrink-0" />
-                  <span className="truncate">{formatModelDisplay(driverDesc, activeSession.model)}</span>
+                  <span className="truncate">{activeSession.model ? formatModelDisplay(driverDesc, activeSession.model) : "Automatic model"}</span>
                   <ChevronDown size={10} className="w-muted shrink-0" />
                 </button>
 
@@ -993,7 +993,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                     className="w-btn w-btn-ghost w-btn-xs gap-1"
                     aria-expanded={openPicker === "effort"}
                   >
-                    <span>{formatEffortLabel(activeSession.effort || effortOpts.defaultEffort)}</span>
+                    <span>{activeSession.effort ? formatEffortLabel(activeSession.effort) : "Auto effort"}</span>
                     <ChevronDown size={10} className="w-muted" />
                   </button>
                 )}
@@ -1060,7 +1060,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                           className="flex items-center gap-2 w-full px-2 py-1.5 rounded text-xs hover:bg-[var(--w-bg-hover)] text-left"
                         >
                           <span className="w-3.5">{!activeSession.model && <Check size={12} />}</span>
-                          <span>Default</span>
+                          <span>Automatic</span>
                         </button>
                         {activeSession.model &&
                           !(driverDesc?.models || []).some((m) => m.id === activeSession.model) && (
@@ -1126,7 +1126,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                           className="flex items-center gap-2 w-full px-2 py-1.5 rounded text-xs hover:bg-[var(--w-bg-hover)] text-left"
                         >
                           <span className="w-3.5">{!activeSession.effort && <Check size={12} />}</span>
-                          <span>Default</span>
+                          <span>Automatic</span>
                         </button>
                         {effortOpts.levels.map((lv) => (
                           <button

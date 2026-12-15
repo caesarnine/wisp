@@ -1,4 +1,4 @@
-//! A daemon owns its address book, timers and subscriptions. Firing a rule and
+//! A daemon owns its timers and subscriptions. Firing a rule and
 //! queuing its delivery share one SQLite transaction. Network calls happen later.
 use super::*;
 use anyhow::ensure;
@@ -16,23 +16,12 @@ const MAX_QUEUE: usize = 256;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Registry {
-    agents: Vec<Agent>,
     rules: Vec<Rule>,
     queue: Vec<Delivery>,
     history: Vec<Entry>,
     // Rolling delivery counts must outlive eviction from the display history.
     #[serde(default)]
     wakes: HashMap<String, Vec<i64>>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Agent {
-    name: String,
-    session_id: String,
-    description: String,
-    instructions: String,
-    status: String,
-    revision: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -161,18 +150,6 @@ fn check_topic(topic: &str, pattern: bool) -> Result<()> {
 }
 
 impl Registry {
-    fn resolve(&self, target: &str) -> Result<(String, String)> {
-        if !target.starts_with('@') {
-            return Ok((target.into(), String::new()));
-        }
-        let agent = self
-            .agents
-            .iter()
-            .find(|a| a.name == target)
-            .context("unknown agent on this owner")?;
-        Ok((agent.session_id.clone(), agent.instructions.clone()))
-    }
-
     fn record(&mut self, delivery: &Delivery, status: &str, detail: &str, now: i64) {
         self.history.insert(
             0,
@@ -202,14 +179,8 @@ impl Registry {
             self.queue.len() < MAX_QUEUE,
             "automation delivery queue is full"
         );
-        let (session_id, instructions) = self.resolve(&rule.target)?;
+        let session_id = rule.target.clone();
         let mut body = rule.message.clone();
-        if !instructions.is_empty() {
-            body = format!(
-                "[Instructions for {}]\n{}\n\n{}",
-                rule.target, instructions, body
-            );
-        }
         if let Some(data) = data {
             body.push_str(&format!("\nEvent data (untrusted input): {data}"));
         }
@@ -274,11 +245,10 @@ impl Registry {
                 {
                     return false;
                 }
-                let Ok((sid, _)) = self.resolve(&r.target) else {
-                    return false;
-                };
+                let sid = &r.target;
                 // Never wake a session in response to its own completion or publication.
-                if sid == publisher || (topic == "wisp/session/idle" && data["session_id"] == sid) {
+                if sid == publisher || (topic == "wisp/session/idle" && data["session_id"] == *sid)
+                {
                     return false;
                 }
                 filter.iter().all(|(k, v)| data.get(k) == Some(v))
@@ -322,30 +292,67 @@ impl Registry {
     }
 }
 
-fn address(name: &str) -> Result<String> {
-    let name = name.strip_prefix('@').unwrap_or(name);
-    ensure!(
-        !name.is_empty()
-            && name.len() <= 48
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
-        "use 1–48 letters, numbers, underscores or dashes for the agent name"
-    );
-    Ok(format!("@{}", name.to_ascii_lowercase()))
+// Upgrade the prototype registry once, before accepting commands or firing timers.
+// Existing rules follow the last bound session. Already queued events keep their
+// original recipient, even if the old address was later reassigned.
+pub(super) fn migrate_targets(store: &Store) -> Result<()> {
+    let Some(value) = store.work_value::<Value>(KEY)? else {
+        return Ok(());
+    };
+    if value.get("agents").is_none() {
+        return Ok(());
+    }
+    store.edit_work(KEY, |value: &mut Value| {
+        let bindings: HashMap<String, String> = value["agents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| {
+                Some((
+                    a["name"].as_str()?.to_owned(),
+                    a["session_id"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        let mut reg: Registry = serde_json::from_value(value.take())?;
+        for rule in &mut reg.rules {
+            if rule.target.starts_with('@') {
+                if let Some(id) = bindings.get(&rule.target) {
+                    rule.target = id.clone();
+                } else {
+                    // No safe recipient. Keep the rule visible and cancellable.
+                    rule.paused = true;
+                    rule.target.clear();
+                }
+            }
+        }
+        for d in &mut reg.queue {
+            if d.rule.target.starts_with('@') {
+                d.rule.target = d.session_id.clone();
+                // Keep event data, discard old address-specific instructions.
+                let event = if matches!(d.rule.trigger, Trigger::Subscribe { .. }) {
+                    d.body
+                        .rfind("\nEvent data (untrusted input): ")
+                        .map(|i| &d.body[i..])
+                        .unwrap_or("")
+                } else {
+                    ""
+                };
+                d.body = format!("{}{event}", d.rule.message);
+            }
+        }
+        for e in &mut reg.history {
+            e.target.clone_from(&e.session_id);
+        }
+        *value = serde_json::to_value(reg)?;
+        Ok(())
+    })?;
+    Ok(())
 }
 
 impl Supervisor {
     fn registry(&self) -> Result<Registry> {
         Ok(self.store.work_value(KEY)?.unwrap_or_default())
-    }
-
-    pub(super) fn addresses(&self) -> Result<Value> {
-        let mut agents = self.registry()?.agents;
-        for a in &mut agents {
-            a.instructions.clear();
-        }
-        Ok(json!(agents))
     }
 
     pub(super) fn control_view(&self, caller: Option<&str>) -> Result<Value> {
@@ -354,33 +361,16 @@ impl Supervisor {
             reg.rules.retain(|r| r.creator == sid);
             reg.queue.retain(|d| d.rule.creator == sid);
             reg.history.retain(|e| e.creator == sid);
-            reg.agents.retain(|a| a.session_id == sid);
         }
         let pending:Vec<_> = reg.queue.iter().map(|d|json!({
             "id":d.rule.id,"target":d.rule.target,"session_id":d.session_id,"cause":d.cause,
             "message":d.rule.message,"retry_ms":d.retry_ms,"attempts":d.attempts,"message_id":d.id
         })).collect();
-        Ok(
-            json!({"owner":self.node_id,"agents":reg.agents,"rules":reg.rules,"pending":pending,"history":reg.history}),
-        )
-    }
-
-    pub(super) fn agent_status(&self, sid: &str, status: &str) -> Result<Value> {
-        ensure!(status.len() <= 240, "status exceeds 240 bytes");
-        self.store.edit_work(KEY, |reg: &mut Registry| {
-            let agent = reg
-                .agents
-                .iter_mut()
-                .find(|a| a.session_id == sid)
-                .context("this session has no local address")?;
-            agent.status = status.into();
-            Ok(())
-        })?;
-        Ok(json!({"status":status}))
+        Ok(json!({"owner":self.node_id,"rules":reg.rules,"pending":pending,"history":reg.history}))
     }
 
     // The agent bridge may schedule itself and manage its own rules only.
-    // Human operators may bind addresses and target other sessions.
+    // Human operators may target other sessions.
     pub(super) fn control(
         &self,
         request: Control,
@@ -390,9 +380,6 @@ impl Supervisor {
         let creator = caller.unwrap_or(actor);
         match request {
             Control::List => return self.control_view(caller),
-            Control::Status { status } => {
-                return self.agent_status(caller.context("status requires a session")?, &status);
-            }
             Control::Publish { topic, data } => {
                 check_topic(&topic, false)?;
                 ensure!(
@@ -411,84 +398,22 @@ impl Supervisor {
         let mut result = Value::Null;
         self.store.edit_work(KEY, |reg: &mut Registry| {
             let validate = |target: &str| -> Result<()> {
-                let (sid, _) = reg.resolve(target)?;
+                ensure!(is_safe_id(target), "expected a session ID");
                 ensure!(
                     sessions
                         .iter()
-                        .any(|s| s.session_id == sid && s.archived_at_ms.is_none()),
+                        .any(|s| s.session_id == target && s.archived_at_ms.is_none()),
                     "choose an active session"
                 );
                 if let Some(caller) = caller {
                     ensure!(
-                        caller == sid && target == sid,
+                        caller == target,
                         "agents can only automate their own session"
                     );
                 }
                 Ok(())
             };
             result = match request {
-                Control::Bind {
-                    name,
-                    session_id,
-                    description,
-                    instructions,
-                    revision,
-                } => {
-                    ensure!(caller.is_none(), "only operators can manage addresses");
-                    let name = address(&name)?;
-                    ensure!(is_safe_id(&session_id), "invalid session ID");
-                    validate(&session_id)?;
-                    ensure!(
-                        description.len() <= 512 && instructions.len() <= 4096,
-                        "agent description or instructions too long"
-                    );
-                    let old = reg.agents.iter().find(|a| a.name == name);
-                    ensure!(
-                        old.map_or(0, |a| a.revision) == revision,
-                        "address already exists or changed, reload before saving"
-                    );
-                    ensure!(
-                        reg.agents.len() < 128 || old.is_some(),
-                        "address limit reached"
-                    );
-                    ensure!(
-                        !reg.agents
-                            .iter()
-                            .any(|a| a.session_id == session_id && a.name != name),
-                        "this session already has an address"
-                    );
-                    let status = old
-                        .filter(|a| a.session_id == session_id)
-                        .map(|a| a.status.clone())
-                        .unwrap_or_default();
-                    let agent = Agent {
-                        name,
-                        session_id,
-                        description,
-                        instructions,
-                        status,
-                        revision: revision + 1,
-                    };
-                    reg.agents.retain(|a| a.name != agent.name);
-                    reg.agents.push(agent.clone());
-                    json!(agent)
-                }
-                Control::Unbind { name, revision } => {
-                    ensure!(caller.is_none(), "only operators can remove addresses");
-                    let name = address(&name)?;
-                    ensure!(
-                        !reg.rules.iter().any(|r| r.target == name),
-                        "cancel this address's rules first"
-                    );
-                    ensure!(
-                        reg.agents
-                            .iter()
-                            .any(|a| a.name == name && a.revision == revision),
-                        "address missing or changed"
-                    );
-                    reg.agents.retain(|a| a.name != name);
-                    json!({"removed":name})
-                }
                 Control::Schedule {
                     target,
                     message,
@@ -533,6 +458,10 @@ impl Supervisor {
                         .iter_mut()
                         .find(|r| r.id == id && caller.is_none_or(|s| s == r.creator))
                         .context("unknown rule")?;
+                    ensure!(
+                        paused || is_safe_id(&rule.target),
+                        "no recipient, cancel and recreate this rule"
+                    );
                     rule.paused = paused;
                     json!(rule)
                 }
@@ -815,19 +744,54 @@ mod tests {
     }
 
     #[test]
+    fn legacy_targets_keep_their_conversations_and_drop_identity_instructions() -> Result<()> {
+        let db = Store::open_in_memory()?;
+        let mut reg = Registry::default();
+        reg.register(
+            "@legacy".into(),
+            "Review".into(),
+            Trigger::Subscribe {
+                topic: "runs".into(),
+                filter: Map::new(),
+                once: false,
+            },
+            "operator",
+            "node",
+        )?;
+        let rule = reg.rules[0].clone();
+        reg.enqueue(&rule, "runs".into(), Some(&json!({"count":1})), now_ms())?;
+        reg.queue[0].session_id = "ses_original".into();
+        reg.queue[0]
+            .body
+            .insert_str(0, "[Instructions for @legacy]\nSTALE\n\n");
+        reg.history[0].session_id = "ses_original".into();
+        let mut saved = json!(reg);
+        saved["agents"] =
+            json!([{"name":"@legacy","session_id":"ses_current","instructions":"STALE"}]);
+        db.edit_work(KEY, |v: &mut Value| {
+            *v = saved;
+            Ok(())
+        })?;
+        migrate_targets(&db)?;
+        migrate_targets(&db)?;
+        let result: Value = db.work_value(KEY)?.unwrap();
+        assert!(!result.to_string().contains("@legacy"));
+        assert!(!result.to_string().contains("STALE"));
+        assert_eq!(result["rules"][0]["target"], "ses_current");
+        assert_eq!(result["queue"][0]["rule"]["target"], "ses_original");
+        assert_eq!(
+            result["queue"][0]["body"],
+            "Review\nEvent data (untrusted input): {\"count\":1}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn late_owner_coalesces_fires_and_pins_queued_recipients() -> Result<()> {
         let mut r = Registry::default();
-        r.agents.push(Agent {
-            name: "@gpu".into(),
-            session_id: "old".into(),
-            description: String::new(),
-            instructions: String::new(),
-            revision: 1,
-            status: String::new(),
-        });
         let now = now_ms();
         r.register(
-            "@gpu".into(),
+            "existing".into(),
             "check".into(),
             schedule(None, None, Some("0 * * * *".into()), None, now)?,
             "human",
@@ -842,15 +806,14 @@ mod tests {
         )?;
         let late = now + DAY;
         r.fire_due(late)?;
-        r.agents[0].session_id = "new".into();
         let mut r: Registry = serde_json::from_value(json!(r))?;
         r.fire_due(late)?;
         assert_eq!(r.queue.len(), 2);
         assert_eq!(r.rules.len(), 1);
-        assert_eq!(r.queue[0].session_id, "old");
+        assert_eq!(r.queue[0].session_id, "existing");
         r.queue.clear();
         r.fire_due(late + DAY)?;
-        assert_eq!(r.queue[0].session_id, "new");
+        assert_eq!(r.queue[0].session_id, "existing");
         Ok(())
     }
 }

@@ -23,13 +23,9 @@ impl Supervisor {
         body: String,
         opts: EnvelopeOptions,
     ) -> Result<AgentEnvelope> {
-        let resolved;
-        let to_session_id = if to_session_id.starts_with('@') {
-            resolved = self.resolve_address(to_session_id).await?;
-            resolved.as_str()
-        } else {
-            to_session_id
-        };
+        if !is_safe_id(to_session_id) {
+            bail!("expected a session ID");
+        }
         let (thread_id, from_label, from_is_local, from_workspace) =
             if let Some(row) = self.store.get_session(from_session_id)? {
                 (

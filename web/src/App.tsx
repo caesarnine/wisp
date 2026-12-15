@@ -12,7 +12,7 @@ import { Timeline } from "./components/Timeline";
 import { WorkbenchDrawer } from "./components/WorkbenchDrawer";
 import { WorkProvider } from "./work/context";
 import { WorkDialogs } from "./work/Dialogs";
-import { TaskBar, WorkShortcuts } from "./work/Navigation";
+import { WorkShortcuts } from "./work/Navigation";
 import { StoreProvider, useStore } from "./store";
 import { IS_IROH_MODE } from "./transport";
 
@@ -179,7 +179,6 @@ function WispShell() {
             {activeSession ? (
               <>
                 <SessionHeader />
-                <TaskBar />
                 <Timeline key={"timeline-" + activeSession.session_id} />
                 <Composer key={"composer-" + activeSession.session_id} />
               </>

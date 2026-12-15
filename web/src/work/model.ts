@@ -20,14 +20,6 @@ export interface Profile {
   notes: { text: string; session_id: string; driver: string; at_ms: number }[];
 }
 
-export interface Agent {
-  name: string;
-  session_id: string;
-  status: string;
-  description: string;
-  instructions: string;
-  revision: number;
-}
 export interface Rule {
   id: string;
   target: string;
@@ -54,7 +46,6 @@ export interface Delivery {
   detail: string;
 }
 export interface ControlState {
-  agents: Agent[];
   rules: Rule[];
   pending: {id:string; session_id:string; target:string; message_id:string; cause:string; attempts:number; retry_ms:number}[];
   history: Delivery[];
@@ -130,18 +121,14 @@ export function progress(s: SessionSummary) {
   ].filter(Boolean).join(" · ") || s.state;
 }
 
-export function handoffText(group: Group, source: SessionSummary, reviews: string[]) {
+export function handoffText(group: Group, reviews: string[]) {
   const t = group.task;
-  const others = group.members.filter(s => s !== source).sort((a,b) => b.updated_at_ms - a.updated_at_ms);
   return [
     "Continue work on " + (t.title || group.root.title),
     t.objective && "Goal\n" + t.objective,
     t.summary && "Findings\n" + t.summary,
     t.decisions && "Decisions\n" + t.decisions,
-    "Recent agent reports (context only)\n" + [source, ...others].slice(0, 6).map(s =>
-      s.title + " · " + s.driver + " @" + s.owner_name + "\n" + progress(s).slice(0, 1500)
-    ).join("\n\n"),
     reviews.length > 0 && "Prior reviews by revision\n" + reviews.join("\n"),
-    "Next steps\n" + t.next,
+    t.next && "Next steps\n" + t.next,
   ].filter(Boolean).join("\n\n");
 }

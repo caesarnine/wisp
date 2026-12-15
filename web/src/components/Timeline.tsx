@@ -1,3 +1,6 @@
+import { TaskBar } from "../work/Navigation";
+import { useWork } from "../work/context";
+import { cleanStandaloneEnvelopePrompt, decisionTitle, messageApproval } from "../utils/messages";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   copyText,
@@ -9,7 +12,6 @@ import {
   formatToolDisplayName,
 } from "../api";
 import { useStore } from "../store";
-import { useAddresses } from "../work/ControlCenter";
 import type {
   ApprovalDecision,
   BlobAttachment,
@@ -99,7 +101,7 @@ type TimelineBlock =
       body: string;
       timestampMs: number;
     }
-  | { key: string; kind: "envelope"; direction: "sent" | "received"; peerId?: string; from: string; body: string; timestampMs: number }
+  | { key: string; kind: "envelope"; messageId: string; correlation?: string | null; direction: "sent" | "received"; peerId?: string; from: string; body: string; timestampMs: number }
   | { key: string; kind: "artifact"; name: string; blobHash: string; mime: string; bytes: number; timestampMs: number }
   | { key: string; kind: "port"; port: number; label: string | null }
   | { key: string; kind: "error"; message: string; timestampMs: number }
@@ -153,20 +155,6 @@ function parseInjectedEnvelopePrompt(text: string): {
     msgId: msgIdMatch ? msgIdMatch[1].trim() : null,
     fromSessionId: fromSessionMatch ? fromSessionMatch[1].trim() : null,
   };
-}
-
-function cleanStandaloneEnvelopePrompt(text: string): string {
-  const s = String(text || "");
-  if (!s.startsWith("[Message from ")) return s;
-  const nl = s.indexOf("\n");
-  const firstLine = nl === -1 ? s : s.slice(0, nl);
-  if (!firstLine.endsWith("]")) return s;
-  const cleanedHeader = firstLine.replace(
-    /\s*\((?:msg_id|from_session|correlation_id):[^)]*\)(?=\]$)/,
-    ""
-  );
-  if (nl === -1) return cleanedHeader;
-  return `${cleanedHeader}\n${s.slice(nl + 1)}`;
 }
 
 function summarizeToolInput(name: string, input: Record<string, unknown>): string {
@@ -302,6 +290,8 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
         raw.push({
           key: `er:${ev.seq}`,
           kind: "envelope",
+          messageId: env.msg_id,
+          correlation: env.correlation_id,
           direction: "received",
           from: env.from.label,
           peerId: env.from.session_id ?? undefined,
@@ -471,6 +461,8 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
         raw.push({
           key: `es:${ev.seq}`,
           kind: "envelope",
+          messageId: k.envelope.msg_id,
+          correlation: k.envelope.correlation_id,
           direction: "sent",
           from: k.envelope.from.label,
           peerId: k.envelope.to.kind === "session" ? k.envelope.to.session_id : undefined,
@@ -1139,7 +1131,7 @@ function RetryTurn({ session, events }: { session: SessionSummary; events: Event
 
 export function ApprovalDock({ session, approvals, standalone }: { session: SessionSummary; approvals: PendingApproval[]; standalone?: boolean }) {
   const [error, setError] = useState("");
-  const { resolveApproval, showToast } = useStore();
+  const { resolveApproval, showToast, sessions } = useStore();
   const [denyNoteId, setDenyNoteId] = useState<string | null>(null);
   const [denyReason, setDenyReason] = useState("");
   const [rawOpenId, setRawOpenId] = useState<string | null>(null);
@@ -1177,6 +1169,7 @@ export function ApprovalDock({ session, approvals, standalone }: { session: Sess
       {error && <p role="alert">{error}</p>}
       {approvals.map((a) => {
         const pk = a.prompt_kind;
+        const message = messageApproval(a);
         const borderCol =
           pk && pk.kind !== "tool_permission" ? "var(--w-accent-border)" : "var(--w-amber-border)";
 
@@ -1215,7 +1208,7 @@ export function ApprovalDock({ session, approvals, standalone }: { session: Sess
                     <ShieldAlert size={15} style={{ color: "var(--w-amber)", marginTop: 2, flexShrink: 0 }} />
                     <div className="min-w-0">
                       <div className="text-xs font-semibold">
-                        Approval requested · <span className="w-mono">{a.tool}</span>
+                        {message ? decisionTitle(a, sessions) : <>Approval requested · <span className="w-mono">{a.tool}</span></>}
                       </div>
                       <div className="text-xs w-text-secondary break-words">{a.summary}</div>
                     </div>
@@ -1229,6 +1222,13 @@ export function ApprovalDock({ session, approvals, standalone }: { session: Sess
                   </button>
                 </div>
 
+                {message?.message && (
+                  <div aria-label="Proposed message" role="region" className="w-approval-edit p-2.5">
+                    {message.workspace && <strong className="block">Includes workspace changes</strong>}
+                    {message.interrupt && <strong className="block">Interrupts the current turn</strong>}
+                    <p className="whitespace-pre-wrap">{message.message}</p>
+                  </div>
+                )}
                 <ApprovalPreview approval={a} workspace={session.workspace_path} />
                 {rawOpenId === a.approval_id && (
                   <pre
@@ -1307,8 +1307,25 @@ export function ApprovalDock({ session, approvals, standalone }: { session: Sess
   );
 }
 
+type MessageBlock = Extract<TimelineBlock, { kind: "envelope" }>;
+
+function indexMessages(blocks: TimelineBlock[]) {
+  const messages = new Map<string, MessageBlock>();
+  const related = new Map<string, MessageBlock[]>();
+  for (const block of blocks) {
+    if (block.kind !== "envelope" || !block.peerId) continue;
+    messages.set(block.messageId, block);
+  }
+  for (const reply of messages.values()) {
+    const original = reply.correlation && messages.get(reply.correlation);
+    if (!original || original.peerId !== reply.peerId || original.direction === reply.direction) continue;
+    related.set(original.key, [...(related.get(original.key) ?? []), reply]);
+    related.set(reply.key, [...(related.get(reply.key) ?? []), original]);
+  }
+  return { messages, related };
+}
+
 export function Timeline({ compactMobile = false }: { compactMobile?: boolean }) {
-  const addresses = useAddresses();
   const {
     selectSession,
     activeSession,
@@ -1316,6 +1333,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
     eventsBySession,
     toolDeltasBySession,
     approvalsBySession,
+    unreadDoneIds,
     getPeerDrivers,
     openWorkbench,
     threadSearchOpen,
@@ -1324,7 +1342,15 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
     setThreadSearchQuery,
   } = useStore();
 
+  const { pending, open } = useWork();
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const messageRefs = useRef(new Map<string, HTMLDivElement>());
+  const jumpTo = (message: MessageBlock) => {
+    const card = messageRefs.current.get(message.key);
+    if (!card) return;
+    card.scrollIntoView({ block: "center" });
+    card.focus({ preventScroll: true });
+  };
   const [pinnedBottom, setPinnedBottom] = useState(true);
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
   const [toolTabByKey, setToolTabByKey] = useState<Record<string, "output" | "input">>({});
@@ -1345,6 +1371,13 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
   const approvals = approvalsBySession.get(sessionId) || [];
 
   const blocks = useMemo(() => buildTimelineBlocks(events), [events]);
+  const { messages, related } = useMemo(() => indexMessages(blocks), [blocks]);
+  const awaiting = pending.flatMap(({ session, approval }) => {
+    const msg = messageApproval(approval);
+    const request = msg?.correlation && messages.get(msg.correlation);
+    if (!request || request.direction !== "sent" || request.peerId !== session.session_id || msg.target !== sessionId) return [];
+    return [{ session, approval, request }];
+  });
   const failure = activeSession?.state === "failed" ? blocks.findLast(b => b.kind === "error") : null;
   const usage = useMemo(() => computeSessionUsage(events, activeSession), [events, activeSession]);
   const childRows = useMemo(
@@ -1425,6 +1458,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
 
   return (
     <div className="relative flex flex-col flex-1 min-h-0">
+      <TaskBar inlineApprovals={awaiting.map(({ approval }) => approval.approval_id)} />
       {/* Scoped ⌘F thread search bar */}
       {threadSearchOpen && (
         <div
@@ -2026,21 +2060,28 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
 
             /* Cross-agent envelope card */
             if (b.kind === "envelope") {
-              const label=(id:string) => addresses.find(({agent})=>agent.session_id===id)?.agent.name ?? sessions.get(id)?.title;
+              const label=(id:string) => sessions.get(id)?.title;
               const peer = b.peerId && label(b.peerId);
               const from = b.from.startsWith("Wisp · ") ? b.from.split(" · ").slice(1).map(part=>label(part) ?? part).join(" · ") : b.from;
-              const heading = b.direction==="sent" ? "Sent to "+(peer||"agent") :
-                b.from.startsWith("Wisp · ") ? from : "Message from "+(peer||from);
+              const links = related.get(b.key) ?? [];
+              const isReply = links.some(link => link.messageId === b.correlation);
+              const heading = b.direction==="sent" ? (isReply ? "Replied to " : "Sent to ")+(peer||"agent") :
+                b.from.startsWith("Wisp · ") ? from : (isReply ? "Reply from " : "Message from ")+(peer||from);
               return (
                 <div
                   key={b.key}
+                  tabIndex={-1}
+                  ref={node => {
+                    if (node) messageRefs.current.set(b.key, node);
+                    else messageRefs.current.delete(b.key);
+                  }}
                   style={{
                     ...dimStyle,
                     background: "var(--w-envelope-bg)",
                     borderColor: "var(--w-envelope-border)",
                     boxShadow: "inset 2.5px 0 0 var(--w-envelope-accent)",
                   }}
-                  className="rounded-lg border px-4 py-3 text-[13px] space-y-1.5"
+                  className="w-message rounded-lg border px-4 py-3 text-[13px] space-y-1.5"
                 >
                   <div className="flex items-center justify-between gap-2 text-[11.5px]">
                     <span
@@ -2059,6 +2100,11 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
                     <span className="w-mono w-muted text-[11px] shrink-0">{formatTime(b.timestampMs)}</span>
                   </div>
                   <div className="whitespace-pre-wrap break-words leading-relaxed">{b.body}</div>
+                  {links.map(link => (
+                    <button key={link.key} className="w-message-link" type="button" onClick={() => jumpTo(link)}>
+                      {link.messageId === b.correlation ? "View original message" : "View reply"} · {formatTime(link.timestampMs)}
+                    </button>
+                  ))}
                 </div>
               );
             }
@@ -2153,7 +2199,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
                       <div className="flex items-center gap-2 min-w-0">
                         <StatusGlyph
                           kind={
-                            c.status === "needs_you"
+                            unreadDoneIds.has(c.session.session_id) ? "ready" : c.status === "needs_you"
                               ? "needs_you"
                               : c.status === "error"
                                 ? "error"
@@ -2165,6 +2211,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
                         />
                         <div className="min-w-0">
                           <div className="text-xs font-medium truncate">{c.session.title}</div>
+                          {unreadDoneIds.has(c.session.session_id) && <span className="text-xs" style={{ color: "var(--w-blue)" }}>New result · {formatTime(c.session.updated_at_ms)}</span>}
                           <div className="text-[11px] w-mono w-muted truncate">
                             @{c.session.owner_name} · {driverShortTag(c.session.driver)}
                           </div>
@@ -2229,6 +2276,21 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
       )}
       </div>
 
+      {awaiting.length > 0 && (
+        <div className="w-reply-decisions" role="region" aria-label="Replies awaiting approval">
+          {awaiting.map(({ session, approval, request }) => (
+            <div key={approval.approval_id} className="flex items-center gap-3">
+              <div className="min-w-0 flex-1">
+                <p className="font-medium">Reply from {session.title} · @{session.owner_name} needs approval</p>
+                <button type="button" className="block text-left truncate w-full w-muted hover:underline"
+                  onClick={() => jumpTo(request)} title={request.body}>↳ {request.body}</button>
+              </div>
+              <button type="button" className="w-btn w-btn-sm shrink-0"
+                onClick={() => open({ kind: "decision", id: approval.approval_id })}>Review reply</button>
+            </div>
+          ))}
+        </div>
+      )}
       {/* Dormant Approval & Interactive Prompt Dock */}
       <ApprovalDock session={activeSession} approvals={approvals} />
 

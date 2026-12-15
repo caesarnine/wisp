@@ -1,7 +1,9 @@
+import { SessionPreview } from "./SessionPreview";
+import { useInbox } from "../work/useInbox";
 import { useWork } from "../work/context";
 import { TaskPanel } from "../work/TaskPanel";
-import { AgentLinks, ControlLinks, useAddresses } from "../work/ControlCenter";
-import { Decisions, MachineInfo, Projects, TaskBar } from "../work/Navigation";
+import { ControlLinks } from "../work/ControlCenter";
+import { Decisions, MachineInfo, Projects } from "../work/Navigation";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   driverShortTag,
@@ -11,7 +13,6 @@ import {
   formatPermissionDesc,
   formatPermissionLabel,
   formatRelativeTime,
-  formatStateLabel,
   formatTokensCompact,
   formatWorkspaceTail,
   getEffortOptionsFor,
@@ -22,10 +23,7 @@ import {
 import { useStore } from "../store";
 import type { ChildRowItem, InboxBucket, WorkbenchTab } from "../types";
 import {
-  buildInboxEntries,
-  buildMachineGroups,
   computeSessionUsage,
-  getLatestActivityLabel,
   type InboxGroupEntry,
 } from "../utils/inbox";
 import { Composer } from "./Composer";
@@ -78,17 +76,10 @@ function MobileInboxCard({
   onArchive: () => void;
   onInspectChild: (child: ChildRowItem) => void;
 }) {
-  const { eventsBySession } = useStore();
-  const { session, bucket, children, repoName, parentSession } = entry;
+  const { session, bucket, children } = entry;
   const startXRef = useRef<number | null>(null);
   const [swipeDx, setSwipeDx] = useState(0);
 
-  const events = eventsBySession.get(session.session_id) || [];
-  const fallbackSubtitle = repoName || formatStateLabel(session.state).toLowerCase();
-  const subtitle =
-    bucket === "working"
-      ? getLatestActivityLabel(session, events) || fallbackSubtitle
-      : session.last_summary || fallbackSubtitle;
   const timeText =
     bucket === "working" && session.turn_started_at_ms
       ? formatElapsed(session.turn_started_at_ms, nowMs)
@@ -147,26 +138,12 @@ function MobileInboxCard({
           onClick={onOpen}
           className="w-full text-left px-3.5 py-3 flex flex-col gap-1 min-h-[56px]"
         >
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 w-full">
             <StatusGlyph kind={bucket} size={14} />
             <span className="font-medium text-[14.5px] truncate flex-1">{session.title}</span>
             <span className="text-[11.5px] w-mono w-muted shrink-0">{timeText}</span>
           </div>
-          <div className="flex items-center gap-2 pl-5.5 min-w-0">
-            <span className="text-[12.5px] w-muted truncate flex-1">
-              {inMachineView && parentSession ? (
-                <span className="inline-flex items-center gap-1 truncate max-w-full">
-                  <CornerDownRight size={11} className="shrink-0 opacity-80" />
-                  <span className="truncate">from {parentSession.title}</span>
-                </span>
-              ) : (
-                subtitle
-              )}
-            </span>
-            <span className="text-[11px] w-mono w-muted shrink-0">
-              {!inMachineView && <span className="inline-block max-w-20 truncate align-bottom">@{session.owner_name} · </span>} {driverShortTag(session.driver)}
-            </span>
-          </div>
+          <SessionPreview entry={entry} inMachineView={inMachineView} />
         </button>
 
         {/* Compact 34px tappable child rows inside parent card */}
@@ -556,7 +533,7 @@ function MobileConfigSheet({ onClose }: { onClose: () => void }) {
                 background: !activeSession.model ? "var(--w-bg-active)" : "var(--w-bg-input)",
               }}
             >
-              <span>Default</span>
+              <span>Automatic</span>
               {!activeSession.model && <Check size={14} />}
             </button>
             {activeSession.model && !(desc?.models || []).some((m) => m.id === activeSession.model) && (
@@ -597,6 +574,10 @@ function MobileConfigSheet({ onClose }: { onClose: () => void }) {
           <div className="space-y-1.5">
             <div className="text-xs font-medium w-muted">Reasoning effort</div>
             <div className="flex flex-wrap gap-1.5">
+              <button type="button" onClick={() => updateSessionConfig(activeSession.session_id, { effort: null })}
+                aria-pressed={!activeSession.effort} className="w-btn h-10 px-3">
+                Automatic {!activeSession.effort && <Check size={14} />}
+              </button>
               {effortOpts.levels.map((lv) => (
                 <button
                   key={lv}
@@ -645,13 +626,12 @@ function MobileConfigSheet({ onClose }: { onClose: () => void }) {
 }
 
 export function MobileShell() {
+  const { open } = useWork();
   const {
     info,
     activeSession,
     settings,
-    sessions,
     eventsBySession,
-    unreadDoneIds,
     diffBySession,
     hostPeers,
     getPeerDrivers,
@@ -683,56 +663,14 @@ export function MobileShell() {
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
   const [configSheetOpen, setConfigSheetOpen] = useState(false);
-  const [toolsSheetTab, setToolsSheetTab] = useState<WorkbenchTab | null>(null);
+  const toolsSheetTab = workbenchOpen ? workbenchTab : null;
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-
-  // Sync workbench requests from inside Timeline (e.g. tapping inline subagent cards or file diff pills)
-  // straight into the full-screen Mobile Tools Sheet.
-  useEffect(() => {
-    if (workbenchOpen && activeSession) {
-      setToolsSheetTab(workbenchTab);
-    }
-  }, [workbenchOpen, workbenchTab, inspectTarget, activeSession]);
 
   useEffect(() => {
     setMoreMenuOpen(false);
-    if (!activeSession) {
-      setToolsSheetTab(null);
-    }
-  }, [activeSession]);
+  }, [activeSession?.session_id]);
 
-  const filters = useMemo(
-    () => ({ query: filterQuery, repo: filterRepo, machine: filterMachine }),
-    [filterQuery, filterRepo, filterMachine]
-  );
-
-  const addresses = useAddresses();
-  const inbox = useMemo(
-    () =>
-      buildInboxEntries(
-        sessions,
-        eventsBySession,
-        unreadDoneIds,
-        filters,
-        info?.node_id,
-        info?.cwd
-      ),
-    [sessions, eventsBySession, unreadDoneIds, filters, info?.node_id, info?.cwd]
-  );
-
-  const machineGroups = useMemo(
-    () =>
-      buildMachineGroups(
-        sessions,
-        eventsBySession,
-        unreadDoneIds,
-        hostPeers,
-        filters,
-        info?.node_id,
-        info?.cwd
-      ),
-    [sessions, eventsBySession, unreadDoneIds, hostPeers, filters, info?.node_id, info?.cwd]
-  );
+  const { inbox, machineGroups, filtered, decisions } = useInbox();
 
   // Thread View when a session is selected
   if (activeSession) {
@@ -741,7 +679,7 @@ export function MobileShell() {
     const diff = diffBySession.get(activeSession.session_id);
     const fileCount = diff?.files?.length || 0;
     const desc = getPeerDrivers(activeSession.owner_node).find((d) => d.name === activeSession.driver) || null;
-    const shortModel = formatModelDisplay(desc, activeSession.model).replace(/^Claude\s+/i, "");
+    const shortModel = activeSession.model ? formatModelDisplay(desc, activeSession.model).replace(/^Claude\s+/i, "") : "Automatic";
     const effectivePerm = formatPermissionLabel(
       activeSession.permission_mode || settings.default_permission_mode
     );
@@ -823,6 +761,11 @@ export function MobileShell() {
             className="px-3 py-2 border-b flex items-center gap-2 flex-wrap text-xs"
             style={{ background: "var(--w-bg-elev)", borderColor: "var(--w-border)" }}
           >
+            {!isArchived && <button type="button" className="w-btn w-btn-sm"
+              onClick={() => {
+                setMoreMenuOpen(false);
+                open({ kind: "control", page: "Automations", session: activeSession.session_id });
+              }}>Remind me…</button>}
             <button
               type="button"
               disabled={isRunning}
@@ -886,7 +829,6 @@ export function MobileShell() {
         )}
 
         {/* Thread Timeline */}
-        <TaskBar />
         <Timeline key={"timeline-" + activeSession.session_id} compactMobile />
 
         {/* Thumb-Zone Utility Bar right above Composer */}
@@ -924,7 +866,7 @@ export function MobileShell() {
             )}
             <button
               type="button"
-              onClick={() => setToolsSheetTab("diff")}
+              onClick={() => openWorkbench("diff")}
               className="w-btn w-btn-xs h-8 px-2.5"
             >
               <FileDiff size={12} />
@@ -950,7 +892,7 @@ export function MobileShell() {
                   <button
                     key={t}
                     type="button"
-                    onClick={() => { setToolsSheetTab(t); openWorkbench(t); }}
+                    onClick={() => openWorkbench(t)}
                     className="px-2.5 h-8 rounded-md text-xs font-medium capitalize"
                     style={{
                       background: toolsSheetTab === t ? "var(--w-bg-active)" : "transparent",
@@ -963,10 +905,7 @@ export function MobileShell() {
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  setToolsSheetTab(null);
-                  closeWorkbench();
-                }}
+                onClick={closeWorkbench}
                 className="w-btn w-btn-ghost w-btn-icon w-10 h-10"
                 aria-label="Close tools"
               >
@@ -990,7 +929,7 @@ export function MobileShell() {
   const renderSection = (bucket: InboxBucket, label: string, entries: InboxGroupEntry[], tone?: string) => {
     if (entries.length === 0) return null;
     return (
-      <section className="space-y-2">
+      <section aria-label={label} className="space-y-2">
         <div className="flex items-center justify-between px-1">
           <span className="text-[11.5px] font-semibold uppercase tracking-wider" style={{ color: tone || "var(--w-muted)" }}>
             {label}
@@ -1018,7 +957,6 @@ export function MobileShell() {
                     },
                   });
                 }
-                setToolsSheetTab("inspect");
               }}
             />
           ))}
@@ -1079,7 +1017,8 @@ export function MobileShell() {
             type="text"
             value={filterQuery}
             onChange={(e) => setFilterQuery(e.target.value)}
-            placeholder="Search sessions…"
+            aria-label="Filter sessions"
+            placeholder="Search sessions or tags…"
             className="w-input pl-9 pr-8 h-9 text-[16px]"
           />
           {filterQuery && (
@@ -1146,19 +1085,17 @@ export function MobileShell() {
       <div className="flex-1 overflow-y-auto px-3.5 pt-3 pb-24 space-y-5">
         {viewMode === "project" ? <Projects /> : viewMode === "status" ? (
           <>
-            <Decisions />
-            <AgentLinks />
+            <Decisions decisions={decisions} />
             {renderSection("needs_you", "Needs you", inbox.buckets.needs_you, "var(--w-amber)")}
             {renderSection("ready", "Ready", inbox.buckets.ready, "var(--w-blue)")}
             {renderSection("working", "Working", inbox.buckets.working, "var(--w-green)")}
-            {renderSection("open", "Recent", inbox.buckets.open.filter(e=> e.children.length || filterRepo || filterQuery ||
-              !addresses.some(a=>a.agent.session_id===e.session.session_id)))}
+            {renderSection("open", "Recent", inbox.buckets.open)}
 
             {inbox.totalActive === 0 && (
               <div className="py-14 text-center space-y-3">
                 <WispLogo size={36} />
-                <div className="text-sm font-medium">All caught up</div>
-                <div className="text-xs w-muted">Tap + New to kick off an agent session.</div>
+                <div className="text-sm font-medium">{filtered ? "No sessions match your filters." : "All caught up"}</div>
+                {!filtered && <div className="text-xs w-muted">Tap + New to kick off an agent session.</div>}
               </div>
             )}
 
@@ -1232,13 +1169,12 @@ export function MobileShell() {
                                 },
                               });
                             }
-                            setToolsSheetTab("inspect");
                           }}
                         />
                       ))}
                     </div>
                   ) : (
-                    <div className="px-2 py-2 text-xs w-muted">No active sessions</div>
+                    <div className="px-2 py-2 text-xs w-muted">{filtered ? "No matching sessions" : "No active sessions"}</div>
                   )}
                 </section>
               );

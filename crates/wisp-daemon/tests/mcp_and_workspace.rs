@@ -213,12 +213,19 @@ async fn mcp_bridge_workspace_transfer_and_blob_acl_over_iroh() -> Result<()> {
     )
     .await?;
     assert_eq!(init_resps.len(), 3, "notifications/initialized must produce no reply");
+    // Initialization advertises static tool definitions only.
+    assert!(init_resps[0]["result"].get("instructions").is_none());
+    let bootstrap = serde_json::to_string(&init_resps[..2])?;
+    for private_value in ["server-1", "Laptop Coder", coder.session_id.as_str()] {
+        assert!(!bootstrap.contains(private_value));
+    }
     let tools = init_resps[1]["result"]["tools"]
         .as_array()
         .expect("tools array");
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for required in [
         "wisp_list_peers",
+        "wisp_list_sessions",
         "wisp_spawn",
         "wisp_send",
         "wisp_reply",
@@ -227,6 +234,11 @@ async fn mcp_bridge_workspace_transfer_and_blob_acl_over_iroh() -> Result<()> {
     ] {
         assert!(tool_names.contains(&required), "missing MCP tool {required}");
     }
+    assert!(!tool_names.contains(&"wisp_set_status"));
+    assert!(init_resps[2]["result"]["structuredContent"].get("sessions").is_none());
+    let directory = init_resps[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(directory.len() < 4096, "two machines should fit in 4 KiB");
+    assert!(!directory.contains("models") && !directory.contains("addr_json"));
     let peers_payload = &init_resps[2]["result"]["structuredContent"]["peers"];
     assert!(
         peers_payload
@@ -636,8 +648,19 @@ async fn distributed_task_capabilities_review_and_handoff() -> Result<()> {
         },
     };
     remote(profile.clone()).await?;
-    let request =
-        json!({"driver":"mock","required_capabilities":["staging-read"],"workspace":hint});
+    let machines = laptop
+        .execute_mcp_tool(sid, &token, "wisp_list_peers", json!({}))
+        .await?;
+    assert!(machines.get("sessions").is_none());
+    assert!(machines["profiles"].as_array().unwrap().iter().any(|p|
+        p["endpoint_id"] == cluster.node_id
+            && p["profile"]["capabilities"] == json!(["staging-read"])
+            && p.get("agents").is_none()
+    ));
+    let request = json!({
+        "driver":"mock", "required_capabilities":["staging-read"],
+        "workspace":hint, "prompt":"Check the checkout"
+    });
     assert!(
         laptop
             .execute_mcp_tool(
@@ -663,6 +686,16 @@ async fn distributed_task_capabilities_review_and_handoff() -> Result<()> {
         "ambiguous matches must not dispatch"
     );
     let cid = child["session_id"].as_str().unwrap();
+    // Neither the saved task decision nor the machine profile is a prompt.
+    assert!(
+        wait_until(
+            || cluster.list_events_after(cid, 0).unwrap().iter().any(|ev|
+                matches!(&ev.kind, EventKind::PromptAccepted { text, .. } if text == "Check the checkout")
+            ),
+            5000
+        )
+        .await
+    );
     let child_token = cluster.issue_mcp_token(cid).await;
     cluster
         .execute_mcp_tool(
@@ -675,6 +708,20 @@ async fn distributed_task_capabilities_review_and_handoff() -> Result<()> {
     let observed = remote(WorkOp::Describe).await?;
     assert_eq!(observed["profile"]["notes"][0]["session_id"], cid);
     assert_eq!(observed["profile"]["capabilities"], json!(["staging-read"]));
+
+    let brief = laptop.execute_mcp_tool(sid, &token, "wisp_list_peers", json!({"node":"cluster"})).await?;
+    assert_eq!(brief["peers"].as_array().unwrap().len(), 1);
+    assert_eq!(brief["profiles"].as_array().unwrap().len(), 1);
+    assert!(brief["profiles"][0]["profile"].get("notes").is_none());
+    assert!(brief["peers"][0]["drivers"].as_array().unwrap().iter().any(|d|
+        d["name"] == "mock" && d["health"] == "ready" && d.get("models").is_none()
+    ));
+    let details = laptop.execute_mcp_tool(sid, &token, "wisp_list_peers", json!({"node":"cluster","details":true})).await?;
+    assert_eq!(details["profiles"][0]["profile"]["notes"][0]["text"], "Test fixture available");
+    assert!(details["peers"][0]["drivers"].as_array().unwrap().iter().any(|d|
+        d["name"] == "mock" && d["models"].is_array()
+    ));
+    assert!(laptop.execute_mcp_tool(sid, &token, "wisp_list_peers", json!({"node":"missing"})).await.is_err());
 
     let run = WorkOp::Run {
         session_id: cid.into(),
@@ -779,7 +826,7 @@ async fn distributed_task_capabilities_review_and_handoff() -> Result<()> {
 }
 
 #[tokio::test]
-async fn named_agents_and_automations_on_two_daemons() -> Result<()> {
+async fn on_demand_discovery_and_automations_on_two_daemons() -> Result<()> {
     use wisp_proto::work::WorkOp;
     let tmp = TempDirGuard::new("automations")?;
     let (_, host) = spawn_http_node("owner", tmp.path()).await?;
@@ -816,21 +863,68 @@ async fn named_agents_and_automations_on_two_daemons() -> Result<()> {
             },
         )
     };
+    // Scheduling on the other daemon validates the caller against its own
+    // directory. Each side receives the other's updates independently.
     assert!(
         wait_until(
-            || host
-                .list_sessions()
-                .unwrap()
-                .iter()
-                .any(|s| s.session_id == b),
+            || {
+                host.list_sessions()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.session_id == b)
+                    && worker
+                        .list_sessions()
+                        .unwrap()
+                        .iter()
+                        .any(|s| s.session_id == a)
+            },
             10000
         )
         .await
     );
-    let bind =
-        json!({"kind":"bind","name":"@gpu","session_id":b,"instructions":"Check the baseline"});
-    run(bind.clone()).await?;
-    assert!(run(bind).await.is_err());
+    let before = worker.list_events_after(&b, 0)?;
+    let lookup = mcp("wisp_list_sessions", json!({"node":"gpu","query":"MoCk"})).await?;
+    assert_eq!(lookup["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(lookup["sessions"][0]["session_id"], b);
+    assert!(lookup["sessions"][0].get("last_summary").is_none());
+    assert!(lookup.get("profiles").is_none());
+    assert_eq!(worker.list_events_after(&b, 0)?.len(), before.len());
+    let first = mcp("wisp_list_sessions", json!({"limit":1})).await?;
+    assert_eq!(first["next_offset"], 1);
+    let second = mcp(
+        "wisp_list_sessions",
+        json!({"limit":1,"offset":first["next_offset"]}),
+    )
+    .await?;
+    assert_ne!(
+        first["sessions"][0]["session_id"],
+        second["sessions"][0]["session_id"]
+    );
+    assert!(second["next_offset"].is_null());
+    assert!(
+        mcp("wisp_list_sessions", json!({"limit":101}))
+            .await
+            .is_err()
+    );
+    assert!(
+        mcp(
+            "wisp_send",
+            json!({"target_session":"@gpu","message":"hello"})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        run(json!({"kind":"schedule","target":"@gpu","message":"no","after":"1m"}))
+            .await
+            .is_err()
+    );
+    assert!(
+        serde_json::from_value::<wisp_proto::control::Control>(
+            json!({"kind":"bind","name":"gpu","session_id":b})
+        )
+        .is_err()
+    );
     assert!(
         mcp(
             "wisp_schedule",
@@ -853,12 +947,12 @@ async fn named_agents_and_automations_on_two_daemons() -> Result<()> {
     mcp("wisp_cancel", json!({"node":"gpu","id":remote_timer["id"]})).await?;
     let receipt = mcp(
         "wisp_send",
-        json!({"target_session":"@gpu","message":"hello"}),
+        json!({"target_session":lookup["sessions"][0]["session_id"],"message":"hello"}),
     )
     .await?;
     assert_eq!(receipt["status"], "dispatched");
     let sub = run(
-        json!({"kind":"subscribe","target":"@gpu","topic":"ml/*","filter":{"run":5},"once":true}),
+        json!({"kind":"subscribe","target":b,"message":"Check the baseline","topic":"ml/*","filter":{"run":5},"once":true}),
     )
     .await?;
     let publish = || mcp("wisp_publish", json!({"topic":"ml/done","data":{"run":5}}));
@@ -886,15 +980,14 @@ async fn named_agents_and_automations_on_two_daemons() -> Result<()> {
     };
     assert!(wait_until(|| received(&worker, &b, "Check the baseline") == 1, 15000).await);
     assert_eq!(received(&worker, &b, "hello"), 1);
-    run(json!({"kind":"schedule","target":"@gpu","after":"2s","message":"new context"})).await?;
-    run(json!({"kind":"bind","name":"gpu","session_id":a,"revision":1})).await?;
-    mcp("wisp_set_status", json!({"status":"verifying results"})).await?;
+    run(json!({"kind":"schedule","target":a,"after":"2s","message":"new context"})).await?;
+    host.rename_session(&a, "Renamed conversation")?;
     assert!(wait_until(|| received(&host, &a, "new context") == 1, 10000).await);
     assert_eq!(received(&worker, &b, "new context"), 0);
     assert!(wait_until(||host.list_events_after(&a,0).unwrap().iter().any(|e|matches!(&e.kind,EventKind::PromptAccepted{text,..} if text.contains("new context"))),6000).await);
     let list = run(json!({"kind":"list"})).await?;
     assert_eq!(list["rules"], json!([]));
-    assert_eq!(list["agents"][0]["status"], "verifying results");
+    assert!(list.get("agents").is_none());
     assert_eq!(list["history"][0]["status"], "delivered");
     worker.shutdown().await;
     host.shutdown().await;

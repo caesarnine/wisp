@@ -11,8 +11,8 @@
   };
 
   const SHOT_CAPTIONS = {
-    web: "Inbox and Machines views on 127.0.0.1:7420 (or over Iroh at app.wisp.binal.pub): nested cross-machine threads, plan checklists, context usage, and inline git diffs.",
-    tui: "wisp tui on the same local daemon: start typing right away to compose, toggle the docked plan bar and git diff pane, or pass --vim for modal browsing.",
+    web: "Follow linked sessions, review a plan, and inspect a diff in the browser at 127.0.0.1:7420.",
+    tui: "Run wisp tui to compose in the terminal, toggle the plan and diff panes, or use --vim for modal browsing.",
   };
 
   const AGENT_PROMPT = [
@@ -143,37 +143,26 @@
     });
   }
 
-  // Hero screenshot switcher (Web UI | Terminal UI)
-  const captionEl = document.getElementById("showcase-caption");
-  const shotPanels = {
-    web: document.getElementById("shot-web"),
-    tui: document.getElementById("shot-tui"),
-  };
-  const shotTabs = Array.from(document.querySelectorAll("[data-shot]"));
-
-  function activateShot(btn) {
-    const key = btn.getAttribute("data-shot");
-    if (!key || !shotPanels[key]) return;
-    shotTabs.forEach((el) => {
-      const active = el === btn;
-      el.classList.toggle("is-active", active);
-      el.setAttribute("aria-selected", String(active));
-    });
-    Object.entries(shotPanels).forEach(([name, panel]) => {
-      if (!panel) return;
-      const show = name === key;
-      panel.hidden = !show;
-      panel.classList.toggle("is-active", show);
-    });
-    if (captionEl && SHOT_CAPTIONS[key]) {
-      captionEl.textContent = SHOT_CAPTIONS[key];
+  // The desktop and phone galleries have independent tab selection.
+  document.querySelectorAll("[data-gallery]").forEach((gallery) => {
+    const tabs = Array.from(gallery.querySelectorAll("[data-shot]"));
+    const caption = gallery.querySelector("figcaption");
+    function activateShot(tab) {
+      tabs.forEach((other) => {
+        const selected = other === tab;
+        other.classList.toggle("is-active", selected);
+        other.setAttribute("aria-selected", String(selected));
+        other.tabIndex = selected ? 0 : -1;
+        const panel = document.getElementById(other.getAttribute("aria-controls"));
+        panel.hidden = !selected;
+        panel.classList.toggle("is-active", selected);
+      });
+      if (caption) caption.textContent = SHOT_CAPTIONS[tab.dataset.shot];
     }
-  }
-
-  shotTabs.forEach((btn) => {
-    btn.addEventListener("click", () => activateShot(btn));
+    tabs.forEach((tab) => tab.addEventListener("click", () => activateShot(tab)));
+    activateShot(tabs[0]);
+    bindTabKeys(tabs, activateShot, false);
   });
-  bindTabKeys(shotTabs, activateShot, false);
 
   // Interactive 4-step CLI walkthrough
   const stepTabs = Array.from(document.querySelectorAll(".step-btn[data-step]"));

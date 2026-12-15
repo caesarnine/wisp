@@ -4,7 +4,7 @@ import { groupTasks, type Group, type Overview } from "./model";
 import type { PendingApproval, SessionSummary } from "../types";
 import "./work.css";
 
-export type ControlPage = "Agents" | "Activity" | "Automations";
+export type ControlPage = "Activity" | "Automations";
 type Panel =
   | { kind: "control"; page: ControlPage; session?: string }
   | { kind: "switcher" }

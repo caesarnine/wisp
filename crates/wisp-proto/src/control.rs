@@ -1,4 +1,4 @@
-//! Operator requests for the address book and owner-local schedules/topics.
+//! Operator requests for session schedules and topic subscriptions.
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -6,24 +6,6 @@ use serde_json::{Map, Value};
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Control {
     List,
-    Status {
-        status: String,
-    },
-    Bind {
-        name: String,
-        session_id: String,
-        #[serde(default)]
-        description: String,
-        #[serde(default)]
-        instructions: String,
-        /// Required to change an existing address.
-        #[serde(default)]
-        revision: u64,
-    },
-    Unbind {
-        name: String,
-        revision: u64,
-    },
     Schedule {
         target: String,
         message: String,

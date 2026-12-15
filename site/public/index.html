@@ -56,9 +56,9 @@
           <h1 class="hero-wordmark">wisp</h1>
           <p class="hero-subtitle">one inbox for all your coding agents</p>
           <p class="hero-desc">
-            Run Claude Code, Codex, Antigravity, Pi, and OpenCode in parallel from your browser,
-            terminal, or phone. Bring your own CLIs and subscriptions, let different agents hand
-            work to each other, and move live sessions to remote servers whenever you need to.
+            Run Claude Code, Codex, Antigravity, Pi, and OpenCode across your laptop and servers
+            with your own CLIs and subscriptions. Follow parallel runs, review requests, and open
+            finished work from your browser, terminal, or phone.
           </p>
 
           <div class="hero-actions">
@@ -131,7 +131,7 @@
           </div>
         </div>
 
-        <figure class="showcase">
+        <figure class="showcase" data-gallery>
           <div class="showcase-bar">
             <div class="segmented" role="tablist" aria-label="Interface view">
               <button
@@ -139,7 +139,7 @@
                 class="seg-btn is-active"
                 role="tab"
                 aria-selected="true"
-                aria-controls="shot-web"
+                id="tab-web" aria-controls="shot-web"
                 data-shot="web"
               >
                 Web UI
@@ -149,7 +149,7 @@
                 class="seg-btn"
                 role="tab"
                 aria-selected="false"
-                aria-controls="shot-tui"
+                id="tab-tui" aria-controls="shot-tui"
                 data-shot="tui"
               >
                 Terminal UI
@@ -163,7 +163,7 @@
           </div>
 
           <div class="shot-frame">
-            <div id="shot-web" class="shot-panel is-active" role="tabpanel">
+            <div id="shot-web" aria-labelledby="tab-web" class="shot-panel is-active" role="tabpanel">
               <picture>
                 <source srcset="/img/desktop-dark.png?v=7" media="(prefers-color-scheme: dark)" />
                 <img
@@ -176,7 +176,7 @@
               </picture>
             </div>
 
-            <div id="shot-tui" class="shot-panel" role="tabpanel" hidden>
+            <div id="shot-tui" aria-labelledby="tab-tui" class="shot-panel" role="tabpanel" hidden>
               <picture>
                 <source srcset="/img/tui-dark.png?v=7" media="(prefers-color-scheme: dark)" />
                 <img
@@ -191,36 +191,35 @@
           </div>
 
           <figcaption id="showcase-caption" class="showcase-caption">
-            Inbox and Machines views on 127.0.0.1:7420 (or over Iroh at app.wisp.binal.pub):
-            nested cross-machine threads, plan checklists, context usage, and inline git diffs.
+            Follow linked sessions, review a plan, and inspect a diff in the browser at 127.0.0.1:7420.
           </figcaption>
         </figure>
       </header>
 
       <div class="moments">
-        <!-- Everyday single-machine workbench strip -->
         <section class="workbench-strip" aria-label="Everyday workflow">
           <div class="workbench-item">
-            <h2>Worktrees and inline diffs</h2>
+            <h2>Open the result</h2>
             <p>
-              Kick off parallel runs on isolated branches with <code>--worktree</code>. Read unified
-              or split diffs in the drawer, click any line to attach a comment to your next prompt,
-              and commit or open a PR when it looks right.
+              Each unread result gets its own row in <strong>Ready</strong>. See which machine
+              finished the work and open that conversation directly. Search by task, session,
+              or a machine capability like <code>gpu</code>.
             </p>
           </div>
           <div class="workbench-item">
-            <h2>Plans, context, and approvals</h2>
+            <h2>Review changes side by side</h2>
             <p>
-              Follow multi-step checklists in a pinned plan bar, watch live context usage, and run
-              <code>/compact</code> before a long thread degrades. Answer structured agent
-              questions, attach screenshots, and inspect streaming command output inline.
+              Give each run its own branch with <code>--worktree</code>. Open a split diff,
+              click a line to add feedback to your next prompt, and commit or open a PR
+              when the changes are ready.
             </p>
           </div>
           <div class="workbench-item">
-            <h2>Local SQLite, zero cloud</h2>
+            <h2>Check back on a run</h2>
             <p>
-              Use the browser UI or <code>wisp tui</code> against the same local SQLite daemon, with
-              no account, cloud sync, or API proxy.
+              Choose <strong>Remind me…</strong> in a conversation to send it a follow-up
+              later. In <strong>Automations</strong>, see schedules across machines or
+              subscribe a session to a topic like <code>ml/runs/finished</code>.
             </p>
           </div>
         </section>
@@ -230,11 +229,9 @@
           <div class="moment-head moment-head-center">
             <h2 id="sec-harness">Let different agents talk to each other</h2>
             <p class="moment-sub">
-              Start a patch in Claude Code on your laptop, have it spawn Codex on a remote server
-              with your uncommitted diff attached, and read Codex's reply straight back in the
-              original thread. Every session gets a thread-scoped stdio MCP bridge
-              (<code>wisp mcp-bridge</code>) with a durable SQLite inbox, wake-on-message for
-              hibernated runs, and per-thread hop limits.
+              Ask Claude Code on your laptop to find a machine with the right tools and have
+              Codex test a patch there. Claude can look up an existing session or start a new
+              one. Wisp shares machine and session details when an agent asks for them.
             </p>
           </div>
 
@@ -252,14 +249,15 @@
               </picture>
             </div>
             <figcaption class="media-caption">
-              Codex on <code>@gpu-box</code> verifying a <code>framing.rs</code> patch from Claude
-              Code on <code>@macbook</code> (<code>attach_workspace: true</code>), running the test
-              suite, and sending the result back in-thread.
+              Claude Code on <code>@macbook</code> shares an uncommitted patch.
+              Codex on <code>@gpu-box</code> runs the tests and replies in the original thread.
             </figcaption>
           </figure>
 
-          <p class="mcp-strip" aria-label="Scoped MCP tools injected per session">
+          <p class="mcp-strip" aria-label="MCP tools available to each session">
             <code>wisp_list_peers</code>
+            <span class="dot" aria-hidden="true">·</span>
+            <code>wisp_list_sessions</code>
             <span class="dot" aria-hidden="true">·</span>
             <code>wisp_spawn</code>
             <span class="dot" aria-hidden="true">·</span>
@@ -452,32 +450,48 @@ Forwarding <span class="t-accent">http://127.0.0.1:5173</span> -&gt; @gpu-box:51
           <div class="phone-copy">
             <h2 id="sec-phone-title">Check in from your phone</h2>
             <p class="prose">
-              Run <code>wisp pair --web</code> (or click the <strong>Phone</strong> icon in the
-              sidebar) to open a one-time link on
-              <a class="quiet-link" href="https://app.wisp.binal.pub" target="_blank" rel="noopener">app.wisp.binal.pub</a>.
-              It's a static WebAssembly page with no backend. Your browser generates its own
-              Ed25519 key and connects straight to your daemon over Iroh on cellular or any
-              network, with no VPN or port forwarding. Pass <code>--role viewer</code> for
-              read-only access, or cut off a paired device anytime with
-              <code>wisp peers --revoke</code>.
+              Tap a result in <strong>Ready</strong> to read the session that finished.
+              If a reply needs approval, <strong>Review reply</strong> lets you check the
+              destination and message from the conversation that asked the question.
             </p>
             <p class="prose">
-              On local Wi-Fi or Tailscale, you can also run <code>wisp up --remote</code> and scan
-              the QR code instead. Add it to your home screen to answer agent questions, review
-              diffs, drop in screenshots, or open a live shell away from your desk.
+              Run <code>wisp pair --web</code> and scan the one-time link to
+              <a class="quiet-link" href="https://app.wisp.binal.pub" target="_blank" rel="noopener">app.wisp.binal.pub</a>.
+              Your browser connects directly to your daemon over Iroh, even on cellular.
+              Use <code>--role viewer</code> for read-only access or
+              <code>wisp peers --revoke</code> to disconnect a device.
+            </p>
+            <p class="prose">
+              On local Wi-Fi or Tailscale, you can also run <code>wisp up --remote</code>
+              and scan the QR code.
             </p>
           </div>
-          <div class="phone-frame">
-            <picture>
-              <source srcset="/img/mobile-dark.png?v=7" media="(prefers-color-scheme: dark)" />
-              <img
-                src="/img/mobile-light.png?v=7"
-                alt="Wisp mobile thread showing Claude Code asking a structured rollout question with tappable choices, a live plan bar, and context usage."
-                width="390"
-                height="844"
-                decoding="async"
-              />
-            </picture>
+          <div class="phone-gallery" data-gallery>
+            <div class="segmented" role="tablist" aria-label="Phone views">
+              <button type="button" class="seg-btn is-active" role="tab" id="tab-ready"
+                aria-selected="true" aria-controls="shot-ready" data-shot="ready">Ready</button>
+              <button type="button" class="seg-btn" role="tab" id="tab-reply"
+                aria-selected="false" aria-controls="shot-reply" data-shot="reply">Reply</button>
+              <button type="button" class="seg-btn" role="tab" id="tab-questions"
+                aria-selected="false" aria-controls="shot-questions" data-shot="questions">Questions</button>
+            </div>
+            <div class="phone-frame">
+              <div id="shot-ready" role="tabpanel" aria-labelledby="tab-ready">
+                <img src="/img/mobile-ready.png" width="393" height="852" loading="lazy"
+                  alt="Two Ready results from Claude on Atlas show the validation split and checkpoint score." />
+              </div>
+              <div id="shot-reply" role="tabpanel" aria-labelledby="tab-reply" hidden>
+                <img src="/img/mobile-reply.png" width="393" height="852" loading="lazy"
+                  alt="The original Codex conversation shows a Review reply button for a message from Claude on Atlas." />
+              </div>
+              <div id="shot-questions" role="tabpanel" aria-labelledby="tab-questions" hidden>
+                <picture>
+                  <source srcset="/img/mobile-dark.png?v=7" media="(prefers-color-scheme: dark)" />
+                  <img src="/img/mobile-light.png?v=7" width="390" height="844" loading="lazy"
+                    alt="Claude Code asks a rollout question with tappable choices below a live plan." />
+                </picture>
+              </div>
+            </div>
           </div>
         </section>
 

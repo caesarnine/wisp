@@ -79,24 +79,59 @@ impl Supervisor {
         .collect()
     }
 
-    pub(super) async fn resolve_address(self: &Arc<Self>, name: &str) -> Result<String> {
-        let profiles = self.online_profiles(&self.list_peers().await?).await;
-        let mut found = profiles
-            .iter()
-            .flat_map(|p| p["agents"].as_array().into_iter().flatten())
-            .filter(|a| {
-                a["name"]
-                    .as_str()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
-            })
-            .filter_map(|a| a["session_id"].as_str());
-        let id = found
-            .next()
-            .context("unknown @address on reachable hosts")?;
-        if found.next().is_some() {
-            bail!("ambiguous @address, use an explicit session ID");
+    /// A directory lookup never opens a transcript or contacts a session.
+    async fn discover_sessions(&self, args: Value) -> Result<Value> {
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct Filters {
+            node: Option<String>,
+            query: String,
+            include_archived: bool,
+            offset: usize,
+            limit: Option<usize>,
         }
-        Ok(id.into())
+        let f: Filters = serde_json::from_value(args)?;
+        let limit = f.limit.unwrap_or(25);
+        if !(1..=100).contains(&limit) {
+            bail!("limit must be from 1 to 100");
+        }
+        let owner = match f.node {
+            Some(node) => Some(
+                self.resolve_peer_query(&node)
+                    .await?
+                    .map(|p| p.endpoint_id)
+                    .unwrap_or_else(|| self.node_id.clone()),
+            ),
+            None => None,
+        };
+        let query = f.query.trim().to_lowercase();
+        let mut matches = self
+            .list_sessions()?
+            .into_iter()
+            .filter(|s| {
+                (f.include_archived || s.archived_at_ms.is_none())
+                    && owner.as_ref().is_none_or(|id| id == &s.owner_node)
+                    && (query.is_empty()
+                        || [&s.title, &s.driver, &s.owner_name, &s.workspace_path]
+                            .iter()
+                            .any(|field| field.to_lowercase().contains(&query)))
+            })
+            .skip(f.offset);
+        let sessions: Vec<_> = matches
+            .by_ref()
+            .take(limit)
+            .map(|s| {
+                json!({
+                    "session_id":s.session_id, "title":s.title, "thread_id":s.thread_id,
+                    "owner_name":s.owner_name, "owner_node":s.owner_node,
+                    "driver":s.driver, "model":s.model, "state":s.state,
+                    "workspace_path":s.workspace_path, "updated_at_ms":s.updated_at_ms,
+                    "archived":s.archived_at_ms.is_some(),
+                })
+            })
+            .collect();
+        let next_offset = matches.next().map(|_| f.offset + sessions.len());
+        Ok(json!({"sessions":sessions, "next_offset":next_offset}))
     }
 
     pub async fn execute_mcp_tool(
@@ -122,22 +157,71 @@ impl Supervisor {
 
         match tool_name {
             "wisp_list_peers" => {
-                let peers = self.list_peers().await?;
-                let sessions = self.list_sessions()?;
-                let profiles = self.online_profiles(&peers).await;
+                #[derive(Default, serde::Deserialize)]
+                #[serde(default, deny_unknown_fields)]
+                struct Lookup {
+                    node: Option<String>,
+                    details: bool,
+                }
+                let lookup: Lookup = serde_json::from_value(args)?;
+                let mut peers = self.list_peers().await?;
+                peers.retain(|p| p.role.hosts_sessions());
+                if let Some(name) = lookup.node {
+                    let id = self
+                        .resolve_peer_query(&name)
+                        .await?
+                        .map(|p| p.endpoint_id)
+                        .unwrap_or_else(|| self.node_id.clone());
+                    peers.retain(|p| p.endpoint_id == id);
+                    if peers.is_empty() {
+                        bail!("selected peer does not host sessions");
+                    }
+                }
+                let mut profiles = self.online_profiles(&peers).await;
+                for profile in &mut profiles {
+                    // Older paired daemons may still include an address book.
+                    if let Some(fields) = profile.as_object_mut() {
+                        fields.remove("agents");
+                    }
+                    if !lookup.details {
+                        if let Some(fields) = profile["profile"].as_object_mut() {
+                            fields.remove("notes");
+                        }
+                    }
+                }
+                // Driver catalogs dominate the cost of a lookup. Keep the same
+                // identifiers and health fields at both levels of detail.
+                let machines: Vec<_> = peers
+                    .iter()
+                    .map(|peer| {
+                        let drivers: Vec<_> = peer
+                            .drivers
+                            .iter()
+                            .map(|driver| {
+                                if lookup.details {
+                                    json!(driver)
+                                } else {
+                                    json!({"name": driver.name, "health": driver.health})
+                                }
+                            })
+                            .collect();
+                        json!({
+                            "endpoint_id": peer.endpoint_id, "label": peer.label,
+                            "is_local": peer.is_local, "online": peer.online,
+                            "role": peer.role, "drivers": drivers,
+                        })
+                    })
+                    .collect();
                 Ok(json!({
-                    "profiles":profiles,
-                    "local_node": self.node_name,
-                    "peers": peers,
-                    "sessions": sessions,
+                    "profiles": profiles, "local_node": self.node_name, "peers": machines,
                 }))
             }
+            "wisp_list_sessions" => self.discover_sessions(args).await,
             "wisp_schedule"
             | "wisp_subscribe"
             | "wisp_publish"
             | "wisp_cancel"
-            | "wisp_list_automations"
-            | "wisp_set_status" => {
+            | "wisp_list_automations" => {
                 let mut input = args.as_object().cloned().context("expected arguments")?;
                 let node = input
                     .remove("node")
@@ -146,7 +230,6 @@ impl Supervisor {
                     .unwrap_or_else(|| "local".into());
                 let kind = match tool_name {
                     "wisp_list_automations" => "list",
-                    "wisp_set_status" => "status",
                     _ => &tool_name[5..],
                 };
                 input.insert("kind".into(), json!(kind));

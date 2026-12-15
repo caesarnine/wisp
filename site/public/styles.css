@@ -835,7 +835,7 @@ pre {
 
 .phone-moment {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 268px;
+  grid-template-columns: minmax(0, 1fr) min(34%, 312px);
   gap: 56px;
   align-items: center;
 }
@@ -844,10 +844,21 @@ pre {
   max-width: 540px;
 }
 
-.phone-frame {
-  width: 268px;
-  max-width: 100%;
+.phone-gallery {
+  width: min(312px, 100%);
   justify-self: end;
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.phone-gallery .seg-btn {
+  flex: 1;
+  min-height: 36px;
+  padding-inline: 6px;
+}
+
+.phone-frame {
   border-radius: 20px;
   overflow: hidden;
   border: 1px solid var(--hair-strong);
@@ -1237,9 +1248,8 @@ pre {
     gap: 28px;
   }
 
-  .phone-frame {
+  .phone-gallery {
     justify-self: center;
-    width: min(268px, 100%);
   }
 
   .subs-card {
