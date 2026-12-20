@@ -5,6 +5,14 @@ pub struct SupervisorRpc(pub Arc<Supervisor>);
 
 #[async_trait]
 impl RpcHandler for SupervisorRpc {
+    async fn check_loopback_port(&self, port: u16) -> Result<()> {
+        self.0.check_loopback_port(port).await
+    }
+
+    async fn connect_service(&self, remote_id: &str, name: &str) -> Result<TcpStream> {
+        self.0.connect_service(remote_id, name).await
+    }
+
     async fn peer_access(&self, id: &str) -> wisp_proto::work::PeerAccess {
         self.0
             .access(id)
@@ -38,11 +46,19 @@ impl RpcHandler for SupervisorRpc {
 
     async fn open_local_pty(
         &self,
-        session_id: &str,
-        cols: u16,
-        rows: u16,
+        actor: &str,
+        req: &wisp_proto::wire::PtyOpenRequest,
     ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
-        self.0.open_local_pty(session_id, cols, rows).await
+        self.0
+            .attach_terminal(
+                actor,
+                &req.session_id,
+                req.terminal_id.as_deref(),
+                req.cols,
+                req.rows,
+                req.take_control,
+            )
+            .await
     }
 
     async fn open_local_setup_pty(
@@ -403,7 +419,7 @@ impl SupervisorRpc {
                             .await?,
                     }),
                     RpcRequest::DeliverEnvelope { envelope } => {
-                        sup.deliver_envelope(envelope).await?;
+                        sup.deliver_envelope_from(&remote_id, envelope).await?;
                         Ok(RpcResponse::Ok)
                     }
                     RpcRequest::SendInterAgentMessage {

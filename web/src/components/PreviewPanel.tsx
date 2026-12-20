@@ -1,6 +1,8 @@
-import React, { useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { isLocalhostOrigin } from "../api";
 import { useStore } from "../store";
+import { usePortals } from "../portals/context";
+import { PortalGlyph } from "../portals/Shared";
 import type { PortTunnelInfo } from "../types";
 import { collectSessionPorts } from "../utils/inbox";
 import { ExternalLink, Globe, RefreshCw, Square } from "./Icons";
@@ -9,6 +11,7 @@ const COMMON_PORTS = [3000, 5173, 8080, 4321, 8000];
 
 export function PreviewPanel() {
   const { activeSession, eventsBySession, tunnels, transport, refreshTunnels, showToast } = useStore();
+  const { portals, open, show } = usePortals();
   const [portInput, setPortInput] = useState("");
   const [mode, setMode] = useState<"proxy" | "direct">("proxy");
   const [tunnel, setTunnel] = useState<PortTunnelInfo | null>(null);
@@ -26,15 +29,26 @@ export function PreviewPanel() {
 
   if (!activeSession) return null;
 
+  const privateApps = portals.filter(p => p.session_id === activeSession.session_id);
+  const portal = (port?: number, name?: string) => {
+    const current = privateApps.find(p => p.sharing && p.app_port === port);
+    if (current) show(current);
+    else open({kind:"new", sessionId:activeSession.session_id, name, port});
+  };
   if (transport.mode === "iroh") {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-2.5">
-        <Globe size={22} className="w-muted opacity-60" />
-        <div className="text-xs font-medium">Local port preview requires a local Wisp daemon</div>
-        <div className="text-[11.5px] w-muted max-w-xs leading-relaxed">
-          Browser-direct Iroh sessions stream timelines, diffs, approvals, files, and terminals end-to-end encrypted,
-          but browsers cannot bind local TCP sockets for HTTP reverse-proxying. Run <code className="w-mono">wisp forward</code> locally or open Wisp over Tailscale for live dev-server iframes.
-        </div>
+      <div className="wc-apps flex-1 flex flex-col items-center justify-center p-6 text-center space-y-3 overflow-auto">
+        <PortalGlyph size={26}/>
+        <div className="text-sm font-medium">Preview an app on @{activeSession.owner_name}</div>
+        <p className="text-xs w-muted max-w-xs leading-relaxed">Open a local web app here or on another paired device.</p>
+        {privateApps.map(p => <button key={p.id} className="wc-outline" onClick={() => p.sharing ? show(p) : open({kind:"detail", id:p.id})}>
+          {p.sharing ? `Open ${p.name}` : `Manage ${p.name}`}
+        </button>)}
+        {detectedPorts.filter(d => !privateApps.some(p => p.sharing && p.app_port === d.port)).map(d =>
+          <button key={d.port} className="wc-soft" onClick={() => portal(d.port, d.label || undefined)}>
+            {d.label || "Preview"} :{d.port}
+          </button>)}
+        <button className="wc-solid" onClick={() => portal()}>Open a portal</button>
       </div>
     );
   }
@@ -112,6 +126,8 @@ export function PreviewPanel() {
             <button type="submit" disabled={loading || !portInput} className="w-btn w-btn-primary w-btn-xs h-7">
               {loading ? "…" : "Open"}
             </button>
+            <button type="button" className="w-btn w-btn-xs h-7" onClick={() => portal(Number(portInput) || undefined)}
+              title="Open on paired devices" aria-label="Open a portal"><PortalGlyph size={14}/>Portal</button>
           </form>
 
           {tunnel && (

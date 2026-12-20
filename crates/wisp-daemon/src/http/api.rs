@@ -831,20 +831,6 @@ pub(super) struct BlobQuery {
     node: Option<String>,
 }
 
-fn sniff_safe_image_mime(bytes: &[u8]) -> &'static str {
-    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        "image/jpeg"
-    } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
-        "image/gif"
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else {
-        "application/octet-stream"
-    }
-}
-
 pub(super) async fn get_blob(
     State(sup): State<Arc<Supervisor>>,
     Path(hash): Path<String>,
@@ -852,7 +838,8 @@ pub(super) async fn get_blob(
 ) -> Response {
     match sup.read_blob_bytes(&hash, q.node.as_deref()).await {
         Ok(bytes) => {
-            let mime = sniff_safe_image_mime(&bytes);
+            let mime =
+                wisp_drivers::image_mime_from_header(&bytes).unwrap_or("application/octet-stream");
             (
                 [
                     (header::CONTENT_TYPE, mime),

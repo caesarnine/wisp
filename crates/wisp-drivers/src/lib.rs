@@ -785,12 +785,13 @@ pub(crate) fn encode_image_attachment(path: &Path) -> Option<(String, String)> {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    let mime = detect_image_mime(&bytes, path)?;
+    let mime = image_mime_from_header(&bytes).or_else(|| image_mime_from_extension(path))?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Some((mime.to_string(), b64))
 }
 
-fn detect_image_mime(bytes: &[u8], path: &Path) -> Option<&'static str> {
+/// Inspect the first twelve bytes without trusting a supplied name or MIME type.
+pub fn image_mime_from_header(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Some("image/png");
     }
@@ -803,6 +804,10 @@ fn detect_image_mime(bytes: &[u8], path: &Path) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
     }
+    None
+}
+
+fn image_mime_from_extension(path: &Path) -> Option<&'static str> {
     match path
         .extension()
         .and_then(|e| e.to_str())

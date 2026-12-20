@@ -1,4 +1,17 @@
-import type { SessionSummary } from "../types";
+import type { PendingApproval, SessionSummary } from "../types";
+
+// Only label a request by what its typed permission actually asks for.
+// Keep raw tool output, which can contain secrets, in the review itself.
+export function reviewLabel(a: Pick<PendingApproval, "tool" | "prompt_kind">) {
+  switch (a.prompt_kind?.kind) {
+    case "plan_review": return "Review plan";
+    case "questions": return a.prompt_kind.questions.length === 1 ? "Answer question" : "Answer questions";
+    case "form": return "Review form";
+  }
+  if (/^(bash|shell|exec_command|command_execution|commandExecution|run_command)$/i.test(a.tool)) return "Review command";
+  if (/^(edit|write|fileChange|file_change|apply_patch|multiedit)$/i.test(a.tool)) return "Review changes";
+  return "Review request";
+}
 
 export interface Task {
   title: string;
@@ -20,8 +33,23 @@ export interface Profile {
   notes: { text: string; session_id: string; driver: string; at_ms: number }[];
 }
 
+export interface LiveTerminal {
+  id: string;
+  session_id: string;
+  name: string;
+  created_at_ms: number;
+  running: boolean;
+  exit_code: number | null;
+  agent_id: string | null;
+  taken_over?: boolean;
+}
+
 export interface Overview {
+  can_terminal?: boolean;
+  terminals?: LiveTerminal[];
   node_id: string;
+  lead?: { session_id: string; selected_at_ms: number } | null;
+  portal_count?: number;
   name: string;
   os: string;
   arch: string;

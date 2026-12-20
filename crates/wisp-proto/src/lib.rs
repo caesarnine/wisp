@@ -1,3 +1,4 @@
+pub mod portal;
 pub mod work;
 use serde::{Deserialize, Serialize};
 use web_time::{SystemTime, UNIX_EPOCH};
@@ -23,10 +24,66 @@ pub mod wire {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum PtyFrame {
-        Input { data: Vec<u8> },
-        Resize { cols: u16, rows: u16 },
-        Output { data: Vec<u8> },
-        Exited { code: i32 },
+        Input {
+            data: Vec<u8>,
+        },
+        Resize {
+            cols: u16,
+            rows: u16,
+        },
+        Output {
+            data: Vec<u8>,
+        },
+        /// Only sent for an explicitly addressed persistent terminal.
+        Control {
+            writable: bool,
+        },
+        Exited {
+            code: i32,
+        },
+    }
+
+    /// The web transports send text, but PTY reads and replay pages can split
+    /// a UTF-8 character at any byte. Keep the incomplete suffix per viewer.
+    #[derive(Default)]
+    pub struct PtyText(Vec<u8>);
+
+    impl PtyText {
+        pub fn decode(&mut self, data: &[u8]) -> String {
+            self.0.extend_from_slice(data);
+            let mut input = self.0.as_slice();
+            let mut text = String::with_capacity(input.len());
+            while !input.is_empty() {
+                match std::str::from_utf8(input) {
+                    Ok(valid) => {
+                        text.push_str(valid);
+                        input = &[];
+                    }
+                    Err(error) => {
+                        let (valid, tail) = input.split_at(error.valid_up_to());
+                        text.push_str(std::str::from_utf8(valid).unwrap());
+                        input = tail;
+                        let Some(n) = error.error_len() else { break };
+                        text.push(char::REPLACEMENT_CHARACTER);
+                        input = &input[n..];
+                    }
+                }
+            }
+            self.0.drain(..self.0.len() - input.len());
+            text
+        }
+    }
+
+    #[test]
+    fn terminal_text_across_frames() {
+        let mut decoder = PtyText::default();
+        let text: String = "→ café 🦀"
+            .as_bytes()
+            .chunks(1)
+            .map(|chunk| decoder.decode(chunk))
+            .collect();
+        assert_eq!(text, "→ café 🦀");
+        assert_eq!(decoder.decode(b"a\xffb"), "a�b");
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +101,9 @@ pub mod wire {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct TunnelRequest {
         pub port: u16,
+        /// A destination-defined service always uses port 0. Older peers reject it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub service: Option<String>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +117,10 @@ pub mod wire {
     pub struct PtyOpenRequest {
         #[serde(default)]
         pub session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub terminal_id: Option<String>,
+        #[serde(default)]
+        pub take_control: bool,
         #[serde(default)]
         pub setup_driver: Option<String>,
         #[serde(default)]
@@ -515,6 +579,11 @@ pub enum EventKind {
         turn_id: String,
         channel: DeltaChannel,
         text: String,
+        /// Optional chat replies to a non-blocking question. These are plain
+        /// messages, never permission decisions. Text remains complete for
+        /// clients without interactive replies.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        suggested_replies: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent_call_id: Option<String>,
     },

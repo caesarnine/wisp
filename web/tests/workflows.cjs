@@ -91,7 +91,15 @@ async function exercise() {
   const button = name => page.getByRole("button", {name,exact:true});
   const text = name => page.getByText(name, {exact:true}).first();
   await page.goto(laptop.url);
+  await button("Jump to").click();
+  await page.getByRole("combobox").fill("Open workspace");
+  await page.getByRole("option",{name:/Open workspace/}).click();
   await text("Trace slow requests").click();
+  await page.keyboard.press("Control+k");
+  const jump=page.getByRole("dialog",{name:"Jump to"});
+  await jump.getByRole("combobox").fill("Inspect logs");
+  await jump.getByRole("option",{name:/Inspect logs/}).waitFor();
+  await page.keyboard.press("Escape");
   await page.locator(".w-decisions button").waitFor();
   await shot("inbox");
   await page.locator(".w-decisions button").click();

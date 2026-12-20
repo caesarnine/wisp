@@ -1,59 +1,38 @@
 # wisp
 
-> One inbox for Claude Code, Codex, Antigravity, Pi, and OpenCode across your laptop, servers, and phone.
+> One chat for coding agents across your machines. Wisp v0.2.0 lets a selected lead delegate tasks to other sessions and bring back results, app previews and live terminals.
 
-Bring your own subscriptions and local CLIs (Claude Pro/Max, ChatGPT Plus/Pro, Google AI / Gemini Enterprise, or provider API keys). Wisp is a single Rust binary backed by a local SQLite WAL event log per machine. Paired machines connect peer-to-peer over encrypted Iroh QUIC (https://www.iroh.computer/) using mutual Ed25519 keys, with end-to-end encrypted relay fallback for NAT traversal (or `--local-only` to stay strictly on LAN). There is no account, no central server, no port forwarding, and Wisp never proxies your API keys or model traffic.
+Wisp is a Rust binary with a local SQLite database per machine. It runs Claude Code, Codex, Antigravity, Pi and OpenCode using existing CLI logins on each host. Wisp has no account system or model API proxy. Paired daemons communicate over Iroh QUIC with encrypted relay fallback.
 
-## Install
+## Set up this machine
 
-Prebuilt macOS and Linux binaries (`arm64`, `x86_64`) verified with SHA-256, installed to `~/.local/bin/wisp`:
+1. Check `command -v wisp` and `wisp --version` first. The prebuilt installer supports macOS and Linux on arm64 and x86_64. It installs to `~/.local/bin/wisp`. Add that directory to PATH in your shell if needed.
 
-```sh
-curl -fsSL https://wisp.binal.pub/install.sh | sh
-```
-
-Or build from source (Rust 1.85+, edition 2024):
-
-```sh
-cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
-```
-
-## Quick Start
-
-1. Start the local daemon on `127.0.0.1:7420` and open the Web UI (use `wisp up --no-open` on headless machines):
    ```sh
-   wisp
+   curl -fsSL https://wisp.binal.pub/install.sh | sh
    ```
-2. Check installed coding agents, auth status, and reachable URLs:
-   ```sh
-   wisp doctor
-   wisp setup
-   ```
-3. Pair a remote Linux or GPU server over SSH (installs `wisp` if missing, starts the daemon, and pairs peer-to-peer):
-   ```sh
-   wisp add-node ubuntu@gpu-box
-   ```
-4. Pair a nearby machine on the same Wi-Fi:
-   - Run `wisp` on both machines, click the machine status button in the sidebar footer, click `Pair`, and confirm the 6-digit SAS code (`wisp pair --approve <code>`).
-5. Connect from a phone or remote browser:
-   - Any network (cellular or remote Wi-Fi): run `wisp pair --web` (or pass `--role viewer` for read-only access) to generate a one-time `https://app.wisp.binal.pub/#join=wisp2_...` link. The static page scrubs `#join=...` immediately, runs an Iroh WebAssembly client in a Web Worker, and connects end-to-end TLS 1.3 encrypted directly to your daemon. Revoke any paired browser immediately with `wisp peers --revoke <id>`.
-   - Local Wi-Fi or Tailscale: click the `Phone` icon in the sidebar footer (or start with `wisp up --remote`) and scan the QR code to authenticate with a signed `HttpOnly` cookie or `0600` bearer token (`127.0.0.1` stays passwordless by default unless `--require-auth` is passed).
 
-## Interfaces
+   To build from source with current stable Rust and Git, use `cargo install --locked --git https://github.com/caesarnine/wisp.git wisp-cli`.
 
-### Web UI (`127.0.0.1:7420` or `https://app.wisp.binal.pub`)
-- **Inbox & Machines:** 5-bucket Inbox (`Needs you`, `Ready`, `Working`, `Open`, `Archived`) with nested child rows for spawned/subagent runs, plus a `Machines` view grouped by host with parent provenance.
-- **Session controls:** Pinned collapsible Plan Bar, Context Window `%` gauge with token breakdown and manual compaction, interactive question/plan-review/form approval dock, image uploads (`POST/GET /api/blobs` and `/wisp/blob/1`), and live streaming command output.
-- **Code review & tools:** Word-level syntax-highlighted unified and split diffs with inline diff comments and reviewed marks, commit/push/PR/pull actions, integrated xterm.js terminal, dev-server previews, and Open in Editor.
+2. Verify `wisp --version` and run `wisp doctor`. Summarize which agents are ready. Leave sign-in to the operator with `wisp setup`. Keep credentials, tokens, tickets, pairing URLs and private paths out of reports.
+3. Run `wisp` to start or attach to the daemon and open Main chat on http://127.0.0.1:7420. Use `wisp up --no-open` on a headless host. The operator picks a machine, agent and folder in the header, or chooses an existing top-level session.
+4. For upgrades, finish active work, install matching builds on the hosts, restart the daemons and reload the browser. Restarting ends live terminals and portals.
 
-### Terminal UI (`wisp tui`, opt-in `wisp tui --vim`)
-- **Direct composer:** Start typing immediately (`Enter` send, `Shift+Enter`/`Ctrl+J` newline, `/` slash commands, `@file` autocomplete, `Ctrl+G` `$EDITOR` prompt editing).
-- **Navigation & controls:** `Ctrl+K`/`Ctrl+P` palette everywhere, `Ctrl+X` leader chords with live Which-Key bar (`d` diff pane, `l`/`L` Plan Bar, `a`/`u` archive/undo, `m` config, `f` machines), `/compact` compaction, and header context `%` gauge.
-- **Layout & terminal features:** 5-bucket Inbox with nested child rows, responsive 3-pane layout with diff review (inline comments `c`, reviewed marks `r`), OSC 11 auto-theme (`T` or `/theme`), Kitty keyboard protocol, and `$TMUX`-aware OSC 52 clipboard.
+Installation does not require remote access. Get the operator’s permission before pairing, installing agents, changing credentials, moving work or changing access grants.
 
-### Mobile companion
-- Connect over cellular via `https://app.wisp.binal.pub` (`wisp pair --web`) or over Wi-Fi/Tailscale via QR code.
-- `Inbox | Machines` switcher, swipe-to-archive, tappable child rows, `+ New` composer with voice or text input, wrapped inline diffs, image uploads, live model and permission controls, and interactive approvals.
+## Use the workspace
+
+- Main chat follows the selected lead. Jump to (Cmd+K or Ctrl+K) finds apps, services, terminals and individual sessions by name, project and machine. Open workspace shows the Inbox, Projects, Machines, worktrees, reviews and task notes. A worker can receive a direct prompt and files in its own conversation.
+- A question in chat can be answered while the lead works. A chat reply leaves access grants and pending tool approvals unchanged.
+- New shell starts a process in the chosen project on its host. Hiding the terminal detaches the client. Take control transfers input to that device. Stopping the terminal ends the process for everyone. An operator taking over an agent command ends that agent’s control.
+- `wisp tui` opens the full-screen terminal client against the same local daemon. Start typing to compose, use Ctrl+K for sessions and actions, Ctrl+X for shortcuts and Esc to browse. Use `wisp tui --vim` for modal navigation.
+
+## Pair when requested
+
+- Use `wisp add-node user@host` over SSH, or pair installed daemons with `wisp pair` and `wisp join <ticket>`. Each host needs its own agent login for delegated work. Check readiness on the destination.
+- Run `wisp pair --web` on the app host to connect a trusted phone. The single-use link opens https://app.wisp.binal.pub. Its WebAssembly client connects to the host over Iroh. Pair directly with each host the browser needs. The standard client role grants broader access than an app preview. A viewer (`--role viewer`) has read-only access and cannot use portals.
+- For local Wi-Fi or Tailscale access, run `wisp up --remote` and scan the local QR code. Loopback is passwordless by default. `--require-auth` also protects loopback.
+- Inspect roles with `wisp peers` and a caller’s access on the destination with `wisp access <peer-id>` or `wisp access local`. One-off commands and agent-started terminal commands require explicit command access, disabled by default. Other capabilities such as spawn and interactive shells have separate grants. Access controls do not sandbox processes.
 
 ## Commands
 
@@ -67,6 +46,8 @@ cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
 - `wisp add-node user@host`: install, start, and pair a remote server over SSH
 - `wisp pair [--web] [--role owner|client|viewer] [--approve <code>]` / `wisp join <ticket>`: pair machines or generate a browser Iroh link without SSH
 - `wisp peers [--revoke <id>]`: list paired machines and browser clients, or immediately disconnect and revoke one
+- `wisp profile [--node <machine>]`: inspect descriptions, capability labels and observations
+- `wisp access <peer-id|local>`: inspect a caller’s permissions on this host
 - `wisp spawn [--node <machine>] [--driver claude|codex|antigravity|pi|acp] [--model <id>] [--effort <level>] [--mode auto|accept_edits|ask|plan|bypass] [--worktree]`: start a session (`bypass` is labeled `Full access` in the UI)
 - `wisp config <session_id> [--model <id|default>] [--effort <level|default>] [--mode <mode|default>]`: update model, effort, or approval mode live
 - `wisp compact <session_id> [instructions]`: trigger manual context compaction on a session
@@ -76,19 +57,27 @@ cargo install --git https://github.com/caesarnine/wisp.git wisp-cli --force
 - `wisp forward <machine> <port>`: preview a remote dev server locally or in the Web UI
 - `wisp service install`: install wisp as a LaunchAgent (macOS) or systemd user unit (Linux)
 
-## Cross-Harness and Cross-Machine MCP Tools
+## Work as an agent inside Wisp
 
-Every managed Claude Code, Codex, Antigravity, Pi, or OpenCode session receives a local stdio MCP bridge (`wisp mcp-bridge`) scoped to its session identity and thread. Different harnesses can discover, spawn, and message each other directly on one machine or across paired servers. Delivery runs over mutual-Ed25519 Iroh QUIC into a durable SQLite inbox with wake-on-message for hibernated sessions and per-thread hop budgets:
+Wisp injects a per-session stdio MCP bridge (`wisp mcp-bridge`). The tools use your session identity and task. If the tools are missing, check that the session is running under Wisp. Use the operator’s existing access and respect the destination’s permissions.
 
-- `wisp_list_peers` (read-only): list paired machines, online status, drivers, and active sessions
-- `wisp_thread_status` (read-only): inspect peer sessions in the current thread and remaining hop budget
-- `wisp_spawn`: start a linked child session on any paired machine, with optional `model`, `effort`, `permission_mode`, and `attach_workspace: true` (transfers uncommitted git diff + untracked files)
-- `wisp_send` / `wisp_reply`: durable async messaging with `correlation_id`, optional `attach_workspace: true`, and optional `interrupt: true` (mid-turn steer)
-- `wisp_share_artifact`: publish a workspace file into the content-addressed BLAKE3 blob store
-- `wisp_expose_port`: expose a local loopback dev server over an authenticated Iroh tunnel
+- Call `wisp_list_peers` for a compact summary of machines, ready drivers, capabilities, access and active sessions. Use `details: true` only for the full records. Observations and labels describe a host and never grant access.
+- Use `wisp_thread_status` to check existing sessions and hop budgets. Reuse a suitable worker with `wisp_send`. When delegation is authorized, `wisp_spawn` can target a specific node or a unique online match for `required_capabilities`. Attaching a workspace can transfer uncommitted changes and untracked files. Review the contents first.
+- Workers can report with `wisp_reply` or `wisp_send` and include `app_port` for a running app. A direct worker’s report can join a running Codex lead turn. Acknowledge the result in Main chat.
+- Publish a workspace file with `wisp_share_artifact`, save a non-sensitive observation with `wisp_update_knowledge`, or expose a loopback port with `wisp_expose_port`. For a bounded command, `wisp_run` takes an argument array and returns a run ID for checking output. Arguments are recorded. Never put secrets in them.
+
+## Show a private app with live logs
+
+1. The selected lead can call `wisp_portal` with `action: "list"` to reuse an existing portal. For a private service, use `action: "sources"` to discover named services granted to this host. With permission, open one using `action: "open"`, `name` and `source`. Point the app at the returned loopback port using its existing database credentials and access controls. The tunnel does not enforce read-only access.
+2. Start a server with `wisp_terminal` using `action: "start"`, a stable name and `argv`. This requires terminal and command access on the destination. Repeating the same live name and command reuses it. If commands are disabled, explain the restriction or use an already running server. Never broaden grants on your own.
+3. For an existing service portal, add the app with `wisp_portal` using `action: "preview"`, `portal_id`, `app_port` and `terminal_id`. For an app alone use `action: "open"`, `name`, `app_port` and optionally `terminal_id`. To present a direct worker’s app and logs in this task, pass its `session_id` to both tools. Database connections stay on the lead’s host.
+4. Return the exact `pair_link` for app and logs or `link` for the app as a Markdown link. On phones the App and Logs buttons switch views. Each browser has its own page and form state. The preview sandbox has limits on cookies, storage, external assets and requests. An optional `window.wisp.report` card can surface a result in chat.
+5. Portals expire after two hours. Closing one disconnects the service and ends the preview. The server process has a separate lifetime. Confirm before stopping a process someone else is using.
 
 ## Links
 
+- Portal setup, Kubernetes example and limits: https://github.com/caesarnine/wisp/blob/main/docs/portals.md
+- Release: https://github.com/caesarnine/wisp/releases/tag/v0.2.0
 - Website: https://wisp.binal.pub
 - Static browser client (Iroh WASM): https://app.wisp.binal.pub
 - GitHub: https://github.com/caesarnine/wisp

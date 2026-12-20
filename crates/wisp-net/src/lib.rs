@@ -54,6 +54,16 @@ pub trait RpcHandler: Send + Sync + 'static {
         Default::default()
     }
 
+    /// Only the destination can resolve service aliases. Never accept a host
+    /// or port from the client as part of a named service request.
+    async fn connect_service(&self, _remote_id: &str, _name: &str) -> Result<TcpStream> {
+        bail!("service not available")
+    }
+
+    async fn check_loopback_port(&self, _port: u16) -> Result<()> {
+        Ok(())
+    }
+
     /// Passive presence hook invoked when an authorized peer opens a `Subscribe` stream.
     async fn on_subscriber_connected(&self, _remote_id: &str) {}
 
@@ -64,9 +74,8 @@ pub trait RpcHandler: Send + Sync + 'static {
 
     async fn open_local_pty(
         &self,
-        _session_id: &str,
-        _cols: u16,
-        _rows: u16,
+        _actor: &str,
+        _request: &PtyOpenRequest,
     ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
         bail!("interactive PTY is not enabled on this node")
     }
@@ -320,8 +329,7 @@ impl ProtocolHandler for WispBlobProtocol {
 }
 
 /// Authenticated loopback TCP/HTTP port tunneling protocol mounted on `WISP_TUNNEL_ALPN` (`/wisp/tunnel/1`).
-/// Strictly dials `127.0.0.1:<port>` (or `[::1]:<port>` fallback) on the local host and enforces
-/// peer role ACL (`PeerRole::can_open_tunnel`).
+/// Port requests are strictly loopback. Service requests are delegated to the destination ACL.
 #[derive(Clone)]
 struct WispTunnelProtocol {
     handler: Arc<dyn RpcHandler>,
@@ -369,43 +377,50 @@ impl ProtocolHandler for WispTunnelProtocol {
                 Ok(pair) => pair,
                 Err(_) => break,
             };
+            let handler = self.handler.clone();
+            let remote_id = remote_id.clone();
             tokio::spawn(async move {
                 let req: TunnelRequest = match read_frame(&mut recv).await {
                     Ok(r) => r,
                     Err(_) => return,
                 };
-                if req.port == 0 {
-                    let _ = write_frame(
-                        &mut send,
-                        &TunnelResponse::Error {
-                            message: "invalid port 0".into(),
-                        },
-                    )
-                    .await;
-                    let _ = send.finish();
-                    return;
-                }
-
-                // Strictly connect to loopback only so peers cannot proxy to arbitrary hosts.
-                let tcp = match TcpStream::connect(("127.0.0.1", req.port)).await {
-                    Ok(s) => s,
-                    Err(e4) => match TcpStream::connect(("::1", req.port)).await {
-                        Ok(s) => s,
-                        Err(_) => {
-                            let _ = write_frame(
-                                &mut send,
-                                &TunnelResponse::Error {
-                                    message: format!(
-                                        "nothing listening on loopback port {}: {e4}",
-                                        req.port
-                                    ),
-                                },
-                            )
-                            .await;
-                            let _ = send.finish();
-                            return;
+                // Recheck each stream, including streams on a cached connection.
+                let connect = async {
+                    if !handler
+                        .authorize_peer_role(&remote_id)
+                        .await
+                        .is_some_and(PeerRole::can_open_tunnel)
+                        || !handler.peer_access(&remote_id).await.tunnel
+                    {
+                        bail!("tunnel access denied");
+                    }
+                    match (req.port, req.service.as_deref()) {
+                        (0, Some(name)) => handler.connect_service(&remote_id, name).await,
+                        (0, _) | (_, Some(_)) => bail!("invalid tunnel target"),
+                        (port, None) => {
+                            handler.check_loopback_port(port).await?;
+                            match TcpStream::connect(("127.0.0.1", port)).await {
+                                Ok(s) => Ok(s),
+                                Err(e4) => {
+                                    TcpStream::connect(("::1", port)).await.with_context(|| {
+                                        format!("nothing listening on loopback port {port}: {e4}")
+                                    })
+                                }
+                            }
                         }
-                    },
+                    }
+                };
+                let tcp = match tokio::time::timeout(Duration::from_secs(7), connect).await {
+                    Ok(Ok(s)) => s,
+                    result => {
+                        let message = match result {
+                            Ok(Err(e)) => e.to_string(),
+                            _ => "tunnel destination timed out".into(),
+                        };
+                        let _ = write_frame(&mut send, &TunnelResponse::Error { message }).await;
+                        let _ = send.finish();
+                        return;
+                    }
                 };
 
                 if write_frame(&mut send, &TunnelResponse::Ok).await.is_err() {
@@ -490,9 +505,7 @@ impl ProtocolHandler for WispPtyProtocol {
                         .open_local_setup_pty(&remote_for_task, drv, act, req.cols, req.rows)
                         .await
                 } else {
-                    handler
-                        .open_local_pty(&req.session_id, req.cols, req.rows)
-                        .await
+                    handler.open_local_pty(&remote_for_task, &req).await
                 };
                 let (pty_tx, mut pty_rx) = match pty_res {
                     Ok(pair) => pair,
@@ -875,10 +888,44 @@ impl NetNode {
         addr_json: Option<&str>,
         remote_port: u16,
     ) -> Result<(SendStream, RecvStream)> {
+        self.open_target_stream(
+            endpoint_id,
+            addr_json,
+            TunnelRequest {
+                port: remote_port,
+                service: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn open_service_stream(
+        &self,
+        endpoint_id: &str,
+        addr_json: Option<&str>,
+        service: &str,
+    ) -> Result<(SendStream, RecvStream)> {
+        self.open_target_stream(
+            endpoint_id,
+            addr_json,
+            TunnelRequest {
+                port: 0,
+                service: Some(service.to_owned()),
+            },
+        )
+        .await
+    }
+
+    async fn open_target_stream(
+        &self,
+        endpoint_id: &str,
+        addr_json: Option<&str>,
+        request: TunnelRequest,
+    ) -> Result<(SendStream, RecvStream)> {
         let addr = self.resolve_target_addr(endpoint_id, addr_json)?;
         let id = addr.id;
         let conn = self.get_or_connect_alpn(addr.clone(), WISP_TUNNEL_ALPN).await?;
-        match self.open_tunnel_on_conn(&conn, remote_port).await {
+        match self.open_tunnel_on_conn(&conn, &request).await {
             Ok(pair) => Ok(pair),
             Err(first_err) => {
                 // Only retry if the QUIC stream/connection died (not an explicit remote TunnelResponse::Error)
@@ -890,7 +937,7 @@ impl NetNode {
                     .get_or_connect_alpn(addr, WISP_TUNNEL_ALPN)
                     .await
                     .map_err(|_| first_err)?;
-                self.open_tunnel_on_conn(&fresh, remote_port).await
+                self.open_tunnel_on_conn(&fresh, &request).await
             }
         }
     }
@@ -898,18 +945,18 @@ impl NetNode {
     async fn open_tunnel_on_conn(
         &self,
         conn: &Connection,
-        remote_port: u16,
+        request: &TunnelRequest,
     ) -> Result<(SendStream, RecvStream)> {
         let (mut send, mut recv) = conn
             .open_bi()
             .await
             .context("opening QUIC bi-stream for port tunnel")?;
-        write_frame(&mut send, &TunnelRequest { port: remote_port }).await?;
+        write_frame(&mut send, request).await?;
         let ack: TunnelResponse = read_frame(&mut recv).await?;
         match ack {
             TunnelResponse::Ok => Ok((send, recv)),
             TunnelResponse::Error { message } => {
-                bail!("remote tunnel rejected port {remote_port}: {message}")
+                bail!("remote tunnel rejected: {message}")
             }
         }
     }
@@ -928,6 +975,8 @@ impl NetNode {
             addr_json,
             PtyOpenRequest {
                 session_id: session_id.to_string(),
+                terminal_id: None,
+                take_control: false,
                 setup_driver: None,
                 setup_action: None,
                 cols,
@@ -953,6 +1002,8 @@ impl NetNode {
             PtyOpenRequest {
                 session_id: String::new(),
                 setup_driver: Some(driver.to_string()),
+                terminal_id: None,
+                take_control: false,
                 setup_action: Some(action.to_string()),
                 cols,
                 rows,
@@ -961,7 +1012,7 @@ impl NetNode {
         .await
     }
 
-    async fn open_remote_pty_req(
+    pub async fn open_remote_pty_req(
         &self,
         endpoint_id: &str,
         addr_json: Option<&str>,

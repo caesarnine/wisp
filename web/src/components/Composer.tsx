@@ -10,7 +10,13 @@ import {
   pickDefaultDriver,
 } from "../api";
 import { useStore } from "../store";
-import type { BlobAttachment, PlanItem } from "../types";
+import { usePortals } from "../portals/context";
+import { CONTEXT_PREFIX, agentName } from "../portals/model";
+import { Avatar, FolderChoice, needsRepository, PortalGlyph } from "../portals/Shared";
+import { Paperclip, Plus, Square } from "lucide-react";
+import { DropHint, FileChip, FileInput, useFileDrop } from "./DraftFiles";
+import { uploadFiles } from "../utils/files";
+import type { PlanItem, SessionSummary } from "../types";
 import { extractLatestPlan, extractSessionCommands } from "../utils/inbox";
 import {
   ArrowUp,
@@ -20,7 +26,6 @@ import {
   ChevronUp,
   Circle,
   FileCode2,
-  ImagePlus,
   ListChecks,
   Loader2,
   Mic,
@@ -159,7 +164,8 @@ function PlanBar({
   );
 }
 
-export function Composer({ mobile = false }: { mobile?: boolean }) {
+export function Composer({ mobile = false, chat = false }: { mobile?: boolean; chat?: boolean }) {
+  const { attachment, detach, open, filePicker, onPrompt, direct, goSession, lead, home } = usePortals();
   const {
     transport,
     activeSession,
@@ -177,9 +183,14 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
     steerQueuedPromptNow,
     composerComments,
     removeComposerComment,
-    composerImages,
-    uploadComposerImage,
-    removeComposerImage,
+    composerFiles,
+    addComposerFiles,
+    removeComposerFile,
+    moveComposerFiles,
+    draftError,
+    setDraftError,
+    sendingDraft: sending,
+    setSendingDraft: setSending,
     routeTarget,
     routeKind,
     routeAttachWs,
@@ -200,22 +211,23 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
     showToast,
   } = useStore();
 
-  const [sending, setSending] = useState(false);
   const [openPicker, setOpenPicker] = useState<null | "model" | "effort" | "permission">(null);
   const [acItems, setAcItems] = useState<AutocompleteItem[]>([]);
   const [acSelected, setAcSelected] = useState(0);
   const [acRange, setAcRange] = useState<{ start: number; end: number } | null>(null);
   const [dictating, setDictating] = useState(false);
-  const [dragOver, setDragOver] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const localFileInput = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = chat ? filePicker : localFileInput;
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const filesCacheRef = useRef<Map<string, { ts: number; files: string[] }>>(new Map());
+  const completionId = useRef(0);
   const speechRef = useRef<{ stop: () => void } | null>(null);
 
   const sid = activeSession?.session_id || "";
   const draft = draftsBySession.get(sid) || "";
+  const dragOver = useFileDrop(textareaRef, sid, activeSession?.state === "moved");
   const queued = queuedPromptsBySession.get(sid) || [];
   const events = eventsBySession.get(sid) || [];
 
@@ -289,7 +301,6 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
 
   const isRunning = activeSession.state === "running";
   const isMoved = activeSession.state === "moved" && !routeTarget;
-  const anyImageUploading = composerImages.some((img) => img.uploading);
   const effectivePerm = (activeSession.permission_mode || settings.default_permission_mode || "auto").trim();
   const permDeviates = effectivePerm !== settings.default_permission_mode;
 
@@ -318,6 +329,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
   };
 
   const updateAutocomplete = (value: string, caret: number) => {
+    const request = ++completionId.current;
     const prefix = value.slice(0, caret);
 
     // Leading /slash command (merges Wisp + dynamic harness commands)
@@ -367,6 +379,9 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
       setAcRange({ start: tokenStart, end: caret });
 
       fetchFiles(query).then((files) => {
+        // A slow file search must not reopen a dismissed menu or replace a
+        // newer recipient just as the user presses Enter.
+        if (request !== completionId.current || textareaRef.current?.value !== value) return;
         const fileItems: AutocompleteItem[] = files
           .slice(0, atColZero ? 5 : 10)
           .map((path) => ({ type: "file", path }));
@@ -382,6 +397,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
   };
 
   const applyAutocomplete = (item: AutocompleteItem) => {
+    completionId.current++;
     const range = acRange;
     setAcItems([]);
     setAcRange(null);
@@ -420,36 +436,11 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
     }
   };
 
-  const handleImageFiles = (files: FileList | File[]) => {
-    for (const file of Array.from(files)) {
-      if (file.type.startsWith("image/")) {
-        uploadComposerImage(file, file.name || "image.png").catch(() => {});
-      }
-    }
-  };
-
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    const imgs: File[] = [];
-    for (const item of Array.from(items)) {
-      if (item.kind === "file" && item.type.startsWith("image/")) {
-        const file = item.getAsFile();
-        if (file) imgs.push(file);
-      }
-    }
-    if (imgs.length > 0) {
-      e.preventDefault();
-      handleImageFiles(imgs);
-    }
-  };
-
-  const handleDrop = (e: React.DragEvent) => {
+    const files = Array.from(e.clipboardData.files);
+    if (!files.length) return;
     e.preventDefault();
-    setDragOver(false);
-    if (e.dataTransfer?.files?.length) {
-      handleImageFiles(e.dataTransfer.files);
-    }
+    addComposerFiles(files);
   };
 
   const toggleVoiceDictation = () => {
@@ -559,16 +550,35 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
     }
   };
 
-  const handleSubmit = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    if (sending || isMoved || anyImageUploading) return;
-    const trimmed = draft.trim();
-    const readyAttachments: BlobAttachment[] = composerImages
-      .map((img) => img.attachment)
-      .filter((a): a is BlobAttachment => Boolean(a));
-    if (!trimmed && composerComments.length === 0 && readyAttachments.length === 0) return;
+  const openRecipient = (session: SessionSummary) => ({
+    label: "Open",
+    untilNavigation: true,
+    onClick: () => {
+      if (chat && session.session_id === lead?.session_id) home();
+      else goSession(session, !chat);
+    },
+  });
 
-    if (trimmed.startsWith("/") && !routeTarget) {
+  const chooseFolder = chat && routeTarget?.type === "spawn" && needsRepository(draftError);
+  const handleSubmit = async (e?: React.FormEvent, useFolder = false) => {
+    e?.preventDefault();
+    if (sending || isMoved || (chooseFolder && !useFolder)) return;
+    const trimmed = draft.trim();
+    if (!trimmed && !composerComments.length && !composerFiles.length) return;
+    if (
+      composerFiles.length &&
+      routeTarget?.type === "session" &&
+      routeTarget.sessionId !== sid &&
+      routeKind === "envelope"
+    ) {
+      showToast("To send files, choose Direct. Your draft is still here.", {
+        label: "Use Direct",
+        onClick: () => setRouteKind("direct"),
+      });
+      return;
+    }
+
+    if (trimmed.startsWith("/") && !routeTarget && !composerFiles.length) {
       const handled = await executeSlash(trimmed);
       if (handled) {
         setSessionDraft(sid, "");
@@ -586,19 +596,47 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
     if (trimmed) sections.push(trimmed);
     const payloadText = sections.join("\n\n");
 
+    setDraftError("");
     setSending(true);
     try {
+      const recipient = routeTarget?.type === "session" ? sessions.get(routeTarget.sessionId) : activeSession;
+      if (!recipient) throw new Error("That session is no longer available.");
+      const sendWithFiles = async (to: SessionSummary, text: string, guide = false) => {
+        const uploaded = await uploadFiles(transport, to.owner_node, composerFiles);
+        if (guide) onPrompt(to, text);
+        await sendPrompt(to.session_id, text, undefined, uploaded);
+      };
       if (routeTarget) {
         if (routeTarget.type === "spawn") {
           const drivers = getPeerDrivers(routeTarget.endpointId);
-          await spawnSession({
-            node_id: routeTarget.endpointId,
-            title: (payloadText || "Image task").slice(0, 42),
-            driver: pickDefaultDriver(drivers),
-            workspace: { path: "." },
-            initial_prompt: payloadText,
-          });
-          showToast(`Started session on @${routeTarget.nodeLabel}`);
+          // Stay in chat just as for a direct @mention. Commit navigation
+          // from the workspace only after any file handoff has succeeded.
+          const created = await spawnSession(
+            {
+              node_id: routeTarget.endpointId,
+              title: (payloadText || composerFiles[0]?.file.name || "File task").slice(0, 42),
+              driver: pickDefaultDriver(drivers),
+              workspace: { path: "." },
+              isolate_worktree: useFolder ? false : settings.default_worktree,
+              initial_prompt: composerFiles.length ? undefined : payloadText,
+            },
+            "background",
+          );
+          if (composerFiles.length) {
+            // Retrying a failed first message must reuse the new session.
+            setRouteTarget({
+              type: "session",
+              sessionId: created.session_id,
+              title: created.title,
+              ownerName: created.owner_name,
+            });
+            await sendWithFiles(created, payloadText);
+          }
+          if (!chat) await selectSession(created.session_id);
+          showToast(
+            `Started session on @${routeTarget.nodeLabel}`,
+            chat ? openRecipient(created) : undefined,
+          );
         } else if (routeKind === "envelope" && routeTarget.sessionId !== sid) {
           await transport.sendEnvelope({
             from_session_id: sid,
@@ -607,29 +645,30 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
             attach_workspace: routeAttachWs,
             priority: promptMode === "steer" ? "interrupt" : "normal",
           });
-          showToast(`Sent envelope to @${routeTarget.ownerName} / ${routeTarget.title}`, {
-            label: "Open",
-            onClick: () => selectSession(routeTarget.sessionId),
-          });
+          showToast(
+            `Sent envelope to @${routeTarget.ownerName} / ${routeTarget.title}`,
+            openRecipient(recipient),
+          );
         } else {
-          await sendPrompt(routeTarget.sessionId, payloadText, undefined, readyAttachments);
+          await sendWithFiles(recipient, payloadText);
           if (routeTarget.sessionId !== sid) {
-            showToast(`Sent to @${routeTarget.ownerName} / ${routeTarget.title}`, {
-              label: "Open",
-              onClick: () => selectSession(routeTarget.sessionId),
-            });
+            showToast(`Sent to @${routeTarget.ownerName} / ${routeTarget.title}`, openRecipient(recipient));
           }
         }
         setRouteTarget(null);
       } else {
-        await sendPrompt(sid, payloadText, undefined, readyAttachments);
+        const context = chat && attachment?.sessionId === sid ? attachment : null;
+        const content = context ? payloadText + CONTEXT_PREFIX + context.body : payloadText;
+        await sendWithFiles(activeSession, content, chat && !direct);
+        if (context) detach(context);
       }
 
-      setSessionDraft(sid, "");
+      setSessionDraft(sid, "", draft);
       composerComments.forEach((c) => removeComposerComment(c.id));
-      composerImages.forEach((img) => removeComposerImage(img.id));
+      moveComposerFiles(composerFiles);
     } catch (err) {
-      showToast(`Send failed: ${(err as Error).message}`);
+      if (composerFiles.length || routeTarget?.type === "spawn") setDraftError((err as Error).message);
+      else showToast(`Send failed: ${(err as Error).message}`);
     } finally {
       setSending(false);
     }
@@ -637,7 +676,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
 
   return (
     <div
-      className={`shrink-0 border-t ${mobile ? "px-2.5 pt-2 pb-2 safe-bottom" : "px-5 py-3"}`}
+      className={`shrink-0 ${chat ? "wc-compose" : "border-t"} ${mobile ? "px-2.5 pt-2 pb-2 safe-bottom" : "px-5 py-3"}`}
       style={{ borderColor: "var(--w-border)", background: "var(--w-bg)" }}
     >
       <div className="max-w-[760px] mx-auto relative">
@@ -660,7 +699,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   >
                     Queued
                   </span>
-                  <span className="truncate w-text-secondary">{q.text}</span>
+                  <span className="truncate w-text-secondary">{q.text || q.attachments?.map((file) => file.name).join(", ")}</span>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
                   {driverDesc?.mid_turn_steer !== false && (
@@ -702,17 +741,18 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                 <button
                   key={idx}
                   type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applyAutocomplete(item);
-                  }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyAutocomplete(item)}
                   className="flex items-center justify-between gap-2 w-full px-2.5 py-1.5 rounded-md text-xs text-left"
                   style={{ background: sel ? "var(--w-bg-active)" : undefined }}
                 >
                   {item.type === "slash" && (
                     <>
                       <span className="flex items-center gap-1.5 min-w-0">
-                        <span className="w-mono font-medium shrink-0" style={{ color: "var(--w-accent-text)" }}>
+                        <span
+                          className="w-mono font-medium shrink-0"
+                          style={{ color: "var(--w-accent-text)" }}
+                        >
                           {item.cmd}
                         </span>
                         {item.hint && (
@@ -764,30 +804,11 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
           </div>
         )}
 
-        {/* Hidden image picker */}
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/png,image/jpeg,image/webp,image/gif"
-          multiple
-          className="hidden"
-          onChange={(e) => {
-            if (e.target.files?.length) {
-              handleImageFiles(e.target.files);
-              e.target.value = "";
-            }
-          }}
-        />
+        <FileInput picker={fileInputRef} />
 
         {/* Composer container */}
         <form
           onSubmit={handleSubmit}
-          onDragOver={(e) => {
-            e.preventDefault();
-            if (!dragOver) setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={handleDrop}
           className="w-card-focus rounded-xl border transition-colors"
           style={{
             background: "var(--w-bg-panel)",
@@ -851,9 +872,23 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
             </div>
           )}
 
-          {/* Inline diff comments + uploaded image attachment chips */}
-          {(composerComments.length > 0 || composerImages.length > 0) && (
-            <div className="flex items-center gap-1.5 flex-wrap px-3 pt-2">
+          {dragOver && <DropHint />}
+          {chooseFolder ? (
+            <FolderChoice
+              host={routeTarget.nodeLabel}
+              cancel={() => setDraftError("")}
+              send={() => void handleSubmit(undefined, true)}
+              disabled={sending || (!draft.trim() && !composerFiles.length && !composerComments.length)}
+            />
+          ) : draftError && (
+            <div className="wi-send-error" role="alert">
+              <span>{draftError}</span>
+              <button type="button" aria-label="Dismiss error" onClick={() => setDraftError("")}><X size={14}/></button>
+            </div>
+          )}
+          {/* Inline diff comments and files stay with this draft. */}
+          {(composerComments.length > 0 || composerFiles.length > 0) && (
+            <div className="wi-files flex items-center gap-1.5 flex-wrap px-3 pt-2">
               {composerComments.map((c) => (
                 <span
                   key={c.id}
@@ -874,32 +909,8 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   </button>
                 </span>
               ))}
-              {composerImages.map((img) => (
-                <span
-                  key={img.id}
-                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11.5px] border"
-                  style={{
-                    background: "var(--w-bg-elev)",
-                    borderColor: img.error ? "var(--w-red-border)" : "var(--w-border)",
-                  }}
-                >
-                  <img src={img.dataUrl} alt={img.name} className="w-5 h-5 rounded object-cover" />
-                  <span className="truncate max-w-[140px]">{img.name}</span>
-                  {img.uploading && <Loader2 size={11} className="w-spin w-muted" />}
-                  {img.error && (
-                    <span className="text-[10.5px]" style={{ color: "var(--w-red)" }}>
-                      failed
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => removeComposerImage(img.id)}
-                    className="w-muted hover:text-[var(--w-text)]"
-                    aria-label="Remove image"
-                  >
-                    <X size={11} />
-                  </button>
-                </span>
+              {composerFiles.map(({ id, file }) => (
+                <FileChip key={id} file={file} busy={sending} remove={() => removeComposerFile(id)} />
               ))}
             </div>
           )}
@@ -941,7 +952,9 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   }
                   if (e.key === "Escape") {
                     e.preventDefault();
+                    completionId.current++;
                     setAcItems([]);
+                    setAcRange(null);
                     return;
                   }
                 }
@@ -951,8 +964,9 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                 }
               }}
               rows={1}
+              aria-label={chat ? `Message ${agentName(activeSession.driver)}` : undefined}
               placeholder={
-                mobile
+                chat ? `Message ${agentName(activeSession.driver)}${direct?" directly":""}…` : mobile
                   ? `Message ${activeSession.driver}…`
                   : isRunning
                     ? `Queue follow-up or steer ${activeSession.driver}…`
@@ -969,8 +983,24 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
             ref={pickerRef}
             className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-0.5 flex-wrap relative"
           >
-            {/* Left: Model / Effort / Approvals pickers + discrete image attach (Desktop) or Mic + Image (Mobile) */}
-            {!mobile ? (
+            {/* Left: Model / Effort / Approvals pickers + attachments */}
+            {chat ? (
+              <div className="wc-attachments">
+                {direct ? <>
+                  <button type="button" className="wc-icon" aria-label="Attach files" onClick={()=>filePicker.current?.click()}><Plus size={18}/></button>
+                  <span className="wl-address"><Avatar driver={activeSession.driver}/>{agentName(activeSession.driver)} <span>@{activeSession.owner_name}</span></span>
+                </> : <>
+                  <button className="wc-icon" type="button" aria-label="Add to chat" title="Add to chat" onClick={() => open({ kind:"add" })}><Plus size={18}/></button>
+                  <button className="wc-quiet wc-picker" type="button" aria-label="Choose a lead for chat" onClick={() => open({kind:"lead"})}>
+                    <Avatar driver={activeSession.driver}/><span>{agentName(activeSession.driver)}</span><ChevronDown size={11}/>
+                  </button>
+                </>}
+                {!direct && !routeTarget && attachment && <span className="wc-chip">
+                  <button type="button" onClick={() => open({kind:"context"})}><PortalGlyph size={14}/><span>{attachment.label}</span></button>
+                  <button type="button" aria-label="Remove context" onClick={() => detach()}><X size={13}/></button>
+                </span>}
+              </div>
+            ) : !mobile ? (
               <div className="flex items-center gap-1 flex-wrap">
                 {/* Model picker */}
                 <button
@@ -1030,10 +1060,10 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
                   className="w-btn w-btn-ghost w-btn-xs px-1.5"
-                  title="Attach image (or paste / drop)"
-                  aria-label="Attach image"
+                  title="Attach files (or paste / drop)"
+                  aria-label="Attach files"
                 >
-                  <ImagePlus size={12.5} className="w-muted" />
+                  <Paperclip size={13} className="w-muted" />
                 </button>
 
                 {/* Popover menu */}
@@ -1186,9 +1216,9 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   onClick={() => fileInputRef.current?.click()}
                   className="w-btn w-btn-ghost w-btn-icon w-9 h-9"
                   style={{ color: "var(--w-muted)" }}
-                  aria-label="Attach image"
+                  aria-label="Attach files"
                 >
-                  <ImagePlus size={17} />
+                  <Paperclip size={17} />
                 </button>
               </div>
             )}
@@ -1227,19 +1257,20 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                 </div>
               )}
 
+              {chat && isRunning && !draft.trim() && <button className="wc-icon" type="button" aria-label="Stop response" onClick={() => void interruptSession(sid).catch(e => showToast(e.message))}><Square size={13} fill="currentColor"/></button>}
               <button
                 type="submit"
                 disabled={
                   sending ||
+                  chooseFolder ||
                   isMoved ||
-                  anyImageUploading ||
-                  (!draft.trim() && composerComments.length === 0 && !composerImages.some((i) => i.attachment))
+                  (!draft.trim() && composerComments.length === 0 && !composerFiles.length)
                 }
-                className={`w-btn w-btn-primary ${mobile ? "h-9 px-3.5" : "w-btn-sm px-2.5"}`}
+                className={chat ? "wc-send" : `w-btn w-btn-primary ${mobile ? "h-9 px-3.5" : "w-btn-sm px-2.5"}`}
                 aria-label="Send message"
               >
-                <ArrowUp size={mobile ? 16 : 13} />
-                {!mobile && (
+                {sending ? <Loader2 className="w-spin" size={16} /> : <ArrowUp size={chat ? 18 : mobile ? 16 : 13} />}
+                {!mobile && !chat && (
                   <span>
                     {routeTarget
                       ? "Route"

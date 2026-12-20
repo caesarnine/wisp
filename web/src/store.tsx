@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { reviewLabel } from "./work/model";
 import { peerHostsSessions, recordRecentFolder, sortPeers } from "./api";
 import { getTransport, initTransport, type PairedIrohNode, type SpawnSessionRequest, type WispTransport } from "./transport";
 import type {
@@ -10,7 +11,7 @@ import type {
   InlineDiffComment,
   InspectTarget,
   NodeInfo,
-  PastedImage,
+  DraftFile,
   PeerInfo,
   PendingApproval,
   PendingLanPairRequest,
@@ -30,6 +31,7 @@ import type {
 export type ActiveModal =
   | null
   | { kind: "move"; sessionId: string }
+  | { kind: "archive"; sessionId: string; terminals: string[] }
   | { kind: "drain"; sourceNodeId?: string }
   | { kind: "fork"; sessionId: string }
   | { kind: "rename"; sessionId: string }
@@ -72,6 +74,7 @@ interface StoreContextValue {
   wsEverOpened: boolean;
 
   // Navigation & Inbox
+  chatHome: boolean;
   activeSessionId: string | null;
   activeSession: SessionSummary | null;
   unreadDoneIds: Set<string>;
@@ -122,17 +125,21 @@ interface StoreContextValue {
   promptMode: PromptMode;
   setPromptMode: (m: PromptMode) => void;
   draftsBySession: Map<string, string>;
-  setSessionDraft: (sessionId: string, text: string) => void;
+  setSessionDraft: (sessionId: string, text: string, expected?: string) => void;
   queuedPromptsBySession: Map<string, QueuedPromptItem[]>;
   removeQueuedPrompt: (sessionId: string, id: string) => void;
   steerQueuedPromptNow: (sessionId: string, id: string) => Promise<void>;
   composerComments: InlineDiffComment[];
   addComposerComment: (c: Omit<InlineDiffComment, "id">) => void;
   removeComposerComment: (id: string) => void;
-  composerImages: PastedImage[];
-  uploadComposerImage: (file: Blob, fileName?: string) => Promise<void>;
-  addComposerImage: (img: Omit<PastedImage, "id">) => void;
-  removeComposerImage: (id: string) => void;
+  composerFiles: DraftFile[];
+  addComposerFiles: (files: File[]) => void;
+  removeComposerFile: (id: string) => void;
+  moveComposerFiles: (files: DraftFile[], destination?: string, source?: string) => void;
+  draftError: string;
+  setDraftError: (value: string, sessionId?: string) => void;
+  sendingDraft: boolean;
+  setSendingDraft: (value: boolean, sessionId?: string) => void;
   routeTarget: RouteTarget | null;
   routeKind: "direct" | "envelope";
   routeAttachWs: boolean;
@@ -154,13 +161,13 @@ interface StoreContextValue {
   mobileNewSheetOpen: boolean;
   setMobileNewSheetOpen: (open: boolean) => void;
   toast: ToastItem | null;
-  showToast: (message: string, action?: { label: string; onClick: () => void }) => void;
+  showToast: (message: string, action?: ToastItem["action"]) => void;
   dismissToast: () => void;
 
   // Actions
-  selectSession: (sessionId: string | null) => Promise<void>;
+  selectSession: (sessionId: string | null, chatHome?: boolean) => Promise<void>;
   getPeerDrivers: (nodeId?: string | null) => DriverDescriptor[];
-  spawnSession: (req: SpawnSessionRequest) => Promise<SessionSummary>;
+  spawnSession: (req: SpawnSessionRequest, destination?: "workspace" | "home" | "background") => Promise<SessionSummary>;
   sendPrompt: (
     sessionId: string,
     text: string,
@@ -170,7 +177,7 @@ interface StoreContextValue {
   compactSession: (sessionId: string, instructions?: string | null) => Promise<void>;
   interruptSession: (sessionId: string) => Promise<void>;
   hibernateSession: (sessionId: string) => Promise<void>;
-  archiveSession: (sessionId: string, archived: boolean) => Promise<void>;
+  archiveSession: (sessionId: string, archived: boolean, confirmed?: boolean) => Promise<void>;
   deleteSession: (sessionId: string) => Promise<void>;
   renameSession: (sessionId: string, title: string) => Promise<void>;
   updateSessionConfig: (
@@ -245,9 +252,16 @@ const MAX_TOOL_DELTA_CHARS = 16_000;
 // Capture the session key in each setter, including callbacks that finish after navigation.
 function useSessionValue<T>(key: string | null, initial: T) {
   const [values, setValues] = useState(new Map<string | null, T>());
-  const set = useCallback((update: (previous: T) => T) => {
-    setValues(old => new Map(old).set(key, update(old.get(key) ?? initial)));
-  }, [key]);
+  const set = useCallback(
+    (update: React.SetStateAction<T>, target = key) => {
+      setValues((old) => {
+        const value =
+          typeof update === "function" ? (update as (previous: T) => T)(old.get(target) ?? initial) : update;
+        return new Map(old).set(target, value);
+      });
+    },
+    [key],
+  );
   return [values.get(key) ?? initial, set] as const;
 }
 
@@ -282,6 +296,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [wsConnected, setWsConnected] = useState(false);
   const [wsEverOpened, setWsEverOpened] = useState(false);
 
+  // Preserve an explicitly opened workspace on refresh, while fresh tabs
+  // and newly paired devices start in the main conversation.
+  const [chatHome, setChatHome] = useState(() => {
+    try {
+      return sessionStorage.getItem("wisp-surface") !== "workspace";
+    } catch {
+      return true;
+    }
+  });
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [unreadDoneIds, setUnreadDoneIds] = useState<Set<string>>(() => loadJsonSet("wisp-unread-done"));
   const [viewMode, setViewModeState] = useState<"status" | "machine" | "project">(() =>
@@ -329,10 +352,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     () => new Map()
   );
   const [composerComments, setComposerComments] = useSessionValue<InlineDiffComment[]>(activeSessionId, []);
-  const [composerImages, setComposerImages] = useSessionValue<PastedImage[]>(activeSessionId, []);
-  const [routeTarget, setRouteTarget] = useState<RouteTarget | null>(null);
-  const [routeKind, setRouteKind] = useState<"direct" | "envelope">("direct");
-  const [routeAttachWs, setRouteAttachWs] = useState(false);
+  const [composerFiles, setComposerFiles] = useSessionValue<DraftFile[]>(activeSessionId, []);
+  const [draftError, setDraftError] = useSessionValue(activeSessionId, "");
+  const [sendingDraft, setSendingDraft] = useSessionValue(activeSessionId, false);
+  const [routeTarget, setTarget] = useSessionValue<RouteTarget | null>(activeSessionId, null);
+  const [routeKind, setRouteKind] = useSessionValue<"direct" | "envelope">(activeSessionId, "direct");
+  const [routeAttachWs, setRouteAttachWs] = useSessionValue(activeSessionId, false);
+  const setRouteTarget = useCallback((target: RouteTarget | null) => {
+    setTarget(target);
+    setDraftError("");
+    setRouteKind("direct");
+    setRouteAttachWs(false);
+  }, [setTarget, setRouteKind, setRouteAttachWs, setDraftError]);
 
   const [threadSearchOpen, setThreadSearchOpen] = useState(false);
   const [threadSearchQuery, setThreadSearchQuery] = useState("");
@@ -393,7 +424,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     return () => window.clearInterval(id);
   }, [hasRunning]);
 
-  const showToast = useCallback((message: string, action?: { label: string; onClick: () => void }) => {
+  const showToast = useCallback((message: string, action?: ToastItem["action"]) => {
     const id = ++toastIdRef.current;
     setToast({ id, message, action });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -428,7 +459,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const fireOsNotification = useCallback((title: string, body: string, tag: string) => {
+  const fireOsNotification = useCallback((title: string, body: string, tag: string, onClick?: () => void) => {
     if (!alertsRef.current.enabled) return;
     if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
     if (document.visibilityState === "visible" && document.hasFocus()) return;
@@ -437,6 +468,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       n.onclick = () => {
         window.focus();
         n.close();
+        onClick?.();
       };
     } catch {
       // ignore
@@ -689,7 +721,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [mergeEvents]);
 
   const selectSession = useCallback(
-    async (sessionId: string | null) => {
+    async (sessionId: string | null, home = false) => {
+      setChatHome(home);
+      try {
+        sessionStorage.setItem("wisp-surface", home ? "chat" : "workspace");
+      } catch {
+        // Navigation still works when browser storage is disabled.
+      }
       const prevId = activeSessionIdRef.current;
       if (prevId && prevId !== sessionId) {
         markSessionSeen(prevId);
@@ -698,9 +736,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       activeSessionIdRef.current = sessionId;
       setActiveSessionId(sessionId);
       setPromptMode("follow_up");
-      setRouteKind("direct");
-      setRouteAttachWs(false);
-      setRouteTarget(null);
       setDiffFocusFile(null);
       setThreadSearchOpen(false);
       setThreadSearchQuery("");
@@ -966,10 +1001,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             if (!seenApprovalsRef.current.has(ev.kind.approval_id)) {
               seenApprovalsRef.current.add(ev.kind.approval_id);
               if (alertsRef.current.chime) playChime();
+              const owner = sessionsRef.current.get(ev.session_id);
+              const id = ev.kind.approval_id;
               fireOsNotification(
-                `Approval: ${ev.kind.tool}`,
-                ev.kind.summary,
-                `appr:${ev.kind.approval_id}`
+                reviewLabel(ev.kind),
+                owner ? owner.title + " · @" + owner.owner_name : "Open in Wisp",
+                `appr:${id}`,
+                () => window.dispatchEvent(new CustomEvent("wisp-review", { detail: id })),
               );
             }
           } else if (ev.kind.type === "approval_resolved") {
@@ -1155,7 +1193,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const spawnSession = useCallback(
-    async (req: SpawnSessionRequest) => {
+    async (req: SpawnSessionRequest, destination: "workspace" | "home" | "background" = "workspace") => {
       const created = await transportRef.current.spawnSession({
         node_id: req.node_id || null,
         thread_id: req.thread_id,
@@ -1181,7 +1219,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         next.set(created.session_id, created);
         return next;
       });
-      await selectSession(created.session_id);
+      if (destination !== "background") await selectSession(created.session_id, destination === "home");
       return created;
     },
     [selectSession, settings.default_permission_mode, settings.default_worktree]
@@ -1202,7 +1240,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setQueuedPromptsBySession((prev) => {
           const next = new Map(prev);
           const list = next.get(sessionId) || [];
-          next.set(sessionId, [...list, { id: qId, text, createdAtMs: Date.now() }]);
+          next.set(sessionId, [...list, { id: qId, text, attachments, createdAtMs: Date.now() }]);
           return next;
         });
       }
@@ -1250,9 +1288,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     async (sessionId: string, id: string) => {
       const item = (queuedPromptsBySession.get(sessionId) || []).find((q) => q.id === id);
       if (!item) return;
-      removeQueuedPrompt(sessionId, id);
       try {
-        await transportRef.current.sendPrompt(sessionId, item.text, "steer");
+        await transportRef.current.sendPrompt(sessionId, item.text, "steer", item.attachments);
+        removeQueuedPrompt(sessionId, id);
         showToast("Steered agent with queued message");
       } catch (err) {
         showToast(`Steer failed: ${(err as Error).message}`);
@@ -1283,7 +1321,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
 
   const archiveSession = useCallback(
-    async (sessionId: string, archived: boolean) => {
+    async (sessionId: string, archived: boolean, confirmed = false) => {
+      const session = sessionsRef.current.get(sessionId);
+      if (archived && !confirmed && session) {
+        // Undo can restore a session, but it cannot revive its processes.
+        const result = await transportRef.current.work<{terminals: {running: boolean; name: string}[]}>(
+          session.owner_node, { op: "terminal", command: { action: "list", session_id: sessionId } },
+        ).catch(() => null);
+        const running = result?.terminals?.filter(t => t.running).map(t => t.name);
+        if (running?.length) {
+          setActiveModal({ kind:"archive", sessionId, terminals:running });
+          return;
+        }
+      }
       const updated = await transportRef.current.archiveSession(sessionId, archived).catch(err => {
         showToast((err as Error).message);
         return null;
@@ -1432,8 +1482,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     await refreshAuth();
   }, [refreshAuth]);
 
-  const setSessionDraft = useCallback((sessionId: string, text: string) => {
+  const setSessionDraft = useCallback((sessionId: string, text: string, expected?: string) => {
     setDraftsBySession((prev) => {
+      if (expected !== undefined && (prev.get(sessionId) || "") !== expected) return prev;
       const next = new Map(prev);
       if (text) next.set(sessionId, text);
       else next.delete(sessionId);
@@ -1454,54 +1505,45 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setComposerComments((prev) => prev.filter((c) => c.id !== id));
   }, [setComposerComments]);
 
-  const addComposerImage = useCallback((img: Omit<PastedImage, "id">) => {
-    const id = `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    setComposerImages((prev) => [...prev, { ...img, id }]);
-  }, [setComposerImages]);
-
-  const uploadComposerImage = useCallback(
-    async (file: Blob, fileName?: string) => {
-      const mime = file.type || "image/png";
-      const ext = mime.split("/")[1]?.replace("jpeg", "jpg") || "png";
-      const name = fileName || `image.${ext}`;
-      if (file.size > 15 * 1024 * 1024) {
-        showToast("Image exceeds 15 MB limit");
-        return;
-      }
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ""));
-        reader.onerror = () => reject(new Error("Could not read image"));
-        reader.readAsDataURL(file);
-      });
-
-      const id = `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      setComposerImages((prev) => [
-        ...prev,
-        { id, name, mime, dataUrl, width: 0, height: 0, bytes: file.size || 0, uploading: true, attachment: null },
-      ]);
-
-      try {
-        const activeSid = activeSessionId;
-        const ownerNode = activeSid ? sessionsRef.current.get(activeSid)?.owner_node : null;
-        const attachment = await transportRef.current.uploadBlob(name, mime, dataUrl, ownerNode);
-        setComposerImages((prev) =>
-          prev.map((img) => (img.id === id ? { ...img, uploading: false, attachment, error: null } : img))
+  // A draft belongs to this session even when the user navigates away.
+  // Keep File objects in memory. Nothing is uploaded until Send.
+  const addComposerFiles = useCallback(
+    (files: File[]) => {
+      const accepted = files.filter((file) => file.size <= 15 * 1024 * 1024);
+      const rejected = files.length - accepted.length;
+      if (rejected)
+        showToast(
+          rejected === 1 ? "One file exceeds the 15 MB limit." : `${rejected} files exceed the 15 MB limit.`,
         );
-      } catch (err) {
-        const message = (err as Error).message || "Upload failed";
-        setComposerImages((prev) =>
-          prev.map((img) => (img.id === id ? { ...img, uploading: false, error: message } : img))
-        );
-        showToast(`Image upload failed: ${message}`);
-      }
+      if (!accepted.length) return;
+      const staged = accepted.map((file) => ({
+        id: "file_" + crypto.getRandomValues(new Uint32Array(4)).join("-"),
+        file,
+      }));
+      setComposerFiles((prev) => [...prev, ...staged]);
     },
-    [showToast, activeSessionId, setComposerImages]
+    [setComposerFiles, showToast],
   );
 
-  const removeComposerImage = useCallback((id: string) => {
-    setComposerImages((prev) => prev.filter((img) => img.id !== id));
-  }, [setComposerImages]);
+  const removeComposerFile = useCallback(
+    (id: string) => {
+      setComposerFiles((prev) => prev.filter((entry) => entry.id !== id));
+      setDraftError("");
+    },
+    [setComposerFiles, setDraftError],
+  );
+
+  // The first message has no session yet. Move only the captured files
+  // to the chosen lead, including when a first send needs to be retried.
+  const moveComposerFiles = useCallback(
+    (files: DraftFile[], destination?: string, source?: string) => {
+      if (!files.length) return;
+      const ids = new Set(files.map((file) => file.id));
+      setComposerFiles((prev) => prev.filter((entry) => !ids.has(entry.id)), source);
+      if (destination) setComposerFiles((prev) => [...prev, ...files], destination);
+    },
+    [setComposerFiles],
+  );
 
   const activeSession = activeSessionId ? sessions.get(activeSessionId) || null : null;
 
@@ -1531,6 +1573,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     diffLoading,
     wsConnected,
     wsEverOpened,
+    chatHome,
     activeSessionId,
     activeSession,
     unreadDoneIds,
@@ -1582,10 +1625,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     composerComments,
     addComposerComment,
     removeComposerComment,
-    composerImages,
-    uploadComposerImage,
-    addComposerImage,
-    removeComposerImage,
+    composerFiles,
+    addComposerFiles,
+    removeComposerFile,
+    moveComposerFiles,
+    draftError,
+    setDraftError,
+    sendingDraft,
+    setSendingDraft,
     routeTarget,
     routeKind,
     routeAttachWs,

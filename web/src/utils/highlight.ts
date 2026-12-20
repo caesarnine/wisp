@@ -1,3 +1,5 @@
+import { parseLiveLink, isApp } from "../portals/links";
+import { loopback } from "../portals/loopback";
 import hljs from "highlight.js/lib/core";
 import bash from "highlight.js/lib/languages/bash";
 import c from "highlight.js/lib/languages/c";
@@ -143,7 +145,8 @@ export function highlightCodeBlock(code: string, langHint?: string | null): { ht
 }
 
 /* Safe, lightweight Markdown renderer with syntax-highlighted fenced code blocks */
-function renderInlineMarkdown(raw: string): string {
+type LocalHost = (uri: string) => string | undefined;
+function inline(raw: string, hostFor?: LocalHost): string {
   const tokens: string[] = [];
   const stash = (html: string) => {
     const idx = tokens.length;
@@ -153,17 +156,36 @@ function renderInlineMarkdown(raw: string): string {
 
   let text = escapeHtml(raw);
 
+  const localLink = (url: string, label = url) => {
+    const host = hostFor?.(url);
+    const owner = host ? " <small>@" + escapeHtml(host) + "</small>" : "";
+    return stash(`<button type="button" class="wl-link" data-loopback="${url}" title="Open private preview">${label}${owner}<span aria-hidden="true">↗</span></button>`);
+  };
   // Inline code first so contents aren't transformed
-  text = text.replace(/`([^`\n]+)`/g, (_m, code) => stash(`<code>${code}</code>`));
+  text = text.replace(/`([^`\n]+)`/g, (_m, code) => loopback(code) ? localLink(code) : stash(`<code>${code}</code>`));
 
   // Links [label](url) - allow only http(s) or relative
   text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, url) => {
+    // This scheme can only navigate to a known Wisp object. Never put
+    // agent-supplied protocols or commands in href.
+    const live = parseLiveLink(url);
+    if (live) {
+      const arrow = isApp(live) || live.port ? '<span aria-hidden="true">↗</span>' : "";
+      const port = live.port ? ` data-port="${live.port}"` : "";
+      return stash(`<button type="button" class="wl-link" data-live="${live.kind}" data-target="${live.id}"${port}>${label}${arrow}</button>`);
+    }
+    if (loopback(url)) return localLink(url, label);
     const safeUrl = /^(https?:\/\/|\/|#)/i.test(url) ? url : "";
     if (!safeUrl) return label;
     const ext = /^https?:\/\//i.test(safeUrl) ? ` target="_blank" rel="noopener noreferrer"` : "";
     return stash(`<a href="${safeUrl}"${ext}>${label}</a>`);
   });
 
+  // Bare local servers can also be opened on the session host.
+  text = text.replace(/(^|[\s(])((?:https?:\/\/)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d+(?:[/?#][^\s)<>"']*)?)(?=$|[\s),.!?])/gi, (_m, pre, url) => {
+    const address = url.replace(/[,.!]+$/, "");
+    return pre + localLink(address) + url.slice(address.length);
+  });
   // Bare URLs
   text = text.replace(/(^|[\s(])(https?:\/\/[^\s)<>"']+)/g, (_m, pre, url) => {
     return `${pre}${stash(`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`)}`;
@@ -178,7 +200,8 @@ function renderInlineMarkdown(raw: string): string {
   return text.replace(/\u0000(\d+)\u0000/g, (_m, i) => tokens[Number(i)] || "");
 }
 
-export function renderMarkdownHtml(source: string): string {
+export function renderMarkdownHtml(source: string, hostFor?: LocalHost): string {
+  const renderInlineMarkdown = (text: string) => inline(text, hostFor);
   if (!source) return "";
   const lines = source.replace(/\r\n/g, "\n").split("\n");
   const out: string[] = [];

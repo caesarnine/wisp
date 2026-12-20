@@ -8,6 +8,7 @@ import { NewSessionCanvas } from "./components/NewSessionCanvas";
 import { SessionHeader } from "./components/SessionHeader";
 import { SessionModals } from "./components/SessionModals";
 import { Sidebar } from "./components/Sidebar";
+import { LiveTerminalPane } from "./components/TerminalPanel";
 import { Timeline } from "./components/Timeline";
 import { WorkbenchDrawer } from "./components/WorkbenchDrawer";
 import { WorkProvider } from "./work/context";
@@ -15,20 +16,24 @@ import { WorkDialogs } from "./work/Dialogs";
 import { TaskBar, WorkShortcuts } from "./work/Navigation";
 import { StoreProvider, useStore } from "./store";
 import { IS_IROH_MODE } from "./transport";
+import { Chat, RequestNotice } from "./portals/Chat";
+import { compactViewport } from "./portals/model";
+import { PortalProvider, usePortals } from "./portals/context";
+import { PortalDialogs } from "./portals/Dialogs";
+
+const PortalPreview = React.lazy(() => import("./portals/Preview"));
 
 const LazyIrohConnectGate = IS_IROH_MODE
-  ? React.lazy(() =>
-      import("#wisp-iroh-gate").then((m) => ({ default: m.IrohConnectGate }))
-    )
+  ? React.lazy(() => import("#wisp-iroh-gate").then((m) => ({ default: m.IrohConnectGate })))
   : null;
 
 function useIsMobile() {
-  const [isMobile, setIsMobile] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth < 768 : false
+  const [isMobile, setIsMobile] = useState(
+    () => typeof window !== "undefined" && window.matchMedia(compactViewport).matches,
   );
   useEffect(() => {
-    const mq = window.matchMedia("(max-width: 767px)");
-    const sync = () => setIsMobile(mq.matches || window.innerWidth < 768);
+    const mq = window.matchMedia(compactViewport);
+    const sync = () => setIsMobile(mq.matches);
     sync();
     mq.addEventListener("change", sync);
     window.addEventListener("resize", sync);
@@ -42,7 +47,13 @@ function useIsMobile() {
 
 function WispShell() {
   const isMobile = useIsMobile();
+  const { workspace, preview, layout, previews, direct, terminal, hide, hideTerminal, returnToWork, trail, focus } =
+    usePortals();
+  const shown = (tool: "work" | "app" | "terminal") =>
+    isMobile ? layout.front === tool : layout.main === tool || layout.side === tool;
   const {
+    chatHome,
+    workbenchOpen,
     activeSession,
     sidebarCollapsed,
     setSidebarCollapsed,
@@ -58,6 +69,11 @@ function WispShell() {
     setThreadSearchOpen,
     setMobileNewSheetOpen,
   } = useStore();
+
+  useEffect(() => {
+    if (isMobile && (chatHome || direct) && workbenchOpen && activeSession)
+      void selectSession(activeSession.session_id);
+  }, [isMobile, chatHome, direct, workbenchOpen, activeSession, selectSession]);
 
   // iOS Safari visualViewport height sync so mobile keyboard never pushes header offscreen
   const [viewportHeight, setViewportHeight] = useState<number | null>(null);
@@ -83,7 +99,7 @@ function WispShell() {
           (target.tagName === "INPUT" ||
             target.tagName === "TEXTAREA" ||
             target.tagName === "SELECT" ||
-            target.isContentEditable)
+            target.isContentEditable),
       );
       const meta = e.metaKey || e.ctrlKey;
 
@@ -92,15 +108,34 @@ function WispShell() {
         setPaletteOpen(!paletteOpen);
         return;
       }
+      if (target?.closest(".xterm") || e.defaultPrevented || e.isComposing) return;
+      if (meta && !e.shiftKey && !connectModal && !activeModal && (e.key === "[" || e.key === "]")) {
+        e.preventDefault();
+        if (e.key === "[") trail.back();
+        else trail.forward();
+        return;
+      }
+      if (!connectModal && !activeModal && (layout.main !== "work" || layout.side)) {
+        if (e.key === "Escape" && !inEditable) {
+          e.preventDefault();
+          const tool = layout.front === "work" ? layout.side : layout.front;
+          if (tool === "app") hide();
+          if (tool === "terminal") hideTerminal();
+          return;
+        }
+        if (layout.main !== "work" || (isMobile && layout.front !== "work")) return;
+      }
       if (meta && e.key.toLowerCase() === "n" && !e.shiftKey) {
         e.preventDefault();
+        returnToWork(false);
         if (isMobile) setMobileNewSheetOpen(true);
         else selectSession(null);
         return;
       }
       if (meta && e.key === "\\") {
         e.preventDefault();
-        setSidebarCollapsed(!sidebarCollapsed, true);
+        if (chatHome || direct) workspace();
+        else setSidebarCollapsed(!sidebarCollapsed, true);
         return;
       }
       if (meta && e.shiftKey && e.key.toLowerCase() === "d") {
@@ -130,7 +165,7 @@ function WispShell() {
       }
 
       if (!inEditable && !meta && !e.altKey) {
-        if (e.key === "e" && activeSession) {
+        if (e.key === "e" && activeSession && !chatHome && !direct) {
           e.preventDefault();
           archiveSession(activeSession.session_id, !activeSession.archived_at_ms);
           return;
@@ -144,6 +179,14 @@ function WispShell() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    chatHome,
+    direct,
+    workspace,
+    layout,
+    trail,
+    hide,
+    hideTerminal,
+    returnToWork,
     activeModal,
     activeSession,
     archiveSession,
@@ -164,34 +207,71 @@ function WispShell() {
   return (
     <div
       className="flex flex-col w-full overflow-hidden"
-      style={{ height: viewportHeight ? `${viewportHeight}px` : "100dvh" }}
+      style={
+        {
+          height: "var(--wl-height)",
+          "--wl-height": viewportHeight ? `${viewportHeight}px` : "100dvh",
+        } as React.CSSProperties
+      }
     >
       <TopBanners />
 
-      {isMobile ? (
-        <div className="flex-1 min-h-0 flex">
-          <MobileShell />
+      <div className="wl-layout" data-split={!!layout.side}>
+        <div className="wl-work wl-pane" hidden={!shown("work")}
+          onFocusCapture={e => {if (e.target.matches("textarea,input,[contenteditable]")) focus("work");}}
+          onPointerDownCapture={e => {if (!(e.target as HTMLElement).closest("button,a,header")) focus("work");}}>
+          {chatHome || direct ? (
+            <div className="flex flex-1 min-h-0 overflow-hidden">
+              <Chat mobile={isMobile} />
+              {!isMobile && <WorkbenchDrawer />}
+            </div>
+          ) : isMobile ? (
+            <div className="flex-1 min-h-0 flex">
+              <MobileShell />
+            </div>
+          ) : (
+            <div className="flex flex-1 min-h-0 overflow-hidden">
+              {!sidebarCollapsed && !layout.side && <Sidebar />}
+              <main className="flex flex-col flex-1 min-w-0 min-h-0">
+                {activeSession ? (
+                  <>
+                    <SessionHeader />
+                    <TaskBar />
+                    <Timeline key={"timeline-" + activeSession.session_id} />
+                    <Composer key={"composer-" + activeSession.session_id} />
+                  </>
+                ) : (
+                  <NewSessionCanvas />
+                )}
+              </main>
+              <WorkbenchDrawer />
+            </div>
+          )}
         </div>
-      ) : (
-        <div className="flex flex-1 min-h-0 overflow-hidden">
-          {!sidebarCollapsed && <Sidebar />}
-          <main className="flex flex-col flex-1 min-w-0 min-h-0">
-            {activeSession ? (
-              <>
-                <SessionHeader />
-                <TaskBar />
-                <Timeline key={"timeline-" + activeSession.session_id} />
-                <Composer key={"composer-" + activeSession.session_id} />
-              </>
-            ) : (
-              <NewSessionCanvas />
-            )}
-          </main>
-          <WorkbenchDrawer />
-        </div>
-      )}
-
+        {/* Keep browser frames in a stable DOM order. Moving an iframe between
+          parents or reordering siblings can reload the embedded app. */}
+        {previews.map(({portal:p, route}) => (
+            <div
+              key={p.node + ":" + p.id + ":" + p.app_port}
+              className="wl-pane"
+              data-side={layout.side === "app"}
+              hidden={p.id !== preview?.id || !shown("app")}
+            >
+              <Suspense fallback={<div className="wc-loading">Opening {p.name}…</div>}>
+                <PortalPreview portal={p} route={route} />
+              </Suspense>
+            </div>
+          ))}
+        {terminal && (layout.main === "terminal" || layout.side === "terminal") && (
+          <div className="wl-pane" data-side={layout.side === "terminal"} hidden={!shown("terminal")}
+            onPointerDownCapture={() => focus("terminal")} onFocusCapture={() => focus("terminal")}>
+            <LiveTerminalPane key={terminal.id} terminal={terminal} />
+          </div>
+        )}
+      </div>
+      {!shown("work") && <RequestNotice />}
       {/* Root-mounted overlays & modals */}
+      <PortalDialogs />
       {LazyIrohConnectGate && (
         <Suspense fallback={null}>
           <LazyIrohConnectGate />
@@ -211,9 +291,11 @@ export function App() {
   return (
     <StoreProvider>
       <WorkProvider>
-        <WispShell />
-        <WorkShortcuts />
-        <WorkDialogs />
+        <PortalProvider>
+          <WispShell />
+          <WorkShortcuts />
+          <WorkDialogs />
+        </PortalProvider>
       </WorkProvider>
     </StoreProvider>
   );

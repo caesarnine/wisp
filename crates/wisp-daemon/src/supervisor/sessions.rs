@@ -563,6 +563,18 @@ impl Supervisor {
                             EventKind::MessageDelta {
                                 turn_id,
                                 channel,
+                                suggested_replies: if driver_name == "codex"
+                                    && channel == DeltaChannel::Assistant
+                                    && parent_call_id.is_none()
+                                {
+                                    raw.as_ref()
+                                        .and_then(|v| {
+                                            wisp_drivers::codex::suggested_replies(v, &text)
+                                        })
+                                        .unwrap_or_default()
+                                } else {
+                                    Vec::new()
+                                },
                                 text,
                                 parent_call_id,
                             },
@@ -924,24 +936,32 @@ impl Supervisor {
                 // remote driver can access them on disk.
                 let mut remote_attachments = Vec::with_capacity(attachments.len());
                 for att in attachments {
-                    if let Ok(bytes) = self.blobs.read_bytes(&att.blob_hash) {
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                        if let Ok(RpcResponse::Blob { attachment }) = self
-                            .call_remote(
-                                &peer_id,
-                                RpcRequest::UploadBlob {
-                                    name: att.name.clone(),
-                                    mime: att.mime.clone(),
-                                    data_base64: b64,
-                                },
-                            )
-                            .await
-                        {
-                            remote_attachments.push(attachment);
-                            continue;
-                        }
+                    // A retried prompt may reference a file that already lives only on the
+                    // session owner. The owner validates every reference before acceptance.
+                    if !self.blobs.has(&att.blob_hash) {
+                        remote_attachments.push(att);
+                        continue;
                     }
-                    remote_attachments.push(att);
+                    self.validate_attachment(&att)?;
+                    let bytes = self.blobs.read_bytes(&att.blob_hash)?;
+                    let reply = self
+                        .call_remote(
+                            &peer_id,
+                            RpcRequest::UploadBlob {
+                                name: att.name,
+                                mime: att.mime,
+                                data_base64: base64::engine::general_purpose::STANDARD
+                                    .encode(bytes),
+                            },
+                        )
+                        .await?;
+                    let RpcResponse::Blob { attachment } = reply else {
+                        bail!("the remote host did not accept the file");
+                    };
+                    if attachment.blob_hash != att.blob_hash {
+                        bail!("the remote file does not match the upload");
+                    }
+                    remote_attachments.push(attachment);
                 }
                 match self
                     .call_remote(
@@ -982,26 +1002,37 @@ impl Supervisor {
         source_label: String,
         attachments: Vec<BlobAttachment>,
     ) -> Result<EventRecord> {
+        let source = ActorRef {
+            node: self.node_id.clone(),
+            session_id: None,
+            label: source_label,
+        };
         let lock = self.session_wake_lock(session_id).await;
         let _sending = lock.lock().await;
         let session = self.local_work_session(session_id)?;
+        self.send_prompt_locked(&session, text, mode, source, attachments)
+            .await
+    }
+
+    // The caller holds the wake lock from session lookup through dispatch.
+    pub(super) async fn send_prompt_locked(
+        self: &Arc<Self>,
+        session: &SessionSummary,
+        text: String,
+        mode: PromptMode,
+        source: ActorRef,
+        attachments: Vec<BlobAttachment>,
+    ) -> Result<EventRecord> {
+        let session_id = session.session_id.as_str();
         let was_cold = !self.actors.read().await.contains_key(session_id);
 
-        // Resolve local disk paths for any uploaded blob attachments so drivers can pass them
-        // natively as image blocks or localImage paths.
-        let mut attachment_paths: Vec<PathBuf> = Vec::with_capacity(attachments.len());
-        for att in &attachments {
-            if let Ok(path) = self.blobs.blob_path(&att.blob_hash) {
-                if path.is_file() {
-                    attachment_paths.push(path);
-                }
-            }
-        }
+        let (attachment_paths, file_context) =
+            self.prepare_attachments(&session.driver, &attachments)?;
 
         // Build Tier-2 checkpoint ONLY when cold-waking a session that has prior history
         // and no native session ID to resume — and build it BEFORE appending the new prompt
         // so the prompt isn't duplicated inside its own checkpoint.
-        let effective_prompt =
+        let mut effective_prompt =
             if was_cold && session.native_session_id.is_none() && session.last_seq > 1 {
                 let cp = self.build_tier2_checkpoint(session_id)?;
                 if cp.is_empty() {
@@ -1013,14 +1044,12 @@ impl Supervisor {
                 text.clone()
             };
 
+        // Keep host-specific paths out of the timeline and re-resolve them on retry.
+        effective_prompt.push_str(&file_context);
         let (prompt_ev, sum) = self.store.append_event(
             session_id,
             EventKind::PromptAccepted {
-                source: ActorRef {
-                    node: self.node_id.clone(),
-                    session_id: None,
-                    label: source_label,
-                },
+                source,
                 text,
                 mode,
                 attachments,
@@ -1302,6 +1331,10 @@ impl Supervisor {
 
     pub fn archive_session(&self, session_id: &str, archived: bool) -> Result<SessionSummary> {
         let sum = self.store.set_archived(session_id, archived)?;
+        if archived {
+            self.portals.forget_session(session_id);
+            self.terminals.forget_session(session_id);
+        }
         let tagged = self.tag_local(sum);
         self.emit_summary_only(tagged.clone(), true);
         Ok(tagged)
@@ -1451,6 +1484,8 @@ impl Supervisor {
         }
         self.cleanup_mcp_session(session_id).await;
         let deleted = self.store.delete_session(session_id)?;
+        self.portals.forget_session(session_id);
+        self.terminals.forget_session(session_id);
         drop(_wake_guard);
         self.wake_locks.lock().await.remove(session_id);
         if deleted {

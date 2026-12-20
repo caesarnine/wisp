@@ -98,6 +98,9 @@ async fn send_ws(
 
 #[derive(Deserialize)]
 pub(super) struct TerminalQuery {
+    terminal_id: Option<String>,
+    #[serde(default)]
+    take_control: bool,
     #[serde(default = "default_term_cols")]
     cols: u16,
     #[serde(default = "default_term_rows")]
@@ -158,13 +161,18 @@ async fn bridge_ws_pty(
         }
     };
 
-    let pty_to_ws = async move {
+    let pty_to_ws = async {
+        let mut output = wisp_proto::wire::PtyText::default();
         while let Some(frame) = pty_rx.recv().await {
             let (payload, done) = match frame {
+                PtyFrame::Control { writable } => (
+                    serde_json::json!({ "type": "control", "writable": writable }),
+                    false,
+                ),
                 PtyFrame::Output { data } => (
                     serde_json::json!({
                         "type": "output",
-                        "data": String::from_utf8_lossy(&data),
+                        "data": output.decode(&data),
                     }),
                     false,
                 ),
@@ -197,6 +205,9 @@ async fn bridge_ws_pty(
         _ = ws_to_pty => {}
         _ = pty_to_ws => {}
     }
+    // Flush the WebSocket close handshake on both detach and exit. Dropping
+    // the socket here used to surface a connection failure on WebKit.
+    let _ = ws_tx.close().await;
 }
 
 pub(super) async fn ws_terminal_handler(
@@ -205,18 +216,20 @@ pub(super) async fn ws_terminal_handler(
     Path(id): Path<SessionId>,
     Query(q): Query<TerminalQuery>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws_terminal(socket, sup, id, q.cols, q.rows))
+    ws.on_upgrade(move |socket| handle_ws_terminal(socket, sup, id, q))
 }
 
 async fn handle_ws_terminal(
     socket: WebSocket,
     sup: Arc<Supervisor>,
     session_id: SessionId,
-    cols: u16,
-    rows: u16,
+    q: TerminalQuery,
 ) {
     let (mut ws_tx, ws_rx) = socket.split();
-    let (pty_tx, pty_rx) = match sup.open_session_pty(&session_id, cols, rows).await {
+    let (pty_tx, pty_rx) = match sup
+        .attach_session_pty(&session_id, q.terminal_id, q.cols, q.rows, q.take_control)
+        .await
+    {
         Ok(pair) => pair,
         Err(err) => {
             let msg = serde_json::json!({

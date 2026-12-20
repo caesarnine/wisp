@@ -236,6 +236,7 @@ export type EventKind =
       turn_id: string;
       channel: "assistant" | "reasoning";
       text: string;
+      suggested_replies?: string[];
       parent_call_id?: string | null;
     }
   | { type: "turn_completed"; turn_id: string; usage?: TokenUsage | null; stop_reason: string }
@@ -489,21 +490,14 @@ export interface InlineDiffComment {
   note: string;
 }
 
-export interface PastedImage {
+export interface DraftFile {
   id: string;
-  name: string;
-  mime: string;
-  dataUrl: string;
-  width: number;
-  height: number;
-  bytes: number;
-  uploading?: boolean;
-  attachment?: BlobAttachment | null;
-  error?: string | null;
+  file: File;
 }
 
 export interface QueuedPromptItem {
   id: string;
+  attachments?: BlobAttachment[];
   text: string;
   createdAtMs: number;
 }
@@ -515,5 +509,5 @@ export type RouteTarget =
 export interface ToastItem {
   id: number;
   message: string;
-  action?: { label: string; onClick: () => void };
+  action?: { label: string; onClick: () => void; untilNavigation?: boolean };
 }

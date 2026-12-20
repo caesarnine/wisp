@@ -1968,6 +1968,7 @@ mod tests {
                     channel: DeltaChannel::Assistant,
                     text: "All **43 tests** passed via `cargo test`.".into(),
                     parent_call_id: None,
+                    suggested_replies: Vec::new(),
                 },
                 raw_payload: None,
             },

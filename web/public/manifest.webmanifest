@@ -1,7 +1,7 @@
 {
   "name": "wisp",
   "short_name": "wisp",
-  "description": "Claude Code, Codex, Pi, and OpenCode across your machines",
+  "description": "One chat for coding agents, live apps and terminals across your machines",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#101114",

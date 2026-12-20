@@ -3,22 +3,23 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>wisp | one inbox for all your coding agents</title>
+    <title>wisp | one chat for coding agents across your machines</title>
     <meta
       name="description"
-      content="Run Claude Code, Codex, Antigravity, Pi, and OpenCode in parallel from your browser, terminal, or phone. Bring your own CLIs and subscriptions, with no account or API proxy."
+      content="Talk to one lead agent across projects. Run Codex, Claude Code, Antigravity, Pi and OpenCode on your own machines. Open live apps and terminals from your phone."
     />
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#fafaf8" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#0f1013" media="(prefers-color-scheme: dark)" />
-    <meta property="og:title" content="wisp" />
+    <meta property="og:title" content="wisp | one chat for coding agents across your machines" />
     <meta
       property="og:description"
-      content="One inbox for Claude Code, Codex, Antigravity, Pi, and OpenCode across your laptop, servers, and phone."
+      content="Ask your lead agent to check a private service, start the app on your laptop and bring the running preview and logs back to chat."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://wisp.binal.pub/" />
-    <meta property="og:image" content="https://wisp.binal.pub/img/desktop-light.png?v=7" />
+    <meta property="og:image" content="https://wisp.binal.pub/img/app-logs.png" />
+    <meta property="og:image:alt" content="Harbor checkout beside a live Wisp terminal on a Mac" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="canonical" href="https://wisp.binal.pub/" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
@@ -52,13 +53,11 @@
     <main class="page">
       <header class="hero">
         <div class="hero-copy">
-          <img src="/favicon.svg" alt="" width="48" height="48" class="hero-mark" />
-          <h1 class="hero-wordmark">wisp</h1>
-          <p class="hero-subtitle">one inbox for all your coding agents</p>
+          <h1 class="hero-wordmark"><img src="/favicon.svg" alt="" width="44" height="44" class="hero-mark" />wisp</h1>
+          <p class="hero-subtitle">one chat for coding agents across your machines</p>
           <p class="hero-desc">
-            Run Claude Code, Codex, Antigravity, Pi, and OpenCode in parallel from your browser,
-            terminal, or phone. Bring your own CLIs and subscriptions, let different agents hand
-            work to each other, and move live sessions to remote servers whenever you need to.
+            Pick a lead like Codex or Claude Code. It can run your app locally, ask an agent on
+            a server to check a bug and send you a link to the app and live logs.
           </p>
 
           <div class="hero-actions">
@@ -66,9 +65,9 @@
               id="btn-onboard-agent"
               type="button"
               class="onboard-pill"
-              aria-label="Onboard your agent: copy setup prompt for Claude Code, Codex, Antigravity, Pi, and OpenCode"
+              aria-label="Set up with your agent. Copy setup prompt for Claude Code, Codex, Antigravity, Pi, or OpenCode"
             >
-              <span id="onboard-label" class="onboard-label">Onboard your agent</span>
+              <span id="onboard-label" class="onboard-label">Set up with your agent</span>
               <span class="agent-glyphs" aria-hidden="true">
                 <svg class="agent-glyph" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
                   <path d="M8 1.75v12.5M1.75 8h12.5M3.6 3.6l8.8 8.8M12.4 3.6l-8.8 8.8" />
@@ -93,7 +92,7 @@
             </button>
 
             <div class="install-inline">
-              <span class="install-prefix">or install yourself:</span>
+              <span class="install-prefix">or install with</span>
               <button
                 id="btn-copy-install"
                 type="button"
@@ -118,6 +117,7 @@
                   class="method-btn"
                   role="tab"
                   aria-selected="false"
+                  tabindex="-1"
                   data-install="cargo"
                 >
                   cargo
@@ -126,101 +126,104 @@
             </div>
 
             <p id="install-note" class="install-note">
-              macOS &amp; Linux (arm64, x86_64) · verifies SHA-256 · installs to <code>~/.local/bin/wisp</code>
+              macOS &amp; Linux · run <code>wisp</code> to open Main chat
             </p>
           </div>
         </div>
 
-        <figure class="showcase">
+        <figure class="showcase" data-gallery>
           <div class="showcase-bar">
-            <div class="segmented" role="tablist" aria-label="Interface view">
-              <button
-                type="button"
-                class="seg-btn is-active"
-                role="tab"
-                aria-selected="true"
-                aria-controls="shot-web"
-                data-shot="web"
-              >
-                Web UI
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                role="tab"
-                aria-selected="false"
-                aria-controls="shot-tui"
-                data-shot="tui"
-              >
-                Terminal UI
-              </button>
+            <div class="segmented" role="tablist" aria-label="Checkout demo screenshots">
+              <button type="button" class="seg-btn is-active" role="tab" id="tab-app"
+                aria-selected="true" aria-controls="shot-app"><span class="wide">App &amp; logs</span><span class="narrow">App</span></button>
+              <button type="button" class="seg-btn" role="tab" id="tab-lead"
+                aria-selected="false" aria-controls="shot-lead" tabindex="-1"><span class="wide">Main chat</span><span class="narrow">Chat</span></button>
+              <button type="button" class="seg-btn" role="tab" id="tab-jump"
+                aria-selected="false" aria-controls="shot-jump" tabindex="-1"><span class="wide">Jump to</span><span class="narrow">Logs</span></button>
             </div>
-            <span class="showcase-meta">
-              Same local daemon
-              <span class="dot" aria-hidden="true">·</span>
-              browser, terminal, or <a class="quiet-link" href="#sec-phone">phone</a>
-            </span>
+            <a class="watch-demo" href="/checkout.mp4" aria-haspopup="dialog">
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true">
+                <path d="M3 2.4a1 1 0 0 1 1.52-.86l9.3 5.6a1 1 0 0 1 0 1.72l-9.3 5.6A1 1 0 0 1 3 13.6z" />
+              </svg>
+              Watch demo <span>1:02</span>
+            </a>
           </div>
-
-          <div class="shot-frame">
-            <div id="shot-web" class="shot-panel is-active" role="tabpanel">
-              <picture>
-                <source srcset="/img/desktop-dark.png?v=7" media="(prefers-color-scheme: dark)" />
-                <img
-                  src="/img/desktop-light.png?v=7"
-                  alt="Wisp Web UI showing the Inbox sidebar with Antigravity running and a nested cross-machine Codex child, a Claude Code thread with plan steps and context usage, and a syntax-highlighted git diff drawer."
-                  width="1440"
-                  height="900"
-                  decoding="async"
-                />
-              </picture>
+          <div id="shot-app" role="tabpanel" aria-labelledby="tab-app">
+            <div class="shot-pair">
+              <a class="wide" href="/img/app-logs.png" target="_blank" rel="noopener">
+                <img src="/img/app-logs.png" width="1763" height="1125"
+                  alt="The running checkout and the server terminal side by side." />
+              </a>
+              <a class="wide" href="/img/phone-chat.png" target="_blank" rel="noopener">
+                <img src="/img/phone-chat.png" width="590" height="1278"
+                  alt="The same conversation in the paired phone browser." />
+              </a>
+              <a class="narrow" href="/img/phone-checkout.png" target="_blank" rel="noopener">
+                <img src="/img/phone-checkout.png" width="590" height="1278"
+                  alt="An interactive checkout with a Logs button and four tickets selected." />
+              </a>
             </div>
-
-            <div id="shot-tui" class="shot-panel" role="tabpanel" hidden>
-              <picture>
-                <source srcset="/img/tui-dark.png?v=7" media="(prefers-color-scheme: dark)" />
-                <img
-                  src="/img/tui-light.png?v=7"
-                  alt="Wisp Terminal UI (wisp tui) showing the 3-pane layout with Inbox, nested child row, Claude Code timeline, expanded docked plan bar, git diff pane, and direct composer."
-                  width="1440"
-                  height="864"
-                  decoding="async"
-                />
-              </picture>
-            </div>
+            <p class="showcase-caption">The Mac runs checkout against a private staging database. Open the link in chat to try it on your phone.</p>
           </div>
-
-          <figcaption id="showcase-caption" class="showcase-caption">
-            Inbox and Machines views on 127.0.0.1:7420 (or over Iroh at app.wisp.binal.pub):
-            nested cross-machine threads, plan checklists, context usage, and inline git diffs.
-          </figcaption>
+          <div id="shot-lead" role="tabpanel" aria-labelledby="tab-lead" hidden>
+            <div class="shot-pair">
+              <a class="wide" href="/img/main-chat.png" target="_blank" rel="noopener">
+                <img src="/img/main-chat.png" width="1763" height="1125"
+                  alt="Codex reports a $2 discrepancy in Main chat and links to checkout and its logs." loading="lazy" />
+              </a>
+              <a class="wide" href="/img/phone-checkout.png" target="_blank" rel="noopener">
+                <img src="/img/phone-checkout.png" width="590" height="1278"
+                  alt="Harbor checkout running in the paired phone browser with four tickets selected." loading="lazy" />
+              </a>
+              <a class="narrow" href="/img/phone-chat.png" target="_blank" rel="noopener">
+                <img src="/img/phone-chat.png" width="590" height="1278"
+                  alt="The lead reports a $120 staging quote against $122 in the published fares." loading="lazy" />
+              </a>
+            </div>
+            <p class="showcase-caption">Codex on a Mac asked a Linux worker to check the fare sheet. The sample checkout was $2 short.</p>
+          </div>
+          <div id="shot-jump" role="tabpanel" aria-labelledby="tab-jump" hidden>
+            <div class="shot-pair">
+              <a class="wide" href="/img/jump-to.png" target="_blank" rel="noopener">
+                <img src="/img/jump-to.png" width="1763" height="1125"
+                  alt="Jump to lists the running terminal, the staging agent and the private database." loading="lazy" />
+              </a>
+              <a class="wide" href="/img/phone-logs.png" target="_blank" rel="noopener">
+                <img src="/img/phone-logs.png" width="590" height="1278"
+                  alt="Live checkout logs open on the phone in watch mode." loading="lazy" />
+              </a>
+              <a class="narrow" href="/img/phone-logs.png" target="_blank" rel="noopener">
+                <img src="/img/phone-logs.png" width="590" height="1278"
+                  alt="The terminal follows the Mac’s checkout logs in watch mode." loading="lazy" />
+              </a>
+            </div>
+            <p class="showcase-caption">Reopen the running terminal from Jump to. Watch the logs on your phone or take control.</p>
+          </div>
         </figure>
       </header>
 
       <div class="moments">
-        <!-- Everyday single-machine workbench strip -->
-        <section class="workbench-strip" aria-label="Everyday workflow">
+        <section class="workbench-strip" aria-label="Working in Wisp">
           <div class="workbench-item">
-            <h2>Worktrees and inline diffs</h2>
+            <h2>One conversation</h2>
             <p>
-              Kick off parallel runs on isolated branches with <code>--worktree</code>. Read unified
-              or split diffs in the drawer, click any line to attach a comment to your next prompt,
-              and commit or open a PR when it looks right.
+              Keep Codex on your laptop as the lead across projects. It can delegate a check
+              to a server, ask for your input and bring the result back to Main chat.
             </p>
           </div>
           <div class="workbench-item">
-            <h2>Plans, context, and approvals</h2>
+            <h2>Portals in both directions</h2>
             <p>
-              Follow multi-step checklists in a pinned plan bar, watch live context usage, and run
-              <code>/compact</code> before a long thread degrades. Answer structured agent
-              questions, attach screenshots, and inspect streaming command output inline.
+              Connect a private database to localhost. Open your local app on a paired phone.
+              Use either direction on its own, or
+              <a class="quiet-link" href="https://github.com/caesarnine/wisp/blob/main/docs/portals.md">put them together</a>.
             </p>
           </div>
           <div class="workbench-item">
-            <h2>Local SQLite, zero cloud</h2>
+            <h2>Terminals that stay open</h2>
             <p>
-              Use the browser UI or <code>wisp tui</code> against the same local SQLite daemon, with
-              no account, cloud sync, or API proxy.
+              Close the tab and the shell keeps running on its host. Use <strong>Jump to</strong>
+              to reopen it, message a worker directly or pick up a different project.
             </p>
           </div>
         </section>
@@ -228,34 +231,53 @@
         <!-- Section 1: Cross-harness & cross-machine messaging -->
         <section class="moment" aria-labelledby="sec-harness">
           <div class="moment-head moment-head-center">
-            <h2 id="sec-harness">Let different agents talk to each other</h2>
+            <h2 id="sec-harness">Go straight to the work</h2>
             <p class="moment-sub">
-              Start a patch in Claude Code on your laptop, have it spawn Codex on a remote server
-              with your uncommitted diff attached, and read Codex's reply straight back in the
-              original thread. Every session gets a thread-scoped stdio MCP bridge
-              (<code>wisp mcp-bridge</code>) with a durable SQLite inbox, wake-on-message for
-              hibernated runs, and per-thread hop limits.
+              Every agent has its own session. Use <strong>Jump to</strong> (⌘K or Ctrl+K) to
+              talk to one directly. Choose <strong>Open workspace</strong> to review diffs,
+              manage worktrees or move a session to another machine.
             </p>
           </div>
 
-          <figure class="media-figure">
-            <div class="media-frame">
-              <picture>
-                <source srcset="/img/agents-dark.png?v=7" media="(prefers-color-scheme: dark)" />
-                <img
-                  src="/img/agents-light.png?v=7"
-                  alt="Wisp Machines view showing a Codex session spawned on @gpu-box with parent provenance, verifying a framing.rs patch from Claude Code on @macbook and replying live over MCP."
-                  width="1440"
-                  height="900"
-                  decoding="async"
-                />
-              </picture>
+          <figure class="media-figure" data-gallery>
+            <div class="segmented" role="tablist" aria-label="Workspace views">
+              <button type="button" class="seg-btn is-active" role="tab" id="tab-agents"
+                aria-selected="true" aria-controls="shot-agents">Sessions</button>
+              <button type="button" class="seg-btn" role="tab" id="tab-desktop"
+                aria-selected="false" aria-controls="shot-desktop" tabindex="-1">Diff review</button>
+              <button type="button" class="seg-btn" role="tab" id="tab-tui"
+                aria-selected="false" aria-controls="shot-tui" tabindex="-1">Terminal UI</button>
             </div>
-            <figcaption class="media-caption">
-              Codex on <code>@gpu-box</code> verifying a <code>framing.rs</code> patch from Claude
-              Code on <code>@macbook</code> (<code>attach_workspace: true</code>), running the test
-              suite, and sending the result back in-thread.
-            </figcaption>
+            <div role="tabpanel" id="shot-agents" aria-labelledby="tab-agents">
+              <div class="media-frame">
+                <picture>
+                  <source srcset="/img/agents-dark.png?v=7" media="(prefers-color-scheme: dark)" />
+                  <img src="/img/agents-light.png?v=7" width="1440" height="900"
+                    alt="Wisp’s Machines view with a worker on a different host from its parent." loading="lazy" />
+                </picture>
+              </div>
+              <p class="media-caption">Claude Code on the laptop sends a patch to Codex on a server. The worker runs the tests and reports back.</p>
+            </div>
+            <div role="tabpanel" id="shot-desktop" aria-labelledby="tab-desktop" hidden>
+              <div class="media-frame">
+                <picture>
+                  <source srcset="/img/desktop-dark.png?v=7" media="(prefers-color-scheme: dark)" />
+                  <img src="/img/desktop-light.png?v=7" width="1440" height="900"
+                    alt="A Claude Code session with a plan and an inline Git diff in the workspace." loading="lazy" />
+                </picture>
+              </div>
+              <p class="media-caption">Read a unified or split diff, click a line to comment and send your feedback to the agent.</p>
+            </div>
+            <div role="tabpanel" id="shot-tui" aria-labelledby="tab-tui" hidden>
+              <div class="media-frame">
+                <picture>
+                  <source srcset="/img/tui-dark.png?v=7" media="(prefers-color-scheme: dark)" />
+                  <img src="/img/tui-light.png?v=7" width="1440" height="864"
+                    alt="The Wisp terminal client showing a nested session, plan and Git diff." loading="lazy" />
+                </picture>
+              </div>
+              <p class="media-caption">Run <code>wisp tui</code> to work with the same sessions from a terminal. Use <code>--vim</code> for modal navigation.</p>
+            </div>
           </figure>
 
           <p class="mcp-strip" aria-label="Scoped MCP tools injected per session">
@@ -269,7 +291,9 @@
             <span class="dot" aria-hidden="true">·</span>
             <code>wisp_share_artifact</code>
             <span class="dot" aria-hidden="true">·</span>
-            <code>wisp_expose_port</code>
+            <code>wisp_terminal</code>
+            <span class="dot" aria-hidden="true">·</span>
+            <code>wisp_portal</code>
             <span class="dot" aria-hidden="true">·</span>
             <code>wisp_thread_status</code>
           </p>
@@ -450,34 +474,28 @@ Forwarding <span class="t-accent">http://127.0.0.1:5173</span> -&gt; @gpu-box:51
         <!-- Section 3: Check in from your phone -->
         <section id="sec-phone" class="moment phone-moment" aria-labelledby="sec-phone-title">
           <div class="phone-copy">
-            <h2 id="sec-phone-title">Check in from your phone</h2>
+            <h2 id="sec-phone-title">Try the app from your phone</h2>
             <p class="prose">
-              Run <code>wisp pair --web</code> (or click the <strong>Phone</strong> icon in the
-              sidebar) to open a one-time link on
-              <a class="quiet-link" href="https://app.wisp.binal.pub" target="_blank" rel="noopener">app.wisp.binal.pub</a>.
-              It's a static WebAssembly page with no backend. Your browser generates its own
-              Ed25519 key and connects straight to your daemon over Iroh on cellular or any
-              network, with no VPN or port forwarding. Pass <code>--role viewer</code> for
-              read-only access, or cut off a paired device anytime with
-              <code>wisp peers --revoke</code>.
+              Run <code>wisp pair --web</code> on the host and open the one-time link on a
+              trusted phone. The <a class="quiet-link" href="https://app.wisp.binal.pub">browser client</a>
+              connects to your daemon over Iroh. A client pairing gives you control of the host’s
+              sessions, including its terminals. Keep the link private.
             </p>
             <p class="prose">
-              On local Wi-Fi or Tailscale, you can also run <code>wisp up --remote</code> and scan
-              the QR code instead. Add it to your home screen to answer agent questions, review
-              diffs, drop in screenshots, or open a live shell away from your desk.
+              Follow the link in Main chat, try a few inputs and tap <strong>Logs</strong> to see
+              what the server received. Each device keeps its own form. If Wisp shows
+              <strong>Previous view</strong>, you can keep your selections or reload for fresh data.
             </p>
+            <p class="prose">
+              To let the lead start the server in a Wisp terminal, grant terminal and command
+              access on the destination. Commands are off by default. You can also run the
+              server yourself, open its localhost link and choose <strong>Share with paired devices</strong>.
+            </p>
+            <a class="quiet-link" href="https://github.com/caesarnine/wisp/blob/main/docs/portals.md">Set up a private preview →</a>
           </div>
           <div class="phone-frame">
-            <picture>
-              <source srcset="/img/mobile-dark.png?v=7" media="(prefers-color-scheme: dark)" />
-              <img
-                src="/img/mobile-light.png?v=7"
-                alt="Wisp mobile thread showing Claude Code asking a structured rollout question with tappable choices, a live plan bar, and context usage."
-                width="390"
-                height="844"
-                decoding="async"
-              />
-            </picture>
+            <img src="/img/phone-resume.png" alt="The phone keeps a two-ticket checkout open and offers to reload the previous view."
+              width="590" height="1278" loading="lazy" />
           </div>
         </section>
 
@@ -486,8 +504,8 @@ Forwarding <span class="t-accent">http://127.0.0.1:5173</span> -&gt; @gpu-box:51
           <div class="moment-head moment-head-center">
             <h2 id="sec-subs">Bring your own subscriptions</h2>
             <p class="moment-sub">
-              Each machine spawns its own official CLIs directly with the logins you already have.
-              Your keys and model traffic never pass through a proxy.
+              Each machine runs the CLIs you’ve already signed in to. You don’t need a Wisp account.
+              Wisp never proxies requests to your model provider.
             </p>
           </div>
 
@@ -641,14 +659,14 @@ Forwarding <span class="t-accent">http://127.0.0.1:5173</span> -&gt; @gpu-box:51
                 <code>--require-auth</code> to lock loopback too). Browser pairing links scrub
                 <code>#join=</code> from the URL bar right away, local <code>--remote</code> access
                 uses a signed <code>HttpOnly</code> cookie or <code>0600</code> bearer token, and
-                <code>wisp peers --revoke</code> disconnects a client immediately.
+                <code>wisp peers --revoke &lt;id&gt;</code> disconnects a client immediately.
               </dd>
             </div>
           </dl>
         </section>
 
         <footer class="footer">
-          <span class="footer-ver">wisp v0.1.0</span>
+          <a class="footer-ver" href="https://github.com/caesarnine/wisp/releases/tag/v0.2.0">wisp v0.2.0</a>
           <span class="dot" aria-hidden="true">·</span>
           <span>MIT / Apache-2.0</span>
           <span class="dot" aria-hidden="true">·</span>
@@ -665,6 +683,19 @@ Forwarding <span class="t-accent">http://127.0.0.1:5173</span> -&gt; @gpu-box:51
       </div>
     </main>
 
+    <dialog id="demo" aria-labelledby="demo-title" aria-describedby="demo-description">
+      <div class="demo-heading">
+        <h2 id="demo-title">Checking a booking fee with Wisp</h2>
+        <form method="dialog"><button type="submit" aria-label="Close demo" autofocus>×</button></form>
+      </div>
+      <video controls playsinline preload="none" src="/checkout.mp4" aria-labelledby="demo-title">
+        <a href="/checkout.mp4">Watch the recording</a>
+      </video>
+      <p id="demo-description">
+        Two real Codex sessions on macOS and Linux. Sample data, an emulated phone and shortened waits.
+        The staging app charged $4 for a $6 fee, once per order.
+      </p>
+    </dialog>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
     <script src="/app.js" defer></script>
   </body>

@@ -1611,6 +1611,7 @@ impl App {
                 channel: wisp_proto::DeltaChannel::Assistant,
                 text,
                 parent_call_id: None,
+                ..
             } = &ev.kind
             {
                 if turn_id == tid {

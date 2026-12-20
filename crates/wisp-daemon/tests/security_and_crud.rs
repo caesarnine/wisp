@@ -519,6 +519,34 @@ async fn blob_upload_image_prompt_interactive_ask_and_compaction_e2e() -> Result
         .json()
         .await?;
 
+    // Failed uploads and stale retries must not create a turn without its files.
+    let fake_image = sup
+        .upload_blob_base64("invoice.png", "image/png", "YWJj")
+        .await?;
+    assert_eq!(fake_image.mime, "application/octet-stream");
+    let before = sup.list_events_after(&created.session_id, 0)?;
+    let mut missing = att.clone();
+    missing.blob_hash = "0".repeat(64);
+    let mut wrong_size = att.clone();
+    wrong_size.bytes += 1;
+    for invalid in [missing, wrong_size] {
+        assert!(
+            sup.send_prompt_with_attachments(
+                &created.session_id,
+                "Do not accept".into(),
+                wisp_proto::PromptMode::FollowUp,
+                "user".into(),
+                vec![att.clone(), invalid],
+            )
+            .await
+            .is_err()
+        );
+    }
+    assert_eq!(
+        sup.list_events_after(&created.session_id, 0)?.len(),
+        before.len()
+    );
+
     http.post(format!("{base_url}/api/sessions/{}/prompt", created.session_id))
         .json(&json!({
             "text": "wisp:plan review this screenshot",

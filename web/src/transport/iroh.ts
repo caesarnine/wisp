@@ -1,3 +1,4 @@
+import { version as clientVersion } from "../../package.json";
 import type {
   ApprovalDecision,
   BlobAttachment,
@@ -268,9 +269,11 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       if (msg.type === "pty_frame") {
         const cb = this.ptyListeners.get(msg.ptyId);
         if (!cb) return;
-        const f = msg.frame as { type?: string; data?: string; code?: number; message?: string };
+        const f = msg.frame as { writable?: boolean; type?: string; data?: string; code?: number; message?: string };
         if (f.type === "output" && typeof f.data === "string") {
           cb.onOutput(f.data);
+        } else if (f.type === "control") {
+          cb.onControl?.(!!f.writable);
         } else if (f.type === "exited") {
           this.ptyListeners.delete(msg.ptyId);
           cb.onExited(typeof f.code === "number" ? f.code : 0);
@@ -279,7 +282,8 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
           cb.onError(f.message || "PTY error");
         } else if (f.type === "close") {
           this.ptyListeners.delete(msg.ptyId);
-          cb.onExited(0);
+          if (cb.onDisconnect) cb.onDisconnect();
+          else cb.onExited(0);
         }
       }
     };
@@ -488,7 +492,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       return {
         node_id: this.clientEndpointId || "browser",
         node_name: "browser",
-        version: "0.1.0",
+        version: clientVersion,
         drivers: [],
         settings: {
           default_permission_mode: "auto",
@@ -1072,6 +1076,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       )
       .then(() => {
         if (!closed) cb.onOpen?.();
+        else void this.callWorker({ op: "ptyClose", ptyId }).catch(() => {});
       })
       .catch((err) => {
         if (!closed) {
@@ -1098,12 +1103,14 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
     };
   }
 
-  openSessionPty(sessionId: string, cols: number, rows: number, cb: PtyCallbacks): PtyConnection {
+  openSessionPty(sessionId: string, cols: number, rows: number, cb: PtyCallbacks, terminalId?:string, takeControl=false): PtyConnection {
     const node = this.resolveNodeForSession(sessionId);
     return this.openPtyInternal(
       node,
       {
         session_id: sessionId,
+        terminal_id: terminalId,
+        take_control: takeControl,
         setup_driver: null,
         setup_action: null,
         cols,

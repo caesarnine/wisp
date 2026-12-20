@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; img-src data: blob:; media-src data: blob:; style-src 'unsafe-inline' blob:; font-src data: blob:; form-action 'none'; base-uri http://localhost:*; worker-src 'none'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Private preview</title>
+  </head>
+  <body>
+    <script>
+      /*
+       * This static bootstrap must only run inside the opaque sandbox. All app
+       * scripts, markup and blob URLs stay here. The parent only accepts a narrow
+       * message protocol bound to a single preview and version.
+       */
+      (() => {
+        if (parent === window || window.origin !== "null") return;
+        const { port1: bridge, port2 } = new MessageChannel();
+        const pending = new Map();
+        let sequence = 0;
+        function call(type, payload = {}) {
+          const id = ++sequence;
+          return new Promise((resolve, reject) => {
+            pending.set(id, { resolve, reject });
+            bridge.postMessage({ type, id, ...payload });
+          });
+        }
+        // Picking is an explicit, one-shot gesture inside the opaque frame.
+        // The host gets a short visible label, never markup or field values.
+        let selection;
+        function inspect(token) {
+          selection?.finish();
+          const glass = document.createElement("div");
+          const outline = document.createElement("div");
+          glass.style.cssText = "position:fixed;inset:0;z-index:2147483647;cursor:crosshair;touch-action:pan-y;user-select:none";
+          outline.style.cssText = "position:fixed;pointer-events:none;background:#4788f225;outline:2px solid #4788f2;border-radius:5px";
+          glass.append(outline);
+          document.documentElement.append(glass);
+          const hit = (event) => {
+            glass.style.pointerEvents = "none";
+            const raw = document.elementFromPoint(event.clientX, event.clientY);
+            glass.style.pointerEvents = "auto";
+            return raw?.closest('button,a,input,select,textarea,[role="button"],[role="link"],[contenteditable]') || raw;
+          };
+          const finish = (value = "") => {
+            glass.remove();
+            selection = null;
+            bridge.postMessage({ type: "evidence", token, value });
+          };
+          selection = { token, finish };
+          glass.onpointermove = (event) => {
+            const box = hit(event)?.getBoundingClientRect();
+            if (box) Object.assign(outline.style, {
+              left: box.left + "px", top: box.top + "px", width: box.width + "px", height: box.height + "px",
+            });
+          };
+          glass.onclick = (event) => {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            const el = hit(event);
+            if (!el) return finish();
+            const kind = el.getAttribute("role") || el.localName;
+            const text = el.getAttribute("aria-label") || el.getAttribute("alt") ||
+              el.labels?.[0]?.innerText || (el.matches("input,textarea,select") || el.isContentEditable ? "" : el.innerText);
+            const label = (text || "").replace(/\s+/g," ").trim().slice(0, 144);
+            finish((kind + (label ? " · " + label : "")).slice(0, 180));
+          };
+        }
+        async function screenshot({ token, script }) {
+          let value;
+          try {
+            if (!window.htmlToImage) {
+              const lib = document.createElement("script");
+              lib.textContent = script;
+              document.head.append(lib);
+              lib.remove();
+            }
+            // Only render the app viewport. Parent chat, other tabs and browser
+            // chrome are outside this frame. Leave password fields out.
+            value = await window.htmlToImage.toPng(document.documentElement, {
+              width: innerWidth, height: innerHeight,
+              pixelRatio: Math.min(devicePixelRatio, 2, 1800 / Math.max(innerWidth, innerHeight)),
+              skipFonts: true,
+              backgroundColor: getComputedStyle(document.documentElement).colorScheme === "dark" ? "#161616" : "#fff",
+              style: { transform: "translate(" + (-scrollX) + "px," + (-scrollY) + "px)" },
+              filter: el => !el.matches?.('script,iframe,object,embed,input[type="password"],[data-wisp-private]'),
+            });
+          } catch { /* Offer the ordinary image picker in unsupported browsers. */ }
+          bridge.postMessage({type:"evidence", token, value});
+        }
+        let launched = false;
+        bridge.onmessage = ({ data }) => {
+          if (data.type === "launch" && !launched) {
+            launched = true;
+            start(data).catch((error) => bridge.postMessage({ type: "failure", message: String(error.message) }));
+          } else if (launched && data.type === "screenshot") {
+            void screenshot(data);
+          } else if (launched && data.type === "inspect") {
+            inspect(data.token);
+          } else if (data.type === "cancel-inspect") {
+            if (selection?.token === data.token) selection.finish();
+          } else if (data.type === "choice") {
+            window.dispatchEvent(new CustomEvent("wisp:choose", { detail: { id: data.option } }));
+          } else {
+            const request = pending.get(data.id);
+            if (!request) return;
+            pending.delete(data.id);
+            if (data.error) request.reject(new Error(data.error));
+            else request.resolve(data.result);
+          }
+        };
+        parent.postMessage("wisp-preview" + location.hash, location.origin, [port2]);
+
+        async function start({ port, path, shim, state }) {
+          const origin = new URL("http://localhost:" + port).origin;
+          let page = new URL(path, origin);
+          function target(input, base = page) {
+            const url = new URL(input, base);
+            if (url.origin !== origin || url.username || url.password) {
+              throw new Error("This request leaves the app. Only same-app resources are available here.");
+            }
+            return url;
+          }
+          const route = (url) => url.pathname + url.search;
+          const execute = (code) => {
+            const script = document.createElement("script");
+            script.textContent = code;
+            document.head.append(script);
+            script.remove();
+          };
+          async function fetchApp(input, init, asset = false, redirects = 0) {
+            const url = target(input instanceof Request ? input.url : input);
+            const req = new Request(input instanceof Request ? input : url, init);
+            if (req.signal.aborted) throw req.signal.reason;
+            const body = req.body ? await req.arrayBuffer() : null;
+            if (body && body.byteLength > 1048576) throw new Error("Preview upload exceeds 1 MiB");
+            const reply = await call("fetch", {
+              request: {
+                path: route(url),
+                method: req.method,
+                asset,
+                body,
+                content_type: req.headers.get("content-type"),
+                accept: req.headers.get("accept"),
+              },
+            });
+            if (req.signal.aborted) throw req.signal.reason;
+            if ([301, 302, 303, 307, 308].includes(reply.status)) {
+              if (!reply.location || ++redirects > 5 || !["GET", "HEAD"].includes(req.method)) {
+                throw new Error("This redirect isn’t available in a private preview.");
+              }
+              return fetchApp(reply.location, { method: req.method }, asset, redirects);
+            }
+            const empty = req.method === "HEAD" || [204, 205, 304].includes(reply.status);
+            const res = new Response(empty ? null : reply.body, {
+              status: reply.status,
+              headers: { "content-type": reply.content_type },
+            });
+            Object.defineProperty(res, "url", { value: url.href });
+            return res;
+          }
+          window.fetch = (input, init) => fetchApp(input, init);
+
+          // Use the same origin check, fixed app port and opaque message channel for
+          // WebSockets. Dev servers can deliver updates without dialing the phone's
+          // own localhost or widening the frame's network permissions.
+          const socket = (op, params) => call("socket", { socket: { op, ...params } });
+          class AppSocket extends EventTarget {
+            constructor(input, protocols = []) {
+              super();
+              const url = new URL(input, page);
+              if (url.protocol === "http:") url.protocol = "ws:";
+              if (url.protocol !== "ws:" || url.host !== page.host || url.username || url.password || url.hash) {
+                throw new DOMException("Socket must stay on the selected app.", "SecurityError");
+              }
+              this.url = url.href;
+              this.protocol = this.extensions = "";
+              this.binaryType = "blob";
+              this.readyState = this.CONNECTING;
+              this.bufferedAmount = 0;
+              this.queue = Promise.resolve();
+              this.connect(route(url), typeof protocols === "string" ? [protocols] : protocols).catch(() =>
+                this.finish(false),
+              );
+            }
+            emit(event) {
+              this.dispatchEvent(event);
+              try {
+                this["on" + event.type]?.(event);
+              } catch (e) {
+                reportError(e);
+              }
+            }
+            async connect(path, protocols) {
+              const hello = await socket("open", { path, protocols });
+              if (!hello.id) return this.finish(false);
+              this.key = hello.id;
+              if (this.readyState !== this.CONNECTING) return this.finish(true);
+              this.protocol = hello.protocol;
+              this.readyState = this.OPEN;
+              this.emit(new Event("open"));
+              while (this.readyState === this.OPEN) {
+                const msg = await socket("read", { id: this.key });
+                if (this.readyState !== this.OPEN) break;
+                if (msg.event === "close") return this.finish(true);
+                if (msg.event !== "message") continue;
+                let data = msg.data;
+                if (msg.binary) {
+                  const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+                  data = this.binaryType === "arraybuffer" ? bytes.buffer : new Blob([bytes]);
+                }
+                this.emit(new MessageEvent("message", { data, origin: new URL(this.url).origin }));
+              }
+            }
+            send(data) {
+              if (this.readyState === this.CONNECTING) throw new DOMException("Connecting", "InvalidStateError");
+              if (this.readyState !== this.OPEN) return;
+              const binary = data instanceof Blob || data instanceof ArrayBuffer || ArrayBuffer.isView(data);
+              const value = binary ? new Blob([data]) : String(data);
+              const size = binary ? value.size : new TextEncoder().encode(value).length;
+              if (size > 1048576 || this.bufferedAmount + size > 4194304) return this.finish(false);
+              this.bufferedAmount += size;
+              this.queue = this.queue
+                .then(async () => {
+                  const reply = await socket("send", {
+                    id: this.key,
+                    binary,
+                    data: binary ? await value.arrayBuffer() : value,
+                  });
+                  if (reply.event !== "sent") this.finish(false);
+                })
+                .catch(() => this.finish(false))
+                .finally(() => {
+                  this.bufferedAmount -= size;
+                });
+            }
+            close() {
+              if (this.readyState >= this.CLOSING) return;
+              this.readyState = this.CLOSING;
+              if (this.key) this.queue.then(() => this.finish(true));
+            }
+            finish(clean) {
+              if (this.readyState === this.CLOSED) return;
+              this.readyState = this.CLOSED;
+              if (this.key) socket("close", { id: this.key }).catch(() => {});
+              if (!clean) this.emit(new Event("error"));
+              this.emit(new CloseEvent("close", { code: clean ? 1000 : 1006, wasClean: clean }));
+            }
+          }
+          for (const target of [AppSocket, AppSocket.prototype]) {
+            Object.assign(target, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+          }
+          window.WebSocket = AppSocket;
+
+          window.wisp = Object.freeze({
+            state,
+            saveState(value) {
+              return call("save", { value });
+            },
+            report(card) {
+              return call("report", { card });
+            },
+          });
+          window.addEventListener("keydown", (event) => {
+            if (selection && event.key === "Escape") {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+              selection.finish();
+              return;
+            }
+            if (event.isTrusted && !selection && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+              event.preventDefault();
+              bridge.postMessage({ type: "jump" });
+            }
+          }, true);
+          window.addEventListener("click", () => { if (!selection) bridge.postMessage({ type: "tap" }); }, true);
+          window.addEventListener("input", (event) => {
+            if (event.isTrusted) bridge.postMessage({ type: "edited" });
+          }, true);
+          window.addEventListener("pointerdown", (event) => {
+            if (event.isTrusted && !selection) bridge.postMessage({ type: "focus" });
+          }, true);
+
+          const fragment = page.hash;
+          const response = await fetchApp(page);
+          if (!response.ok) throw new Error("The app returned HTTP " + response.status + ".");
+          if (!response.headers.get("content-type")?.includes("text/html")) {
+            throw new Error("This port did not return an HTML page.");
+          }
+          page = new URL(response.url);
+          const base = document.createElement("base");
+          base.href = page.href;
+          document.head.append(base);
+          const source = new DOMParser().parseFromString(await response.text(), "text/html");
+          source
+            .querySelectorAll("base, meta[http-equiv], iframe, object, embed, link:not([rel=stylesheet])")
+            .forEach((el) => el.remove());
+          const scripts = [...source.querySelectorAll("script")].filter(
+            (el) =>
+              !el.type || ["text/javascript", "application/javascript", "module", "importmap"].includes(el.type),
+          );
+          for (const el of scripts) el.remove();
+
+          const blobs = new Map();
+          function blobURL(ref, from) {
+            const url = target(ref, from).href;
+            if (!blobs.has(url))
+              blobs.set(
+                url,
+                fetchApp(url, {}, true).then(async (res) => {
+                  if (!res.ok) throw new Error("Missing asset");
+                  return URL.createObjectURL(await res.blob());
+                }),
+              );
+            return blobs.get(url);
+          }
+          const external = (value) => value && !/^(data:|blob:|#)/i.test(value);
+          async function inlineCSS(css, from) {
+            const matches = [...css.matchAll(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi)];
+            const values = await Promise.all(
+              matches.map(async ([full, _, ref]) => {
+                if (!external(ref)) return full;
+                try {
+                  return 'url("' + (await blobURL(ref, from)) + '")';
+                } catch {
+                  return "none";
+                }
+              }),
+            );
+            let i = 0;
+            return css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, () => values[i++]);
+          }
+          await Promise.all(
+            [...source.querySelectorAll("link[rel=stylesheet],style")].map(async (el) => {
+              const style = document.createElement("style");
+              const href = el.getAttribute("href");
+              if (el.media) style.media = el.media;
+              try {
+                const url = href ? target(href) : page;
+                const css = href ? await (await fetchApp(url, {}, true)).text() : el.textContent;
+                style.textContent = await inlineCSS(css, url);
+              } catch {
+                /* A blocked external stylesheet shouldn't hide local UI. */
+              }
+              el.replaceWith(style);
+            }),
+          );
+          async function media(el) {
+            const ref = el.getAttribute("src");
+            if (!external(ref)) return;
+            el.removeAttribute("srcset");
+            try {
+              const blob = await blobURL(ref);
+              if (el.getAttribute("src") === ref) el.src = blob;
+            } catch {
+              /* Leave the app's alt text in place. */
+            }
+          }
+          const mediaSelector = "img,video,audio,source";
+          const hydrate = (el) => {
+            if (el.nodeType !== 1) return;
+            if (el.matches(mediaSelector)) void media(el);
+            el.querySelectorAll(mediaSelector).forEach(media);
+          };
+          new MutationObserver((changes) => {
+            for (const change of changes) {
+              if (change.type === "attributes") hydrate(change.target);
+              else change.addedNodes.forEach(hydrate);
+            }
+          }).observe(document.documentElement, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ["src"],
+          });
+
+          document.addEventListener("click", (event) => {
+            const a = event.target.closest?.("a[href]");
+            if (event.defaultPrevented || !a) return;
+            event.preventDefault();
+            const ref = a.getAttribute("href");
+            if (ref.startsWith("#")) document.getElementById(ref.slice(1))?.scrollIntoView();
+            else {
+              try {
+                const url = target(ref);
+                bridge.postMessage({ type: "navigate", path: route(url) + url.hash });
+              } catch {
+                bridge.postMessage({ type: "blocked" });
+              }
+            }
+          });
+          document.addEventListener("submit", (event) => {
+            if (event.defaultPrevented) return;
+            event.preventDefault();
+            const form = event.target;
+            if (form.method !== "get") {
+              bridge.postMessage({ type: "blocked" });
+              return;
+            }
+            const url = target(form.getAttribute("action") || page);
+            url.search = new URLSearchParams(new FormData(form));
+            bridge.postMessage({ type: "navigate", path: route(url) });
+          });
+
+          for (const a of source.documentElement.attributes)
+            document.documentElement.setAttribute(a.name, a.value);
+          document.head.append(...source.head.childNodes);
+          document.body.replaceWith(source.body);
+          if (scripts.some((s) => s.type === "module")) {
+            const inline = new Map();
+            window.esmsInitOptions = {
+              shimMode: true,
+              nativePassthrough: false,
+              noLoadEventRetriggers: true,
+              fetch(url) {
+                if (!inline.has(url)) return fetchApp(url, {}, true);
+                const res = new Response(inline.get(url), { headers: { "content-type": "text/javascript" } });
+                Object.defineProperty(res, "url", { value: url });
+                return res;
+              },
+            };
+            execute(shim);
+            for (const script of scripts) {
+              if (script.type === "importmap") window.importShim.addImportMap(JSON.parse(script.textContent));
+              if (script.type === "module" && !script.hasAttribute("src")) {
+                const url = new URL("./__wisp_inline_" + inline.size + ".js", page);
+                inline.set(url.href, script.textContent);
+                script.setAttribute("src", url.href);
+              }
+            }
+          }
+          for (const script of scripts) {
+            const src = script.getAttribute("src");
+            if (script.type === "importmap" || script.noModule) continue;
+            if (script.type === "module") await window.importShim(target(src).href);
+            else execute(src ? await (await fetchApp(src, {}, true)).text() : script.textContent);
+          }
+          document.dispatchEvent(new Event("DOMContentLoaded", { bubbles: true }));
+          window.dispatchEvent(new Event("load"));
+          if (fragment) {
+            try { document.getElementById(decodeURIComponent(fragment.slice(1)))?.scrollIntoView(); } catch {}
+          }
+          bridge.postMessage({ type: "ready" });
+        }
+      })();
+    </script>
+  </body>
+</html>

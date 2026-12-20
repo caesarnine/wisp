@@ -9,6 +9,8 @@ import {
   formatStateLabel,
 } from "../api";
 import { useStore } from "../store";
+import { JumpButton } from "../portals/Shared";
+import { usePortals } from "../portals/context";
 import type { ChildRowItem, InboxBucket } from "../types";
 import {
   buildInboxEntries,
@@ -41,6 +43,7 @@ import {
 const GLOBAL_MODES = ["auto", "accept_edits", "ask", "plan", "bypass"];
 
 export function Sidebar() {
+  const { home } = usePortals();
   const {
     info,
     settings,
@@ -380,14 +383,15 @@ export function Sidebar() {
       >
         <button
           type="button"
-          onClick={() => selectSession(null)}
+          onClick={home}
           className="flex items-center gap-2 rounded-md px-1.5 py-1 hover:bg-[var(--w-bg-hover)] transition-colors"
-          title="Wisp Home / New Session"
+          title="Main chat"
         >
           <WispLogo size={20} />
           <span className="font-semibold text-[14px] tracking-[-0.015em]">wisp</span>
         </button>
         <div className="flex items-center gap-1">
+          <JumpButton compact/>
           <button
             type="button"
             onClick={() => selectSession(null)}
