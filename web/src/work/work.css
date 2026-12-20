@@ -37,11 +37,6 @@
   overflow-wrap: anywhere;
   overscroll-behavior: contain;
 }
-.wi-review-dock {border-top:1px solid var(--w-border);padding:16px}
-.wi-review-dock .w-approval-code {font-size:13px;line-height:1.55}
-.wi-review-dock .wi-review-actions > button {min-height:40px;min-width:70px}
-.wi-review-dock .wi-review-actions > button[aria-expanded] {margin-left:auto}
-.w-work-dialog:has(.wi-review-dock) {max-height:min(820px,calc(var(--wl-height,100dvh) - 24px))}
 .w-work-dialog::backdrop { background: rgba(0,0,0,.5); }
 .w-work-dialog > header {
   position: sticky;

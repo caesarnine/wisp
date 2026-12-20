@@ -209,15 +209,10 @@ async fn mcp_bridge_workspace_transfer_and_blob_acl_over_iroh() -> Result<()> {
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wisp_list_peers","arguments":{}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wisp_list_peers","arguments":{"details":true}}}),
         ],
     )
     .await?;
-    assert_eq!(
-        init_resps.len(),
-        4,
-        "notifications/initialized must produce no reply"
-    );
+    assert_eq!(init_resps.len(), 3, "notifications/initialized must produce no reply");
     let tools = init_resps[1]["result"]["tools"]
         .as_array()
         .expect("tools array");
@@ -225,17 +220,12 @@ async fn mcp_bridge_workspace_transfer_and_blob_acl_over_iroh() -> Result<()> {
     for required in [
         "wisp_list_peers",
         "wisp_spawn",
-        "wisp_portal",
-        "wisp_terminal",
         "wisp_send",
         "wisp_reply",
         "wisp_share_artifact",
         "wisp_thread_status",
     ] {
-        assert!(
-            tool_names.contains(&required),
-            "missing MCP tool {required}"
-        );
+        assert!(tool_names.contains(&required), "missing MCP tool {required}");
     }
     let peers_payload = &init_resps[2]["result"]["structuredContent"]["peers"];
     assert!(
@@ -245,36 +235,6 @@ async fn mcp_bridge_workspace_transfer_and_blob_acl_over_iroh() -> Result<()> {
             .iter()
             .any(|p| p["label"] == "server-1"),
         "wisp_list_peers should list paired peer server-1"
-    );
-    let summary = &init_resps[2]["result"]["structuredContent"];
-    let full = &init_resps[3]["result"]["structuredContent"];
-    assert_eq!(summary["profiles"], full["profiles"]);
-    let local = |directory: &serde_json::Value| {
-        directory["peers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["is_local"] == true)
-            .unwrap()
-            .clone()
-    };
-    let compact = local(summary);
-    let detailed = local(full);
-    assert_eq!(compact["endpoint_id"], detailed["endpoint_id"]);
-    assert!(compact.get("addr_json").is_none());
-    assert!(compact["drivers"][0]["name"].is_string());
-    assert_eq!(
-        compact["drivers"][0]["health"],
-        detailed["drivers"][0]["health"]
-    );
-    assert!(compact["drivers"][0].get("models").is_none());
-    assert!(detailed["drivers"][0]["models"].is_array());
-    assert!(
-        summary["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["session_id"] == coder.session_id && s["thread_id"] == coder.thread_id)
     );
 
     // 6. Exercise wisp_share_artifact + verify authenticated /wisp/blob/1 fetch + intruder ACL block

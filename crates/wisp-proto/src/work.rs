@@ -44,76 +44,10 @@ pub struct Review {
     pub actor: String,
 }
 
-/// A shell belongs to its host, independent of the clients viewing it. Only
-/// the opt-in command path accepts argv. Attaching never executes a command.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum TerminalCommand {
-    List {
-        session_id: Option<String>,
-        agent_id: Option<String>,
-    },
-    Open {
-        session_id: String,
-        name: Option<String>,
-        request_id: Option<String>,
-    },
-    Start {
-        session_id: String,
-        agent_id: String,
-        name: String,
-        argv: Vec<String>,
-    },
-    Read {
-        session_id: String,
-        agent_id: String,
-        terminal_id: String,
-    },
-    Stop {
-        session_id: String,
-        agent_id: Option<String>,
-        terminal_id: String,
-    },
-}
-
-impl TerminalCommand {
-    pub fn requires_commands(&self) -> bool {
-        matches!(
-            self,
-            Self::Start { .. }
-                | Self::Read { .. }
-                | Self::Stop {
-                    agent_id: Some(_),
-                    ..
-                }
-                | Self::List {
-                    agent_id: Some(_),
-                    ..
-                }
-        )
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkOp {
     Overview,
-    SetLead {
-        session_id: Option<String>,
-    },
-    Portal {
-        command: crate::portal::PortalCommand,
-    },
-    /// A selected lead presenting an app in a delegated workspace. Never
-    /// treat an agent request as an operator acting on the worker machine.
-    AgentPreview {
-        lead_id: String,
-        session_id: String,
-        command: crate::portal::PortalCommand,
-    },
-    Terminal {
-        command: TerminalCommand,
-    },
     Describe,
     RunStatus {
         session_id: String,
@@ -210,14 +144,6 @@ impl PeerAccess {
         use RpcRequest::*;
         match req {
             Work { action } => match action {
-                WorkOp::Terminal { command } => {
-                    self.terminal && (!command.requires_commands() || self.commands)
-                }
-                WorkOp::SetLead { .. } => self.manage && self.prompt,
-                WorkOp::Portal { command } => {
-                    self.tunnel && (!command.controls_host() || self.manage)
-                }
-                WorkOp::AgentPreview { .. } => self.tunnel && self.manage,
                 WorkOp::Describe
                 | WorkOp::Overview
                 | WorkOp::Artifacts { .. }

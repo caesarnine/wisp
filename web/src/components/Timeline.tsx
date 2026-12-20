@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   copyText,
   driverShortTag,
@@ -9,12 +9,6 @@ import {
   formatToolDisplayName,
 } from "../api";
 import { useStore } from "../store";
-import { inlineImage } from "../utils/files";
-import { usePortals } from "../portals/context";
-import { agentName, CONTEXT_PREFIX, portalStatus, sentReport, type Portal } from "../portals/model";
-import { Avatar, PortalGlyph } from "../portals/Shared";
-import { compactInvitations, isApp, references, type WorkerOffer } from "../portals/links";
-import { PortalCard } from "../portals/PortalCard";
 import type {
   ApprovalDecision,
   BlobAttachment,
@@ -57,7 +51,7 @@ type TimelineBlock =
       attachments: BlobAttachment[];
       timestampMs: number;
     }
-  | { key: string; kind: "assistant"; text: string; timestampMs: number; showHeader: boolean; linkedHtml?: string; suggestions?: string[] }
+  | { key: string; kind: "assistant"; text: string; timestampMs: number; showHeader: boolean }
   | { key: string; kind: "reasoning"; text: string; timestampMs: number }
   | {
       key: string;
@@ -104,7 +98,7 @@ type TimelineBlock =
       body: string;
       timestampMs: number;
     }
-  | { key: string; kind: "envelope"; direction: "sent" | "received"; from: string; source?: {session_id?: string | null; node: string}; body: string; timestampMs: number }
+  | { key: string; kind: "envelope"; direction: "sent" | "received"; from: string; body: string; timestampMs: number }
   | { key: string; kind: "artifact"; name: string; blobHash: string; mime: string; bytes: number; timestampMs: number }
   | { key: string; kind: "port"; port: number; label: string | null }
   | { key: string; kind: "error"; message: string; timestampMs: number }
@@ -308,7 +302,6 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
           key: `er:${ev.seq}`,
           kind: "envelope",
           direction: "received",
-          source: env.from,
           from: env.from.label,
           body: env.body,
           timestampMs: ev.timestamp_ms,
@@ -368,18 +361,13 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
         if (k.parent_call_id) break;
         const blockKind = k.channel === "reasoning" ? "reasoning" : "assistant";
         const prev = raw[raw.length - 1];
-        // An async question is a complete message. Keep later progress out
-        // of the question, even when it follows with no tool call in between.
-        const suggestions = k.suggested_replies?.length ? k.suggested_replies : undefined;
-        if (prev && prev.kind === blockKind && !suggestions &&
-            !(prev.kind === "assistant" && (prev.suggestions || needAssistantHeader))) {
+        if (prev && prev.kind === blockKind) {
           prev.text += k.text;
         } else if (blockKind === "assistant") {
           raw.push({
             key: `assistant:${ev.seq}`,
             kind: "assistant",
             text: k.text,
-            suggestions,
             timestampMs: ev.timestamp_ms,
             showHeader: needAssistantHeader,
           });
@@ -665,12 +653,11 @@ export function ArtifactLink({
       download={name}
       onClick={handleClick}
       style={{ ...dimStyle, background: "var(--w-bg-elev)", borderColor: "var(--w-border)" }}
-      title={name}
-      className="inline-flex min-w-0 max-w-full items-center gap-2 px-3 py-1.5 rounded-lg border text-xs hover:border-[var(--w-border-strong)] transition-colors"
+      className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs hover:border-[var(--w-border-strong)] transition-colors"
     >
       <Download size={13} className="w-muted" />
-      <span className="font-medium truncate">{busy ? "Fetching…" : name}</span>
-      <span className="w-muted w-mono shrink-0">{formatBytes(bytes)}</span>
+      <span className="font-medium">{busy ? "Fetching…" : name}</span>
+      <span className="w-muted w-mono">{formatBytes(bytes)}</span>
     </a>
   );
 }
@@ -1062,7 +1049,7 @@ function SchemaFormCard({
   );
 }
 
-function ApprovalPreview({ approval, workspace, workspaceShown }: { approval: PendingApproval; workspace: string; workspaceShown?: boolean }) {
+function ApprovalPreview({ approval, workspace }: { approval: PendingApproval; workspace: string }) {
   const args = approval.args;
   const diff = useMemo(() => args && typeof args === "object"
     ? buildEditInlineDiff(args as Record<string, unknown>, undefined, true) : null, [args]);
@@ -1072,7 +1059,7 @@ function ApprovalPreview({ approval, workspace, workspaceShown }: { approval: Pe
       : Array.isArray(args.command) ? JSON.stringify(args.command) : "";
     if (cmd) return <div className="w-approval-edit" role="region" aria-label="Proposed command">
       <pre tabIndex={0} className="w-approval-code w-mono whitespace-pre-wrap p-2.5">{cmd}</pre>
-      {"cwd" in args && typeof args.cwd === "string" && (!workspaceShown || args.cwd !== workspace) && <div className="px-2 pb-2 w-muted">{args.cwd}</div>}
+      {"cwd" in args && typeof args.cwd === "string" && <div className="px-2 pb-2 w-muted">{args.cwd}</div>}
     </div>;
   }
   if (!diff) return null;
@@ -1147,21 +1134,12 @@ function RetryTurn({ session, events }: { session: SessionSummary; events: Event
   </div>;
 }
 
-export function ApprovalDock({
-  session,
-  approvals,
-  standalone,
-}: {
-  session: SessionSummary;
-  approvals: PendingApproval[];
-  standalone?: boolean;
-}) {
+export function ApprovalDock({ session, approvals, standalone }: { session: SessionSummary; approvals: PendingApproval[]; standalone?: boolean }) {
   const [error, setError] = useState("");
   const { resolveApproval, showToast } = useStore();
   const [denyNoteId, setDenyNoteId] = useState<string | null>(null);
   const [denyReason, setDenyReason] = useState("");
   const [rawOpenId, setRawOpenId] = useState<string | null>(null);
-  const [moreId, setMoreId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   if (approvals.length === 0) return null;
@@ -1181,13 +1159,13 @@ export function ApprovalDock({
   };
 
   const hasInteractiveOnly = approvals.every(
-    (a) => a.prompt_kind && a.prompt_kind.kind !== "tool_permission",
+    (a) => a.prompt_kind && a.prompt_kind.kind !== "tool_permission"
   );
 
   return (
     <div
       id={standalone ? undefined : "approval-dock"}
-      className={standalone ? "wi-review-dock" : "px-4 py-2.5 space-y-2 border-t shrink-0"}
+      className="px-4 py-2.5 space-y-2 border-t shrink-0"
       style={{
         borderColor: hasInteractiveOnly ? "var(--w-accent-border)" : "var(--w-amber-border)",
         background: hasInteractiveOnly ? "var(--w-accent-soft)" : "var(--w-amber-soft)",
@@ -1196,18 +1174,13 @@ export function ApprovalDock({
       {error && <p role="alert">{error}</p>}
       {approvals.map((a) => {
         const pk = a.prompt_kind;
-        const cmd = a.args && typeof a.args === "object" && "command" in a.args ? a.args.command : null;
-        const repeatsCommand =
-          typeof cmd === "string" &&
-          cmd.length > 0 &&
-          (a.summary === cmd || a.summary === "Run shell command: " + cmd);
         const borderCol =
           pk && pk.kind !== "tool_permission" ? "var(--w-accent-border)" : "var(--w-amber-border)";
 
         return (
           <div
             key={a.approval_id}
-            className={standalone ? "space-y-3" : "max-w-[760px] mx-auto rounded-lg border p-3 space-y-2"}
+            className="max-w-[760px] mx-auto rounded-lg border p-3 space-y-2"
             style={{ background: "var(--w-bg-panel)", borderColor: borderCol }}
           >
             {pk?.kind === "questions" ? (
@@ -1239,12 +1212,9 @@ export function ApprovalDock({
                     <ShieldAlert size={15} style={{ color: "var(--w-amber)", marginTop: 2, flexShrink: 0 }} />
                     <div className="min-w-0">
                       <div className="text-xs font-semibold">
-                        {standalone ? "Permission for " : "Approval requested · "}
-                        <span className="w-mono">{a.tool}</span>
+                        Approval requested · <span className="w-mono">{a.tool}</span>
                       </div>
-                      {!repeatsCommand && (
-                        <div className="text-xs w-text-secondary break-words">{a.summary}</div>
-                      )}
+                      <div className="text-xs w-text-secondary break-words">{a.summary}</div>
                     </div>
                   </div>
                   <button
@@ -1256,11 +1226,7 @@ export function ApprovalDock({
                   </button>
                 </div>
 
-                <ApprovalPreview
-                  approval={a}
-                  workspace={session.workspace_path}
-                  workspaceShown={standalone}
-                />
+                <ApprovalPreview approval={a} workspace={session.workspace_path} />
                 {rawOpenId === a.approval_id && (
                   <pre
                     className="text-[11.5px] w-mono p-2.5 rounded whitespace-pre-wrap [overflow-wrap:anywhere] overflow-auto max-h-40 border"
@@ -1286,23 +1252,15 @@ export function ApprovalDock({
                       className="w-input h-7 text-xs flex-1"
                       autoFocus
                     />
-                    <button
-                      type="submit"
-                      disabled={busyId === a.approval_id}
-                      className="w-btn w-btn-danger w-btn-sm"
-                    >
+                    <button type="submit" disabled={busyId === a.approval_id} className="w-btn w-btn-danger w-btn-sm">
                       Deny
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setDenyNoteId(null)}
-                      className="w-btn w-btn-ghost w-btn-sm"
-                    >
+                    <button type="button" onClick={() => setDenyNoteId(null)} className="w-btn w-btn-ghost w-btn-sm">
                       Cancel
                     </button>
                   </form>
                 ) : (
-                  <div className="flex items-center gap-1.5 flex-wrap wi-review-actions">
+                  <div className="flex items-center gap-1.5 flex-wrap">
                     <button
                       type="button"
                       disabled={busyId === a.approval_id}
@@ -1314,41 +1272,27 @@ export function ApprovalDock({
                     <button
                       type="button"
                       disabled={busyId === a.approval_id}
+                      onClick={() => act(a.approval_id, { type: "allow_session" })}
+                      className="w-btn w-btn-sm"
+                    >
+                      Allow for session
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId === a.approval_id}
                       onClick={() => act(a.approval_id, { type: "deny", reason: null })}
                       className="w-btn w-btn-danger w-btn-sm"
                     >
                       Deny
                     </button>
-                    {standalone && (
-                      <button
-                        type="button"
-                        className="w-btn w-btn-ghost w-btn-sm"
-                        aria-expanded={moreId === a.approval_id}
-                        onClick={() => setMoreId(moreId === a.approval_id ? null : a.approval_id)}
-                      >
-                        {moreId === a.approval_id ? "Less" : "More…"}
-                      </button>
-                    )}
-                    {(!standalone || moreId === a.approval_id) && (
-                      <div className={"flex items-center gap-1.5 flex-wrap" + (standalone ? " w-full" : "")}>
-                        <button
-                          type="button"
-                          disabled={busyId === a.approval_id}
-                          onClick={() => act(a.approval_id, { type: "allow_session" })}
-                          className="w-btn w-btn-sm"
-                        >
-                          Allow for session
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyId === a.approval_id}
-                          onClick={() => setDenyNoteId(a.approval_id)}
-                          className="w-btn w-btn-ghost w-btn-sm"
-                        >
-                          Deny with note…
-                        </button>
-                      </div>
-                    )}
+                    <button
+                      type="button"
+                      disabled={busyId === a.approval_id}
+                      onClick={() => setDenyNoteId(a.approval_id)}
+                      className="w-btn w-btn-ghost w-btn-sm"
+                    >
+                      Deny with note…
+                    </button>
                   </div>
                 )}
               </>
@@ -1360,197 +1304,8 @@ export function ApprovalDock({
   );
 }
 
-// An envelope can offer its sender's own app. Free-form host names,
-// arbitrary Markdown from other sessions and earlier turns aren't proof.
-function workerOffer(item: TimelineBlock): WorkerOffer | undefined {
-  if (item.kind !== "envelope" || item.direction !== "received" || !item.source?.session_id) return;
-  const ref = references(item.body).at(-1);
-  if (ref?.kind === "worker-app" && ref.id === item.source.session_id && ref.port)
-    return { sid: ref.id, node: item.source.node, port: ref.port };
-}
-
-// Keep the underlying events intact for search and the full session view.
-function chatBlocks(
-  original: TimelineBlock[],
-  portals: Portal[],
-  sid: string,
-  resolve: ReturnType<typeof usePortals>["localDestination"],
-  questionKey?: string,
-) {
-  const items = compactInvitations(original);
-  // A continuing turn can scroll the question and choices out of sight.
-  // Keep it next to the composer until answered, grouping the intervening
-  // activity together. Full session and search retain original chronology.
-  if (questionKey && items.at(-1)?.key !== questionKey) {
-    const index = items.findIndex(item => item.key === questionKey);
-    if (index >= 0) items.push(...items.splice(index, 1));
-  }
-  type ChatBlock =
-    | TimelineBlock
-    | { key: string; kind: "worker-app"; sid: string; node: string; port: number }
-    | { key: string; kind: "portal"; portal: Portal; updated?: boolean }
-    | { key: string; kind: "activity"; count: number; failed: number };
-  const out: ChatBlock[] = [];
-  // A failed probe followed by more successful work belongs in the
-  // activity summary. Keep the last failure expanded if work stops there.
-  // Never group across a message, notice, or other visible event.
-  const earlierFailures = new Set<string>();
-  let laterSuccess = false;
-  for (let i = items.length - 1; i >= 0; i--) {
-    const item = items[i];
-    if (item.kind === "tool") {
-      if (item.isError && laterSuccess) earlierFailures.add(item.key);
-      if (!item.isError && item.finishedAtMs != null) laterSuccess = true;
-    } else if (item.kind === "explore_cluster") {
-      if (item.tools.some(t => t.finishedAtMs != null)) laterSuccess = true;
-    } else if (item.kind !== "reasoning") laterSuccess = false;
-  }
-  const lastMention = new Map<string, string>();
-  const offers = new Map<string, Extract<ChatBlock, { kind: "worker-app" }>>();
-  const offered = new Map<string, string>();
-  const inline = new Map<string, string>();
-  const current: WorkerOffer[] = [];
-  let request: ReturnType<typeof sentReport>;
-  const replies = new Map<string, NonNullable<typeof request>>();
-  for (const item of items) {
-    if (item.kind === "user") {
-      request = sentReport(item.text);
-      current.length = 0;
-    }
-    const offer = workerOffer(item);
-    if (offer) {
-      current.push(offer);
-      const key = offer.sid + ":" + offer.port;
-      offered.set(key, item.key);
-      offers.set(item.key, { key: "offer:" + key, kind: "worker-app", ...offer });
-    }
-    if (item.kind !== "assistant") continue;
-    if (current.length) {
-      // Use the same host resolution for display and click. The lead's
-      // repeated address replaces the offer only when it resolves uniquely.
-      inline.set(
-        item.key,
-        renderMarkdownHtml(item.text, (uri) => {
-          const dest = resolve(sid, uri, item.text, current);
-          if (dest?.kind !== "worker") return;
-          const id = dest.worker.session_id;
-          offered.delete(id + ":" + dest.port);
-          for (const p of portals)
-            if (p.session_id === id && p.app_port === dest.port) lastMention.set(p.id, item.key);
-          return dest.worker.owner_name;
-        }),
-      );
-    }
-    if (request) {
-      lastMention.set(request.id, item.key);
-      replies.set(item.key, request);
-    }
-    for (const link of references(item.text)) {
-      if (isApp(link)) lastMention.set(link.id, item.key);
-      else if (link.kind === "worker-app") {
-        offered.delete(link.id + ":" + link.port);
-        for (const p of portals)
-          if (p.session_id === link.id && p.app_port === link.port) lastMention.set(p.id, item.key);
-      }
-    }
-  }
-  // Keep exactly one live result, anchored to the latest reply about its
-  // app. Every earlier link still reopens the same view.
-  const pending: Portal[] = [];
-  const live = new Map<string, Portal[]>();
-  for (const p of portals.slice().reverse()) {
-    const key = p.session_id + ":" + p.app_port;
-    const at = lastMention.get(p.id) || offered.get(key);
-    offered.delete(key);
-    if (!at) pending.push(p);
-    // Keep the device picker available while the selected view is loading.
-    // A report from a different device must never supply the selected view's data.
-    else if (
-      !lastMention.has(p.id) ||
-      replies.get(at)?.id === p.id ||
-      p.report ||
-      p.component ||
-      p.views?.some((view) => view.report) ||
-      portalStatus(p).tone === "warn"
-    ) {
-      const list = live.get(at) || [];
-      list.push(p);
-      live.set(at, list);
-    }
-  }
-  const addPortal = () => {
-    const portal = pending.shift()!;
-    out.push({ key: portal.id, kind: "portal", portal });
-  };
-  for (const item of items) {
-    if (item.kind === "user") {
-      while (pending.length && pending[0].created_at_ms < item.timestampMs) addPortal();
-    }
-    if (
-      item.kind === "reasoning" ||
-      item.kind === "explore_cluster" ||
-      item.kind === "envelope" ||
-      (item.kind === "tool" && (!item.isError || earlierFailures.has(item.key)))
-    ) {
-      const count = item.kind === "explore_cluster" ? item.tools.length : 1;
-      const failed = item.kind === "tool" && item.isError ? 1 : 0;
-      const prev = out.at(-1);
-      if (prev?.kind === "activity") {
-        prev.count += count;
-        prev.failed += failed;
-      } else out.push({ kind: "activity", key: item.key, count, failed });
-    } else if (item.kind === "assistant" && inline.has(item.key)) {
-      out.push({ ...item, linkedHtml: inline.get(item.key) });
-    } else out.push(item);
-    const offer = offers.get(item.key);
-    if (offer && offered.get(offer.sid + ":" + offer.port) === item.key) out.push(offer);
-    for (const portal of live.get(item.key) || []) {
-      const sent = replies.get(item.key);
-      const updated =
-        sent?.id === portal.id &&
-        sent.view === portal.viewer?.view_id &&
-        sent.version < portal.version &&
-        !!portal.report;
-      out.push({ key: portal.id, kind: "portal", portal, updated });
-    }
-  }
-  while (pending.length) addPortal();
-  return out;
-}
-
-const readingPositions = new Map<string, number>();
-
-function SuggestedReplies({ session, options }: { session: SessionSummary; options: string[] }) {
-  const { sendPrompt, showToast } = useStore();
-  const [sending, setSending] = useState<number | null>(null);
-  const answer = async (index: number) => {
-    if (sending !== null) return;
-    setSending(index);
-    try {
-      // Send only the visible answer to the asking session. Leave the
-      // operator's draft, files, queue mode and approval decisions alone.
-      await sendPrompt(session.session_id, options[index], session.state === "running" ? "steer" : "follow_up");
-    } catch (error) {
-      setSending(null);
-      showToast((error as Error).message || "Couldn’t send your reply.");
-    }
-  };
-  return (
-    <div className="wc-suggestions" role="group" aria-label={`Reply to ${agentName(session.driver)}`}>
-      {options.map((label, index) => (
-        <button key={index} className="wc-outline" type="button" disabled={sending !== null} onClick={() => void answer(index)}>
-          <span>{label}</span>
-          {sending === index ? <Loader2 className="animate-spin" size={14}/> : <CornerDownRight size={14}/>}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-export function Timeline({ compactMobile = false, chat = false }: { compactMobile?: boolean; chat?:boolean }) {
-  const { portals, open, show, goSession, direct, openLink, openLocal, localDestination, openChatLocal, openWorkerApp, lead, home } = usePortals();
+export function Timeline({ compactMobile = false }: { compactMobile?: boolean }) {
   const {
-    setPaletteOpen,
     activeSession,
     sessions,
     eventsBySession,
@@ -1565,8 +1320,7 @@ export function Timeline({ compactMobile = false, chat = false }: { compactMobil
   } = useStore();
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const positionKey = (chat ? "chat:" : "full:") + activeSession?.session_id;
-  const [pinnedBottom, setPinnedBottom] = useState(() => !readingPositions.has(positionKey));
+  const [pinnedBottom, setPinnedBottom] = useState(true);
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
   const [toolTabByKey, setToolTabByKey] = useState<Record<string, "output" | "input">>({});
   const [lightbox, setLightbox] = useState<{ url: string; name: string } | null>(null);
@@ -1585,20 +1339,7 @@ export function Timeline({ compactMobile = false, chat = false }: { compactMobil
   const toolDeltas = toolDeltasBySession.get(sessionId);
   const approvals = approvalsBySession.get(sessionId) || [];
 
-  const items = useMemo(() => buildTimelineBlocks(events), [events]);
-  // Any operator reply (including one on another device) retires the choices.
-  const lastQuestionOrReply = chat && !threadSearchOpen && !activeSession?.archived_at_ms &&
-    (activeSession?.state === "running" || activeSession?.state === "idle")
-      ? items.findLast(b => b.kind === "user" || (b.kind === "assistant" && b.suggestions))
-      : undefined;
-  const questionKey = lastQuestionOrReply?.kind === "assistant" ? lastQuestionOrReply.key : undefined;
-  const blocks = useMemo(() => chat && !threadSearchOpen
-    ? chatBlocks(
-        items,
-        portals.filter(p => p.session_id === sessionId || sessions.get(p.session_id)?.parent_session_id === sessionId),
-        sessionId, localDestination, questionKey,
-      )
-    : items, [chat, threadSearchOpen, items, portals, sessionId, sessions, lead, questionKey]);
+  const blocks = useMemo(() => buildTimelineBlocks(events), [events]);
   const failure = activeSession?.state === "failed" ? blocks.findLast(b => b.kind === "error") : null;
   const usage = useMemo(() => computeSessionUsage(events, activeSession), [events, activeSession]);
   const childRows = useMemo(
@@ -1633,40 +1374,19 @@ export function Timeline({ compactMobile = false, chat = false }: { compactMobil
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [events.length, blocks.length, toolDeltas, pinnedBottom, sessionId]);
+  }, [events.length, toolDeltas, pinnedBottom, sessionId]);
 
-  // A portal can change height without adding a transcript event. Keep the
-  // latest message visible through that change or a mobile keyboard resize.
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!chat || !el || !pinnedBottom) return;
-    const observer = new ResizeObserver(() => { el.scrollTop = el.scrollHeight; });
-    observer.observe(el);
-    const content = el.querySelector(".wc-messages");
-    if (content) observer.observe(content);
-    return () => observer.disconnect();
-  }, [chat, pinnedBottom, sessionId]);
-
-  useLayoutEffect(() => {
-    const last = readingPositions.get(positionKey);
-    const el = scrollRef.current;
-    if (last != null && el) el.scrollTop = last;
-    setPinnedBottom(last == null);
+    setPinnedBottom(true);
     setExpandedKeys(new Set());
     setToolTabByKey({});
-  }, [positionKey]);
+  }, [sessionId]);
 
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (!el.clientHeight) return;
     setPinnedBottom(dist < 64);
-    readingPositions.delete(positionKey);
-    if (dist >= 64) {
-      readingPositions.set(positionKey, el.scrollTop);
-      if (readingPositions.size > 80) readingPositions.delete(readingPositions.keys().next().value!);
-    }
   };
 
   const toggleExpand = (key: string) => {
@@ -1679,28 +1399,6 @@ export function Timeline({ compactMobile = false, chat = false }: { compactMobil
   };
 
   const handleProseClick = async (e: React.MouseEvent) => {
-    const anchor = (e.target as HTMLElement)?.closest<HTMLElement>("button[data-loopback],a[href]");
-    const uri = anchor?.dataset.loopback || anchor?.getAttribute("href");
-    const replyKey = uri && anchor?.closest<HTMLElement>("[data-reply]")?.dataset.reply;
-    if (uri) {
-      const index = items.findIndex((item) => item.key === replyKey);
-      const reply = items[index];
-      const offers: WorkerOffer[] = [];
-      for (let i = index - 1; i >= 0 && items[i].kind !== "user"; --i) {
-        const offer = workerOffer(items[i]);
-        if (offer) offers.push(offer);
-      }
-      if (openChatLocal(sessionId, uri, e.shiftKey, reply?.kind === "assistant" ? reply.text : "", offers)) {
-        e.preventDefault();
-        return;
-      }
-    }
-    const live = (e.target as HTMLElement)?.closest<HTMLButtonElement>("button[data-live][data-target]");
-    if (live) {
-      if (live.dataset.live === "worker-app") openWorkerApp(live.dataset.target!, Number(live.dataset.port), e.shiftKey);
-      else openLink(live.dataset.live!, live.dataset.target!, e.shiftKey);
-      return;
-    }
     const target = (e.target as HTMLElement)?.closest("[data-copy-code]") as HTMLElement | null;
     if (!target) return;
     const encoded = target.getAttribute("data-copy-code");
@@ -1716,18 +1414,7 @@ export function Timeline({ compactMobile = false, chat = false }: { compactMobil
 
   if (!activeSession) return null;
 
-  const workers = chat && !direct ? [...sessions.values()].filter(s =>
-    s.thread_id === activeSession.thread_id && s.session_id !== sessionId && !s.archived_at_ms && s.state !== "moved" &&
-    !items.some(item => item.kind==="assistant" && item.text.includes("](wisp://session/"+s.session_id+")"))
-  ) : [];
-  const parentId = direct && activeSession.parent_session_id;
-  const parent = parentId ? sessions.get(parentId) : undefined;
-  const initial = parentId && items.find(item=>item.kind==="user");
-  const brief = parentId && `\n\n[Delegated by Wisp] When finished or blocked, use wisp_send once with target_session="${parentId}" to report your result or blocker to the lead. Keep it brief. Omit secrets and private data. Do not attach the workspace.`;
-  const delegation = brief && initial && "text" in initial &&
-    [brief + " For a running web app include app_port in wisp_send.", brief].find((suffix) => initial.text.endsWith(suffix));
-  const lastReply = workers.length ? blocks.findLast(b=>b.kind==="assistant" && b.showHeader) : null;
-  const driverLabel = chat ? agentName(activeSession.driver) : driverShortTag(activeSession.driver);
+  const driverLabel = driverShortTag(activeSession.driver);
   const driverDesc = getPeerDrivers(activeSession.owner_node).find((d) => d.name === activeSession.driver) || null;
   const displayModel = activeSession.model ? formatModelDisplay(driverDesc, activeSession.model) : null;
 
@@ -1771,16 +1458,8 @@ export function Timeline({ compactMobile = false, chat = false }: { compactMobil
           onClick={handleProseClick}
           className={`flex-1 overflow-y-auto ${compactMobile ? "px-3.5 py-4" : "px-6 py-6"}`}
         >
-        <div className={chat ? "wc-messages" : "max-w-[760px] mx-auto space-y-4"}>
-          {chat && blocks.length === 0 && <div className="wc-empty-chat">
-            <Avatar driver={activeSession.driver}/>
-            <h2>{driverLabel} <span>@{activeSession.owner_name}</span></h2>
-            {direct ? <p>Messages here go directly to {driverLabel} on @{activeSession.owner_name}.</p> : <>
-              <p>Ask me to work across your projects or connect an app.</p>
-              <button className="wc-soft" onClick={() => open({kind:"new"})}><PortalGlyph size={16}/>Open a portal</button>
-            </>}
-          </div>}
-          {!chat && blocks.length === 0 && (
+        <div className="max-w-[760px] mx-auto space-y-4">
+          {blocks.length === 0 && (
             <div className="py-16 text-center space-y-2">
               <div className="text-[14.5px] font-semibold tracking-[-0.01em]">{activeSession.title}</div>
               <div className="text-xs w-muted">
@@ -1793,37 +1472,8 @@ export function Timeline({ compactMobile = false, chat = false }: { compactMobil
             const dimmed = matchingKeys !== null && !matchingKeys.has(b.key);
             const dimStyle = dimmed ? { opacity: 0.25 } : undefined;
 
-            if (b.kind === "worker-app") {
-              const worker = sessions.get(b.sid);
-              if (worker?.owner_node !== b.node || worker?.parent_session_id !== sessionId || worker.archived_at_ms || worker.state === "moved") return null;
-              return <button key={b.key} className="wc-soft wi-offer" onClick={(e) => openWorkerApp(b.sid, b.port, e.shiftKey)}>
-                <PortalGlyph size={16}/>Open app <span>@{worker.owner_name} · :{b.port}</span><ChevronRight size={14}/>
-              </button>;
-            }
-            if (b.kind === "portal") return <PortalCard key={b.key} portal={b.portal} updated={b.updated}/>;
-            if (b.kind === "activity") return <button type="button" key={b.key} className="wc-activity" onClick={() => goSession(activeSession, true)}>
-              {b.count === 1 ? "View activity" : `${b.count} steps`}
-              {b.failed > 0 && ` · ${b.failed} failed`}<ChevronRight size={13}/>
-            </button>;
-
             /* User prompt card + rendered attached image thumbnails */
             if (b.kind === "user") {
-              // Only collapse our exact appended routing instruction, and
-              // only on a delegated session's first message. Full sessions
-              // always have the original prompt and the complete activity.
-              if (initial===b && delegation && b.text.endsWith(delegation) && !b.attachments.length) {
-                return <div className="wl-brief" key={b.key} style={dimStyle}>
-                  {parent ? <button onClick={()=>parent.session_id===lead?.session_id ? home() : goSession(parent)}>
-                    <Avatar driver={parent.driver}/>From {agentName(parent.driver)} @{parent.owner_name}<ChevronRight size={13}/>
-                  </button>:<small>Delegated task</small>}
-                  <p>{b.text.slice(0,-delegation.length)}</p>
-                </div>;
-              }
-              const [message, context] = chat ? b.text.split(CONTEXT_PREFIX, 2) : [b.text];
-              const sent = context && sentReport(b.text);
-              const source = context?.match(/^Portal (.+?) \(portal_[\w-]+\) on /)?.[1]
-                || context?.match(/^Session (.+?) · /)?.[1]
-                || context?.match(/^Terminal (.+?) on @/)?.[1];
               return (
                 <div
                   key={b.key}
@@ -1832,25 +1482,25 @@ export function Timeline({ compactMobile = false, chat = false }: { compactMobil
                     background: "var(--w-bg-elev)",
                     borderColor: "var(--w-border)",
                   }}
-                  className={chat ? "wc-bubble" : "rounded-lg border px-4 py-3 space-y-2"}
+                  className="rounded-lg border px-4 py-3 space-y-2"
                 >
-                  {!chat && <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                  <div className="flex items-center justify-between gap-2 text-[11.5px]">
                     <span className="font-medium w-muted">{b.sourceLabel || "you"}</span>
                     <span className="w-mono w-muted text-[11px]">{formatTime(b.timestampMs)}</span>
-                  </div>}
+                  </div>
                   {b.attachments.length > 0 && (
                     <div className="flex items-center gap-2 flex-wrap">
-                      {b.attachments.map((att, index) =>
-                        inlineImage(att.mime) ? (
+                      {b.attachments.map((att) =>
+                        att.mime.startsWith("image/") ? (
                           <BlobImageThumb
-                            key={`${att.blob_hash}-${index}`}
+                            key={att.blob_hash}
                             attachment={att}
                             ownerNode={activeSession.owner_node}
                             onOpen={(url, name) => setLightbox({ url, name })}
                           />
                         ) : (
                           <ArtifactLink
-                            key={`${att.blob_hash}-${index}`}
+                            key={att.blob_hash}
                             name={att.name}
                             blobHash={att.blob_hash}
                             mime={att.mime}
@@ -1863,17 +1513,8 @@ export function Timeline({ compactMobile = false, chat = false }: { compactMobil
                   )}
                   {b.text && (
                     <div className="text-[14px] leading-[1.6] whitespace-pre-wrap break-words">
-                      {message}
+                      {b.text}
                     </div>
-                  )}
-                  {context && (
-                    <details className="wc-attached">
-                      <summary>
-                        Attached context{source && " · " + source}{sent && " · " + sent.device}
-                        {sent && <span className="wi-observation">{sent.detail || sent.title}</span>}
-                      </summary>
-                      <div>{context}</div>
-                    </details>
                   )}
                 </div>
               );
@@ -1881,19 +1522,9 @@ export function Timeline({ compactMobile = false, chat = false }: { compactMobil
 
             /* Left-aligned editorial assistant response */
             if (b.kind === "assistant") {
-              const choices = b.key === questionKey ? b.suggestions : undefined;
-              const suffix = choices?.map(label => "\n- " + label).join("");
-              const question = suffix && b.text.endsWith(suffix) ? b.text.slice(0, -suffix.length) : null;
               return (
                 <div key={b.key} style={dimStyle} className="space-y-1.5 pt-0.5">
-                  {chat && b.showHeader && <div className="wc-author">
-                    <button onClick={() => direct ? goSession(activeSession, true) : open({kind:"lead"})}><Avatar driver={activeSession.driver}/>{driverLabel}</button>
-                    {b===lastReply && <><i className="wc-divider"/><button onClick={() => workers.length===1 ? goSession(workers[0]) : setPaletteOpen(true)}>
-                      <span className="wc-av-stack">{workers.slice(0,3).map(w => <Avatar key={w.session_id} driver={w.driver}/>)}</span>
-                      <span className="truncate">{workers.length === 1 ? workers[0].title : `${workers.length} sessions`}</span><ChevronRight size={12}/>
-                    </button></>}
-                  </div>}
-                  {!chat && b.showHeader && (
+                  {b.showHeader && (
                     <div className="flex items-center justify-between gap-2 text-[11.5px]">
                       <span className="font-semibold w-text-secondary tracking-[-0.005em]">
                         {driverLabel}
@@ -1903,10 +1534,8 @@ export function Timeline({ compactMobile = false, chat = false }: { compactMobil
                   )}
                   <div
                     className="w-prose"
-                    data-reply={b.key}
-                    dangerouslySetInnerHTML={{ __html: question ? renderMarkdownHtml(question) : b.linkedHtml ?? renderMarkdownHtml(b.text) }}
+                    dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(b.text) }}
                   />
-                  {question && choices && <SuggestedReplies key={sessionId + b.key} session={activeSession} options={choices}/>}
                 </div>
               );
             }
@@ -2439,14 +2068,11 @@ export function Timeline({ compactMobile = false, chat = false }: { compactMobil
             }
 
             if (b.kind === "port") {
-              const preview = () => {
-                openLocal(sessionId, "localhost:" + b.port);
-              };
               return (
                 <button
                   key={b.key}
                   type="button"
-                  onClick={preview}
+                  onClick={() => openWorkbench("preview")}
                   style={{
                     ...dimStyle,
                     background: "var(--w-accent-soft)",
@@ -2494,7 +2120,7 @@ export function Timeline({ compactMobile = false, chat = false }: { compactMobil
           })}
 
           {/* Linked child sessions card strip */}
-          {!chat && childRows.filter((c) => c.kind === "linked").length > 0 && (
+          {childRows.filter((c) => c.kind === "linked").length > 0 && (
             <div className="pt-2 space-y-2">
               <div className="text-[10.5px] uppercase tracking-[0.07em] w-muted font-semibold">
                 Linked Sessions
@@ -2550,7 +2176,7 @@ export function Timeline({ compactMobile = false, chat = false }: { compactMobil
           )}
 
           {/* Calm Run Receipt Footer */}
-          {!chat && usage.turns > 0 && activeSession.state !== "running" && (
+          {usage.turns > 0 && activeSession.state !== "running" && (
             <div
               className="flex items-center justify-between gap-2 pt-3 mt-2 border-t text-[11px] w-mono w-muted"
               style={{ borderColor: "var(--w-border)" }}

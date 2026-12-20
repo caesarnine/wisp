@@ -71,8 +71,6 @@ impl Supervisor {
             None => target.to_string(),
         };
         let deleted = self.store.delete_peer(&resolved_id)?;
-        self.portals.forget_peer(&resolved_id);
-        self.terminals.forget_peer(&resolved_id, false);
         self.online_peers.write().await.remove(&resolved_id);
         self.client_subscribers.lock().await.remove(&resolved_id);
         if let Some(net) = self.net.read().await.clone() {

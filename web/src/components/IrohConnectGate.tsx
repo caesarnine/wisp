@@ -87,7 +87,7 @@ export function IrohConnectGate() {
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center p-4 w-backdrop">
         <div
-          className="w-full max-w-md max-h-full overflow-y-auto rounded-xl border p-5 space-y-4"
+          className="w-full max-w-md rounded-xl border p-5 space-y-4"
           style={{
             background: "var(--w-bg-panel)",
             borderColor: "var(--w-border-strong)",
@@ -99,7 +99,7 @@ export function IrohConnectGate() {
               <WispLogo size={24} />
               <div>
                 <div className="text-sm font-semibold">Pair with @{pendingTicket.node_name}</div>
-                <div className="text-xs w-muted">Check the machine and permissions before connecting.</div>
+                <div className="text-xs w-muted">Direct browser-to-machine Iroh link</div>
               </div>
             </div>
             <button
@@ -153,13 +153,13 @@ export function IrohConnectGate() {
             <Lock size={14} className="shrink-0 mt-0.5 w-muted" />
             <div className="w-muted space-y-1">
               <p>
-                This browser connects to{" "}
-                <strong className="text-[var(--w-text)]">@{pendingTicket.node_name}</strong>{" "}
-                over an end-to-end encrypted Iroh connection.
+                Traffic is end-to-end TLS 1.3 encrypted directly between this browser and{" "}
+                <strong className="text-[var(--w-text)]">@{pendingTicket.node_name}</strong> over
+                Iroh relays. This static page has no backend and never sees your code or keys.
               </p>
               <p>
-                Pair only a device you trust. This browser can access the sessions allowed by
-                the machine. Revoke access with <code>wisp peers --revoke &lt;id&gt;</code>.
+                Trust model: like any static web app, verify the open-source build or self-host on
+                your own domain.
               </p>
             </div>
           </div>
@@ -169,7 +169,6 @@ export function IrohConnectGate() {
               type="text"
               value={deviceLabel}
               onChange={(e) => setDeviceLabel(e.target.value)}
-              aria-label="Device label"
               placeholder="Device label (optional, e.g. iPhone or Work Mac)"
               className="w-input h-8 text-xs"
             />
@@ -180,7 +179,7 @@ export function IrohConnectGate() {
                 onChange={(e) => setEphemeral(e.target.checked)}
                 className="accent-[var(--w-accent)]"
               />
-              <span>Keep the key in memory only on this device</span>
+              <span>Ephemeral RAM-only key (don&apos;t save key in this browser)</span>
             </label>
           </div>
 
@@ -229,7 +228,7 @@ export function IrohConnectGate() {
       >
         <div className="flex items-center gap-2.5 text-xs w-muted">
           <WispLogo size={22} />
-          <span>Starting Wisp…</span>
+          <span>Starting browser Iroh engine…</span>
         </div>
       </div>
     );
@@ -244,7 +243,7 @@ export function IrohConnectGate() {
     >
       <form
         onSubmit={handleManualSubmit}
-        className="w-full max-w-md max-h-full overflow-y-auto rounded-xl border p-6 space-y-5"
+        className="w-full max-w-md rounded-xl border p-6 space-y-5"
         style={{
           background: "var(--w-bg-panel)",
           borderColor: "var(--w-border)",
@@ -254,9 +253,9 @@ export function IrohConnectGate() {
         <div className="flex items-center gap-3">
           <WispLogo size={28} />
           <div>
-            <div className="text-base font-semibold tracking-tight">Connect to Wisp</div>
+            <div className="text-base font-semibold tracking-tight">Wisp · Direct Iroh Web</div>
             <div className="text-xs w-muted">
-              Open your chats, running apps and terminals in this browser.
+              Steer your coding agents directly from any browser — zero server hosting
             </div>
           </div>
         </div>
@@ -267,14 +266,14 @@ export function IrohConnectGate() {
         >
           <div className="font-medium flex items-center gap-1.5">
             <Globe size={13} />
-            <span>Pair a machine</span>
+            <span>How to pair your machine</span>
           </div>
           <ol className="list-decimal list-inside space-y-1 w-muted">
             <li>
               Run <code className="w-mono text-[var(--w-text)]">wisp pair --web</code> on your
-              computer or choose <strong>Pair a phone</strong> in Main chat.
+              computer (or open <strong>Phone &amp; Alerts</strong> in Wisp Desktop).
             </li>
-            <li>Open the one-time link on this device or paste it below.</li>
+            <li>Scan the QR code with your phone or paste the pairing link / ticket below.</li>
           </ol>
         </div>
 
@@ -290,11 +289,9 @@ export function IrohConnectGate() {
               setManualInput(e.target.value);
               setError(null);
             }}
-            placeholder="Paste link or ticket"
+            placeholder="Paste wisp2_… ticket or #join=… link"
             className="w-input text-[16px] md:text-[12.5px] w-mono"
-            autoComplete="off"
-            autoCapitalize="none"
-            spellCheck={false}
+            autoFocus
           />
           <label className="flex items-center gap-2 text-xs w-muted cursor-pointer pt-0.5">
             <input
@@ -303,7 +300,7 @@ export function IrohConnectGate() {
               onChange={(e) => setEphemeral(e.target.checked)}
               className="accent-[var(--w-accent)]"
             />
-            <span>Keep the key in memory only on this device</span>
+            <span>Use ephemeral RAM-only key on this device</span>
           </label>
         </div>
 
@@ -322,12 +319,12 @@ export function IrohConnectGate() {
           className="w-btn w-btn-primary w-full h-9"
         >
           <Lock size={13} />
-          <span>Review pairing</span>
+          <span>Review &amp; Connect</span>
         </button>
 
         <p className="text-[11px] w-muted leading-relaxed text-center">
-          Keep your pairing link private. Your browser connects to your machine over an
-          end-to-end encrypted Iroh connection.
+          End-to-end TLS 1.3 encrypted over Iroh. Static HTML + WebAssembly only — no backend
+          receives your prompts, diffs, or Ed25519 keys.
         </p>
       </form>
     </div>

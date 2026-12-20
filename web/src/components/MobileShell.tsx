@@ -2,7 +2,6 @@ import { useWork } from "../work/context";
 import { TaskPanel } from "../work/TaskPanel";
 import { Decisions, MachineInfo, Projects, TaskBar } from "../work/Navigation";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Inbox } from "lucide-react";
 import {
   driverShortTag,
   formatEffortLabel,
@@ -20,7 +19,6 @@ import {
   pickDefaultDriver,
 } from "../api";
 import { useStore } from "../store";
-import { ChatReturn, JumpButton } from "../portals/Shared";
 import type { ChildRowItem, InboxBucket, WorkbenchTab } from "../types";
 import {
   buildInboxEntries,
@@ -34,6 +32,7 @@ import { DiffPanel } from "./DiffPanel";
 import {
   Archive,
   ArchiveRestore,
+  ArrowLeft,
   ArrowUp,
   Check,
   ChevronDown,
@@ -683,14 +682,23 @@ export function MobileShell() {
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
   const [configSheetOpen, setConfigSheetOpen] = useState(false);
-  // Jumping away closes the same workbench as desktop, releasing the
-  // terminal writer instead of keeping a hidden second attachment.
-  const toolsSheetTab = workbenchOpen && activeSession ? workbenchTab : null;
+  const [toolsSheetTab, setToolsSheetTab] = useState<WorkbenchTab | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+
+  // Sync workbench requests from inside Timeline (e.g. tapping inline subagent cards or file diff pills)
+  // straight into the full-screen Mobile Tools Sheet.
+  useEffect(() => {
+    if (workbenchOpen && activeSession) {
+      setToolsSheetTab(workbenchTab);
+    }
+  }, [workbenchOpen, workbenchTab, inspectTarget, activeSession]);
 
   useEffect(() => {
     setMoreMenuOpen(false);
-  }, [activeSession?.session_id]);
+    if (!activeSession) {
+      setToolsSheetTab(null);
+    }
+  }, [activeSession]);
 
   const filters = useMemo(
     () => ({ query: filterQuery, repo: filterRepo, machine: filterMachine }),
@@ -754,7 +762,7 @@ export function MobileShell() {
       <div className="flex flex-col h-full w-full">
         {/* Single 48px Thread Header (Archive ALWAYS visible!) */}
         <header
-          className="flex items-center justify-between gap-1 px-2 h-12 border-b shrink-0 safe-top"
+          className="flex items-center justify-between gap-1.5 px-2 h-12 border-b shrink-0 safe-top"
           style={{ borderColor: "var(--w-border)", background: "var(--w-bg)" }}
         >
           <button
@@ -766,10 +774,9 @@ export function MobileShell() {
             className="w-btn w-btn-ghost h-10 px-2 shrink-0"
             aria-label="Back to Inbox"
           >
-            <Inbox size={17} />
-            <span className="sr-only">Inbox</span>
+            <ArrowLeft size={16} />
+            <span className="text-xs">Inbox</span>
           </button>
-          <ChatReturn compact />
 
           <div className="flex items-center gap-1.5 min-w-0 flex-1 justify-center">
             <StatusGlyph
@@ -788,7 +795,6 @@ export function MobileShell() {
           </div>
 
           <div className="flex items-center gap-0.5 shrink-0">
-            <JumpButton compact />
             <button
               type="button"
               onClick={() => archiveSession(activeSession.session_id, !isArchived)}
@@ -916,7 +922,7 @@ export function MobileShell() {
             )}
             <button
               type="button"
-              onClick={() => openWorkbench("diff")}
+              onClick={() => setToolsSheetTab("diff")}
               className="w-btn w-btn-xs h-8 px-2.5"
             >
               <FileDiff size={12} />
@@ -932,7 +938,7 @@ export function MobileShell() {
 
         {/* Full-screen Mobile Tools Sheet (Diff | Terminal | Preview | Inspect) */}
         {toolsSheetTab && (
-          <div className="fixed inset-x-0 top-0 z-50 flex flex-col" style={{ background: "var(--w-bg)", height: "var(--wl-height)" }}>
+          <div className="fixed inset-0 z-50 flex flex-col" style={{ background: "var(--w-bg)" }}>
             <div
               className="flex items-center justify-between px-2.5 h-12 border-b shrink-0 safe-top"
               style={{ borderColor: "var(--w-border)", background: "var(--w-bg-elev)" }}
@@ -942,7 +948,7 @@ export function MobileShell() {
                   <button
                     key={t}
                     type="button"
-                    onClick={() => openWorkbench(t)}
+                    onClick={() => { setToolsSheetTab(t); openWorkbench(t); }}
                     className="px-2.5 h-8 rounded-md text-xs font-medium capitalize"
                     style={{
                       background: toolsSheetTab === t ? "var(--w-bg-active)" : "transparent",
@@ -953,10 +959,12 @@ export function MobileShell() {
                   </button>
                 ))}
               </div>
-              <JumpButton compact />
               <button
                 type="button"
-                onClick={closeWorkbench}
+                onClick={() => {
+                  setToolsSheetTab(null);
+                  closeWorkbench();
+                }}
                 className="w-btn w-btn-ghost w-btn-icon w-10 h-10"
                 aria-label="Close tools"
               >
@@ -1008,6 +1016,7 @@ export function MobileShell() {
                     },
                   });
                 }
+                setToolsSheetTab("inspect");
               }}
             />
           ))}
@@ -1027,8 +1036,7 @@ export function MobileShell() {
       >
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <ChatReturn compact />
-            <JumpButton compact />
+            <WispLogo size={22} />
             <span className="text-base font-semibold tracking-tight">
               {viewMode === "machine" ? "Machines" : viewMode === "project" ? "Projects" : "Inbox"}
             </span>
@@ -1219,6 +1227,7 @@ export function MobileShell() {
                                 },
                               });
                             }
+                            setToolsSheetTab("inspect");
                           }}
                         />
                       ))}

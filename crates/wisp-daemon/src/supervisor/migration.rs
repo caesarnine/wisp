@@ -310,8 +310,6 @@ impl Supervisor {
             );
         }
         self.store.begin_move(&target_peer.endpoint_id, &bundle)?;
-        self.portals.forget_session(session_id);
-        self.terminals.forget_session(session_id);
         let mut frozen = bundle.session.clone();
         frozen.state = SessionState::Migrating;
         self.emit_summary_only(frozen, true);

@@ -36,7 +36,7 @@ function updated<T>(old: Map<string, T>, id: string, data?: T) {
 }
 
 export function WorkProvider({ children }: { children: React.ReactNode }) {
-  const { hostPeers, sessions, activeSession, approvalsBySession, transport, transportReady, authRequired, wsConnected, showToast } = useStore();
+  const { hostPeers, sessions, activeSession, approvalsBySession, transport, transportReady, authRequired, wsConnected } = useStore();
   const [machines, setMachines] = useState(new Map<string, Overview>());
   const [errors, setErrors] = useState(new Map<string, string>());
   const [panel, open] = useState<Panel>(null);
@@ -99,19 +99,6 @@ export function WorkProvider({ children }: { children: React.ReactNode }) {
   const pending = useMemo(() => [...sessions.values()].flatMap(session =>
     (approvalsBySession.get(session.session_id) ?? []).map(approval => ({ session, approval }))
   ).sort((a,b) => a.approval.created_at_ms - b.approval.created_at_ms), [sessions, approvalsBySession]);
-  useEffect(() => {
-    const review = (event: Event) => {
-      if (authRequired) return;
-      const id = (event as CustomEvent<string>).detail;
-      if (!pending.some((item) => item.approval.approval_id === id)) {
-        showToast("This request is no longer pending.");
-      } else if (!document.querySelector("dialog[open]")) {
-        open({ kind: "decision", id });
-      }
-    };
-    window.addEventListener("wisp-review", review);
-    return () => window.removeEventListener("wisp-review", review);
-  }, [pending, authRequired, showToast]);
   return <Context.Provider value={{ machines, errors, groups, current, pending, panel, open, refresh }}>
     {children}
   </Context.Provider>;

@@ -23,7 +23,6 @@ mod embedded_web {
 pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
     Router::new()
         .route("/", get(serve_index))
-        .route("/portal/", get(serve_portal_frame))
         .route("/assets/{*path}", get(serve_asset))
         .route("/manifest.webmanifest", get(serve_manifest))
         .route("/sw.js", get(serve_sw))
@@ -278,8 +277,7 @@ async fn remote_auth_middleware(
     // Static UI shell, bundled assets, PWA files, auth endpoints, and per-session MCP bridge handle their own auth
     let exempt = matches!(
         path.as_str(),
-        "/" | "/portal/"
-            | "/manifest.webmanifest"
+        "/" | "/manifest.webmanifest"
             | "/sw.js"
             | "/icon.svg"
             | "/pair-client"
@@ -336,15 +334,6 @@ fn serve_embedded(rel: &str, cache_control: &'static str) -> Response {
 
 async fn serve_index() -> Response {
     serve_embedded("index.html", "no-cache")
-}
-
-async fn serve_portal_frame() -> Response {
-    let mut frame = serve_embedded("portal/index.html", "no-store");
-    frame.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        header::HeaderValue::from_static("sandbox allow-scripts; frame-ancestors 'self'"),
-    );
-    frame
 }
 
 async fn serve_asset(Path(path): Path<String>) -> Response {

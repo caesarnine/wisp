@@ -25,38 +25,6 @@ use wisp_proto::{
     PromptMode, TokenUsage, ToolDeltaStream, new_turn_id,
 };
 
-/// Codex can keep working after asking a question. Only expose suggestions
-/// from a structured, self-contained question whose visible text matches its
-/// choices. Ordinary Markdown lists and blocking approvals stay unchanged.
-pub fn suggested_replies(notification: &Value, text: &str) -> Option<Vec<String>> {
-    let item = notification.pointer("/params/item")?;
-    if notification["method"] != "item/completed"
-        || item["type"] != "agentMessage"
-        || item["delivery"] != "async"
-    {
-        return None;
-    }
-    let [question] = item["questions"].as_array()?.as_slice() else {
-        return None;
-    };
-    let options = question["options"].as_array()?;
-    if !(1..=8).contains(&options.len()) {
-        return None;
-    }
-    let mut visible = question["title"].as_str()?.to_owned();
-    let mut replies = Vec::new();
-    for value in options {
-        let option = value.as_str()?;
-        if option.trim().is_empty() || option.len() > 512 || option.chars().any(char::is_control) {
-            return None;
-        }
-        visible.push_str("\n- ");
-        visible.push_str(option);
-        replies.push(option.to_owned());
-    }
-    (visible == text).then_some(replies)
-}
-
 /// Subprocess adapter driving OpenAI Codex via `codex app-server --listen stdio://` JSON-RPC 2.0.
 pub struct CodexDriver {
     pub binary: String,
@@ -2558,30 +2526,4 @@ fn build_codex_user_input_response(orig_params: &Value, decision: &ApprovalDecis
         }
     }
     json!({ "answers": answers })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn async_chat_choices_are_visible_text_only() {
-        let prompt = "Check staging?\n- Ask the agent\n- Skip";
-        let mut event = json!({"method":"item/completed","params":{"item":{
-            "type":"agentMessage","delivery":"async","text":prompt,
-            "questions":[{"title":"Check staging?","options":["Ask the agent","Skip"]}]
-        }}});
-        assert_eq!(
-            suggested_replies(&event, prompt).unwrap(),
-            ["Ask the agent", "Skip"]
-        );
-        assert!(suggested_replies(&event, "Other text").is_none());
-        event["params"]["item"]["delivery"] = json!("normal");
-        assert!(suggested_replies(&event, prompt).is_none());
-        event["params"]["item"]["delivery"] = json!("async");
-        event["params"]["item"]["questions"][0]["options"][1] = json!("Skip\nMore");
-        assert!(suggested_replies(&event, &format!("{prompt}\nMore")).is_none());
-        event["method"] = json!("item/tool/requestUserInput");
-        assert!(suggested_replies(&event, prompt).is_none());
-    }
 }

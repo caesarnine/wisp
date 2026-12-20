@@ -1,33 +1,5 @@
 use super::*;
 
-fn peer_overview(peer: &PeerInfo) -> Value {
-    let drivers: Vec<_> = peer
-        .drivers
-        .iter()
-        .map(|driver| {
-            json!({
-                "name": driver.name,
-                "health": driver.health,
-                "available": driver.available,
-            })
-        })
-        .collect();
-    json!({
-        "label": peer.label, "endpoint_id": peer.endpoint_id, "role": peer.role,
-        "is_local": peer.is_local, "online": peer.online, "drivers": drivers,
-    })
-}
-
-fn session_overview(session: &SessionSummary) -> Value {
-    json!({
-        "session_id": session.session_id, "title": session.title, "state": session.state,
-        "owner_name": session.owner_name, "owner_node": session.owner_node,
-        "thread_id": session.thread_id, "parent_session_id": session.parent_session_id,
-        "driver": session.driver, "workspace_path": session.workspace_path,
-        "pending_approvals": session.pending_approvals,
-    })
-}
-
 impl Supervisor {
     pub async fn issue_mcp_token(&self, session_id: &str) -> String {
         let mut map = self.mcp_tokens.lock().await;
@@ -129,118 +101,12 @@ impl Supervisor {
             .ok_or_else(|| anyhow!("caller session '{session_id}' not found"))?;
 
         match tool_name {
-            "wisp_terminal" => {
-                use wisp_proto::work::{TerminalCommand, WorkOp};
-                if !caller.policy.can_spawn || !self.is_lead(session_id)? {
-                    bail!("only the selected lead can manage command terminals")
-                }
-                let sid = args["session_id"].as_str().unwrap_or(session_id);
-                let target = self
-                    .list_sessions()?
-                    .into_iter()
-                    .find(|s| {
-                        s.session_id == sid
-                            && s.thread_id == caller.summary.thread_id
-                            && s.archived_at_ms.is_none()
-                    })
-                    .context("select an active session in the same task")?;
-                let terminal_id = || {
-                    args["terminal_id"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .context("terminal_id required")
-                };
-                let command = match args["action"].as_str() {
-                    Some("list") => TerminalCommand::List {
-                        session_id: Some(sid.into()),
-                        agent_id: Some(session_id.into()),
-                    },
-                    Some("start") => TerminalCommand::Start {
-                        session_id: sid.into(),
-                        agent_id: session_id.into(),
-                        name: args["name"].as_str().context("name required")?.into(),
-                        argv: serde_json::from_value(args["argv"].clone())?,
-                    },
-                    Some("read") => TerminalCommand::Read {
-                        session_id: sid.into(),
-                        agent_id: session_id.into(),
-                        terminal_id: terminal_id()?,
-                    },
-                    Some("stop") => TerminalCommand::Stop {
-                        session_id: sid.into(),
-                        agent_id: Some(session_id.into()),
-                        terminal_id: terminal_id()?,
-                    },
-                    _ => bail!("expected list, start, read or stop"),
-                };
-                self.work_on(&target.owner_node, WorkOp::Terminal { command })
-                    .await
-            }
-            "wisp_portal" => {
-                if !caller.policy.can_spawn || !self.is_lead(session_id)? {
-                    bail!("only the selected lead can manage portals");
-                }
-                let mut args = args;
-                let sid = args
-                    .as_object_mut()
-                    .and_then(|a| a.remove("session_id"))
-                    .map(serde_json::from_value::<String>)
-                    .transpose()?
-                    .unwrap_or_else(|| session_id.to_owned());
-                let command = serde_json::from_value(args)?;
-                if sid == session_id {
-                    let agent = portals::Presenter {
-                        lead: session_id,
-                        session: session_id,
-                    };
-                    return self
-                        .portal_command(&self.node_id, Some(agent), command)
-                        .await;
-                }
-                let worker = self
-                    .list_sessions()?
-                    .into_iter()
-                    .find(|s| {
-                        s.session_id == sid
-                            && s.thread_id == caller.summary.thread_id
-                            && s.parent_session_id.as_deref() == Some(session_id)
-                            && s.archived_at_ms.is_none()
-                    })
-                    .context("choose an active worker delegated by this lead")?;
-                self.work_on(
-                    &worker.owner_node,
-                    wisp_proto::work::WorkOp::AgentPreview {
-                        lead_id: session_id.into(),
-                        session_id: sid,
-                        command,
-                    },
-                )
-                .await
-            }
             "wisp_list_peers" => {
                 let peers = self.list_peers().await?;
                 let sessions = self.list_sessions()?;
                 let profiles = self.online_profiles(&peers).await;
-                // A full model catalog per host can push the profiles that
-                // explain where to delegate past a harness's output limit.
-                // Keep transport details and setup commands out of discovery.
-                let details = args["details"].as_bool().unwrap_or(false);
-                let (peers, sessions) = if details {
-                    (
-                        serde_json::to_value(peers)?,
-                        serde_json::to_value(sessions)?,
-                    )
-                } else {
-                    let active = sessions.iter().filter(|s| s.archived_at_ms.is_none());
-                    (
-                        Value::Array(peers.iter().map(peer_overview).collect()),
-                        Value::Array(active.map(session_overview).collect()),
-                    )
-                };
                 Ok(json!({
                     "profiles":profiles,
-                    "session_id":session_id,
-                    "is_lead":self.is_lead(session_id)?,
                     "local_node": self.node_name,
                     "peers": peers,
                     "sessions": sessions,
@@ -350,20 +216,7 @@ impl Supervisor {
                     .and_then(Value::as_str)
                     .unwrap_or(".")
                     .to_string();
-                let mut prompt = args.get("prompt").and_then(Value::as_str).map(String::from);
-                // An explicit delegation gets a return address. The worker
-                // chooses a summary to send via the normal durable inbox.
-                // Never copy its transcript, tool output or credentials.
-                if let Some(brief) = prompt.as_mut().filter(|p| !p.trim().is_empty()) {
-                    if self.is_lead(session_id)? && args["report_back"].as_bool() != Some(false) {
-                        brief.push_str(&format!(
-                            "\n\n[Delegated by Wisp] When finished or blocked, use wisp_send once with \
-                             target_session=\"{session_id}\" to report your result or blocker to the lead. \
-                             Keep it brief. Omit secrets and private data. Do not attach the workspace. \
-                             For a running web app include app_port in wisp_send."
-                        ));
-                    }
-                }
+                let prompt = args.get("prompt").and_then(Value::as_str).map(String::from);
                 let attach_ws = args
                     .get("attach_workspace")
                     .and_then(Value::as_bool)
@@ -407,7 +260,6 @@ impl Supervisor {
                 Ok(json!({
                     "status": "dispatched",
                     "session_id": spawned.session_id,
-                    "link": format!("wisp://session/{}", spawned.session_id),
                     "thread_id": spawned.thread_id,
                     "owner_node": spawned.owner_node,
                     "owner_name": spawned.owner_name,
@@ -424,23 +276,11 @@ impl Supervisor {
                     .get("target_session")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("missing required argument 'target_session'"))?;
-                let mut message = args
+                let message = args
                     .get("message")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("missing required argument 'message'"))?
                     .to_string();
-                if let Some(port) = args.get("app_port") {
-                    let port = port
-                        .as_u64()
-                        .filter(|p| (1..=65535).contains(p))
-                        .context("use an HTTP app port between 1 and 65535")?;
-                    if caller.summary.parent_session_id.as_deref() != Some(target_session) {
-                        bail!("send an app link to the delegating session only")
-                    }
-                    message.push_str(&format!(
-                        "\n\n[Open worker app](wisp://session/{session_id}/app/{port})"
-                    ));
-                }
                 let correlation_id = args
                     .get("correlation_id")
                     .and_then(Value::as_str)
@@ -529,7 +369,6 @@ impl Supervisor {
                     can_spawn: caller.policy.can_spawn,
                 };
                 let mut response = serde_json::to_value(&status)?;
-                response["is_lead"] = json!(self.is_lead(session_id)?);
                 let mut owners = HashSet::new();
                 let mut reviews = vec![];
                 for session in &status.sessions {

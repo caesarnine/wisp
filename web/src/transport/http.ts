@@ -25,20 +25,15 @@ import type { PtyCallbacks, PtyConnection, SpawnSessionRequest, WispTransport } 
 
 function openWsPty(url: string, cb: PtyCallbacks): PtyConnection {
   const ws = new WebSocket(url);
-  let ended = false;
   ws.onopen = () => cb.onOpen?.();
   ws.onmessage = (evt) => {
     try {
       const msg = JSON.parse(String(evt.data));
       if (msg.type === "output" && typeof msg.data === "string") {
         cb.onOutput(msg.data);
-      } else if (msg.type === "control") {
-        cb.onControl?.(!!msg.writable);
       } else if (msg.type === "exited") {
-        ended = true;
         cb.onExited(Number(msg.code ?? 0));
       } else if (msg.type === "error") {
-        ended = true;
         cb.onError(String(msg.message || "Terminal error"));
       }
     } catch {
@@ -47,10 +42,8 @@ function openWsPty(url: string, cb: PtyCallbacks): PtyConnection {
   };
   ws.onerror = () => cb.onError("Terminal connection error");
   ws.onclose = () => {
-    if (!ended) {
-      if (cb.onDisconnect) cb.onDisconnect();
-      else cb.onExited(0);
-    }
+    // Let TerminalPanel treat close as exited if still connected
+    cb.onExited(0);
   };
   return {
     sendInput(data: string) {
@@ -64,7 +57,6 @@ function openWsPty(url: string, cb: PtyCallbacks): PtyConnection {
       }
     },
     close() {
-      ended = true;
       try {
         ws.close();
       } catch {
@@ -510,11 +502,11 @@ export class HttpTransport implements WispTransport {
     };
   }
 
-  openSessionPty(sessionId: string, cols: number, rows: number, cb: PtyCallbacks, terminalId?:string, takeControl=false): PtyConnection {
+  openSessionPty(sessionId: string, cols: number, rows: number, cb: PtyCallbacks): PtyConnection {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const host = window.location.host;
     const url = `${proto}//${host}/ws/terminal/${encodeURIComponent(sessionId)}?cols=${cols}&rows=${rows}`;
-    return openWsPty(terminalId ? url + "&terminal_id=" + encodeURIComponent(terminalId) + "&take_control=" + takeControl : url, cb);
+    return openWsPty(url, cb);
   }
 
   openSetupPty(

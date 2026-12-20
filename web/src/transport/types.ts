@@ -26,8 +26,6 @@ export type TransportMode = "http" | "iroh";
 
 export interface PtyCallbacks {
   onOpen?: () => void;
-  onControl?: (writable: boolean) => void;
-  onDisconnect?: () => void;
   onOutput: (data: string) => void;
   onExited: (code: number) => void;
   onError: (message: string) => void;
@@ -199,7 +197,7 @@ export interface WispTransport {
     onClose: () => void;
     onMessage: (msg: WsServerMessage) => void;
   }): () => void;
-  openSessionPty(sessionId: string, cols: number, rows: number, cb: PtyCallbacks, terminalId?:string, takeControl?:boolean): PtyConnection;
+  openSessionPty(sessionId: string, cols: number, rows: number, cb: PtyCallbacks): PtyConnection;
   openSetupPty(
     opts: { driver: string; action: string; nodeId?: string | null; cols: number; rows: number },
     cb: PtyCallbacks

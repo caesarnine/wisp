@@ -51,7 +51,6 @@ export function SessionModals() {
     getPeerDrivers,
     diffBySession,
     renameSession,
-    archiveSession,
     updateSessionConfig,
     selectSession,
     reloadControlPlane,
@@ -116,24 +115,6 @@ export function SessionModals() {
 
   if (!activeModal) return null;
   const close = () => setActiveModal(null);
-
-  if (activeModal.kind === "archive" && session) {
-    return (
-      <ModalFrame title="Stop running terminals and archive?" onClose={close}>
-        <p className="text-sm leading-relaxed break-words">
-          Archiving <strong>{session.title}</strong> stops {activeModal.terminals.join(", ")} on @{session.owner_name}.
-          Restoring the session won’t restart those processes.
-        </p>
-        <div className="flex justify-end gap-2 mt-5">
-          <button type="button" autoFocus className="w-btn w-btn-ghost" onClick={close}>Cancel</button>
-          <button type="button" className="w-btn w-btn-primary" disabled={busy} onClick={async()=>{
-            setBusy(true);
-            try { await archiveSession(session.session_id,true,true); } finally { close(); }
-          }}>Stop &amp; archive</button>
-        </div>
-      </ModalFrame>
-    );
-  }
 
   if (activeModal.kind === "rename" && session) {
     return (
@@ -221,7 +202,6 @@ export function SessionModals() {
 
     return (
       <ModalFrame title={`Move "${session.title}"`} onClose={close}>
-        <p className="text-xs w-muted mb-3">Moving a session closes its portals and stops its terminals on the original machine.</p>
         <form
           onSubmit={async (e) => {
             e.preventDefault();
@@ -600,7 +580,7 @@ export function SessionModals() {
 
   if (activeModal.kind === "shortcuts") {
     const shortcuts = [
-      ["⌘K", "Jump to apps, terminals and sessions"],
+      ["⌘K", "Command palette & quick switcher"],
       ["⌘N", "Start a new session"],
       ["⌘\\", "Toggle sidebar"],
       ["⌘⇧D", "Toggle Diff workbench"],

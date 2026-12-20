@@ -1,14 +1,11 @@
-mod attachments;
 mod envelopes;
 mod lan;
 mod mcp;
 mod mesh;
 mod migration;
-mod portals;
 mod remote_access;
 mod rpc;
 mod sessions;
-mod terminals;
 mod tunnels;
 mod work;
 mod workspace;
@@ -19,6 +16,7 @@ use crate::auth::RemoteAuth;
 use crate::network::{
     derive_sas_code, detect_reachable_origins, non_loopback_bind_ips, spawn_lan_discovery,
 };
+use crate::pty::spawn_workspace_pty;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use base64::Engine;
@@ -116,8 +114,6 @@ pub struct Supervisor {
     runs: Mutex<HashMap<String, (SessionId, Option<tokio::sync::oneshot::Sender<()>>)>>,
     /// Local listeners forwarding traffic over Iroh port tunnels.
     tunnels: RwLock<HashMap<String, ActiveTunnel>>,
-    portals: portals::Portals,
-    terminals: terminals::Terminals,
     /// Serializes tunnel check-and-open so concurrent preview requests never open duplicates.
     tunnel_open_lock: Mutex<()>,
     /// Dual-trust Remote & Phone Access authentication manager.
@@ -196,8 +192,6 @@ impl Supervisor {
             client_subscribers: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
             tunnels: RwLock::new(HashMap::new()),
-            portals: portals::Portals::new(),
-            terminals: terminals::Terminals::default(),
             tunnel_open_lock: Mutex::new(()),
             remote_auth: RwLock::new(None),
             extra_http_listeners: Mutex::new(Vec::new()),
@@ -243,8 +237,6 @@ impl Supervisor {
     /// Gracefully stop background tasks, hot-bound HTTP listeners, tunnels, active drivers, and networking.
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
-        self.portals.clear();
-        self.terminals.clear();
         {
             let mut tasks = self.extra_http_listeners.lock().await;
             for handle in tasks.drain(..) {

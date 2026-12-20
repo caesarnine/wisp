@@ -968,20 +968,6 @@ impl Store {
         Ok(inserted > 0)
     }
 
-    /// Claim only this report. A concurrent turn completion may already
-    /// have consumed it, and earlier ordinary messages must stay queued.
-    pub fn claim_pending_report(&self, session_id: &str, msg_id: &str) -> Result<bool> {
-        let changed = self.lock_conn().execute(
-            "UPDATE inbox SET status = 'delivering'
-             WHERE session_id = ?1 AND msg_id = ?2 AND status = 'pending'
-               AND EXISTS (SELECT 1 FROM sessions
-                           WHERE session_id = ?1 AND state = 'running' AND archived_at_ms IS NULL)
-               AND NOT EXISTS (SELECT 1 FROM approvals WHERE session_id = ?1 AND status = 'pending')",
-            params![session_id, msg_id],
-        )?;
-        Ok(changed == 1)
-    }
-
     /// Atomically claim the oldest pending inbox envelope for `session_id`, transitioning its status
     /// from `'pending'` to `'delivering'` so concurrent callers cannot double-deliver the same message.
     pub fn claim_next_pending_inbox(&self, session_id: &str) -> Result<Option<AgentEnvelope>> {
@@ -2024,7 +2010,6 @@ mod tests {
                 channel: DeltaChannel::Assistant,
                 text: "Hello ".into(),
                 parent_call_id: None,
-                suggested_replies: Vec::new(),
             },
             None,
         )?;
@@ -2035,7 +2020,6 @@ mod tests {
                 channel: DeltaChannel::Assistant,
                 text: "world".into(),
                 parent_call_id: None,
-                suggested_replies: Vec::new(),
             },
             None,
         )?;
@@ -2131,24 +2115,6 @@ mod tests {
         };
         assert!(store.enqueue_inbox(&summary.session_id, &env)?);
         assert!(!store.enqueue_inbox(&summary.session_id, &env)?);
-
-        let mut report = env.clone();
-        report.msg_id = new_message_id();
-        assert!(store.enqueue_inbox(&summary.session_id, &report)?);
-        assert!(!store.claim_pending_report("other", &report.msg_id)?);
-        store.set_state(&summary.session_id, SessionState::WaitingApproval, None)?;
-        assert!(!store.claim_pending_report(&summary.session_id, &report.msg_id)?);
-        store.set_state(&summary.session_id, SessionState::Running, None)?;
-        assert!(store.claim_pending_report(&summary.session_id, &report.msg_id)?);
-        assert!(!store.claim_pending_report(&summary.session_id, &report.msg_id)?);
-        assert_eq!(
-            store
-                .next_pending_inbox(&summary.session_id)?
-                .unwrap()
-                .msg_id,
-            env.msg_id
-        );
-        store.mark_inbox_status(&report.msg_id, "delivered")?;
 
         let reconciled = store.reconcile_after_restart()?;
         assert_eq!(reconciled.len(), 1);

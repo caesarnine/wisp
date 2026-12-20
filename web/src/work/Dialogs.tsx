@@ -5,9 +5,6 @@ import { ApprovalDock } from "../components/Timeline";
 import { useStore } from "../store";
 import { IS_IROH_MODE } from "../transport";
 import type { PeerInfo, SessionSummary, WorkspaceDeltaRef } from "../types";
-import { usePortals } from "../portals/context";
-import { agentName } from "../portals/model";
-import { reviewLabel } from "./model";
 import { useWork } from "./context";
 import { handoffText, type Group, type Profile } from "./model";
 
@@ -30,8 +27,7 @@ function Dialog({ title, children }: { title: string; children: React.ReactNode 
 
 export function WorkDialogs() {
   const { panel, open, pending, groups } = useWork();
-  const { peers, sessions } = useStore();
-  const { goSession } = usePortals();
+  const { peers, sessions, selectSession } = useStore();
   const decision = panel?.kind === "decision" ? pending.find(p => p.approval.approval_id === panel.id) : null;
   useEffect(() => {
     if (panel?.kind === "decision" && !decision) open(null);
@@ -41,7 +37,7 @@ export function WorkDialogs() {
   if (!panel) return null;
   if (decision) {
     const { session, approval } = decision;
-    return <Dialog title={reviewLabel(approval) + " · " + agentName(session.driver) + " @" + session.owner_name}>
+    return <Dialog title={"Decision · " + session.driver + " @" + session.owner_name}>
       <div className="flex items-center gap-2 px-4 py-3">
         <div className="min-w-0 flex-1">
           <strong className="block truncate">{session.title}</strong>
@@ -49,7 +45,7 @@ export function WorkDialogs() {
         </div>
         <button className="w-btn w-btn-sm" onClick={() => {
           open(null);
-          goSession(session, true);
+          void selectSession(session.session_id);
         }}>Open session</button>
       </div>
       <ApprovalDock key={approval.approval_id} session={session} approvals={[approval]} standalone />
@@ -131,7 +127,7 @@ function ProfileEditor({ id, profile, disabled }: { id: string; profile: Profile
 const grants = {
   spawn: "Start agents", prompt: "Prompt and message", approve: "Resolve decisions",
   manage: "Manage sessions and settings", workspace: "Workspaces and blobs", migrate: "Move sessions",
-  terminal: "Interactive terminals", tunnel: "Port tunnels", commands: "Run commands",
+  terminal: "Interactive terminals", tunnel: "Port tunnels", commands: "One-off commands",
 };
 type AccessPolicy = Record<keyof typeof grants, boolean>;
 function Access({ local }: {local: PeerInfo}) {
@@ -157,7 +153,7 @@ function Access({ local }: {local: PeerInfo}) {
           {p.is_local ? "Local operators and agents" : p.label + " · " + p.role + " · " + p.endpoint_id.slice(0,10)}
         </option>)}
       </select></label>
-      <p className="w-muted text-xs">Pairing roles still apply. Commands run with your account’s permissions. With terminal access, a trusted lead can also start long-running commands that stay active after you disconnect.</p>
+      <p className="w-muted text-xs">Pairing roles still apply. These switches limit direct requests. Agents and terminals can also run code with your account’s permissions. Enable commands only for trusted callers.</p>
       {policy && <div className="grid grid-cols-2 gap-2">
         {(Object.keys(grants) as (keyof AccessPolicy)[]).filter(k => id !== local.endpoint_id || k === "commands").map(k =>
           <label className="w-work-check" key={k}><input type="checkbox" checked={policy[k]}

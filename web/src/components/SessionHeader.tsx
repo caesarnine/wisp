@@ -8,8 +8,6 @@ import {
   formatTokensCompact,
 } from "../api";
 import { useStore } from "../store";
-import { usePortals } from "../portals/context";
-import { ChatReturn, JumpButton } from "../portals/Shared";
 import { collectSessionPorts, computeSessionUsage, extractNativeSubagents } from "../utils/inbox";
 import {
   Archive,
@@ -36,7 +34,6 @@ import {
 } from "./Icons";
 
 export function SessionHeader() {
-  const {layout}=usePortals();
   const {
     info,
     activeSession,
@@ -179,8 +176,6 @@ export function SessionHeader() {
     >
       {/* Left: relaxed 2-line title + metadata so title is ALWAYS clearly legible */}
       <div className="flex items-center gap-2.5 min-w-0 flex-1">
-        <ChatReturn/>
-        {(sidebarCollapsed || layout.side) && <JumpButton compact/>}
         {sidebarCollapsed && (
           <button
             type="button"

@@ -23,14 +23,6 @@ impl Supervisor {
             })?;
         // RPCs consult policy on each request. Only existing streaming connections
         // need invalidating, and only when their permission is withdrawn.
-        if (old.tunnel && !access.tunnel) || (old.manage && !access.manage) {
-            self.portals.forget_peer(peer);
-        }
-        if old.terminal && !access.terminal {
-            self.terminals.forget_peer(peer, false);
-        } else if old.commands && !access.commands {
-            self.terminals.forget_peer(peer, true);
-        }
         if (old.workspace && !access.workspace)
             || (old.tunnel && !access.tunnel)
             || (old.terminal && !access.terminal)
@@ -94,23 +86,6 @@ impl Supervisor {
 
     pub(super) async fn work_local(self: &Arc<Self>, actor: &str, action: WorkOp) -> Result<Value> {
         match action {
-            WorkOp::SetLead { session_id } => self.set_lead(session_id),
-            WorkOp::Portal { command } => self.portal_command(actor, None, command).await,
-            WorkOp::AgentPreview {
-                lead_id,
-                session_id,
-                command,
-            } => {
-                if lead_id == session_id {
-                    bail!("choose a delegated session")
-                }
-                let agent = portals::Presenter {
-                    lead: &lead_id,
-                    session: &session_id,
-                };
-                self.portal_command(actor, Some(agent), command).await
-            }
-            WorkOp::Terminal { command } => self.terminal_command(actor, command).await,
             WorkOp::Describe => Ok(json!({
                 "node": self.node_name, "endpoint_id": self.node_id, "profile": self.machine_profile()?,
                 "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
@@ -167,10 +142,6 @@ impl Supervisor {
                     json!({"tasks":tasks,"reviews":reviews,"profile":self.machine_profile()?,
                     "os":std::env::consts::OS,"arch":std::env::consts::ARCH,
                     "node_id":self.node_id,"name":self.node_name,"runs":runs,
-                    "lead": self.lead()?,
-                    "portal_count": self.portals.count(actor),
-                    "can_terminal": self.can_terminal(actor),
-                    "terminals": if self.can_terminal(actor) { self.terminals.list(None, None) } else { vec![] },
                     "can_run":self.access(actor)?.commands && (actor==self.node_id || self.store.get_peer_role(actor)?.is_some_and(|r|r.can_mutate()))}),
                 )
             }

@@ -558,15 +558,10 @@ impl WispIrohClient {
                 let _ = send.finish();
             };
             let from_quic = async {
-                let mut output = wisp_proto::wire::PtyText::default();
                 loop {
                     match read_frame::<PtyFrame>(&mut recv).await {
-                        Ok(PtyFrame::Control { writable }) => {
-                            let msg = serde_json::json!({"type":"control","writable":writable});
-                            let _ = cb.call1(&JsValue::NULL, &JsValue::from_str(&msg.to_string()));
-                        }
                         Ok(PtyFrame::Output { data }) => {
-                            let text = output.decode(&data);
+                            let text = String::from_utf8_lossy(&data);
                             let json_str = serde_json::json!({
                                 "type": "output",
                                 "data": text,
@@ -585,17 +580,17 @@ impl WispIrohClient {
                         }
                         Ok(_) => {}
                         Err(_) => {
-                            let _ =
-                                cb.call1(&JsValue::NULL, &JsValue::from_str(r#"{"type":"close"}"#));
+                            let _ = cb.call1(
+                                &JsValue::NULL,
+                                &JsValue::from_str(r#"{"type":"exited","code":0}"#),
+                            );
                             break;
                         }
                     }
                 }
             };
             tokio::select! {
-                _ = to_quic => {
-                    let _ = cb.call1(&JsValue::NULL, &JsValue::from_str(r#"{"type":"close"}"#));
-                }
+                _ = to_quic => {}
                 _ = from_quic => {}
             }
         });

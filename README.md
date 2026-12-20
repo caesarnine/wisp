@@ -1,76 +1,56 @@
 # wisp
 
-**One chat for coding agents across your machines.** Pick a lead, like Codex on your Mac. Tell it what you want to try. It can ask another agent to work on a server and bring back a running app, its logs and the answer in the same conversation.
+One inbox for running Claude Code, Codex, Antigravity, Pi, and OpenCode in parallel, on one laptop or across your servers.
 
-[Website](https://wisp.binal.pub) · [Watch the 62-second demo](https://wisp.binal.pub/checkout.mp4) · [Install](#install) · [Connect a private service](docs/portals.md) · [Browser client](https://app.wisp.binal.pub) · [Agent guide](https://wisp.binal.pub/llms.txt)
+Bring your own local CLIs and subscriptions (Claude Pro/Max, ChatGPT Plus/Pro, Google AI / Gemini Enterprise, or provider API keys). One Rust binary runs a local daemon per machine with no account or API proxy, pairs remote machines peer-to-peer over Iroh, and gives you a browser UI, a terminal UI (`wisp tui`), and direct phone access at `app.wisp.binal.pub`.
 
-<p>
-  <img width="76%" src="docs/img/main-chat.png" alt="Codex on the Mac compares the Linux worker’s published fares with the staging quote and links to checkout with live logs" />
-  <img width="22.4%" src="docs/img/phone-checkout.png" alt="The running checkout in Wisp’s phone view with two adults and two children selected" />
-</p>
+Website: https://wisp.binal.pub | Browser client: https://app.wisp.binal.pub | Agent guide: https://wisp.binal.pub/llms.txt
 
-> A customer says Harbor charges the booking fee per ticket. Can I try checkout on my phone with the live logs? Run it on this Mac with staging prices and check whether the quote for two adults and two children follows the published fare rules.
-
-In this sample project, Codex connected the Mac to a private PostgreSQL service on Linux, started checkout and asked before delegating the fare check. A second Codex session on Linux read the published rules. The fee applied once, but staging charged $4 for a $6 fee. **The checkout showed $120. The correct total was $122.** The demo uses real agents, sample data and a phone-sized browser. Waits are shortened.
-
-Wisp uses your existing [coding CLIs and subscriptions](#supported-agents). One Rust binary runs on each machine. Start on a laptop with no Wisp account or API proxy. Pair other machines when you need them.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/desktop-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/img/desktop-light.png" />
+  <img alt="Wisp Web UI showing the Inbox sidebar with nested cross-machine child sessions, a Claude Code thread with plan steps and context usage, and a syntax-highlighted git diff drawer" src="docs/img/desktop-light.png" />
+</picture>
 
 ## Install
 
-The [installer](install.sh) downloads a macOS or Linux binary for arm64 or x86_64 to `~/.local/bin/wisp`.
+Prebuilt macOS and Linux binaries (`arm64`, `x86_64`, verified with SHA-256, installed to `~/.local/bin/wisp`):
 
 ```sh
 curl -fsSL https://wisp.binal.pub/install.sh | sh
 ```
 
-Add `~/.local/bin` to your `PATH` if needed. Run `wisp doctor` to check which agents are ready. Use `wisp setup` if you need to install or sign in to one. Run **`wisp`** to start the daemon and open [Main chat](http://127.0.0.1:7420) in your browser. Choose an agent, machine and project folder in the header, or pick an existing top-level session.
-
-To build from source, use Git and current stable Rust.
+Or build from source with Cargo (Rust 1.85+, edition 2024):
 
 ```sh
-cargo install --locked --git https://github.com/caesarnine/wisp.git wisp-cli
+cargo install --git https://github.com/caesarnine/wisp.git wisp-cli
 ```
 
-**Upgrading to [v0.2.0](https://github.com/caesarnine/wisp/releases/tag/v0.2.0)?** Finish active work, rerun the installer on each host, restart the daemons and reload the web client. Use matching versions for portals and terminals.
+Start the local daemon and open the Web UI, or inspect your installed CLIs:
 
-## One conversation across projects
-
-- **Stay in Main chat.** Ask the lead to delegate a check. Workers can report back while the lead is working. Answer questions and review tool requests in place. Drop a file, paste an image or use **+ → Attach files**. [Uploads start when you send](docs/portals.md#keep-working-while-the-lead-delegates).
-- **Jump into any session.** Open **Jump to** (⌘K or Ctrl+K) and search by project, machine or name. Talk to a worker directly, inspect a service or reopen a terminal. Each conversation keeps its own draft. Back and Forward retrace your route, including split views. **Main chat** returns to the lead.
-- **Keep a shell running.** Choose **New shell** in Jump to, then pick a project and machine. The process stays on that host when you close the tab or switch devices. Another device can watch or **Take control**. Stopping it ends the process for everyone. A daemon restart ends live shells.
-
-### Portals in both directions
-
-A portal can make a private service available to your local app on `127.0.0.1`. It can also bring a running app to a paired phone. Use either direction on its own or combine them. Portals expire after two hours.
-
-```text
-Private PostgreSQL  ←  laptop loopback port  ←  local checkout  ←  paired phone
-     Linux                  127.0.0.1                Mac              Wisp
+```sh
+wisp
+wisp doctor
+wisp setup
 ```
 
-Ask the lead to “show me the app and its logs side by side” or choose **+ → Open a portal**. Use the link in chat to reopen the same app. On a phone, switch between **App** and **Logs**. Each device keeps its own form. With **Ask**, you can point to an element, include a screenshot or review selected terminal output before sending it to the lead. Your original chat draft stays put.
+`wisp doctor` checks which coding CLIs are installed and signed in, prints their versions, and lists reachable Wi-Fi or Tailscale URLs for phone access.
 
-![Wisp shows Harbor checkout beside the server terminal with the four-guest quote](docs/img/app-logs.png)
+## One inbox for parallel work
 
-The host sharing a named service must explicitly allow the laptop. Database credentials and permissions still apply. To start a server in a Wisp terminal, the lead needs terminal and command access on the destination. **Commands are off by default.** You can also start the app yourself and open its HTTP localhost link. To open that private preview on another device, choose **Preview details → Share with paired devices**.
+Wisp is built for kicking off several coding agents at once and checking back when they need you or finish:
 
-[Connect a Kubernetes database and test from a phone](docs/portals.md) · [Link a worker’s app and logs](docs/portals.md#let-the-lead-present-a-workers-app) · [Preview limits](docs/portals.md#boundaries-and-troubleshooting)
-
-## Full workspace
-
-Choose **Open workspace** in **Jump to** to manage parallel work, review changes and move sessions between machines.
-
-- **Inbox** groups sessions into `Needs you`, `Ready`, `Working`, `Open`, and `Archived`. Child agents stay nested under their parent in `Inbox` and grouped by host server in `Machines`. Clear finished runs with `e` (and undo with `u` in the TUI or the toast in the Web UI) without deleting history.
-- **Git worktrees and inline diffs.** Isolate parallel runs on separate branches (`--worktree`), read unified or split diffs across uncommitted edits or the whole branch, click any line to attach a comment to your next prompt, and commit, push, or open a PR.
-- **Plans and context.** Follow multi-step checklists in a pinned Plan Bar, watch live context window usage in the header, and compact long sessions on demand (`wisp compact <id>` or `/compact`).
-- **Agent questions and output.** Answer structured agent questions and plan reviews inline, attach screenshots directly in the composer, and watch streaming command output and nested subagents as they run.
-- **Session controls.** Auto-approve stays on by default so trusted runs keep moving. Switch models, reasoning effort, or approval level (`auto`, `accept_edits`, `ask`, `plan`, `bypass`, labeled `Full access` in the UI) mid-session without restarting.
+- **Five-bucket Inbox:** Sessions sort into `Needs you`, `Ready`, `Working`, `Open`, and `Archived`. Child agents stay nested under their parent in `Inbox` and grouped by host server in `Machines`. Clear finished runs with `e` (and undo with `u` in the TUI or the toast in the Web UI) without deleting history.
+- **Git worktrees and inline diff review:** Isolate parallel runs on separate branches (`--worktree`), read unified or split diffs across uncommitted edits or the whole branch, click any line to attach a comment to your next prompt, and commit, push, or open a PR.
+- **Plans, context, and compaction:** Follow multi-step checklists in a pinned Plan Bar, watch live context window usage in the header, and compact long sessions on demand (`wisp compact <id>` or `/compact`).
+- **Interactive prompts, images, and live output:** Answer structured agent questions and plan reviews inline, attach screenshots directly in the composer, and watch streaming command output and nested subagents as they run.
+- **Live session controls:** Auto-approve stays on by default so trusted runs keep moving. Switch models, reasoning effort, or approval level (`auto`, `accept_edits`, `ask`, `plan`, `bypass`, labeled `Full access` in the UI) mid-session without restarting.
 
 ## Let different agents talk to each other
 
-For a second opinion, ask Claude Code on your laptop to send a patch to Codex on a server. A worker can start with a copy of your uncommitted changes (`attach_workspace: true`) and return a report to the original chat.
+Most multi-agent setups stay locked inside one harness's own subagent loop. With Wisp, you can start a patch in Claude Code on your laptop, have it spawn Codex on a remote server with your uncommitted diff attached (`attach_workspace: true`), and read Codex's reply straight back in the original thread.
 
-Each managed session gets a local stdio MCP bridge (`wisp mcp-bridge`) scoped to its identity and thread. Wisp stores messages in SQLite, wakes hibernated sessions on delivery and limits the number of hops per thread.
+Every managed Claude Code, Codex, Antigravity, Pi, or OpenCode session gets a local stdio MCP bridge (`wisp mcp-bridge`) scoped to its session identity and thread. `wisp_spawn`, `wisp_send`, and `wisp_reply` work the same way on one machine or across paired servers. Messages land in a durable SQLite inbox, wake hibernated sessions automatically, share files via a BLAKE3 blob store, and cap runaway loops with per-thread hop budgets.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/agents-dark.png" />
@@ -78,15 +58,7 @@ Each managed session gets a local stdio MCP bridge (`wisp mcp-bridge`) scoped to
   <img alt="Wisp Machines view showing a Codex session spawned on @gpu-box with parent provenance, verifying a patch from Claude Code on @macbook and replying live over MCP" src="docs/img/agents-light.png" />
 </picture>
 
-| Goal | Tools available to the agent |
-| --- | --- |
-| Find machines, capabilities and access | `wisp_list_peers` for a summary, `details: true` for full records |
-| Delegate and follow up | `wisp_spawn`, `wisp_send`, `wisp_reply`, `wisp_thread_status` |
-| Publish files and observations | `wisp_share_artifact`, `wisp_update_knowledge` |
-| Run a one-off command or expose a port | `wisp_run`, `wisp_expose_port` |
-| Start a persistent command or present an app and logs | `wisp_terminal`, `wisp_portal` for the selected lead |
-
-Tools respect [the destination’s access settings](#access-and-commands). A chat reply leaves those settings unchanged.
+Wisp exposes the same tools across machines. Agents can discover peers with `wisp_list_peers`, delegate with `wisp_spawn`, exchange messages with `wisp_send` and `wisp_reply`, publish files with `wisp_share_artifact`, and inspect the task with `wisp_thread_status`. They can also record observations with `wisp_update_knowledge`, use `wisp_expose_port`, and request an explicitly enabled command with `wisp_run`.
 
 ## Running a task across machines
 
@@ -126,11 +98,7 @@ wisp access "$PEER_ID" --deny commands
 
 The destination checks the paired role and the per-peer switches for `spawn`, `prompt`, `approve`, `manage`, `workspace`, `migrate`, `terminal`, `tunnel` and `commands`. Only commands are disabled by default for an otherwise authorized operator. To enable them for that daemon’s own operators and agents, use `wisp access local --allow commands`. The HTTP API acts as the daemon operator. Use authenticated access, protect the loopback interface and avoid exposing it through a trusted reverse proxy.
 
-These controls restrict individual operations. They provide no process sandbox. Terminals, agents and one-off commands can run code with the account’s privileges. Use a dedicated account or isolated worker with narrowly scoped credentials.
-
-Agents with spawn permission can use `wisp_run` for a one-off command in a session in their task, then pass its `session_id` and `run_id` to read the result. The task panel offers cancellation. Wisp executes argument arrays directly, limits `wisp_run` to eight concurrent commands per machine and five minutes per command, and records the arguments, caller and up to 64 KiB per output stream in the timeline.
-
-Granting both `commands` and `terminal` also allows a selected lead with spawn permission to start [persistent command terminals](docs/portals.md#terminals-and-linked-logs) with `wisp_terminal`. These can continue beyond five minutes and survive a client disconnect. Use **Jump to** to inspect or stop one.
+These controls restrict individual operations. They provide no process sandbox. Terminals, agents and one-off commands can run code with the account’s privileges. Use a dedicated account or isolated worker with narrowly scoped credentials. Agents with spawn permission can use `wisp_run` for a session in their task, then pass its `session_id` and `run_id` to read the result. The task panel offers cancellation. Wisp executes argument arrays directly, limits each machine to eight concurrent commands and each command to five minutes, and records the arguments, caller and up to 64 KiB per output stream in the timeline.
 
 ### Review, copy and move
 
@@ -184,17 +152,18 @@ Key shortcuts:
 
 ## Check in from your phone
 
-On the machine hosting the app, create a one-time pairing link for a trusted browser.
+Check on runs, answer agent questions, or review diffs from cellular or any remote network with no VPN or port forwarding:
 
 ```sh
-wisp pair --web                 # client access, including portals
-wisp pair --web --role viewer   # read-only access, no portals
-wisp peers --revoke <id>        # disconnect and revoke a pairing
+wisp pair --web                 # full control (role: client)
+wisp pair --web --role viewer   # read-only link
+wisp peers --revoke <id>        # disconnect and revoke immediately
 ```
 
-Open the generated link on your phone. [The browser client](https://app.wisp.binal.pub) removes the ticket from the address bar and runs an Iroh WebAssembly client in a Web Worker. Pair directly with each host you want to reach. A client pairing grants control beyond the preview, so keep the link private.
+1. Open or scan the generated `https://app.wisp.binal.pub/#join=wisp2_...` link on your phone or another browser (or click the **Phone** icon in the Web UI sidebar).
+2. The static page scrubs `#join=...` from the URL bar right away, runs an Iroh WebAssembly client locally in a Web Worker, and opens an end-to-end TLS 1.3 connection straight to your machine. No backend receives your prompts, diffs, files, or keys.
 
-For Wi-Fi or Tailscale, start with `wisp up --remote` and scan the local QR code instead. Remote HTTP requests require a signed `HttpOnly` cookie or bearer token.
+To stay strictly on local Wi-Fi or Tailscale, start with `wisp up --remote` and scan the local QR code instead (`127.0.0.1` stays passwordless unless `--require-auth` is passed; remote HTTP requests require a signed `HttpOnly` cookie or `0600` bearer token).
 
 ## Supported agents
 
@@ -237,22 +206,16 @@ Change models, reasoning effort, or approval level live inside any session (`wis
 <details>
 <summary>Building from source and workspace layout</summary>
 
-Use current stable Rust and Git.
+Requires Rust 1.85+ (edition 2024) and `git`:
 
 ```sh
 git clone https://github.com/caesarnine/wisp.git
 cd wisp
-cargo install --locked --path crates/wisp-cli --force
-cargo test --workspace --locked
+cargo install --path crates/wisp-cli --force
+cargo test --workspace
 ```
 
-For desktop and phone browser regressions, run `npm --prefix web ci`, `npm --prefix web run build` and `cargo build -p wisp-cli`. Run `node --test web/tests/portal-links.test.mjs` for link handling. Run `node web/tests/workflows.cjs` and `node web/tests/portals.cjs` with Playwright and Chromium available. Set `CHROME_BIN` to use an installed Chrome executable. Run `WISP_WEBKIT=1 node web/tests/portals.cjs` with Playwright WebKit installed for a second browser engine. The tests use temporary loopback daemons, a mock driver and a scripted Codex app-server fixture. They require no model account.
-
-Set `WISP_TEST_HANDOFF=1` on the portal test to exercise worker app and terminal links, approvals across projects, file delivery and retry, localhost routing and long-running terminal replay.
-
-Set `WISP_TEST_CONTINUITY=1` on the portal test to exercise multi-project navigation, preview evidence, protected form edits, localhost links and shell targets. Add `WISP_TEST_POSTGRES=1` with `initdb`, `postgres` and `psql` on PATH to run the checkout against a fresh loopback PostgreSQL cluster. The phone talks to the app, which queries the database through the Wisp forward. The test cleans up the temporary cluster on exit.
-
-To exercise the standalone phone app, first run `npm --prefix web run build:wasm`. Set `WISP_TEST_RELAY_BIN` to the absolute path of an `iroh-relay` 1.6 binary when running `web/tests/portals.cjs`. This builds a temporary static app, starts a relay on loopback and pairs the browser with the two test hosts. The test browser policy blocks external DNS lookups.
+For the desktop and phone browser regression, build the UI and binary with `npm --prefix web run build` and `cargo build -p wisp-cli`, then run `node web/tests/workflows.cjs` with Playwright and Chromium available. Set `CHROME_BIN` to use an installed Chrome executable. The test starts two loopback daemons in temporary directories and uses the mock driver.
 
 Workspace crates:
 
