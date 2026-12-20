@@ -159,12 +159,33 @@
   const demo = document.getElementById("demo");
   if (demo?.showModal) {
     const video = demo.querySelector("video");
-    document.querySelector(".watch-demo").addEventListener("click", (ev) => {
+    const link = document.querySelector(".watch-demo");
+    let ready;
+
+    // Static hosting returns the entire MP4 for range requests. Give the player
+    // a seekable local URL once per page, only after someone opens the demo.
+    async function loadDemo() {
+      video.controls = false;
+      video.setAttribute("aria-busy", "true");
+      try {
+        const response = await fetch(link.href);
+        if (!response.ok) throw new Error("Demo unavailable");
+        video.src = URL.createObjectURL(await response.blob());
+      } catch {
+        video.src = link.href;
+      } finally {
+        video.removeAttribute("aria-busy");
+        video.controls = true;
+      }
+    }
+
+    link.addEventListener("click", async (ev) => {
       if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
       ev.preventDefault();
       demo.showModal();
-      // Keep native controls available if the browser blocks playback.
-      video.play().catch(() => {});
+      ready ??= loadDemo();
+      await ready;
+      if (demo.open) video.play().catch(() => {});
     });
     demo.addEventListener("close", () => video.pause());
     demo.addEventListener("click", (ev) => {
