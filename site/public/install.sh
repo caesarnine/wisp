@@ -49,7 +49,7 @@ Options:
   --node-name <name>    Node name when starting the daemon (with --join or --service)
   --port <port>         Local HTTP/WS port when starting the daemon (default: 7420)
   --service             Install and start wisp as a background service (LaunchAgent / systemd)
-  --version <tag>       Specific release tag (e.g. v0.3.0), default: latest
+  --version <tag>       Specific release tag (e.g. v0.4.0), default: latest
   --install-dir <dir>   Target binary directory (default: ~/.local/bin)
 EOF
       exit 0

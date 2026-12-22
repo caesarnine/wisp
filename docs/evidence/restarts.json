@@ -1,0 +1,156 @@
+{
+  "before": [
+    {
+      "readyMs": 66.6761,
+      "rssKiB": 36912,
+      "sessions": 24
+    },
+    {
+      "readyMs": 85.0258,
+      "rssKiB": 36880,
+      "sessions": 24
+    },
+    {
+      "readyMs": 82.8097,
+      "rssKiB": 36592,
+      "sessions": 24
+    },
+    {
+      "readyMs": 83.2909,
+      "rssKiB": 36880,
+      "sessions": 24
+    },
+    {
+      "readyMs": 86.8248,
+      "rssKiB": 36704,
+      "sessions": 24
+    },
+    {
+      "readyMs": 85.5797,
+      "rssKiB": 36720,
+      "sessions": 24
+    },
+    {
+      "readyMs": 76.3362,
+      "rssKiB": 36800,
+      "sessions": 24
+    },
+    {
+      "readyMs": 94.8924,
+      "rssKiB": 36608,
+      "sessions": 24
+    },
+    {
+      "readyMs": 83.0484,
+      "rssKiB": 36880,
+      "sessions": 24
+    },
+    {
+      "readyMs": 81.3925,
+      "rssKiB": 36896,
+      "sessions": 24
+    },
+    {
+      "readyMs": 87.3482,
+      "rssKiB": 36640,
+      "sessions": 24
+    },
+    {
+      "readyMs": 88.168,
+      "rssKiB": 36800,
+      "sessions": 24
+    },
+    {
+      "readyMs": 77.1957,
+      "rssKiB": 36928,
+      "sessions": 24
+    },
+    {
+      "readyMs": 79.3325,
+      "rssKiB": 36944,
+      "sessions": 24
+    },
+    {
+      "readyMs": 97.3042,
+      "rssKiB": 36752,
+      "sessions": 24
+    }
+  ],
+  "after": [
+    {
+      "readyMs": 78.8481,
+      "rssKiB": 37584,
+      "sessions": 24
+    },
+    {
+      "readyMs": 83.2534,
+      "rssKiB": 37584,
+      "sessions": 24
+    },
+    {
+      "readyMs": 85.4185,
+      "rssKiB": 37424,
+      "sessions": 24
+    },
+    {
+      "readyMs": 88.2958,
+      "rssKiB": 37440,
+      "sessions": 24
+    },
+    {
+      "readyMs": 80.8374,
+      "rssKiB": 37424,
+      "sessions": 24
+    },
+    {
+      "readyMs": 97.2219,
+      "rssKiB": 37360,
+      "sessions": 24
+    },
+    {
+      "readyMs": 93.345,
+      "rssKiB": 37408,
+      "sessions": 24
+    },
+    {
+      "readyMs": 86.8559,
+      "rssKiB": 37616,
+      "sessions": 24
+    },
+    {
+      "readyMs": 81.9429,
+      "rssKiB": 37568,
+      "sessions": 24
+    },
+    {
+      "readyMs": 78.0303,
+      "rssKiB": 37584,
+      "sessions": 24
+    },
+    {
+      "readyMs": 86.0755,
+      "rssKiB": 37520,
+      "sessions": 24
+    },
+    {
+      "readyMs": 86.6529,
+      "rssKiB": 37424,
+      "sessions": 24
+    },
+    {
+      "readyMs": 79.5518,
+      "rssKiB": 37440,
+      "sessions": 24
+    },
+    {
+      "readyMs": 83.7019,
+      "rssKiB": 37424,
+      "sessions": 24
+    },
+    {
+      "readyMs": 80.0228,
+      "rssKiB": 37600,
+      "sessions": 24
+    }
+  ]
+}

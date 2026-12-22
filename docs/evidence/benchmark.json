@@ -1,0 +1,606 @@
+{
+  "before": [
+    {
+      "width": 1440,
+      "i": 0,
+      "ready": 99.8194,
+      "allDecisions": 101.913,
+      "latency": 29.5,
+      "heap": 4663376,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 1440,
+      "i": 1,
+      "ready": 73.475,
+      "allDecisions": 75.6398,
+      "latency": 31.7,
+      "heap": 4852848,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 1440,
+      "i": 2,
+      "ready": 95.2322,
+      "allDecisions": 96.9904,
+      "latency": 23.5,
+      "heap": 4853984,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 1440,
+      "i": 3,
+      "ready": 74.1228,
+      "allDecisions": 76.3312,
+      "latency": 25.7,
+      "heap": 4847736,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 1440,
+      "i": 4,
+      "ready": 63.6525,
+      "allDecisions": 65.3233,
+      "latency": 20.8,
+      "heap": 4856012,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 1440,
+      "i": 5,
+      "ready": 70.6224,
+      "allDecisions": 72.1727,
+      "latency": 26.9,
+      "heap": 4850868,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 1440,
+      "i": 6,
+      "ready": 69.5395,
+      "allDecisions": 75.3212,
+      "latency": 26.5,
+      "heap": 4850236,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 1440,
+      "i": 7,
+      "ready": 72.2664,
+      "allDecisions": 73.9665,
+      "latency": 24.5,
+      "heap": 4856012,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 1440,
+      "i": 8,
+      "ready": 68.878,
+      "allDecisions": 70.5647,
+      "latency": 20,
+      "heap": 4856008,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 1440,
+      "i": 9,
+      "ready": 65.982,
+      "allDecisions": 67.5666,
+      "latency": 24,
+      "heap": 4856284,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 1440,
+      "i": 10,
+      "ready": 66.29,
+      "allDecisions": 67.9091,
+      "latency": 21.5,
+      "heap": 4856012,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 1440,
+      "i": 11,
+      "ready": 74.1733,
+      "allDecisions": 75.918,
+      "latency": 23.7,
+      "heap": 4848684,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 1440,
+      "i": 12,
+      "ready": 120.7584,
+      "allDecisions": 122.5886,
+      "latency": 32.2,
+      "heap": 4850952,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 1440,
+      "i": 13,
+      "ready": 68.4613,
+      "allDecisions": 70.0495,
+      "latency": 18,
+      "heap": 4854696,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 1440,
+      "i": 14,
+      "ready": 70.0027,
+      "allDecisions": 71.6444,
+      "latency": 23.6,
+      "heap": 4856016,
+      "height": 407.625,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 0,
+      "ready": 89.2104,
+      "allDecisions": 90.8107,
+      "latency": 29.2,
+      "heap": 4461084,
+      "height": 468,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 1,
+      "ready": 80.1626,
+      "allDecisions": 81.6015,
+      "latency": 32.3,
+      "heap": 4660812,
+      "height": 468,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 2,
+      "ready": 90.2577,
+      "allDecisions": 91.9895,
+      "latency": 25.8,
+      "heap": 4655496,
+      "height": 468,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 3,
+      "ready": 69.4535,
+      "allDecisions": 70.9979,
+      "latency": 27.9,
+      "heap": 4657536,
+      "height": 468,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 4,
+      "ready": 64.8434,
+      "allDecisions": 66.4531,
+      "latency": 18.5,
+      "heap": 4656672,
+      "height": 468,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 5,
+      "ready": 67.0265,
+      "allDecisions": 68.4166,
+      "latency": 26.7,
+      "heap": 4660284,
+      "height": 468,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 6,
+      "ready": 70.2973,
+      "allDecisions": 72.2023,
+      "latency": 25.9,
+      "heap": 4657112,
+      "height": 468,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 7,
+      "ready": 66.3781,
+      "allDecisions": 69.197,
+      "latency": 22.7,
+      "heap": 4761224,
+      "height": 468,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 8,
+      "ready": 66.8792,
+      "allDecisions": 68.4298,
+      "latency": 21.6,
+      "heap": 4657956,
+      "height": 468,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 9,
+      "ready": 60.1893,
+      "allDecisions": 61.8015,
+      "latency": 23.9,
+      "heap": 4654544,
+      "height": 468,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 10,
+      "ready": 68.8492,
+      "allDecisions": 70.4525,
+      "latency": 26.5,
+      "heap": 4658440,
+      "height": 468,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 11,
+      "ready": 67.8085,
+      "allDecisions": 71.2025,
+      "latency": 29.6,
+      "heap": 4654632,
+      "height": 468,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 12,
+      "ready": 64.9915,
+      "allDecisions": 66.4292,
+      "latency": 34.3,
+      "heap": 4658100,
+      "height": 468,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 13,
+      "ready": 117.1637,
+      "allDecisions": 118.7131,
+      "latency": 33.6,
+      "heap": 4660320,
+      "height": 468,
+      "matches": false
+    },
+    {
+      "width": 390,
+      "i": 14,
+      "ready": 68.0672,
+      "allDecisions": 69.6125,
+      "latency": 19.3,
+      "heap": 4766148,
+      "height": 468,
+      "matches": false
+    }
+  ],
+  "after": [
+    {
+      "width": 1440,
+      "i": 0,
+      "ready": 84.6954,
+      "allDecisions": 88.3972,
+      "latency": 33.3,
+      "heap": 4690808,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 1440,
+      "i": 1,
+      "ready": 59.2463,
+      "allDecisions": 62.2652,
+      "latency": 20.4,
+      "heap": 4393308,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 1440,
+      "i": 2,
+      "ready": 76.3436,
+      "allDecisions": 79.1993,
+      "latency": 22.2,
+      "heap": 4393588,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 1440,
+      "i": 3,
+      "ready": 51.652,
+      "allDecisions": 54.7693,
+      "latency": 19.8,
+      "heap": 4392580,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 1440,
+      "i": 4,
+      "ready": 70.4949,
+      "allDecisions": 72.351,
+      "latency": 21,
+      "heap": 4400712,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 1440,
+      "i": 5,
+      "ready": 57.2819,
+      "allDecisions": 60.3853,
+      "latency": 25.8,
+      "heap": 4396436,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 1440,
+      "i": 6,
+      "ready": 56.26,
+      "allDecisions": 59.6075,
+      "latency": 19.7,
+      "heap": 4396088,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 1440,
+      "i": 7,
+      "ready": 56.7058,
+      "allDecisions": 60.3118,
+      "latency": 32.5,
+      "heap": 4396608,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 1440,
+      "i": 8,
+      "ready": 55.1754,
+      "allDecisions": 58.5795,
+      "latency": 27.2,
+      "heap": 4396484,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 1440,
+      "i": 9,
+      "ready": 52.87,
+      "allDecisions": 57.858,
+      "latency": 33,
+      "heap": 4394992,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 1440,
+      "i": 10,
+      "ready": 49.9193,
+      "allDecisions": 54.0889,
+      "latency": 31.1,
+      "heap": 4392672,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 1440,
+      "i": 11,
+      "ready": 53.9582,
+      "allDecisions": 58.4103,
+      "latency": 31.2,
+      "heap": 4396424,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 1440,
+      "i": 12,
+      "ready": 119.3127,
+      "allDecisions": 121.3299,
+      "latency": 18.8,
+      "heap": 4402824,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 1440,
+      "i": 13,
+      "ready": 54.3309,
+      "allDecisions": 57.997,
+      "latency": 27.7,
+      "heap": 4395384,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 1440,
+      "i": 14,
+      "ready": 74.2463,
+      "allDecisions": 75.8998,
+      "latency": 28.2,
+      "heap": 4401692,
+      "height": 34,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 0,
+      "ready": 77.9202,
+      "allDecisions": 81.295,
+      "latency": 32.3,
+      "heap": 4133320,
+      "height": 44,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 1,
+      "ready": 76.8852,
+      "allDecisions": 78.5993,
+      "latency": 33.4,
+      "heap": 4163324,
+      "height": 44,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 2,
+      "ready": 91.882,
+      "allDecisions": 93.9165,
+      "latency": 24.5,
+      "heap": 4161324,
+      "height": 44,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 3,
+      "ready": 74.7096,
+      "allDecisions": 76.8365,
+      "latency": 27.9,
+      "heap": 4161936,
+      "height": 44,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 4,
+      "ready": 63.5157,
+      "allDecisions": 65.169,
+      "latency": 19.7,
+      "heap": 4162408,
+      "height": 44,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 5,
+      "ready": 70.2843,
+      "allDecisions": 72.1295,
+      "latency": 33.5,
+      "heap": 4162660,
+      "height": 44,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 6,
+      "ready": 72.6109,
+      "allDecisions": 75.1416,
+      "latency": 26.5,
+      "heap": 4162584,
+      "height": 44,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 7,
+      "ready": 47.6611,
+      "allDecisions": 53.723,
+      "latency": 29.2,
+      "heap": 4144604,
+      "height": 44,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 8,
+      "ready": 70.5295,
+      "allDecisions": 74.603,
+      "latency": 26.3,
+      "heap": 4163564,
+      "height": 44,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 9,
+      "ready": 51.5594,
+      "allDecisions": 56.6283,
+      "latency": 19.8,
+      "heap": 4148240,
+      "height": 44,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 10,
+      "ready": 65.6205,
+      "allDecisions": 67.7527,
+      "latency": 20.6,
+      "heap": 4163560,
+      "height": 44,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 11,
+      "ready": 58.929,
+      "allDecisions": 60.639,
+      "latency": 21.4,
+      "heap": 4163188,
+      "height": 44,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 12,
+      "ready": 47.5038,
+      "allDecisions": 53.0672,
+      "latency": 30.8,
+      "heap": 4144804,
+      "height": 44,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 13,
+      "ready": 117.6992,
+      "allDecisions": 119.4844,
+      "latency": 19.8,
+      "heap": 4165524,
+      "height": 44,
+      "matches": true
+    },
+    {
+      "width": 390,
+      "i": 14,
+      "ready": 49.9328,
+      "allDecisions": 55.0261,
+      "latency": 30.5,
+      "heap": 4148744,
+      "height": 44,
+      "matches": true
+    }
+  ]
+}

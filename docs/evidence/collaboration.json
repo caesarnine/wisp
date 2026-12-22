@@ -1,0 +1,199 @@
+{
+  "scope": "Local Wisp development build with message search, questions, collaboration, review and website changes. Each suite entry is counted once, including the legacy peer test.",
+  "dates": "2026-12-21 to 2026-12-22",
+  "environment": {
+    "os": "macOS 26.5.1",
+    "rust": "1.100.1",
+    "node": "24.13.0",
+    "chromium": "159.0.8154.113",
+    "webkit": "27.2, Playwright build 2413",
+    "phone": "desktop browser emulation",
+    "hosts": "two local Wisp daemons",
+    "published": false
+  },
+  "method": "Chromium and Playwright WebKit in desktop and phone layouts. Browser-direct tests use a local relay. WebKit uses temporary pairing. The two hosts run on one Mac. Real Git and commands, scripted coding drivers and mock PR and CI providers. The separate Pi run uses an installed CLI with local scripted model responses.",
+  "browserChecks": {
+    "passedAcrossRuns": 57,
+    "scenarios": {
+      "webkit": [
+        "direct",
+        "billing",
+        "messages",
+        "discussions",
+        "collaboration",
+        "delegation",
+        "site"
+      ],
+      "daily": [
+        "files",
+        "locations",
+        "folders",
+        "storage",
+        "continuity",
+        "terminal",
+        "preview",
+        "reading",
+        "follow",
+        "suggestions",
+        "collaboration",
+        "messages",
+        "discussions",
+        "delegation"
+      ],
+      "core": [
+        "navigation",
+        "cli",
+        "decisions",
+        "ownership",
+        "checkout",
+        "objective",
+        "launch",
+        "projects",
+        "workflows",
+        "legacy"
+      ],
+      "delivery": [
+        "transfer",
+        "moved-draft",
+        "git",
+        "merge",
+        "branches",
+        "checks",
+        "reruns",
+        "receipts",
+        "billing"
+      ],
+      "refinement": [
+        "back",
+        "setup",
+        "install",
+        "large",
+        "scale",
+        "archive",
+        "accessibility",
+        "site",
+        "benchmark",
+        "capture"
+      ],
+      "direct": [
+        "direct",
+        "pairing",
+        "reconnect",
+        "capture",
+        "merge",
+        "billing",
+        "collaboration"
+      ]
+    },
+    "combinedRun": {
+      "passed": 45,
+      "total": 57,
+      "failed": [
+        "webkit/billing",
+        "webkit/delegation",
+        "webkit/site",
+        "daily/reading",
+        "daily/messages",
+        "daily/discussions",
+        "core/checkout",
+        "delivery/transfer",
+        "delivery/checks",
+        "delivery/billing",
+        "refinement/benchmark",
+        "direct/billing"
+      ]
+    },
+    "freshFixturePasses": [
+      "webkit/billing",
+      "webkit/delegation",
+      "webkit/site",
+      "daily/reading",
+      "daily/messages",
+      "daily/discussions",
+      "core/checkout",
+      "delivery/transfer",
+      "delivery/checks",
+      "delivery/billing",
+      "refinement/benchmark",
+      "direct/billing"
+    ],
+    "earlierPassesOnly": [],
+    "note": "The combined run spanned long OS scheduling pauses. Individual reruns used the same tests and timeouts. The revised discussion test submitted a reply with a reduced viewport in both engines."
+  },
+  "rust": {
+    "passed": 102,
+    "ignored": 0
+  },
+  "webUnit": {
+    "passed": 13,
+    "tests": [
+      "direct thumbnails share downloads while mounted and release idle data under pressure",
+      "forgetting a machine cancels in-flight ownership without invalidating another machine",
+      "the anchor stays first across hosts and three similarly named checkouts",
+      "same-name projects keep IDs and do not duplicate old name-only assignments",
+      "one task can need two decisions, one failed check and an independent result",
+      "file jumps use the session's machine and grants, never similarly named paths",
+      "decisions keep remote lookalikes and outside folders separate",
+      "freshness depends on every selected input, with distinct ordered integrations",
+      "a pending or unknown CI conclusion never counts as a pass",
+      "review quotes follow one exact range, never guesses across sides, files or partial pages",
+      "after commit the current excerpt identifies exact moves and labels replacements as unverified",
+      "patch checks distinguish command evidence, integration inputs, unknown hosts and the original source",
+      "received patches use the transfer revision and disambiguate copies on one machine"
+    ]
+  },
+  "realPi": {
+    "version": "0.55.3",
+    "requests": 6,
+    "toolCalls": 3,
+    "hostRestart": true,
+    "askedViaPhoneSearch": true,
+    "movedWithDraft": true
+  },
+  "accessibility": {
+    "layouts": 107,
+    "overflow": 0,
+    "offscreenPrimaryControls": 0,
+    "sampledAxeViolations": 0
+  },
+  "search": {
+    "twoHostBrowserQueries": {
+      "sessions": 24,
+      "hosts": 2,
+      "coldSearchMs": 219,
+      "phoneSearchMs": 302
+    },
+    "hostIndex": {
+      "sessions": 24,
+      "turns": 6144,
+      "seededEvents": 110658,
+      "coldMs": 1789,
+      "warmMs": [
+        2.8,
+        2.5,
+        2.4,
+        2.4,
+        2.3,
+        2.3,
+        2.3
+      ],
+      "twoPagesMs": 72
+    },
+    "note": "Individual Chromium runs on loopback. Browser times include input delay. Index timings use daemon API requests without UI. Synthetic history."
+  },
+  "visibleWords": {
+    "method": "Initial document innerText on local site and Marked preview. Excludes collapsed disclosures and inactive gallery views.",
+    "desktopPage": {
+      "before": 1001,
+      "after": 162
+    },
+    "phonePage": {
+      "before": 979,
+      "after": 149
+    },
+    "readme": {
+      "before": 1017,
+      "after": 276
+    }
+  }
+}
