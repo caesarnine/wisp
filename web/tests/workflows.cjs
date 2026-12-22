@@ -12,7 +12,7 @@ const repo = join(tmp, "repo");
 mkdirSync(repo);
 writeFileSync(join(repo, "report.txt"), "example");
 const children = [];
-const binary = resolve(__dirname, "../../target/debug/wisp");
+const binary = process.env.WISP_BIN || resolve(__dirname, "../../target/debug/wisp");
 async function api(url, body) {
   const response = await fetch(url, body ? {
     method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(body),
@@ -61,7 +61,7 @@ async function exercise() {
   browser = await chromium.launch({executablePath:process.env.CHROME_BIN, headless:true});
   // Render a long edit against the pending test decision without authorizing
   // the fixture. The unmodified request is handled in the desktop test below.
-  const phone = await browser.newPage({viewport:{width:393,height:852}, isMobile:true, hasTouch:true});
+  const phone = await browser.newPage({viewport:{width:393,height:852}, isMobile:true, hasTouch:true, serviceWorkers:"block"});
   phone.setDefaultTimeout(8000);
   const oldText = Array.from({length: 31}, (_, i) => "old line " + i).join("\n");
   const newText = "a".repeat(240) + "\n" + Array.from({length:60}, (_, i) => "new line " + i).join("\n");
@@ -74,7 +74,8 @@ async function exercise() {
     }))});
   });
   await phone.goto(laptop.url);
-  await phone.locator(".w-decisions button").first().click();
+  await phone.locator("[data-attention=blocked]").first().click();
+  await phone.locator("dialog .w-work-row").first().click();
   const preview = phone.getByRole("region", {name:"Proposed changes"});
   await preview.waitFor();
   assert.match(await preview.textContent(), /Replace all matches/);
@@ -91,10 +92,11 @@ async function exercise() {
   const button = name => page.getByRole("button", {name,exact:true});
   const text = name => page.getByText(name, {exact:true}).first();
   await page.goto(laptop.url);
-  await text("Trace slow requests").click();
-  await page.locator(".w-decisions button").waitFor();
+  await page.locator(".task-link").filter({ hasText: "Trace slow requests" }).first().click();
+  await page.locator("[data-attention=blocked]").waitFor();
   await shot("inbox");
-  await page.locator(".w-decisions button").click();
+  await page.locator("[data-attention=blocked]").first().click();
+  await page.locator("dialog .w-work-row").first().click();
   await page.locator("dialog").getByText("Allow once",{exact:true}).click();
   await page.locator("dialog").waitFor({state:"detached"});
   assert.match(await page.locator(".w-agents button[aria-current=true]").first().innerText(), /laptop/);
@@ -116,11 +118,11 @@ async function exercise() {
   await button("Save profile").click();
   await text("Saved").waitFor();
   await page.keyboard.press("Escape");
-  await button("Task").first().click();
+  await button("Overview").first().click();
   await button("Edit task").click();
   await page.getByLabel("Project",{exact:true}).fill("Checkout");
   await page.getByLabel("Next steps").fill("Compare traces");
-  await page.getByLabel("Pin in project").check();
+  await page.getByLabel("Pin task").check();
   await button("Save task").click();
   await button("Capture revision").click();
   await page.getByLabel("Review notes").fill("Reproduced on laptop");
@@ -129,10 +131,11 @@ async function exercise() {
   await page.getByLabel("Artifact file").fill("report.txt");
   await button("Publish").click();
   await text("report.txt").waitFor();
-  await button("Projects").click();
+  await page.locator(".collection").filter({ hasText: "Checkout" }).waitFor();
   await page.waitForTimeout(200);
   await shot("task");
-  await button("Continue with another agent").click();
+  await button("Hand off work").first().click();
+  await button("Send current changes").click();
   await page.getByLabel("Required capability").selectOption("staging-db-read");
   assert.equal(await page.getByRole("combobox",{name:"Machine",exact:true}).inputValue(), cluster.node_id);
   const models = page.getByRole("combobox",{name:"Model",exact:true});
@@ -144,12 +147,16 @@ async function exercise() {
   await page.getByLabel("Required capability").selectOption("staging-db-read");
   await models.selectOption("mock-fast");
   assert.match(await page.getByLabel("Context and instructions").inputValue(),/Compare traces/);
-  await page.getByRole("combobox",{name:"Workspace",exact:true}).selectOption("copy");
-  await page.getByRole("textbox",{name:"Destination folder"}).fill(repo);
-  await page.getByLabel("Session name").fill("Remote validation");
+  await page.locator("dialog .transfer-pick").first().click();
+  await page.getByLabel("Send report.txt").check();
+  await button("Use selection").click();
+  await page.getByLabel("Agent name").fill("Remote validation");
   await page.getByLabel("Context and instructions").fill("Compare traces");
+  await button("Review handoff").click();
+  await button("Start agent").waitFor();
   await shot("continue");
   await button("Start agent").click();
+  await button("Open agent").click();
   await page.locator("dialog").waitFor({state:"detached"});
   const spawned = (await api(cluster.url+"/api/sessions")).find(s => s.title === "Remote validation");
   assert.equal(spawned.model, "mock-fast");
@@ -158,24 +165,27 @@ async function exercise() {
   assert.notEqual(spawned.workspace_path, repo);
   await tabs.first().click();
   assert.equal(await composer.inputValue(), "local draft only");
-  assert.equal(await page.locator("main").getByText("Linked Sessions", {exact:true}).count(), 1);
+  assert.equal(await tabs.filter({ hasText: "Remote validation" }).count(), 1);
   assert.doesNotMatch(await page.locator("main").innerText(), /Compare traces/);
   await button("More session actions").click();
   await text("Move to machine…").click();
   await button("Check destination").click();
   await button("Move session").click();
-  await text('Move "Trace slow requests"').waitFor({state:"hidden"});
-  const moved = (await api(cluster.url+"/api/sessions")).find(s => s.session_id === root.session_id);
-  assert.equal(moved.generation,2);
-  const migration = page.locator(".w-transfer").filter({hasText:"Moved from laptop to staging"}).last();
+  await page.locator("dialog").waitFor({ state: "detached" });
+  const moved = (await api(cluster.url + "/api/sessions")).find((s) => s.session_id === root.session_id);
+  assert.equal(moved.generation, 2);
+  const migration = page.locator(".w-transfer").filter({ hasText: "Moved from laptop to staging" }).last();
   await migration.locator("summary").waitFor();
   assert.equal(await migration.locator("div").isVisible(),false);
   await migration.locator("summary").click();
   assert.match(await migration.innerText(),/Session migrated from/);
   await page.setViewportSize({width:390,height:844});
   await page.reload();
-  await text("Checkout").waitFor();
-  await text("Trace slow requests").click();
+  await page.locator(".phone-title").waitFor();
+  if (await button("Back to conversation").count()) await button("Back to conversation").click();
+  await button("Back to tasks").click();
+  await page.locator(".collection").filter({ hasText: "Checkout" }).waitFor();
+  await page.locator(".task-link").filter({ hasText: "Trace slow requests" }).first().click();
   await shot("mobile");
   await page.locator(".w-task-bar button").first().click();
   await text("Compare traces").waitFor();

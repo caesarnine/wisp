@@ -1,3 +1,5 @@
+import { shortcut } from "../utils/shortcuts";
+import { Overlay } from "./Overlay";
 import React, { useEffect, useMemo, useState } from "react";
 import { useStore } from "../store";
 import { X } from "./Icons";
@@ -12,12 +14,7 @@ function ModalFrame({
   children: React.ReactNode;
 }) {
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 w-backdrop"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
+    <Overlay title={title} close={onClose}>
       <div
         className="w-full max-w-md rounded-xl border overflow-hidden"
         style={{
@@ -37,7 +34,7 @@ function ModalFrame({
         </div>
         <div className="p-4">{children}</div>
       </div>
-    </div>
+    </Overlay>
   );
 }
 
@@ -62,7 +59,6 @@ export function SessionModals() {
   const [val3, setVal3] = useState("");
   const [flag, setFlag] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [check, setCheck] = useState<{target:string;kind:string;workspace?:string;base?:string;bytes?:number;revision?:string}>();
   const [report, setReport] = useState("");
 
   const session = useMemo(() => {
@@ -75,17 +71,12 @@ export function SessionModals() {
   useEffect(() => {
     setBusy(false);
     setFlag(false);
-    setCheck(undefined);
     setReport("");
     if (!activeModal) return;
     if (activeModal.kind === "rename" && session) {
       setVal1(session.title);
     } else if (activeModal.kind === "custom_model" && session) {
       setVal1(session.model || "");
-    } else if (activeModal.kind === "move" && session) {
-      const other = hostPeers.find((p) => p.endpoint_id !== session.owner_node && (p.is_local || p.online));
-      setVal1(other?.endpoint_id || "");
-      setVal2("");
     } else if (activeModal.kind === "drain") {
       const remote = hostPeers.find((p) => !p.is_local && p.online);
       setVal1(remote?.endpoint_id || "");
@@ -187,104 +178,6 @@ export function SessionModals() {
             </button>
             <button type="submit" disabled={busy} className="w-btn w-btn-primary">
               Apply
-            </button>
-          </div>
-        </form>
-      </ModalFrame>
-    );
-  }
-
-  if (activeModal.kind === "move" && session) {
-    const candidates = hostPeers.filter((p) => p.endpoint_id !== session.owner_node);
-    const targetPeer = candidates.find((p) => p.endpoint_id === val1) || null;
-    const targetDriver = targetPeer?.drivers?.find((d) => d.name === session.driver) || null;
-    const tier1 = Boolean(targetDriver?.native_teleport && session.native_session_id);
-
-    return (
-      <ModalFrame title={`Move "${session.title}"`} onClose={close}>
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            if (!val1 || busy) return;
-            setBusy(true);
-            try {
-              if (!check) {
-                setCheck(await transport.work(session.owner_node, {
-                  op:"preflight", session_id:session.session_id, target:val1, workspace:val2.trim() || null,
-                }));
-                return;
-              }
-              const ack = await transport.moveSession(session.session_id, {
-                target_node: val1,
-                workspace_hint: val2.trim() || null,
-              });
-              await reloadControlPlane();
-              showToast(
-                `Moved to @${ack.target_node_name} (${ack.tier1_teleported ? "Tier-1 native" : "Tier-2 replay"})`
-              );
-              close();
-            } catch (err) {
-              setCheck(undefined);
-              showToast(`Move failed: ${(err as Error).message}`);
-            } finally {
-              setBusy(false);
-            }
-          }}
-          className="space-y-3"
-        >
-          {candidates.length === 0 ? (
-            <div className="text-xs w-muted">Pair another machine first to move sessions across nodes.</div>
-          ) : (
-            <>
-              <div className="space-y-1">
-                <label className="text-xs w-muted block">Target machine</label>
-                <select value={val1} disabled={busy} onChange={(e) => { setCheck(undefined); setVal1(e.target.value); }} className="w-input">
-                  {candidates.map((p) => (
-                    <option key={p.endpoint_id} value={p.endpoint_id}>
-                      @{p.label} {p.is_local || p.online ? "(online)" : "(offline)"}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              {targetPeer && (
-                <div
-                  className="rounded-lg border p-2.5 text-xs space-y-1"
-                  style={{ background: "var(--w-bg-elev)", borderColor: "var(--w-border)" }}
-                >
-                  <div className="font-medium">
-                    {tier1 ? "Tier-1 Native Teleport" : "Tier-2 Durable Replay"}
-                  </div>
-                  <div className="w-muted">
-                    {tier1
-                      ? `${session.driver} will try native resume with workspace changes on @${targetPeer.label}.`
-                      : `A conversation checkpoint and workspace changes will transfer to @${targetPeer.label}.`}
-                  </div>
-                </div>
-              )}
-              <div className="space-y-1">
-                <label className="text-xs w-muted block">Target workspace path (optional)</label>
-                <input
-                  type="text"
-                  value={val2}
-                  disabled={busy} onChange={(e) => { setCheck(undefined); setVal2(e.target.value); }}
-                  placeholder={session.workspace_path}
-                  className="w-input w-mono"
-                />
-              </div>
-            </>
-          )}
-          {check && <div className="w-work-block text-xs break-all" role="status">
-            <strong>Checked @{check.target} · {check.kind}</strong>
-            <p>{check.workspace}</p>
-            {check.bytes != null && <p>{(check.bytes/1024).toFixed(1)} KiB · {check.base?.slice(0,10) || "Folder"} · {check.revision?.slice(0,12)}</p>}
-            <p className="w-muted">Includes untracked files. Wisp checks the latest workspace again before moving.</p>
-          </div>}
-          <div className="flex justify-end gap-2">
-            <button type="button" onClick={close} className="w-btn w-btn-ghost">
-              Cancel
-            </button>
-            <button type="submit" disabled={busy || !val1} className="w-btn w-btn-primary">
-              {busy ? "Working…" : check ? "Move session" : "Check destination"}
             </button>
           </div>
         </form>
@@ -580,14 +473,17 @@ export function SessionModals() {
 
   if (activeModal.kind === "shortcuts") {
     const shortcuts = [
-      ["⌘K", "Command palette & quick switcher"],
-      ["⌘N", "Start a new session"],
-      ["⌘\\", "Toggle sidebar"],
-      ["⌘⇧D", "Toggle Diff workbench"],
-      ["⌘F", "Search inside current thread"],
-      ["e", "Archive active session (when not typing)"],
-      ["Esc", "Close modal or stop active turn"],
-      ["!", "Review oldest pending decision"],
+      [shortcut("K"), "Command palette and quick switcher"],
+      [shortcut("P"), "Find a file or jump to a line"],
+      ["N", "New task"],
+      [shortcut("\\"), "Toggle sidebar"],
+      [shortcut("D", true), "Toggle Changes"],
+      [shortcut("F"), "Search this conversation"],
+      [shortcut("F", true), "Search messages on all machines"],
+      ["/", "Focus task search"],
+      ["E", "Archive or restore the active task"],
+      ["Esc", "Close the active menu or dialog"],
+      ["!", "Open the first matching attention item"],
       ["Alt + [ / ]", "Previous or next agent in task"],
       ["?", "Open this keyboard shortcut guide"],
     ];

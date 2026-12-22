@@ -1,4 +1,5 @@
-import React, { useState } from "react";
+import { onStorageLimit, storageLimited } from "../utils/storage";
+import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useStore } from "../store";
 import { Shield, WifiOff, WispLogo, X } from "./Icons";
 
@@ -78,12 +79,43 @@ export function AuthGate() {
 }
 
 export function TopBanners() {
-  const { wsConnected, wsEverOpened, lanPendingRequests, approveLanPair, declineLanPair } = useStore();
+  const {
+    wsConnected,
+    wsEverOpened,
+    lanPendingRequests,
+    approveLanPair,
+    declineLanPair,
+    transport,
+    irohPairedNodes,
+    activeSession,
+    peers,
+  } = useStore();
+  const limited = useSyncExternalStore(onStorageLimit, storageLimited);
+  const [acknowledged, acknowledge] = useState(false);
+  const direct = transport.mode === "iroh";
+  const owner = activeSession && peers.get(activeSession.owner_node);
+  const offlineHost = direct
+    ? irohPairedNodes.find((n) => n.endpoint_id === activeSession?.owner_node && !n.connected && n.last_error)
+        ?.node_name
+    : owner && !owner.online && !owner.is_local && owner.label;
+  const lost = wsEverOpened && !wsConnected;
   const incomingLan = lanPendingRequests.filter((r) => r.direction === "incoming");
 
   return (
     <>
-      {wsEverOpened && !wsConnected && (
+      {limited && !acknowledged && (
+        <div
+          className="flex items-center justify-center gap-2 pl-3 pr-1 text-xs border-b shrink-0"
+          style={{ background: "var(--w-amber-soft)", color: "var(--w-amber)", borderColor: "var(--w-border)" }}
+          role="status"
+        >
+          <span>Browser storage is limited. Keep this tab open until drafts sync and actions finish.</span>
+          <button className="nav-icon" aria-label="Dismiss storage warning" onClick={() => acknowledge(true)}>
+            <X size={16} />
+          </button>
+        </div>
+      )}
+      {(lost || offlineHost) && (
         <div
           className="flex items-center justify-center gap-2 px-3 py-1.5 text-xs border-b shrink-0"
           style={{
@@ -94,7 +126,14 @@ export function TopBanners() {
           role="status"
         >
           <WifiOff size={13} />
-          <span>Connection lost — reconnecting to Wisp daemon…</span>
+          <span>
+            {offlineHost
+              ? "Reconnecting to " + offlineHost + "…"
+              : direct
+                ? "Reconnecting to your machines…"
+                : "Reconnecting to Wisp…"}{" "}
+            Showing the last known state.
+          </span>
         </div>
       )}
       {incomingLan.length > 0 && (
@@ -140,11 +179,27 @@ export function TopBanners() {
 
 export function ToastHost() {
   const { toast, dismissToast } = useStore();
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // A passive confirmation should leave as soon as the next interaction
+    // starts. Keep actionable messages (for example Undo) available.
+    if (!toast || toast.action) return;
+    const clear = (event: Event) => {
+      if (!ref.current?.contains(event.target as Node)) dismissToast();
+    };
+    document.addEventListener("pointerdown", clear, true);
+    document.addEventListener("keydown", clear, true);
+    return () => {
+      document.removeEventListener("pointerdown", clear, true);
+      document.removeEventListener("keydown", clear, true);
+    };
+  }, [toast, dismissToast]);
   if (!toast) return null;
 
   return (
     <div
-      className="fixed top-14 left-1/2 -translate-x-1/2 md:left-auto md:translate-x-0 md:right-4 z-50 flex items-center gap-2.5 px-3.5 py-2 rounded-lg text-xs border max-w-[92vw] md:max-w-sm"
+      ref={ref}
+      className="w-notification fixed left-1/2 -translate-x-1/2 md:left-auto md:translate-x-0 md:right-4 z-50 flex items-center gap-2.5 px-3.5 py-2 rounded-lg text-xs border max-w-[92vw] md:max-w-sm"
       style={{
         background: "var(--w-bg-panel)",
         borderColor: "var(--w-border-strong)",
@@ -153,7 +208,7 @@ export function ToastHost() {
       role="status"
       aria-live="polite"
     >
-      <span className="truncate">{toast.message}</span>
+      <span>{toast.message}</span>
       {toast.action && (
         <button
           type="button"

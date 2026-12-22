@@ -1,24 +1,23 @@
 @import "tailwindcss";
 
 /* ═══════════════════════════════════════════════════════════════════════════
-   Wisp — Neutral Studio Design System (Linear / Zed / Vercel inspired)
-   Monochrome high-contrast CTAs, crisp 1px hairlines, restrained cobalt focus,
-   tabular numerals, and WCAG AA+ contrast in both Dark & Light modes.
+   Wisp — Task workspace
+   Graphite and paper surfaces, restrained green accents and tabular numerals.
    ═══════════════════════════════════════════════════════════════════════════ */
 
 :root {
   color-scheme: dark;
 
   /* Neutral Graphite Surfaces (Dark) */
-  --w-bg: #0c0d10;
-  --w-bg-elev: #111318;
-  --w-bg-panel: #16181f;
-  --w-bg-surface: #1b1e27;
-  --w-bg-hover: #1f232e;
-  --w-bg-active: #252a37;
-  --w-bg-input: #12141a;
-  --w-border: #20232c;
-  --w-border-strong: #313644;
+  --w-bg: #111416;
+  --w-bg-elev: #181c1e;
+  --w-bg-panel: #1c2022;
+  --w-bg-surface: #222729;
+  --w-bg-hover: #282e30;
+  --w-bg-active: #2f3538;
+  --w-bg-input: #171b1d;
+  --w-border: #2c3235;
+  --w-border-strong: #424b4e;
 
   /* Sidebar Active Row & Segmented Controls (Dark) */
   --w-sidebar-active-bg: #1e222c;
@@ -30,22 +29,22 @@
   --w-card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.035);
 
   /* Ink Hierarchy (WCAG AA >= 5:1) */
-  --w-text: #eceef2;
-  --w-text-secondary: #a6adbc;
-  --w-muted: #828b9e;
+  --w-text: #edf2f0;
+  --w-text-secondary: #bdc7c4;
+  --w-muted: #98a6a2;
 
-  /* Monochrome High-Contrast Primary CTA */
-  --w-cta-bg: #eef0f4;
-  --w-cta-hover: #ffffff;
-  --w-cta-ink: #0d0f13;
-  --w-cta-disabled-bg: #20242e;
-  --w-cta-disabled-ink: #5e6678;
+  /* High-Contrast Primary CTA */
+  --w-cta-bg: #73dfc2;
+  --w-cta-hover: #9decd6;
+  --w-cta-ink: #0b2720;
+  --w-cta-disabled-bg: #303838;
+  --w-cta-disabled-ink: #91a09b;
 
-  /* Restrained Cobalt Focus / Links / Active Selection */
-  --w-accent: #60a5fa;
-  --w-accent-soft: #142138;
-  --w-accent-border: #253e68;
-  --w-accent-text: #7fb6ff;
+  /* Green Focus / Links / Active Selection */
+  --w-accent: #62d7ba;
+  --w-accent-soft: #15372e;
+  --w-accent-border: #325c52;
+  --w-accent-text: #80e2c9;
 
   /* Semantic Statuses */
   --w-green: #34d399;
@@ -90,15 +89,15 @@
   color-scheme: light;
 
   /* Neutral Studio Surfaces (Light) */
-  --w-bg: #ffffff;
-  --w-bg-elev: #f6f7f9;
-  --w-bg-panel: #ffffff;
-  --w-bg-surface: #eef0f4;
-  --w-bg-hover: #ebedf2;
-  --w-bg-active: #e6e9f0;
-  --w-bg-input: #ffffff;
-  --w-border: #e6e8ee;
-  --w-border-strong: #cdd2de;
+  --w-bg: #fefefe;
+  --w-bg-elev: #f5f7f6;
+  --w-bg-panel: #fff;
+  --w-bg-surface: #eff2f1;
+  --w-bg-hover: #e8eeec;
+  --w-bg-active: #dfe7e4;
+  --w-bg-input: #fff;
+  --w-border: #e1e6e4;
+  --w-border-strong: #c7d0cc;
 
   /* Sidebar Active Row & Segmented Controls (Light) */
   --w-sidebar-active-bg: #ffffff;
@@ -110,22 +109,22 @@
   --w-card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.8);
 
   /* Ink Hierarchy */
-  --w-text: #111318;
-  --w-text-secondary: #4c5362;
-  --w-muted: #606778;
+  --w-text: #19221f;
+  --w-text-secondary: #475651;
+  --w-muted: #56665f;
 
-  /* Monochrome High-Contrast Primary CTA */
-  --w-cta-bg: #17191f;
-  --w-cta-hover: #2a2e38;
-  --w-cta-ink: #ffffff;
-  --w-cta-disabled-bg: #eceef2;
-  --w-cta-disabled-ink: #9aa1b0;
+  /* High-Contrast Primary CTA */
+  --w-cta-bg: #086953;
+  --w-cta-hover: #055440;
+  --w-cta-ink: #fff;
+  --w-cta-disabled-bg: #edf1ef;
+  --w-cta-disabled-ink: #69756f;
 
   /* Restrained Cobalt Focus / Links */
-  --w-accent: #2563eb;
-  --w-accent-soft: #eff4ff;
-  --w-accent-border: #bfd4fe;
-  --w-accent-text: #2251b8;
+  --w-accent: #06755f;
+  --w-accent-soft: #e0f3eb;
+  --w-accent-border: #b1ddcc;
+  --w-accent-text: #095f4f;
 
   /* Semantic Statuses */
   --w-green: #15803d;
@@ -134,7 +133,7 @@
   --w-amber: #b45309;
   --w-amber-soft: #fef8eb;
   --w-amber-border: #f3d79b;
-  --w-red: #dc2626;
+  --w-red: #bd2b26;
   --w-red-soft: #fef2f2;
   --w-red-border: #fecaca;
   --w-blue: #0284c7;
@@ -178,7 +177,7 @@
     background: var(--w-bg);
     color: var(--w-text);
     font-family: var(--font-sans);
-    font-size: 13.5px;
+    font-size: 14.5px;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
@@ -294,7 +293,7 @@
     color: var(--w-text);
   }
 
-  /* Monochrome Neutral Studio Primary CTA */
+  /* Neutral Studio Primary CTA */
   .w-btn-primary {
     background: var(--w-cta-bg);
     border-color: transparent;
@@ -431,11 +430,32 @@
     line-height: 1.3;
     color: var(--w-text);
   }
-  .w-prose h1 { font-size: 1.24em; }
-  .w-prose h2 { font-size: 1.12em; }
-  .w-prose h3 { font-size: 1.02em; }
-  .w-prose ul, .w-prose ol { margin: 0.35em 0 0.75em; padding-left: 1.45em; }
-  .w-prose li { margin: 0.22em 0; }
+  .w-prose h1 {
+    font-size: 1.24em;
+  }
+  .w-prose h2 {
+    font-size: 1.12em;
+  }
+  .w-prose h3 {
+    font-size: 1.02em;
+  }
+  .w-prose ul,
+  .w-prose ol {
+    margin: 0.35em 0 0.75em;
+    padding-left: 1.45em;
+  }
+  .w-prose ol {
+    list-style-type: decimal;
+  }
+  .w-prose ul {
+    list-style-type: disc;
+  }
+  .w-prose li::marker {
+    color: var(--w-text-secondary);
+  }
+  .w-prose li {
+    margin: 0.22em 0;
+  }
   .w-prose blockquote {
     margin: 0.65em 0;
     padding: 0.25em 0.9em;
@@ -579,7 +599,10 @@
 .hljs-section,
 .hljs-function { color: #60a5fa; }
 .hljs-comment,
-.hljs-quote { color: #7e879c; font-style: italic; }
+.hljs-quote {
+  color: #9faec2;
+  font-style: italic;
+}
 .hljs-type,
 .hljs-class { color: #38bdf8; }
 .hljs-deletion,
@@ -591,17 +614,25 @@
 [data-theme="light"] .hljs-built_in { color: #7e22ce; }
 [data-theme="light"] .hljs-string,
 [data-theme="light"] .hljs-attr,
-[data-theme="light"] .hljs-addition { color: #15803d; }
+[data-theme="light"] .hljs-addition {
+  color: #126639;
+}
 [data-theme="light"] .hljs-number,
 [data-theme="light"] .hljs-literal,
-[data-theme="light"] .hljs-symbol { color: #b45309; }
+[data-theme="light"] .hljs-symbol {
+  color: #914408;
+}
 [data-theme="light"] .hljs-title,
 [data-theme="light"] .hljs-section,
 [data-theme="light"] .hljs-function { color: #1d4ed8; }
 [data-theme="light"] .hljs-comment,
-[data-theme="light"] .hljs-quote { color: #64748b; }
+[data-theme="light"] .hljs-quote {
+  color: #495969;
+}
 [data-theme="light"] .hljs-type,
-[data-theme="light"] .hljs-class { color: #0369a1; }
+[data-theme="light"] .hljs-class {
+  color: #045d87;
+}
 [data-theme="light"] .hljs-deletion,
 [data-theme="light"] .hljs-variable,
 [data-theme="light"] .hljs-meta { color: #b91c1c; }

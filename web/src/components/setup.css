@@ -1,0 +1,235 @@
+.setup-tabs {
+  min-height: 3.5rem;
+  gap: 8px;
+  padding-block: 6px;
+}
+.setup-tabs > .w-segment {
+  min-width: 0;
+}
+.setup-tabs .w-segment-item {
+  min-height: 2rem;
+  height: auto;
+  padding-block: 4px;
+  font-size: 0.83rem;
+}
+.setup-content {
+  min-height: 0;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+.setup-content .w-input {
+  min-width: 0;
+}
+.setup-content .w-btn {
+  white-space: normal;
+  flex-shrink: 0;
+}
+.setup-content h3 {
+  font-size: 0.91rem;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--w-text);
+}
+.setup-content .text-xs {
+  font-size: 0.87rem;
+  line-height: 1.48;
+}
+.setup-content .w-muted {
+  font-size: 0.82rem;
+  line-height: 1.48;
+}
+.setup-content label:has(input[type="checkbox"]) {
+  gap: 10px;
+  min-height: 2.5rem;
+}
+.setup-content label input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+.setup-block {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.6rem;
+}
+.setup-block h3 {
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+.setup-block h4 {
+  font-size: 0.96rem;
+  font-weight: 550;
+  margin-bottom: 4px;
+}
+.setup-block p,
+.setup-block span[role="status"],
+.setup-block label {
+  font-size: 0.88rem;
+  color: var(--w-text-secondary);
+  line-height: 1.5;
+}
+.setup-block [role="alert"] {
+  color: var(--w-red);
+}
+.setup-block label,
+.setup-block .w-input {
+  width: 100%;
+}
+.setup-block .w-input {
+  margin-top: 5px;
+}
+.setup-block .w-btn {
+  padding-inline: 12px;
+  white-space: normal;
+}
+.pair-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.pair-actions .w-segment-item {
+  padding: 0.32rem 1rem;
+  font-size: 0.88rem;
+}
+.pair-code {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.pair-code img {
+  height: auto;
+  aspect-ratio: 1;
+  max-width: 100%;
+  border-radius: 8px;
+  outline: 1px solid var(--w-border);
+  background: white;
+}
+.pair-code > div {
+  flex: 1;
+  min-width: min(100%, 225px);
+}
+.network-setup {
+  padding-block: 8px;
+  border-block: 1px solid var(--w-border);
+}
+.network-setup summary {
+  padding-block: 6px;
+  font-size: 0.9rem;
+  font-weight: 550;
+  cursor: pointer;
+}
+.network-setup .setup-block {
+  margin-block: 0.5rem;
+}
+.setup-command {
+  display: flex;
+  flex-direction: column;
+  width: min(640px, 100%);
+  background: var(--w-bg-panel);
+  border-radius: 15px;
+}
+.setup-command header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+  padding: 8px 12px 8px 18px;
+  border-bottom: 1px solid var(--w-border);
+  overflow-wrap: anywhere;
+}
+.setup-command.setup-running {
+  height: min(640px, 100%);
+  width: min(900px, 100%);
+}
+@media (max-width: 767px), (pointer: coarse) {
+  .setup-dialog .w-btn {
+    min-width: 44px;
+    padding-inline: 0.7rem;
+    font-size: 0.87rem;
+  }
+  .setup-dialog .w-btn-icon {
+    padding: 0;
+  }
+  .setup-dialog .w-input {
+    font-size: max(16px, 1rem);
+  }
+  .setup-content label:has(input[type="checkbox"]),
+  .network-setup summary {
+    min-height: 44px;
+  }
+  .setup-tabs {
+    padding-inline: 10px;
+    gap: 5px;
+  }
+  .setup-tabs .w-segment {
+    flex: 1;
+  }
+  .setup-tabs .w-segment-item {
+    flex: 1;
+    justify-content: center;
+    font-size: 0.89rem;
+  }
+  .setup-content .rounded-lg.border {
+    padding: 12px;
+  }
+  .setup-content .rounded-lg > .flex.items-center {
+    flex-wrap: wrap;
+  }
+  .setup-content .w-btn {
+    max-width: 100%;
+    flex-shrink: 1;
+  }
+  .setup-content .flex:has(> .w-input) .w-btn {
+    flex: none;
+  }
+  .setup-content h3:not(.w-muted) {
+    font-size: 1.04rem;
+  }
+  .setup-content .w-muted {
+    font-size: 0.86rem;
+  }
+  .setup-content .w-btn.w-btn-xs {
+    padding-inline: 10px;
+  }
+  .setup-content .w-btn.w-btn-xs svg {
+    flex-shrink: 0;
+  }
+  .network-setup summary {
+    line-height: 2;
+  }
+}
+@media (max-width: 520px) {
+  .setup-tabs .w-segment-item {
+    padding-inline: 5px;
+  }
+  .setup-tabs .w-segment-item svg,
+  .setup-tabs .setup-wide {
+    display: none;
+  }
+  .setup-content {
+    padding: 15px;
+  }
+  .pair-code {
+    width: 100%;
+    justify-content: center;
+    gap: 10px;
+  }
+  .pair-code > div {
+    flex-basis: 100%;
+  }
+}
+@media (max-width: 359px) {
+  .setup-tabs {
+    padding-inline: 6px;
+  }
+  .setup-tabs .w-segment-item {
+    font-size: 0.85rem;
+  }
+  .setup-content .w-btn.w-btn-xs {
+    padding-inline: 8px;
+  }
+}

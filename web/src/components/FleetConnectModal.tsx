@@ -1,20 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { Overlay } from "./Overlay";
+import React, { useEffect, useState } from "react";
+import { DevicePairing, NetworkPairing } from "./DevicePairing";
+import { useWork } from "../work/context";
+import "./setup.css";
 import { copyText, extractSemver, formatTime, isNewerVersion } from "../api";
 import { useStore } from "../store";
-import type { MobilePairLink, PeerRole, WebPairLink } from "../types";
-import { XtermSessionView } from "./TerminalPanel";
-import {
-  Bell,
-  ClipboardCopy,
-  Globe,
-  Lock,
-  QrCode,
-  RefreshCw,
-  Server,
-  Smartphone,
-  Sparkles,
-  X,
-} from "./Icons";
+import type { PeerRole } from "../types";
+import { SetupTerminal } from "./Setup";
+import { Bell, ClipboardCopy, Lock, RefreshCw, Server, Smartphone, Sparkles, X } from "./Icons";
 
 function renderInlineCode(text: string): React.ReactNode {
   if (!text.includes("`")) return text;
@@ -66,10 +59,12 @@ export function FleetConnectModal() {
     showToast,
   } = useStore();
 
+  const { machines, readOnly } = useWork();
   const isIrohMode = transport.mode === "iroh";
 
-  const [tab, setTab] = useState<"machines" | "agents" | "phone">("machines");
+  const [tab, setTab] = useState<"machines" | "agents" | "phone">(connectModal?.tab || "machines");
   const [selectedAgentNode, setSelectedAgentNode] = useState<string>("");
+  const [running, startSetup] = useState(false);
   const [setupRun, setSetupRun] = useState<{
     key: number;
     driver: string;
@@ -94,17 +89,6 @@ export function FleetConnectModal() {
     Boolean(transport.iroh?.isEphemeralKey())
   );
 
-  // Browser Iroh pairing QR (HTTP daemon mode)
-  const [webPairRole, setWebPairRole] = useState<"client" | "viewer">("client");
-  const [webPairLink, setWebPairLink] = useState<WebPairLink | null>(null);
-  const [webPairError, setWebPairError] = useState<string | null>(null);
-  const [webPairLoading, setWebPairLoading] = useState(false);
-
-  // LAN/HTTP Phone QR states
-  const [selectedOrigin, setSelectedOrigin] = useState("");
-  const [customOrigin, setCustomOrigin] = useState("");
-  const [pairLink, setPairLink] = useState<MobilePairLink | null>(null);
-
   useEffect(() => {
     if (!connectModal) {
       setSetupRun(null);
@@ -121,9 +105,6 @@ export function FleetConnectModal() {
         .then((id) => setClientEndpointId(id))
         .catch(() => {});
     }
-    if (connectModal.setupAction) {
-      setSetupRun({ key: Date.now(), ...connectModal.setupAction });
-    }
   }, [connectModal, refreshAuth, refreshLanPeers, refreshPeers, transport]);
 
   useEffect(() => {
@@ -133,56 +114,6 @@ export function FleetConnectModal() {
     }
   }, [selectedAgentNode, hostPeers]);
 
-  const effectiveOrigins = useMemo(() => {
-    const list = auth?.detected_origins || [];
-    const nonLoop = list.filter((o) => o.kind !== "loopback");
-    return nonLoop.length > 0 ? nonLoop : list;
-  }, [auth]);
-
-  const generateWebPairQr = useCallback(
-    async (role: "client" | "viewer" = webPairRole) => {
-      if (isIrohMode) return;
-      setWebPairLoading(true);
-      setWebPairError(null);
-      try {
-        const link = await transport.createWebPairLink(role, 600);
-        setWebPairLink(link);
-      } catch (err) {
-        setWebPairLink(null);
-        setWebPairError((err as Error).message);
-      } finally {
-        setWebPairLoading(false);
-      }
-    },
-    [isIrohMode, transport, webPairRole]
-  );
-
-  const generateQr = useCallback(
-    async (originOverride?: string) => {
-      if (isIrohMode) return;
-      const origin = originOverride ?? (customOrigin.trim() || selectedOrigin || null);
-      try {
-        const link = await transport.createMobilePairLink(origin);
-        setPairLink(link);
-      } catch (err) {
-        showToast(`QR generation failed: ${(err as Error).message}`);
-      }
-    },
-    [customOrigin, isIrohMode, selectedOrigin, showToast, transport]
-  );
-
-  useEffect(() => {
-    if (!connectModal || tab !== "phone" || isIrohMode) return;
-    generateWebPairQr(webPairRole);
-    if (auth?.remote_access_enabled) {
-      const rec = effectiveOrigins.find((o) => o.recommended) || effectiveOrigins[0];
-      const orig = selectedOrigin || rec?.url || "";
-      if (!selectedOrigin && orig) setSelectedOrigin(orig);
-      generateQr(orig || undefined);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectModal, tab, isIrohMode, auth?.remote_access_enabled]);
-
   if (!connectModal) return null;
 
   const activeAgentPeer =
@@ -191,12 +122,70 @@ export function FleetConnectModal() {
     hostPeers[0] ||
     null;
 
+  const endpoint = activeAgentPeer?.endpoint_id || info?.node_id;
+  const setupAllowed =
+    !!endpoint &&
+    !readOnly(endpoint) &&
+    machines.get(endpoint)?.access?.terminal !== false &&
+    (!activeAgentPeer || activeAgentPeer.is_local || activeAgentPeer.online);
   const agentDrivers = (activeAgentPeer?.drivers || info?.drivers || []).slice().sort((a, b) => {
     if (a.name === "mock") return 1;
     if (b.name === "mock") return -1;
     return 0;
   });
 
+  if (setupRun) {
+    const machine = setupRun.nodeId
+      ? hostPeers.find((p) => p.endpoint_id === setupRun.nodeId)?.label || setupRun.nodeId
+      : info?.node_name || "this machine";
+    const back = () => {
+      setSetupRun(null);
+      startSetup(false);
+    };
+    return (
+      <Overlay title="Agent setup" close={back}>
+        <div className={"setup-dialog setup-command" + (running ? " setup-running" : "")}>
+          <header>
+            <strong>
+              {setupRun.label} · {machine}
+            </strong>
+            <button className="w-btn w-btn-ghost w-btn-icon" aria-label="Close setup" onClick={back}>
+              <X size={16} />
+            </button>
+          </header>
+          {running ? (
+            <SetupTerminal
+              key={setupRun.key}
+              openPty={(cols, rows, cb) =>
+                transport.openSetupPty(
+                  { driver: setupRun.driver, action: setupRun.action, nodeId: setupRun.nodeId, cols, rows },
+                  cb
+                )
+              }
+              onExit={() => refreshDrivers(setupRun.nodeId)}
+            />
+          ) : (
+            <div className="setup-block p-4">
+              <p>
+                {setupRun.action === "login"
+                  ? "Start interactive sign-in on " + machine + "."
+                  : "This changes the installed software on " + machine + " using its configured installer."}{" "}
+                Keep this setup window open until it finishes.
+              </p>
+              <div className="flex gap-2 justify-end flex-wrap">
+                <button className="w-btn" onClick={back}>
+                  Cancel
+                </button>
+                <button className="w-btn w-btn-primary" onClick={() => startSetup(true)}>
+                  Start setup
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </Overlay>
+    );
+  }
   const createInvite = async (role: PeerRole = "server") => {
     try {
       const res = await transport.createPairTicket(role, 600);
@@ -215,7 +204,7 @@ export function FleetConnectModal() {
         const paired = await transport.iroh.pairWithTicket(joinTicket.trim());
         setJoinTicket("");
         await reloadControlPlane();
-        showToast(`Paired with @${paired.node_name}`);
+        showToast(transport.iroh.getKeyStorageIssue() || `Paired with @${paired.node_name}`);
       } else {
         const peer = await transport.joinTicket(joinTicket.trim());
         setJoinTicket("");
@@ -239,16 +228,6 @@ export function FleetConnectModal() {
     }
   };
 
-  const toggleRemoteAccess = async (enable: boolean) => {
-    try {
-      await transport.toggleRemoteAccess(enable);
-      await refreshAuth();
-      showToast(enable ? "Phone access enabled" : "Phone access disabled");
-    } catch (err) {
-      showToast(`Failed: ${(err as Error).message}`);
-    }
-  };
-
   const revokeClient = async (clientId: string, label: string) => {
     try {
       await transport.revokeHttpClient(clientId);
@@ -260,14 +239,9 @@ export function FleetConnectModal() {
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 w-backdrop"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) setConnectModal(null);
-      }}
-    >
+    <Overlay title="Connections and setup" close={() => setConnectModal(null)}>
       <div
-        className="w-full max-w-2xl max-h-[86vh] flex flex-col rounded-xl border overflow-hidden"
+        className="setup-dialog w-full max-w-2xl max-h-[86vh] flex flex-col rounded-xl border overflow-hidden"
         style={{
           background: "var(--w-bg-panel)",
           borderColor: "var(--w-border-strong)",
@@ -276,7 +250,7 @@ export function FleetConnectModal() {
       >
         {/* Header + 3 Tabs */}
         <div
-          className="flex items-center justify-between px-4 h-12 border-b shrink-0"
+          className="setup-tabs flex items-center justify-between px-4 border-b shrink-0"
           style={{ borderColor: "var(--w-border)" }}
         >
           <div className="inline-flex items-center w-segment text-xs">
@@ -284,18 +258,28 @@ export function FleetConnectModal() {
               [
                 { id: "machines", label: "Machines", icon: <Server size={12.5} /> },
                 { id: "agents", label: "Agents", icon: <Sparkles size={12.5} /> },
-                { id: "phone", label: "Phone & Alerts", icon: <Smartphone size={12.5} /> },
+                { id: "phone", label: isIrohMode ? "Alerts" : "Phone & Alerts", icon: <Smartphone size={12.5} /> },
               ] as const
             ).map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setTab(t.id)}
+                aria-label={t.label}
+                aria-pressed={tab === t.id}
                 data-active={tab === t.id}
                 className="w-segment-item inline-flex items-center gap-1.5 px-2.5 h-7"
               >
                 {t.icon}
-                <span>{t.label}</span>
+                <span>
+                  {t.id === "phone" && !isIrohMode ? (
+                    <>
+                      Phone<span className="setup-wide"> &amp; Alerts</span>
+                    </>
+                  ) : (
+                    t.label
+                  )}
+                </span>
               </button>
             ))}
           </div>
@@ -310,7 +294,7 @@ export function FleetConnectModal() {
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-5">
+        <div key={tab} className="setup-content flex-1 overflow-y-auto p-4 space-y-5">
           {/* TAB 1: MACHINES */}
           {tab === "machines" && (
             <>
@@ -382,7 +366,20 @@ export function FleetConnectModal() {
                             <button
                               type="button"
                               onClick={async () => {
-                                await transport.iroh?.forgetPairedNode(n.endpoint_id);
+                                if (
+                                  !window.confirm(
+                                    "Forget " +
+                                      n.node_name +
+                                      " on this device? You will need a new pairing code to reconnect."
+                                  )
+                                )
+                                  return;
+                                try {
+                                  await transport.iroh?.forgetPairedNode(n.endpoint_id);
+                                } catch (err) {
+                                  showToast((err as Error).message);
+                                  return;
+                                }
                                 await reloadControlPlane();
                                 showToast(`Removed @${n.node_name}`);
                               }}
@@ -407,6 +404,10 @@ export function FleetConnectModal() {
                         type="text"
                         value={joinTicket}
                         onChange={(e) => setJoinTicket(e.target.value)}
+                        aria-label="Pairing ticket"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
                         placeholder="Paste wisp2_… ticket or pairing link"
                         className="w-input h-8 text-xs w-mono flex-1"
                       />
@@ -435,7 +436,12 @@ export function FleetConnectModal() {
                           if (!window.confirm("Rotate browser identity key? You will need to re-pair machines.")) {
                             return;
                           }
-                          await transport.iroh?.resetIdentity();
+                          try {
+                            await transport.iroh?.resetIdentity();
+                          } catch (err) {
+                            showToast((err as Error).message);
+                            return;
+                          }
                           const nextId = await transport.iroh?.getClientEndpointId();
                           if (nextId) setClientEndpointId(nextId);
                           await reloadControlPlane();
@@ -452,17 +458,26 @@ export function FleetConnectModal() {
                       </div>
                     )}
                     <label className="flex items-center justify-between text-xs cursor-pointer gap-2">
-                      <span className="w-muted">
-                        Ephemeral RAM-only key (clears key on tab close — ideal for shared devices)
-                      </span>
+                      <span className="w-muted">Forget this browser’s key and saved machines on reload</span>
                       <input
                         type="checkbox"
                         checked={ephemeralKey}
                         onChange={async (e) => {
                           const next = e.target.checked;
-                          setEphemeralKey(next);
-                          await transport.iroh?.setEphemeralKey(next);
-                          showToast(next ? "Using RAM-only ephemeral key" : "Persisting key in IndexedDB");
+                          if (
+                            next &&
+                            !window.confirm(
+                              "Remove the saved key and machines from this browser? You can keep working until reload. You’ll need new pairing links to reconnect."
+                            )
+                          )
+                            return;
+                          try {
+                            await transport.iroh?.setEphemeralKey(next);
+                            setEphemeralKey(next);
+                            showToast(next ? "Key available in this tab until reload." : "Saved this device.");
+                          } catch (err) {
+                            showToast((err as Error).message);
+                          }
                         }}
                         className="accent-[var(--w-accent)] shrink-0"
                       />
@@ -474,9 +489,7 @@ export function FleetConnectModal() {
               {(!isIrohMode || hostPeers.length > 0) && (
                 <section className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-xs font-semibold uppercase tracking-wider w-muted">
-                      Connected Machines
-                    </h3>
+                    <h3 className="text-xs font-semibold uppercase tracking-wider w-muted">Machines</h3>
                     {hostPeers.length > 1 && !isIrohMode && (
                       <button
                         type="button"
@@ -493,7 +506,7 @@ export function FleetConnectModal() {
                   <div className="space-y-2">
                     {hostPeers.map((p) => {
                       const online = Boolean(p.is_local || p.online);
-                      const real = (p.drivers || []).filter((d) => d.name !== "mock");
+                      const real = (p.drivers || []).filter((d) => d.name !== "mock" && d.available);
                       return (
                         <div
                           key={p.endpoint_id}
@@ -512,18 +525,9 @@ export function FleetConnectModal() {
                               </span>
                             </div>
                             <div className="flex items-center gap-1 flex-wrap">
-                              {real.map((d) => (
-                                <span
-                                  key={d.name}
-                                  className="px-1.5 py-0.5 rounded text-[10.5px] w-mono border"
-                                  style={{
-                                    borderColor: "var(--w-border)",
-                                    opacity: d.available ? 1 : 0.45,
-                                  }}
-                                >
-                                  {d.name}
-                                </span>
-                              ))}
+                              <span className="w-muted text-xs">
+                                {real.length ? real.map((d) => d.name).join(" · ") : "No agent detected"}
+                              </span>
                             </div>
                           </div>
                           <button
@@ -644,6 +648,7 @@ export function FleetConnectModal() {
                         type="text"
                         value={sshHost}
                         onChange={(e) => setSshHost(e.target.value)}
+                        aria-label="SSH host"
                         placeholder="user@devbox.tailnet"
                         className="w-input h-8 text-xs w-mono"
                       />
@@ -681,6 +686,7 @@ export function FleetConnectModal() {
                             <input
                               type="text"
                               readOnly
+                              aria-label="Join command"
                               value={inviteData.join_command}
                               className="w-input h-7 text-[11px] w-mono flex-1"
                             />
@@ -705,6 +711,10 @@ export function FleetConnectModal() {
                             type="text"
                             value={joinTicket}
                             onChange={(e) => setJoinTicket(e.target.value)}
+                            aria-label="Pairing ticket"
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
                             placeholder="Paste wisp1_… ticket to join"
                             className="w-input h-8 text-xs w-mono flex-1"
                           />
@@ -748,7 +758,7 @@ export function FleetConnectModal() {
                 <div className="text-xs font-semibold">
                   Agents on @{activeAgentPeer?.label || info?.node_name || "local"}
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 flex-wrap">
                   <button
                     type="button"
                     disabled={driverUpdatesLoading}
@@ -757,21 +767,23 @@ export function FleetConnectModal() {
                   >
                     {driverUpdatesLoading ? "Checking…" : "Check updates"}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSetupRun({
-                        key: Date.now(),
-                        driver: "all",
-                        action: "upgrade",
-                        label: "Upgrade all coding agents",
-                        nodeId: activeAgentPeer?.is_local ? null : activeAgentPeer?.endpoint_id || null,
-                      })
-                    }
-                    className="w-btn w-btn-xs"
-                  >
-                    Upgrade all
-                  </button>
+                  {setupAllowed && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSetupRun({
+                          key: Date.now(),
+                          driver: "all",
+                          action: "upgrade",
+                          label: "Upgrade all coding agents",
+                          nodeId: activeAgentPeer?.is_local ? null : activeAgentPeer?.endpoint_id || null,
+                        })
+                      }
+                      className="w-btn w-btn-xs"
+                    >
+                      Upgrade all
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() =>
@@ -785,6 +797,11 @@ export function FleetConnectModal() {
                 </div>
               </div>
 
+              {!setupAllowed && (
+                <p role="status" className="task-sub">
+                  Setup needs a connected machine with terminal access.
+                </p>
+              )}
               <div className="space-y-2">
                 {agentDrivers.map((d) => {
                   const health = d.health || (d.available ? "ready" : "not_installed");
@@ -836,7 +853,7 @@ export function FleetConnectModal() {
                       <div className="text-[11.5px] w-muted leading-relaxed">
                         {renderInlineCode(d.status_detail || d.description)}
                       </div>
-                      {d.name !== "mock" && (
+                      {setupAllowed && d.name !== "mock" && (
                         <div className="flex items-center gap-1.5 pt-1 flex-wrap">
                           {d.install_command && (health === "not_installed" || health === "broken") && (
                             <button
@@ -895,287 +912,16 @@ export function FleetConnectModal() {
                   );
                 })}
               </div>
-
-              {/* Embedded Setup PTY (xterm.js) */}
-              {setupRun && (
-                <div
-                  className="rounded-lg border overflow-hidden flex flex-col"
-                  style={{ height: 260, borderColor: "var(--w-border-strong)" }}
-                >
-                  <div
-                    className="flex items-center justify-between px-3 py-1.5 border-b text-xs"
-                    style={{ background: "var(--w-bg-elev)", borderColor: "var(--w-border)" }}
-                  >
-                    <span className="font-medium">{setupRun.label}</span>
-                    <button
-                      type="button"
-                      onClick={() => setSetupRun(null)}
-                      className="w-btn w-btn-ghost w-btn-xs px-1"
-                    >
-                      <X size={12} />
-                    </button>
-                  </div>
-                  <XtermSessionView
-                    key={setupRun.key}
-                    openPty={(cols, rows, cb) =>
-                      transport.openSetupPty(
-                        {
-                          driver: setupRun.driver,
-                          action: setupRun.action,
-                          nodeId: setupRun.nodeId,
-                          cols,
-                          rows,
-                        },
-                        cb
-                      )
-                    }
-                    onExit={() => {
-                      refreshDrivers(setupRun.nodeId);
-                    }}
-                  />
-                </div>
-              )}
             </div>
           )}
 
           {/* TAB 3: PHONE, BROWSER IROH PAIRING & ALERTS */}
           {tab === "phone" && (
             <div className="space-y-4">
-              {/* Zero-knowledge Browser Iroh QR / Link (works over NAT, no LAN/port forwarding) */}
-              {!isIrohMode && (
-                <div
-                  className="rounded-lg border p-3.5 space-y-3"
-                  style={{ background: "var(--w-bg-elev)", borderColor: "var(--w-border)" }}
-                >
-                  <div className="flex items-start justify-between gap-2 flex-wrap">
-                    <div className="space-y-0.5">
-                      <div className="text-xs font-semibold flex items-center gap-1.5">
-                        <Globe size={13} />
-                        <span>Pair Browser or Phone via Iroh</span>
-                      </div>
-                      <div className="text-[11.5px] w-muted">
-                        End-to-end TLS 1.3 encrypted directly to this machine from anywhere — no port forwarding or server sees your code.
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <div className="inline-flex items-center w-segment text-[11px]">
-                        {(["client", "viewer"] as const).map((r) => (
-                          <button
-                            key={r}
-                            type="button"
-                            data-active={webPairRole === r}
-                            onClick={() => {
-                              setWebPairRole(r);
-                              generateWebPairQr(r);
-                            }}
-                            className="w-segment-item px-2 h-6 capitalize"
-                            title={r === "client" ? "Full control" : "Read-only observer"}
-                          >
-                            {r === "client" ? "Control" : "View only"}
-                          </button>
-                        ))}
-                      </div>
-                      <button
-                        type="button"
-                        disabled={webPairLoading}
-                        onClick={() => generateWebPairQr(webPairRole)}
-                        className="w-btn w-btn-ghost w-btn-xs h-6"
-                        title="Regenerate single-use Iroh link"
-                      >
-                        <RefreshCw size={11} className={webPairLoading ? "animate-spin" : ""} />
-                      </button>
-                    </div>
-                  </div>
-
-                  {webPairError && (
-                    <div
-                      className="rounded-lg border px-3 py-2 text-[11.5px] leading-relaxed"
-                      style={{
-                        background: "var(--w-bg-input)",
-                        borderColor: "var(--w-border)",
-                        color: "var(--w-muted)",
-                      }}
-                    >
-                      {webPairError}
-                    </div>
-                  )}
-
-                  {webPairLink && (
-                    <div className="flex items-center gap-4 flex-wrap">
-                      <div
-                        className="p-2.5 rounded-xl bg-white border shrink-0"
-                        style={{
-                          width: 156,
-                          height: 156,
-                          borderColor: "var(--w-border)",
-                          boxShadow: "var(--w-shadow-sm)",
-                        }}
-                        dangerouslySetInnerHTML={{ __html: webPairLink.qr_svg }}
-                      />
-                      <div className="flex-1 min-w-[200px] space-y-2">
-                        <div className="text-xs font-medium">
-                          Scan or open on any browser ({webPairLink.role === "viewer" ? "read-only" : "full control"})
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="text"
-                            readOnly
-                            value={webPairLink.pair_url}
-                            className="w-input h-7 text-[11px] w-mono flex-1"
-                          />
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await copyText(webPairLink.pair_url);
-                              showToast("Copied Iroh web pairing link");
-                            }}
-                            className="w-btn w-btn-xs"
-                          >
-                            Copy
-                          </button>
-                        </div>
-                        <div className="flex items-center justify-between gap-2 text-[11px] w-muted">
-                          <span>Expires {formatTime(webPairLink.expires_at_ms)} · single use</span>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await copyText(webPairLink.ticket);
-                              showToast("Copied raw wisp2 ticket");
-                            }}
-                            className="underline hover:text-[var(--w-text)]"
-                          >
-                            Copy ticket
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Local Network / HTTP Phone Access */}
               {!isIrohMode && (
                 <>
-                  <div
-                    className="rounded-lg border p-3 flex items-center justify-between gap-3 flex-wrap"
-                    style={{ background: "var(--w-bg-elev)", borderColor: "var(--w-border)" }}
-                  >
-                    <div>
-                      <div className="text-xs font-semibold">
-                        {auth?.remote_access_enabled ? "Local Wi-Fi / HTTP access enabled" : "Local Wi-Fi / HTTP access"}
-                      </div>
-                      <div className="text-[11.5px] w-muted">
-                        {auth?.remote_access_enabled
-                          ? "Scan the LAN QR code below when your phone is on the same Wi-Fi or Tailnet."
-                          : "Optional: bind an HTTP listener on your LAN or Tailnet in addition to Iroh."}
-                      </div>
-                    </div>
-                    {auth?.remote_access_enabled ? (
-                      auth.lan_listener_active && (
-                        <button
-                          type="button"
-                          onClick={() => toggleRemoteAccess(false)}
-                          className="w-btn w-btn-danger w-btn-xs"
-                        >
-                          Turn off
-                        </button>
-                      )
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => toggleRemoteAccess(true)}
-                        className="w-btn w-btn-sm"
-                      >
-                        <QrCode size={13} />
-                        <span>Enable LAN HTTP</span>
-                      </button>
-                    )}
-                  </div>
-
-                  {auth?.remote_access_enabled && (
-                    <div
-                      className="rounded-lg border p-3.5 space-y-3"
-                      style={{ background: "var(--w-bg-elev)", borderColor: "var(--w-border)" }}
-                    >
-                      {effectiveOrigins.length > 0 && (
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {effectiveOrigins.map((o) => (
-                            <button
-                              key={o.url}
-                              type="button"
-                              onClick={() => {
-                                setSelectedOrigin(o.url);
-                                setCustomOrigin("");
-                                generateQr(o.url);
-                              }}
-                              className={`w-btn w-btn-xs ${selectedOrigin === o.url ? "w-btn-primary" : ""}`}
-                              title={o.url}
-                            >
-                              {o.label}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          generateQr(customOrigin.trim() || selectedOrigin);
-                        }}
-                        className="flex items-center gap-1.5"
-                      >
-                        <input
-                          type="text"
-                          value={customOrigin}
-                          onChange={(e) => setCustomOrigin(e.target.value)}
-                          placeholder="Custom origin URL (optional)…"
-                          className="w-input h-7 text-xs flex-1"
-                        />
-                        <button type="submit" className="w-btn w-btn-xs h-7">
-                          Refresh QR
-                        </button>
-                      </form>
-
-                      {pairLink && (
-                        <div className="flex items-center gap-4 flex-wrap">
-                          <div
-                            className="p-2.5 rounded-xl bg-white border shrink-0"
-                            style={{
-                              width: 156,
-                              height: 156,
-                              borderColor: "var(--w-border)",
-                              boxShadow: "var(--w-shadow-sm)",
-                            }}
-                            dangerouslySetInnerHTML={{ __html: pairLink.qr_svg }}
-                          />
-                          <div className="flex-1 min-w-[200px] space-y-2">
-                            <div className="text-xs font-medium">Scan with your phone camera (LAN/Tailnet)</div>
-                            <div className="flex items-center gap-1">
-                              <input
-                                type="text"
-                                readOnly
-                                value={pairLink.pair_url}
-                                className="w-input h-7 text-[11px] w-mono flex-1"
-                              />
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  await copyText(pairLink.pair_url);
-                                  showToast("Copied pairing link");
-                                }}
-                                className="w-btn w-btn-xs"
-                              >
-                                Copy
-                              </button>
-                            </div>
-                            <div className="text-[11px] w-muted">
-                              Valid until {formatTime(pairLink.expires_at_ms)} · single use
-                            </div>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  <DevicePairing />
+                  <NetworkPairing />
                 </>
               )}
 
@@ -1277,7 +1023,7 @@ export function FleetConnectModal() {
                   </button>
                 </div>
                 <label className="flex items-center justify-between text-xs cursor-pointer">
-                  <span>Browser / OS notifications when agents finish or need you</span>
+                  <span>Notify me when agents need a decision or finish</span>
                   <input
                     type="checkbox"
                     checked={alertsEnabled}
@@ -1285,6 +1031,9 @@ export function FleetConnectModal() {
                     className="accent-[var(--w-accent)]"
                   />
                 </label>
+                <p className="task-sub">
+                  Keep Wisp connected to receive alerts. Your browser may pause them while the app sleeps.
+                </p>
                 <label className="flex items-center justify-between text-xs cursor-pointer">
                   <span>Subtle audio chime on approvals</span>
                   <input
@@ -1299,6 +1048,6 @@ export function FleetConnectModal() {
           )}
         </div>
       </div>
-    </div>
+    </Overlay>
   );
 }

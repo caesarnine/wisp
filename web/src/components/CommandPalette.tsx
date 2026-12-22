@@ -1,343 +1,530 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { driverShortTag, fuzzyScore } from "../api";
-import { useWork } from "../work/context";
-import { useStore } from "../store";
+import { shortcut } from "../utils/shortcuts";
+import { useFiles } from "../work/useFiles";
+import { useDelivery } from "../work/delivery";
+import { filePosition } from "../work/locations";
+import { useOpenAttention } from "../work/Navigation";
+import { Fragment, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  Archive,
+  ArrowRightLeft,
+  Bell,
+  ClipboardList,
+  CornerDownLeft,
   FileDiff,
+  Files,
+  Folder,
+  FolderPlus,
   Globe,
   Keyboard,
   Minimize2,
+  Monitor,
   Moon,
-  Plus,
   Search,
-  Server,
+  Settings2,
   Smartphone,
-  StatusGlyph,
+  SquarePen,
+  Sun,
   Terminal,
+  UserRound,
   X,
-} from "./Icons";
+} from "lucide-react";
+import { fuzzyScore } from "../api";
+import { useWork } from "../work/context";
+import { useStore } from "../store";
+import { taskProject, includesQuery, job, searchable, workspaceName } from "../work/model";
+import { StatusGlyph } from "./Icons";
 
-interface PaletteItem {
+interface Item {
   id: string;
-  group: string;
+  section: string;
   label: string;
-  meta?: string;
-  icon: React.ReactNode;
+  context?: string;
+  shortcut?: string;
+  icon: ReactNode;
   run: () => void;
+  rank: number;
 }
 
 export function CommandPalette() {
+  const { paletteOpen } = useStore();
+  // Avoid rebuilding a list of every agent on every streaming event.
+  return paletteOpen ? <Palette key={String(paletteOpen)} findFiles={paletteOpen === "files"} /> : null;
+}
+
+function Palette({ findFiles }: { findFiles: boolean }) {
   const {
-    paletteOpen,
     setPaletteOpen,
-    sessions,
     activeSession,
-    unreadDoneIds,
     selectSession,
-    archiveSession,
     compactSession,
-    toggleWorkbenchTab,
+    openWorkbench,
+    closeWorkbench,
     setConnectModal,
     setActiveModal,
     toggleTheme,
     theme,
+    showToast,
   } = useStore();
-
-  const { groups, pending, open, machines } = useWork();
-  const [query, setQuery] = useState("");
-  const [selectedIdx, setSelectedIdx] = useState(0);
-
-  useEffect(() => {
-    if (paletteOpen) {
-      setQuery("");
-      setSelectedIdx(0);
+  const { groups, matching, open, machines, projects, start, launchHosts, pick, readOnly, current, workspace } =
+    useWork();
+  const { reveal } = useDelivery();
+  const jump = useOpenAttention();
+  const [input, search] = useState("");
+  const [selected, highlight] = useState("");
+  const dialog = useRef<HTMLDialogElement>(null);
+  const field = useRef<HTMLInputElement>(null);
+  const keyboard = useRef(true);
+  const commands = input.trimStart().startsWith(">");
+  const q = (commands ? input.trimStart().slice(1) : input).trim().toLowerCase();
+  const close = () => setPaletteOpen(false);
+  const { path: lookup, line } = filePosition(input);
+  const targets =
+    findFiles && current
+      ? current.workspaces.slice().sort((a, b) => Number(b === workspace) - Number(a === workspace))
+      : [];
+  const { rows, loading } = useFiles(targets, lookup);
+  const items = useMemo(() => {
+    const list: Item[] = [];
+    if (findFiles) {
+      for (const { workspace: w, files } of rows) {
+        const section = workspaceName(w, targets) + " · " + w.host;
+        for (const path of files.slice(0, 16)) {
+          list.push({
+            id: "file:" + w.id + ":" + path,
+            section,
+            label: path,
+            context: line ? "Line " + line : undefined,
+            icon: <Files />,
+            rank: 0,
+            run: () => reveal({ tab: "files", id: w.id, path, line }),
+          });
+        }
+      }
+      return list;
     }
-  }, [paletteOpen]);
-
-  const items = useMemo<PaletteItem[]>(() => {
-    const out: PaletteItem[] = [];
-
-    for (const {session,approval} of pending) {
-      if (query && fuzzyScore([approval.summary,session.title,session.owner_name].join(" "), query) === null) continue;
-      out.push({id:"decision:" + approval.approval_id, label:approval.summary || approval.tool,
-        group:"Decisions", meta:"@" + session.owner_name, icon:<StatusGlyph kind="needs_you" size={13} />,
-        run:() => { setPaletteOpen(false); open({kind:"decision",id:approval.approval_id}); }});
-    }
-    if (query) for (const machine of machines.values()) {
-      if (fuzzyScore([machine.name,...machine.profile.capabilities].join(" "),query) === null) continue;
-      out.push({id:"machine:" + machine.node_id, group:"Machines", label:"@" + machine.name,
-        meta:machine.profile.capabilities.join(" · "), icon:<Server size={13} />,
-        run:() => { setPaletteOpen(false); open({kind:"machine",id:machine.node_id}); }});
-    }
-    // Sessions (including linked child sessions!)
-    const sorted = Array.from(sessions.values()).sort((a, b) => {
-      const aArch = a.archived_at_ms ? 1 : 0;
-      const bArch = b.archived_at_ms ? 1 : 0;
-      if (aArch !== bArch) return aArch - bArch;
-      return b.updated_at_ms - a.updated_at_ms;
-    });
-
-    for (const s of sorted) {
-      const task = groups.get(s.thread_id)?.task;
-      const hay = `${task?.title || ""} ${task?.project || ""} ${s.title} ${s.driver} ${s.owner_name} ${s.session_id} ${s.workspace_path}`;
-      if (query && fuzzyScore(hay, query) === null) continue;
-      const kind = s.archived_at_ms
-        ? "archived"
-        : s.pending_approvals > 0 || s.state === "waiting_approval"
-          ? "needs_you"
-          : s.state === "failed"
-            ? "error"
-            : s.state === "running"
-              ? "working"
-              : unreadDoneIds.has(s.session_id)
-                ? "ready"
-                : "open";
-      out.push({
-        id: `ses:${s.session_id}`,
-        group: s.archived_at_ms ? "Archived" : "Sessions",
-        label: s.parent_session_id ? `↳ ${s.title}` : s.title,
-        meta: `@${s.owner_name || "local"} · ${driverShortTag(s.driver)}`,
-        icon: <StatusGlyph kind={kind} size={13} />,
-        run: () => {
-          setPaletteOpen(false);
-          selectSession(s.session_id);
-        },
-      });
-    }
-
-    // Actions
-    const actions: Omit<PaletteItem, "group">[] = [
-      {
-        id: "act:new",
-        label: "New agent session",
-        meta: "⌘N",
-        icon: <Plus size={13} className="w-muted" />,
-        run: () => {
-          setPaletteOpen(false);
-          selectSession(null);
-        },
-      },
-      ...(activeSession
-        ? [
-            {
-              id: "act:diff",
-              label: "Toggle Diff panel",
-              meta: "⌘⇧D",
-              icon: <FileDiff size={13} className="w-muted" />,
-              run: () => {
-                setPaletteOpen(false);
-                toggleWorkbenchTab("diff");
-              },
-            },
-            {
-              id: "act:term",
-              label: "Toggle Terminal panel",
-              icon: <Terminal size={13} className="w-muted" />,
-              run: () => {
-                setPaletteOpen(false);
-                toggleWorkbenchTab("terminal");
-              },
-            },
-            {
-              id: "act:preview",
-              label: "Toggle Port Preview",
-              icon: <Globe size={13} className="w-muted" />,
-              run: () => {
-                setPaletteOpen(false);
-                toggleWorkbenchTab("preview");
-              },
-            },
-            {
-              id: "act:compact",
-              label: "Compact conversation context",
-              meta: "/compact",
-              icon: <Minimize2 size={13} className="w-muted" />,
-              run: () => {
-                setPaletteOpen(false);
-                compactSession(activeSession.session_id);
-              },
-            },
-            {
-              id: "act:archive",
-              label: activeSession.archived_at_ms ? "Restore active session" : "Archive active session",
-              meta: "e",
-              icon: <Archive size={13} className="w-muted" />,
-              run: () => {
-                setPaletteOpen(false);
-                archiveSession(activeSession.session_id, !activeSession.archived_at_ms);
-              },
-            },
-          ]
+    const add = (item: Omit<Item, "rank">, text = "", rank = 0) => {
+      if (!q) {
+        list.push({ ...item, rank });
+        return;
+      }
+      const label = item.label.toLowerCase();
+      const score =
+        label === q
+          ? 0
+          : label.startsWith(q)
+            ? 1
+            : includesQuery(label, q)
+              ? 2
+              : includesQuery([label, item.context, text].join(" ").toLowerCase(), q)
+                ? 3
+                : undefined;
+      if (score != null) list.push({ ...item, rank: score });
+    };
+    const first = activeSession;
+    const writable = first && !readOnly(first.owner_node);
+    const actions: Omit<Item, "rank" | "section">[] = [
+      ...(launchHosts.length
+        ? [{ id: "new", label: "New task", shortcut: "N", icon: <SquarePen />, run: () => start() }]
         : []),
       {
-        id: "act:machines",
-        label: "Machines & coding agents",
-        icon: <Server size={13} className="w-muted" />,
-        run: () => {
-          setPaletteOpen(false);
-          setConnectModal({ tab: "machines" });
-        },
-      },
-      {
-        id: "act:phone",
-        label: "Pair phone & notifications",
-        icon: <Smartphone size={13} className="w-muted" />,
-        run: () => {
-          setPaletteOpen(false);
-          setConnectModal({ tab: "phone" });
-        },
-      },
-      {
-        id: "act:theme",
-        label: `Switch to ${theme === "dark" ? "light" : "dark"} theme`,
-        icon: <Moon size={13} className="w-muted" />,
-        run: () => {
-          setPaletteOpen(false);
-          toggleTheme();
-        },
-      },
-      {
-        id: "act:shortcuts",
-        label: "Keyboard shortcuts",
-        meta: "?",
-        icon: <Keyboard size={13} className="w-muted" />,
-        run: () => {
-          setPaletteOpen(false);
-          setActiveModal({ kind: "shortcuts" });
-        },
+        id: "attention",
+        label: "Needs attention",
+        context: matching.length + " matching",
+        shortcut: "!",
+        icon: <Bell />,
+        run: () => open({ kind: "attention" }),
       },
     ];
-
-    if (activeSession) actions.unshift(
-      {id:"task",label:"Task overview",icon:<Server size={13} />,
-        run:() => {setPaletteOpen(false); toggleWorkbenchTab("task");}},
-      {id:"continue",label:"Continue with another agent",icon:<Plus size={13} />,
-        run:() => {setPaletteOpen(false); open({kind:"continue",id:activeSession.session_id});}},
-    );
-    for (const a of actions) {
-      if (query && fuzzyScore(`${a.label} ${a.meta || ""}`, query) === null) continue;
-      out.push({ ...a, group: "Actions" });
+    if (first && current) {
+      actions.push(
+        { id: "overview", label: "Task overview", icon: <ClipboardList />, run: () => openWorkbench("task") },
+        { id: "files", label: "Files", icon: <Files />, run: () => openWorkbench("files") },
+        ...(current.workspaces.length
+          ? [
+              {
+                id: "quick-file",
+                label: "Find a file",
+                context: "Search all checkouts and jump to a line",
+                shortcut: shortcut("P"),
+                icon: <Search />,
+                run: () => setPaletteOpen("files"),
+              },
+            ]
+          : []),
+        {
+          id: "changes",
+          label: "Changes",
+          context: "Review diff, checks and Git",
+          shortcut: shortcut("D", true),
+          icon: <FileDiff />,
+          run: () => openWorkbench("diff"),
+        },
+        { id: "preview", label: "Preview", icon: <Globe />, run: () => openWorkbench("preview") }
+      );
+      if (!readOnly(current.root.owner_node))
+        actions.push({
+          id: "organize",
+          label: "Organize task",
+          context: "Rename, pin, archive or move to a project",
+          icon: <Folder />,
+          run: () => open({ kind: "organize", id: current.id }),
+        });
+      if (writable) {
+        actions.push(
+          { id: "add", label: "Add workspace", icon: <FolderPlus />, run: () => open({ kind: "attach" }) },
+          {
+            id: "handoff",
+            label: "Hand off work",
+            context: "Start clean, send current changes or move this session",
+            icon: <ArrowRightLeft />,
+            run: () => open({ kind: "continue", id: first.session_id }),
+          }
+        );
+        if (machines.get(first.owner_node)?.can_terminal)
+          actions.push({ id: "term", label: "Terminal", icon: <Terminal />, run: () => openWorkbench("terminal") });
+        if (machines.get(first.owner_node)?.access?.prompt !== false)
+          actions.push({
+            id: "compact",
+            label: "Compact conversation",
+            shortcut: "/compact",
+            icon: <Minimize2 />,
+            run: () => void compactSession(first.session_id).catch((err) => showToast(err.message)),
+          });
+      }
     }
-
-    return out;
+    actions.push(
+      {
+        id: "messages",
+        label: "Search messages",
+        context: "Find a conversation on any machine",
+        icon: <Search />,
+        shortcut: shortcut("F", true),
+        run: () => open({ kind: "messages" }),
+      },
+      {
+        id: "machines",
+        label: "Machines",
+        context: "Connections, access and profiles",
+        icon: <Monitor />,
+        run: () => open({ kind: "machines" }),
+      },
+      { id: "setup", label: "Agent setup", icon: <Settings2 />, run: () => setConnectModal({ tab: "agents" }) },
+      {
+        id: "phone",
+        label: "Pair phone & notifications",
+        icon: <Smartphone />,
+        run: () => setConnectModal({ tab: "phone" }),
+      },
+      {
+        id: "theme",
+        label: "Switch to " + (theme === "dark" ? "light" : "dark") + " theme",
+        icon: theme === "dark" ? <Sun /> : <Moon />,
+        run: toggleTheme,
+      },
+      {
+        id: "shortcuts",
+        label: "Keyboard shortcuts",
+        shortcut: "?",
+        icon: <Keyboard />,
+        run: () => setActiveModal({ kind: "shortcuts" }),
+      }
+    );
+    for (const [i, a] of actions.entries()) {
+      const section = !q && !commands && i < 2 ? "Quick actions" : "Actions";
+      const n = list.length;
+      add({ ...a, section }, "", section === "Quick actions" ? 0 : 5);
+      if (q && list.length === n) {
+        const score = fuzzyScore(a.label, q);
+        if (score !== null) list.push({ ...a, section, rank: 5 + score });
+      }
+    }
+    if (!commands) {
+      for (const item of matching) {
+        if (item.kind === "result") continue;
+        const { id, group, session } = item;
+        add(
+          {
+            id: "decision:" + id,
+            section: item.approval ? "Decisions" : "Failures",
+            label: group.task.title || session.title,
+            context: item.title + " · " + (item.workspace?.host || session.owner_name),
+            icon: <StatusGlyph kind={item.approval ? "needs_you" : "error"} />,
+            run: () => jump(item),
+          },
+          searchable(group),
+          1
+        );
+        if (!q && list.filter((i) => i.section === "Decisions" || i.section === "Failures").length >= 3) break;
+      }
+      const ordered = Array.from(groups.values()).sort(
+        (a, b) =>
+          Number(!a.active.length) - Number(!b.active.length) ||
+          Number(b.task.pinned) - Number(a.task.pinned) ||
+          b.root.session_id.localeCompare(a.root.session_id)
+      );
+      let count = 0;
+      for (const g of ordered) {
+        if (!q && (!g.active.length || count >= 6)) break;
+        const kind = !g.active.length
+          ? "archived"
+          : g.active.some((s) => s.pending_approvals)
+            ? "needs_you"
+            : g.active.some((s) => s.state === "failed")
+              ? "error"
+              : g.active.some((s) => s.state === "running")
+                ? "working"
+                : "open";
+        add(
+          {
+            id: "task:" + g.id,
+            section: g.active.length ? "Tasks" : "Archive",
+            label: g.task.title || g.root.title,
+            context: [
+              g.task.pinned ? "Pinned" : "",
+              taskProject(g.task, projects),
+              g.members.length > 1 ? g.members.length + " agents" : g.root.owner_name,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+            icon: <StatusGlyph kind={kind} />,
+            run: () => {
+              closeWorkbench();
+              pick(g);
+            },
+          },
+          q ? searchable(g) : "",
+          2
+        );
+        count++;
+        if (q && g.members.length > 1)
+          for (const s of g.active) {
+            const label = job(s, g);
+            if (!includesQuery([label, s.driver, s.owner_name].join(" ").toLowerCase(), q)) continue;
+            add({
+              id: "agent:" + s.session_id,
+              section: "Agents",
+              label,
+              context: [g.task.title, s.driver, s.owner_name].join(" · "),
+              icon: <UserRound />,
+              run: () => {
+                closeWorkbench();
+                void selectSession(s.session_id);
+              },
+            });
+          }
+      }
+      if (q) {
+        for (const m of machines.values())
+          add({
+            id: "machine:" + m.node_id,
+            section: "Machines",
+            label: m.name,
+            context: m.profile.capabilities.join(" · "),
+            icon: <Monitor />,
+            run: () => open({ kind: "machine", id: m.node_id }),
+          });
+        for (const p of projects)
+          add({
+            id: "project:" + p.id,
+            section: "Projects",
+            label: p.label || p.name,
+            context: "Project settings",
+            icon: <Folder />,
+            run: () => open({ kind: "project", id: p.id }),
+          });
+      }
+    }
+    if (q && !commands && !list.some((item) => item.id === "messages"))
+      list.push({
+        id: "search-history",
+        label: "Search messages for “" + input.trim() + "”",
+        section: "Messages",
+        icon: <Search />,
+        rank: 4,
+        run: () => open({ kind: "messages", query: input.trim() }),
+      });
+    // Rank sections by their best hit, then the hits in each section.
+    const best = new Map<string, number>();
+    for (const item of list) best.set(item.section, Math.min(best.get(item.section) ?? Infinity, item.rank));
+    const sections = Array.from(best)
+      .sort((a, b) => a[1] - b[1])
+      .map(([section]) => section);
+    return list.sort((a, b) => sections.indexOf(a.section) - sections.indexOf(b.section) || a.rank - b.rank);
   }, [
-    activeSession, groups, pending, open, machines,
-    archiveSession,
-    compactSession,
-    query,
+    findFiles,
+    findFiles ? rows : null,
+    input,
+    line,
+    q,
+    commands,
+    activeSession,
+    current,
+    groups,
+    machines,
+    projects,
+    matching,
+    jump,
+    theme,
+    launchHosts,
+    open,
+    readOnly,
+    start,
+    pick,
     selectSession,
-    sessions,
+    compactSession,
     setActiveModal,
     setConnectModal,
-    setPaletteOpen,
-    theme,
     toggleTheme,
-    toggleWorkbenchTab,
-    unreadDoneIds,
+    openWorkbench,
+    closeWorkbench,
+    showToast,
   ]);
-
-  useEffect(() => {
-    if (selectedIdx >= items.length) setSelectedIdx(0);
-  }, [items.length, selectedIdx]);
-
-  if (!paletteOpen) return null;
-
+  const index = Math.max(
+    0,
+    items.findIndex((i) => i.id === selected)
+  );
+  const active = items[index];
+  useLayoutEffect(() => {
+    if (findFiles && !selected && active) highlight(active.id);
+  }, [findFiles, active, selected]);
+  function choose(item?: Item) {
+    if (!item) return;
+    close();
+    item.run();
+  }
+  useLayoutEffect(() => {
+    const d = dialog.current!;
+    d.showModal();
+    field.current?.focus({ preventScroll: true });
+    return () => d.close();
+  }, []);
+  useLayoutEffect(() => {
+    if (keyboard.current)
+      dialog.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest" });
+  }, [index, input]);
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] px-4 w-backdrop"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) setPaletteOpen(false);
+    <dialog
+      ref={dialog}
+      className="palette"
+      aria-label="Command palette"
+      onCancel={close}
+      onClick={(e) => {
+        if (e.target === dialog.current) close();
       }}
     >
-      <div
-        className="w-full max-w-lg rounded-xl border overflow-hidden"
-        style={{
-          background: "var(--w-bg-panel)",
-          borderColor: "var(--w-border-strong)",
-          boxShadow: "var(--w-card-highlight), var(--w-shadow)",
-        }}
-      >
-        <div
-          className="flex items-center gap-2.5 px-3.5 h-11 border-b"
-          style={{ borderColor: "var(--w-border)" }}
-        >
-          <Search size={15} className="w-muted shrink-0" />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "ArrowDown") {
-                e.preventDefault();
-                setSelectedIdx((i) => (items.length ? (i + 1) % items.length : 0));
-              } else if (e.key === "ArrowUp") {
-                e.preventDefault();
-                setSelectedIdx((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
-              } else if (e.key === "Enter" && items[selectedIdx]) {
-                e.preventDefault();
-                items[selectedIdx].run();
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                setPaletteOpen(false);
-              }
-            }}
-            placeholder="Jump to session or run a command…"
-            className="flex-1 bg-transparent border-0 w-unstyled-input text-[13.5px] placeholder:text-[var(--w-muted)]"
-            autoFocus
-          />
-          <button
-            type="button"
-            onClick={() => setPaletteOpen(false)}
-            className="w-btn w-btn-ghost w-btn-xs px-1"
-            aria-label="Close palette"
-          >
-            <X size={14} />
-          </button>
-        </div>
-
-        <div className="max-h-80 overflow-y-auto p-1.5">
-          {items.length === 0 ? (
-            <div className="py-8 text-center text-xs w-muted">No matching sessions or commands.</div>
-          ) : (
-            items.map((item, idx) => {
-              const showGroup = idx === 0 || items[idx - 1].group !== item.group;
-              const isShortcut = item.group === "Actions" && item.meta;
-              return (
-                <React.Fragment key={item.id}>
-                  {showGroup && (
-                    <div
-                      className={`px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-[0.07em] w-muted ${
-                        idx === 0 ? "pt-1" : "pt-2.5"
-                      }`}
-                    >
-                      {item.group}
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    onMouseEnter={() => setSelectedIdx(idx)}
-                    onClick={item.run}
-                    className="flex items-center justify-between gap-2 w-full px-2.5 py-2 rounded-lg text-left text-xs transition-colors"
-                    style={{ background: idx === selectedIdx ? "var(--w-bg-active)" : undefined }}
-                  >
-                    <span className="flex items-center gap-2 min-w-0">
-                      {item.icon}
-                      <span className="truncate font-medium">{item.label}</span>
-                    </span>
-                    {item.meta &&
-                      (isShortcut ? (
-                        <kbd className="w-kbd shrink-0">{item.meta}</kbd>
-                      ) : (
-                        <span className="text-[11px] w-mono w-muted shrink-0">{item.meta}</span>
-                      ))}
-                  </button>
-                </React.Fragment>
-              );
-            })
-          )}
-        </div>
+      <div className="palette-input">
+        <Search size={18} />
+        <input
+          ref={field}
+          type="text"
+          autoComplete="off"
+          spellCheck="false"
+          role="combobox"
+          aria-expanded="true"
+          aria-controls="palette-list"
+          aria-autocomplete="list"
+          aria-activedescendant={active ? "palette-item-" + index : undefined}
+          aria-label={findFiles ? "Find a file" : "Search tasks and actions"}
+          placeholder={findFiles ? "File name or path, then :line" : "Search tasks, agents and actions…"}
+          value={input}
+          onChange={(e) => {
+            keyboard.current = true;
+            search(e.target.value);
+            highlight("");
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+              e.preventDefault();
+              close();
+              return;
+            }
+            if (e.key === "Enter") {
+              e.preventDefault();
+              choose(active);
+              return;
+            }
+            if (!items.length || !["ArrowDown", "ArrowUp", "PageDown", "PageUp"].includes(e.key)) return;
+            e.preventDefault();
+            keyboard.current = true;
+            const offset = (e.key.startsWith("Page") ? 6 : 1) * (e.key.endsWith("Down") ? 1 : -1);
+            const next =
+              Math.abs(offset) === 1
+                ? (index + offset + items.length) % items.length
+                : Math.max(0, Math.min(items.length - 1, index + offset));
+            highlight(items[next].id);
+          }}
+        />
+        <button className="nav-icon" aria-label="Close palette" onClick={close}>
+          <X size={17} />
+        </button>
       </div>
-    </div>
+      <div className="palette-list" role="listbox" aria-label="Results" id="palette-list">
+        {items.map((item, i) => (
+          <Fragment key={item.id}>
+            {items[i - 1]?.section !== item.section && (
+              <div className="palette-section" role="presentation">
+                {item.section}
+              </div>
+            )}
+            <div
+              id={"palette-item-" + i}
+              role="option"
+              aria-selected={i === index}
+              aria-label={[item.section, item.label, item.context].filter(Boolean).join(" · ")}
+              onPointerMove={(e) => {
+                if (e.pointerType === "mouse") {
+                  keyboard.current = false;
+                  highlight(item.id);
+                }
+              }}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => choose(item)}
+            >
+              {item.icon}
+              <span className="palette-title">
+                <strong className="truncate">{item.label}</strong>
+                {item.context && <small className="truncate">{item.context}</small>}
+              </span>
+              {item.shortcut && <kbd>{item.shortcut}</kbd>}
+              {i === index && <CornerDownLeft size={14} className="palette-enter" />}
+            </div>
+          </Fragment>
+        ))}
+        {findFiles &&
+          rows.map(
+            (r) =>
+              r.error && (
+                <p key={r.workspace.id} className="nav-empty" role="status">
+                  {workspaceName(r.workspace, targets)} · {r.workspace.host} · {r.error}
+                </p>
+              )
+          )}
+        {loading ? (
+          <p className="nav-empty" role="status">
+            Finding files…
+          </p>
+        ) : (
+          !items.length && (
+            <p className="nav-empty" role="status">
+              {findFiles
+                ? "No files found. Try part of the path."
+                : "No matches. Try a task name, folder or machine."}
+            </p>
+          )
+        )}
+      </div>
+      <footer>
+        <span>{items.length ? index + 1 + " of " + items.length : "No results"}</span>
+        {findFiles ? (
+          <span>
+            {rows.some((r) => r.files.length > 16) ? "Top 16 per checkout · " : ""}Add <kbd>:42</kbd> for a line
+          </span>
+        ) : (
+          <span>
+            Type <kbd>&gt;</kbd> for actions
+          </span>
+        )}
+      </footer>
+    </dialog>
   );
 }

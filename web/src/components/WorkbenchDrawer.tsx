@@ -1,169 +1,313 @@
-import React, { useRef } from "react";
+import { deviceState } from "../utils/storage";
+import { supported, useDelivery } from "../work/delivery";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  ClipboardList,
+  FileDiff,
+  Files,
+  Globe,
+  Maximize2,
+  Minimize2,
+  PanelBottom,
+  SearchCode,
+  Terminal,
+  X,
+} from "lucide-react";
 import { useStore } from "../store";
+import type { WorkbenchTab } from "../types";
+import { useWork } from "../work/context";
+import { workspaceName } from "../work/model";
+import { AttentionButton } from "../work/Navigation";
 import { TaskPanel } from "../work/TaskPanel";
+import { FilesPanel } from "../work/FilesPanel";
 import { DiffPanel } from "./DiffPanel";
 import { InspectPanel } from "./InspectPanel";
 import { PreviewPanel } from "./PreviewPanel";
-import { TerminalPanel } from "./TerminalPanel";
-import { GitBranch, RefreshCw, X } from "./Icons";
+import { deferred, TerminalPanel } from "./Setup";
 
-export function WorkbenchDrawer() {
+// Load Git, review threads and check controls together when a checkout is opened.
+const Changes = deferred(
+  () => import("../work/Changes").then((m) => m.Changes),
+  ({ error }) => (
+    <p role="status" className="nav-empty">
+      {error ? "Couldn’t load Changes. Check the connection and refresh Wisp." : "Loading changes…"}
+    </p>
+  )
+);
+
+const tools = [
+  { tab: "task", label: "Overview", icon: ClipboardList },
+  { tab: "files", label: "Files", icon: Files },
+  { tab: "diff", label: "Changes", icon: FileDiff },
+  { tab: "terminal", label: "Terminal", icon: Terminal },
+  { tab: "preview", label: "Preview", icon: Globe },
+  { tab: "inspect", label: "Inspect", icon: SearchCode },
+] as const;
+
+function Pane({ tab, mobile }: { tab: WorkbenchTab; mobile: boolean }) {
+  const { workspace, current, machines, readOnly, open } = useWork();
+  const { activeSession, selectSession } = useStore();
+  if (!current || !activeSession) return null;
+  const other = workspace && !workspace.agents.some((s) => s.session_id === activeSession.session_id);
+  return (
+    <section className="bench-pane" aria-label={tools.find((t) => t.tab === tab)?.label}>
+      {tab === "task" && <TaskPanel />}
+      {tab === "files" && <FilesPanel />}
+      {tab === "diff" &&
+        (!workspace ? (
+          <div className="shell-empty">
+            <p>Attach a checkout to review changes.</p>
+            {!readOnly(activeSession.owner_node) && (
+              <button className="w-btn" onClick={() => open({ kind: "attach" })}>
+                Add workspace
+              </button>
+            )}
+          </div>
+        ) : machines.get(workspace.node)?.access?.workspace === false ? (
+          <p className="nav-empty">Workspace access required on {workspace.host}</p>
+        ) : supported(machines.get(workspace.node)?.work_version) ? (
+          <Changes key={workspace.id} ws={workspace} />
+        ) : readOnly(workspace.node) ? (
+          <p className="nav-empty">Update this host for read-only checkout review.</p>
+        ) : !other ? (
+          <DiffPanel mobile={mobile} />
+        ) : (
+          <div className="shell-empty">
+            <p>Select an agent in {workspaceName(workspace)} to see changes.</p>
+            {workspace.agents.map((s) => (
+              <button key={s.session_id} className="w-btn" onClick={() => selectSession(s.session_id)}>
+                {s.title}
+              </button>
+            ))}
+          </div>
+        ))}
+      {tab === "terminal" && <TerminalPanel />}
+      {tab === "preview" && <PreviewPanel key={workspace?.id || activeSession.session_id} />}
+      {tab === "inspect" && <InspectPanel />}
+    </section>
+  );
+}
+
+function WorkspaceChooser() {
+  const { workspace, current, setWorkspace, machines } = useWork();
+  const { activeSession } = useStore();
+  if (!current || !activeSession) return null;
+  if (!workspace)
+    return (
+      <span className="task-sub truncate">
+        {machines.get(activeSession.owner_node)?.scratch?.includes(activeSession.session_id)
+          ? "Scratch"
+          : "Detached"}{" "}
+        · {activeSession.owner_name}
+      </span>
+    );
+  if (current.workspaces.length === 1)
+    return (
+      <span className="bench-single truncate" title={workspace.path}>
+        {workspaceName(workspace)} · {workspace.host}
+      </span>
+    );
+  return (
+    <select
+      className="bench-chooser"
+      value={workspace.id}
+      aria-label="Working checkout"
+      title={workspace.path}
+      onChange={(e) => {
+        const next = current.workspaces.find((w) => w.id === e.target.value);
+        if (next) setWorkspace(next);
+      }}
+    >
+      {current.workspaces.map((w) => (
+        <option key={w.id} value={w.id}>
+          {workspaceName(w, current.workspaces)} · {w.host}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+export function WorkbenchDrawer({
+  mobile = false,
+  expanded,
+  onExpand,
+}: { mobile?: boolean; expanded?: boolean; onExpand?: () => void } = {}) {
   const {
-    openWorkbench, inspectTarget,
+    openWorkbench,
+    inspectTarget,
     workbenchOpen,
     workbenchTab,
     workbenchWidth,
     setWorkbenchWidth,
-    workbenchPinned,
-    setWorkbenchPinned,
     closeWorkbench,
     activeSession,
-    diffBySession,
-    diffLoading,
-    diffScope,
-    refreshDiff,
   } = useStore();
-
-  const draggingRef = useRef(false);
-
-  if (!workbenchOpen || !activeSession) return null;
-
-  const diff = diffBySession.get(activeSession.session_id);
-  const fileCount = diff?.files?.length || 0;
-  const totalIns = diff?.files?.reduce((a, f) => a + (f.insertions || 0), 0) || 0;
-  const totalDel = diff?.files?.reduce((a, f) => a + (f.deletions || 0), 0) || 0;
-
-  const startResize = (e: React.MouseEvent) => {
-    e.preventDefault();
-    draggingRef.current = true;
-    const onMove = (ev: MouseEvent) => {
-      if (!draggingRef.current) return;
-      const next = window.innerWidth - ev.clientX;
-      setWorkbenchWidth(next);
+  const { current } = useWork();
+  const nav = useRef<HTMLElement>(null);
+  const [mini, resize] = useState(() => window.innerHeight < 590);
+  const pref = "wisp.compare." + current?.id;
+  const { compareWith } = useDelivery();
+  const [choice, setChoice] = useState<{ pref: string; tab: string }>();
+  const compare = choice?.pref === pref ? choice.tab : deviceState.getItem(pref) || "";
+  const second = (tab: string) => setChoice({ pref, tab });
+  const available = tools.filter((t) => t.tab !== "inspect" || inspectTarget);
+  const canCompare = !mobile && !mini;
+  const extra =
+    workbenchOpen &&
+    !!current &&
+    canCompare &&
+    available.find((t) => t.tab === compare && compare !== workbenchTab);
+  const secondary = extra ? extra.tab : undefined;
+  useLayoutEffect(() => {
+    compareWith(secondary);
+    return () => compareWith(undefined);
+  }, [secondary, compareWith]);
+  useEffect(() => {
+    const update = () => resize(window.innerHeight < 590);
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, []);
+  useEffect(() => {
+    nav.current?.querySelector("[aria-current=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [workbenchTab, workbenchOpen, mobile]);
+  useEffect(() => {
+    if (!workbenchOpen || !mobile) return;
+    const target = document.activeElement as HTMLElement | null;
+    const close = document.querySelector<HTMLButtonElement>(".bench-close");
+    close?.focus({ preventScroll: true });
+    return () => {
+      if (target?.isConnected) requestAnimationFrame(() => target.focus({ preventScroll: true }));
     };
-    const onUp = () => {
-      draggingRef.current = false;
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-  };
-
-  const tabTitle =
-    workbenchTab === "task" ? "Task" : workbenchTab === "diff"
-      ? "Changes"
-      : workbenchTab === "terminal"
-        ? "Terminal"
-        : workbenchTab === "preview"
-          ? "Preview"
-          : "Inspect";
-
+  }, [workbenchOpen, mobile]);
+  if (!workbenchOpen || !activeSession || !current) return null;
+  const close = (
+    <button
+      className="nav-icon bench-close"
+      type="button"
+      onClick={closeWorkbench}
+      aria-label={mobile ? "Back to conversation" : "Close panel"}
+    >
+      {mobile ? <ArrowLeft size={19} /> : <X size={16} />}
+    </button>
+  );
   return (
-    <div className="flex h-full shrink-0">
-      {/* Draggable hairline split resizer */}
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize workbench panel"
-        onMouseDown={startResize}
-        className="w-1 cursor-col-resize hover:bg-[var(--w-accent)] transition-colors shrink-0 border-l"
-        style={{ borderColor: "var(--w-border)", background: "transparent" }}
-      />
-
-      <aside
-        className="flex flex-col h-full shrink-0"
-        style={{
-          width: workbenchWidth,
-          maxWidth: "62vw",
-          background: "var(--w-bg)",
-        }}
-      >
-        {/* Single crisp 54px Drawer Header aligned seamlessly with SessionHeader */}
+    <div
+      role="region"
+      aria-label="Task tools"
+      className={"workbench flex h-full shrink-0" + (mobile ? " phone-workbench" : "")}
+    >
+      {!mobile && (
         <div
-          className="flex items-center justify-between gap-2 px-3.5 h-[54px] border-b shrink-0"
-          style={{ borderColor: "var(--w-border)", background: "var(--w-bg)" }}
-        >
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="text-[13.5px] font-semibold tracking-[-0.01em]">{tabTitle}</span>
-              {workbenchTab === "diff" && fileCount > 0 && (
-                <span className="text-[11.5px] w-mono inline-flex items-center gap-1.5 shrink-0">
-                  <span className="w-muted">{fileCount} {fileCount === 1 ? "file" : "files"}</span>
-                  {totalIns > 0 && (
-                    <span style={{ color: "var(--w-green)" }}>+{totalIns.toLocaleString()}</span>
-                  )}
-                  {totalDel > 0 && (
-                    <span style={{ color: "var(--w-red)" }}>-{totalDel.toLocaleString()}</span>
-                  )}
-                </span>
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize workbench"
+          tabIndex={0}
+          aria-valuemin={320}
+          aria-valuemax={820}
+          aria-valuenow={workbenchWidth}
+          className="bench-handle"
+          onKeyDown={(e) => {
+            if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+              e.preventDefault();
+              setWorkbenchWidth(workbenchWidth + (e.key === "ArrowLeft" ? 32 : -32));
+            }
+          }}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) setWorkbenchWidth(window.innerWidth - e.clientX);
+          }}
+        />
+      )}
+      <div className="bench" style={{ width: mobile ? "100%" : workbenchWidth }}>
+        <div className="bench-head">
+          {mobile && close}
+          <div className="bench-context">
+            {workbenchTab === "task" && !extra ? (
+              <span className="truncate">{current.task.title || current.root.title}</span>
+            ) : (
+              <WorkspaceChooser />
+            )}
+          </div>
+          {mobile ? (
+            <>
+              {onExpand && (
+                <button
+                  type="button"
+                  className="nav-icon"
+                  aria-label={expanded ? "Show conversation" : "Expand panel"}
+                  onClick={onExpand}
+                >
+                  {expanded ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
+                </button>
               )}
-            </div>
-            {workbenchTab === "diff" && diff?.branch && (
-              <div className="flex items-center gap-1 text-[11px] w-mono w-muted truncate mt-0.5">
-                <GitBranch size={10} className="shrink-0" />
-                <span className="truncate">{diff.branch}</span>
-                {diff.base_ref && diffScope === "branch" && (
-                  <span className="opacity-70">← {diff.base_ref}</span>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0">
-            {workbenchTab === "diff" && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => refreshDiff(activeSession.session_id, diffScope)}
-                  className="w-btn w-btn-ghost w-btn-icon"
-                  disabled={diffLoading}
-                  title="Refresh diff"
-                  aria-label="Refresh diff"
-                >
-                  <RefreshCw size={13} className={diffLoading ? "w-spin" : ""} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setWorkbenchPinned(!workbenchPinned)}
-                  className="w-btn w-btn-ghost w-btn-xs"
-                  style={{
-                    background: workbenchPinned ? "var(--w-bg-active)" : undefined,
-                    borderColor: workbenchPinned ? "var(--w-border-strong)" : "transparent",
-                    color: workbenchPinned ? "var(--w-text)" : "var(--w-muted)",
-                  }}
-                  title="Keep diff drawer open when switching to clean sessions"
-                >
-                  {workbenchPinned ? "Pinned" : "Pin"}
-                </button>
-              </>
-            )}
+              {(!onExpand || expanded) && <AttentionButton compact />}
+            </>
+          ) : (
+            <>
+              {canCompare && (
+                <label className="nav-icon bench-compare" title="Compare two tools">
+                  <PanelBottom size={16} />
+                  <select
+                    value={compare}
+                    aria-label="Second pane"
+                    onChange={(e) => {
+                      second(e.target.value);
+                      deviceState.setItem(pref, e.target.value);
+                    }}
+                  >
+                    <option value="">Single pane</option>
+                    {available.map((t) => (
+                      <option key={t.tab} value={t.tab} disabled={t.tab === workbenchTab}>
+                        {t.label} below
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {close}
+            </>
+          )}
+        </div>
+        <nav ref={nav} className="bench-tools" aria-label="Workbench">
+          {available.map(({ tab, label, icon: Icon }) => (
             <button
-              type="button"
-              onClick={closeWorkbench}
-              className="w-btn w-btn-ghost w-btn-icon"
-              aria-label="Close panel"
+              key={tab}
+              aria-label={label}
+              aria-current={workbenchTab === tab}
+              title={label}
+              onClick={() => openWorkbench(tab)}
             >
-              <X size={14} />
+              <Icon size={16} />
+              <span>{label}</span>
             </button>
-          </div>
-        </div>
-
-        <nav className="w-agents shrink-0 px-3 py-1 border-b border-[var(--w-border)]" aria-label="Workbench">
-          {(["task", "diff", "terminal", "preview", "inspect"] as const).filter(t => t !== "inspect" || inspectTarget).map(t =>
-            <button key={t} className="capitalize" aria-current={workbenchTab === t} onClick={() => openWorkbench(t)}>
-              {t === "diff" ? "Changes" : t}
-            </button>)}
+          ))}
         </nav>
-        {/* Panel content */}
-        <div className="flex-1 flex flex-col min-h-0">
-          {workbenchTab === "task" && <TaskPanel />}
-          {workbenchTab === "diff" && <DiffPanel />}
-          {workbenchTab === "terminal" && <TerminalPanel />}
-          {workbenchTab === "preview" && <PreviewPanel />}
-          {workbenchTab === "inspect" && <InspectPanel />}
-        </div>
-      </aside>
+        <Pane tab={workbenchTab} mobile={mobile} />
+        {extra && (
+          <>
+            <div className="bench-divider">
+              <extra.icon size={14} />
+              <span>{extra.label}</span>
+              <button
+                type="button"
+                className="nav-icon"
+                aria-label="Close second pane"
+                onClick={() => {
+                  second("");
+                  deviceState.removeItem(pref);
+                }}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <Pane tab={extra.tab} mobile={false} />
+          </>
+        )}
+      </div>
     </div>
   );
 }

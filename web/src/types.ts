@@ -174,6 +174,8 @@ export interface BlobAttachment {
 }
 
 export interface WorkspaceDeltaRef {
+  has_index?: boolean;
+  has_bundle?: boolean;
   revision: string;
   source_node: string;
   kind: string;
@@ -478,9 +480,11 @@ export type InspectTarget =
   | { kind: "linked"; sessionId: string }
   | { kind: "subagent"; parentSessionId: string; callId: string };
 
-export type WorkbenchTab = "task" | "diff" | "terminal" | "preview" | "inspect";
+export type WorkbenchTab = "task" | "files" | "diff" | "terminal" | "preview" | "inspect";
 
 export interface InlineDiffComment {
+  version?: string;
+  start?: number | null;
   id: string;
   file: string;
   line: number;
@@ -489,28 +493,10 @@ export interface InlineDiffComment {
   note: string;
 }
 
-export interface PastedImage {
+export interface DraftFile {
   id: string;
-  name: string;
-  mime: string;
-  dataUrl: string;
-  width: number;
-  height: number;
-  bytes: number;
-  uploading?: boolean;
-  attachment?: BlobAttachment | null;
-  error?: string | null;
+  file: File;
 }
-
-export interface QueuedPromptItem {
-  id: string;
-  text: string;
-  createdAtMs: number;
-}
-
-export type RouteTarget =
-  | { type: "session"; sessionId: string; title: string; ownerName: string }
-  | { type: "spawn"; endpointId: string; nodeLabel: string };
 
 export interface ToastItem {
   id: number;

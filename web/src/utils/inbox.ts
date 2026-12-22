@@ -528,7 +528,7 @@ export function collectSessionPorts(
   const byPort = new Map<number, DetectedPort>();
   if (session) {
     for (const t of tunnels) {
-      if (t.node_id === session.owner_node || (session.owner_name && t.node_name === session.owner_name)) {
+      if (t.node_id === session.owner_node) {
         byPort.set(t.remote_port, {
           port: t.remote_port,
           subpath: "/",

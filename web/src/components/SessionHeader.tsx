@@ -1,18 +1,17 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import {
-  copyText,
-  driverShortTag,
-  formatElapsed,
-  formatRepoName,
-  formatStateLabel,
-  formatTokensCompact,
-} from "../api";
+import { Files } from "lucide-react";
+import { useSaveTask } from "../work/Projects";
+import { taskProject, agentWorkspaces } from "../work/model";
+import { useDelivery } from "../work/delivery";
+import { useWork } from "../work/context";
+import { workspaceName } from "../work/model";
+import { AttentionButton } from "../work/Navigation";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { copyText, driverShortTag, formatElapsed, formatStateLabel, formatTokensCompact } from "../api";
 import { useStore } from "../store";
 import { collectSessionPorts, computeSessionUsage, extractNativeSubagents } from "../utils/inbox";
 import {
   Archive,
   ArchiveRestore,
-  ArrowLeft,
   ClipboardCopy,
   Code2,
   CornerDownRight,
@@ -55,7 +54,6 @@ export function SessionHeader() {
     archiveSession,
     deleteSession,
     openInEditor,
-    selectSession,
     setActiveModal,
     showToast,
     nowMs,
@@ -82,38 +80,32 @@ export function SessionHeader() {
     return () => document.removeEventListener("mousedown", onDown);
   }, []);
 
+  const { current, workspace, open, readOnly, machines, projects } = useWork();
+  const saveTask = useSaveTask();
+  const { states } = useDelivery();
   if (!activeSession) return null;
+  const activeWorkspace = agentWorkspaces(current, activeSession)[0];
+  const locked = readOnly(activeSession.owner_node);
+  const taskName = current?.task.title || current?.root.title || activeSession.title;
 
-  const isLocal = Boolean(info && activeSession.owner_node === info.node_id);
+  const isLocal = Boolean(!locked && info && activeSession.owner_node === info.node_id);
   const isRunning = activeSession.state === "running";
-  const isArchived = Boolean(activeSession.archived_at_ms);
-  const diff = diffBySession.get(activeSession.session_id);
+  const isArchived = !!(current && (current.task.archived || !current.active.length));
+  const diff = states.get(activeWorkspace?.id || "")?.data ?? diffBySession.get(activeSession.session_id);
   const events = eventsBySession.get(activeSession.session_id) || [];
   const ports = useMemo(
     () => collectSessionPorts(activeSession, events, tunnels),
     [activeSession, events, tunnels]
   );
-  const usage = useMemo(
-    () => computeSessionUsage(events, activeSession),
-    [events, activeSession]
-  );
+  const usage = useMemo(() => computeSessionUsage(events, activeSession), [events, activeSession]);
   const driverDesc = useMemo(
     () => getPeerDrivers(activeSession.owner_node).find((d) => d.name === activeSession.driver) || null,
     [getPeerDrivers, activeSession.owner_node, activeSession.driver]
   );
 
-  const fileCount = diff?.files?.length || 0;
+  const sameCheckout = workspace?.id === activeWorkspace?.id;
+  const fileCount = sameCheckout ? diff?.files?.length || 0 : 0;
   const branch = diff?.branch || null;
-  const repoName = formatRepoName(
-    activeSession.workspace_path,
-    activeSession.repo_url,
-    isLocal ? info?.cwd : null
-  );
-
-  const parentSession = activeSession.parent_session_id
-    ? sessions.get(activeSession.parent_session_id) || null
-    : null;
-
   const inspectLabel = useMemo(() => {
     if (!inspectTarget) return null;
     if (inspectTarget.kind === "linked") {
@@ -140,21 +132,31 @@ export function SessionHeader() {
   const ctxWindow = usage.contextWindow;
   const ctxPct =
     ctxTokens && ctxWindow && ctxWindow > 0 ? Math.min(100, Math.round((ctxTokens / ctxWindow) * 100)) : null;
-  const hasTelemetry =
-    ctxPct !== null || usage.input + usage.output > 0 || usage.costUsd > 0 || Boolean(ctxTokens);
+  const contextLabel = ctxPct === 0 && ctxTokens ? "<1%" : ctxPct + "%";
+  const hasTelemetry = ctxPct !== null || usage.input + usage.output > 0 || usage.costUsd > 0 || Boolean(ctxTokens);
   const ctxTone =
     ctxPct !== null && ctxPct > 85
       ? { color: "var(--w-red)", bg: "var(--w-red-soft)", border: "var(--w-red-border)", bar: "var(--w-red)" }
       : ctxPct !== null && ctxPct >= 70
-        ? { color: "var(--w-amber)", bg: "var(--w-amber-soft)", border: "var(--w-amber-border)", bar: "var(--w-amber)" }
-        : { color: "var(--w-text-secondary)", bg: "transparent", border: "var(--w-border)", bar: "var(--w-accent)" };
+        ? {
+            color: "var(--w-amber)",
+            bg: "var(--w-amber-soft)",
+            border: "var(--w-amber-border)",
+            bar: "var(--w-amber)",
+          }
+        : {
+            color: "var(--w-text-secondary)",
+            bg: "transparent",
+            border: "var(--w-border)",
+            bar: "var(--w-accent)",
+          };
 
   const cacheHitPct =
     usage.cacheRead > 0 && usage.input + usage.cacheRead > 0
       ? Math.round((usage.cacheRead / (usage.input + usage.cacheRead)) * 100)
       : null;
 
-  const canCompact = driverDesc?.supports_compaction !== false;
+  const canCompact = !locked && driverDesc?.supports_compaction !== false;
 
   const triggerCompact = async () => {
     if (compacting) return;
@@ -171,7 +173,8 @@ export function SessionHeader() {
 
   return (
     <header
-      className="flex items-center justify-between gap-3 px-4 h-[54px] shrink-0 border-b"
+      className="task-head flex items-center justify-between gap-3 px-4 shrink-0 border-b"
+      data-bench={workbenchOpen}
       style={{ borderColor: "var(--w-border)", background: "var(--w-bg)" }}
     >
       {/* Left: relaxed 2-line title + metadata so title is ALWAYS clearly legible */}
@@ -190,25 +193,15 @@ export function SessionHeader() {
 
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 min-w-0">
-            {parentSession && (
+            <h1 className="min-w-0 truncate">
               <button
-                type="button"
-                onClick={() => selectSession(parentSession.session_id)}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] w-muted hover:text-[var(--w-text)] hover:bg-[var(--w-bg-hover)] transition-colors shrink-0 max-w-[110px]"
-                title={`Back to parent: ${parentSession.title}`}
+                className="header-title truncate max-w-full"
+                title={taskName + " · Organize task"}
+                onClick={() => open({ kind: "organize", id: activeSession.thread_id })}
               >
-                <ArrowLeft size={11} className="shrink-0" />
-                <span className="truncate">{parentSession.title}</span>
+                {taskName}
               </button>
-            )}
-
-            <h2
-              className="text-[14px] font-semibold tracking-[-0.01em] truncate cursor-pointer hover:underline decoration-[var(--w-border-strong)]"
-              title={`${activeSession.title} — click to rename`}
-              onClick={() => setActiveModal({ kind: "rename", sessionId: activeSession.session_id })}
-            >
-              {activeSession.title}
-            </h2>
+            </h1>
 
             {statusTone && (
               <span
@@ -227,24 +220,24 @@ export function SessionHeader() {
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 text-[11.5px] w-mono w-muted truncate mt-0.5">
-            <span>@{activeSession.owner_name || "local"}</span>
-            <span className="opacity-50">·</span>
-            <span>{driverShortTag(activeSession.driver)}</span>
-            {repoName && (
-              <>
-                <span className="opacity-50">·</span>
-                <span className="truncate">{repoName}</span>
-              </>
+          <div className="context-line">
+            <span className="truncate" title={activeSession.workspace_path}>
+              {activeWorkspace
+                ? workspaceName(activeWorkspace, current?.workspaces)
+                : machines.get(activeSession.owner_node)?.scratch?.includes(activeSession.session_id)
+                  ? "Scratch"
+                  : "Detached"}
+            </span>
+            <span className="truncate context-host">{activeSession.owner_name}</span>
+            <span className="context-detail">{driverShortTag(activeSession.driver)}</span>
+            {current?.task.project && (
+              <span className="truncate context-detail">{taskProject(current.task, projects)}</span>
             )}
             {branch && (
-              <>
-                <span className="opacity-50 hidden xl:inline">·</span>
-                <span className="hidden xl:inline-flex items-center gap-1 truncate max-w-[160px]">
-                  <GitBranch size={10} className="shrink-0" />
-                  <span className="truncate">{branch}</span>
-                </span>
-              </>
+              <span className="context-branch items-center gap-1" title={branch}>
+                <GitBranch size={11} className="shrink-0" />
+                <span className="truncate">{branch}</span>
+              </span>
             )}
           </div>
         </div>
@@ -252,8 +245,9 @@ export function SessionHeader() {
 
       {/* Right: Quiet Context Gauge + Clean workbench controls */}
       <div className="flex items-center gap-1 shrink-0">
+        {sidebarCollapsed && <AttentionButton compact />}
         {hasTelemetry && (
-          <div className="relative" ref={contextRef}>
+          <div className="relative context-gauge" ref={contextRef}>
             <button
               type="button"
               onClick={() => setContextPopOpen((o) => !o)}
@@ -264,6 +258,7 @@ export function SessionHeader() {
                 borderColor: contextPopOpen ? "var(--w-border-strong)" : ctxTone.border,
               }}
               title="Context window & token breakdown"
+              aria-label={"Context usage" + (ctxPct != null ? " · " + contextLabel : "")}
               aria-expanded={contextPopOpen}
             >
               {ctxPct !== null ? (
@@ -274,15 +269,13 @@ export function SessionHeader() {
                   >
                     <span
                       className="block h-full rounded-full"
-                      style={{ width: `${ctxPct}%`, background: ctxTone.bar }}
+                      style={{ width: `${contextLabel}`, background: ctxTone.bar }}
                     />
                   </span>
-                  <span>{ctxPct}%</span>
+                  <span>{contextLabel}</span>
                 </>
               ) : (
-                <span>
-                  {formatTokensCompact(ctxTokens || usage.input + usage.output)} tok
-                </span>
+                <span>{formatTokensCompact(ctxTokens || usage.input + usage.output)} tok</span>
               )}
               {usage.costUsd > 0 && (
                 <span className="hidden 2xl:inline opacity-80">· ${usage.costUsd.toFixed(2)}</span>
@@ -305,7 +298,7 @@ export function SessionHeader() {
                     </span>
                     {ctxPct !== null && (
                       <span className="w-mono font-medium" style={{ color: ctxTone.color }}>
-                        {ctxPct}%
+                        {contextLabel}
                       </span>
                     )}
                   </div>
@@ -317,7 +310,7 @@ export function SessionHeader() {
                       >
                         <div
                           className="h-full rounded-full transition-all"
-                          style={{ width: `${ctxPct}%`, background: ctxTone.bar }}
+                          style={{ width: `${contextLabel}`, background: ctxTone.bar }}
                         />
                       </div>
                       <div className="text-[11px] w-mono w-muted">
@@ -340,9 +333,7 @@ export function SessionHeader() {
                       <span className="w-muted">Cache read</span>
                       <span>
                         {formatTokensCompact(usage.cacheRead)}
-                        {cacheHitPct !== null && (
-                          <span className="w-muted"> ({cacheHitPct}%)</span>
-                        )}
+                        {cacheHitPct !== null && <span className="w-muted"> ({cacheHitPct}%)</span>}
                       </span>
                     </div>
                   )}
@@ -390,69 +381,33 @@ export function SessionHeader() {
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={() => toggleWorkbenchTab("diff")}
-          className="w-btn w-btn-ghost w-btn-sm"
-          style={{
-            background: workbenchOpen && workbenchTab === "diff" ? "var(--w-bg-active)" : undefined,
-            borderColor:
-              workbenchOpen && workbenchTab === "diff"
-                ? "var(--w-border-strong)"
-                : fileCount > 0
-                  ? "var(--w-border)"
-                  : "transparent",
-            color: workbenchOpen && workbenchTab === "diff" ? "var(--w-text)" : "var(--w-text-secondary)",
-          }}
-          title="Toggle Changes / Diff (⌘⇧D)"
-        >
-          <FileDiff size={13} />
-          <span>Changes</span>
-          {fileCount > 0 && (
-            <span
-              className="text-[10.5px] w-mono px-1.5 py-[1px] rounded-full"
-              style={{
-                background: "var(--w-bg-surface)",
-                color: "var(--w-text-secondary)",
-              }}
+        <div className="task-tools">
+          {(
+            [
+              ["files", "Files", Files],
+              ["diff", "Changes", FileDiff],
+              ["terminal", "Terminal", Terminal],
+              ["preview", "Preview", Globe],
+            ] as const
+          ).map(([tab, label, Icon]) => (
+            <button
+              key={tab}
+              type="button"
+              className="w-btn w-btn-ghost w-btn-sm"
+              title={label + (tab === "diff" ? " (⌘⇧D)" : "")}
+              aria-label={label}
+              aria-pressed={workbenchOpen && workbenchTab === tab}
+              onClick={() => toggleWorkbenchTab(tab)}
             >
-              {fileCount}
-            </span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => toggleWorkbenchTab("terminal")}
-          className="w-btn w-btn-ghost w-btn-sm"
-          style={{
-            background: workbenchOpen && workbenchTab === "terminal" ? "var(--w-bg-active)" : undefined,
-            borderColor: workbenchOpen && workbenchTab === "terminal" ? "var(--w-border-strong)" : "transparent",
-            color: workbenchOpen && workbenchTab === "terminal" ? "var(--w-text)" : "var(--w-text-secondary)",
-          }}
-          title="Toggle Terminal"
-        >
-          <Terminal size={13} />
-          <span className={workbenchOpen ? "hidden 2xl:inline" : "hidden lg:inline"}>Terminal</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => toggleWorkbenchTab("preview")}
-          className="w-btn w-btn-ghost w-btn-sm"
-          style={{
-            background: workbenchOpen && workbenchTab === "preview" ? "var(--w-bg-active)" : undefined,
-            borderColor: workbenchOpen && workbenchTab === "preview" ? "var(--w-border-strong)" : "transparent",
-            color: workbenchOpen && workbenchTab === "preview" ? "var(--w-text)" : "var(--w-text-secondary)",
-          }}
-          title="Toggle Port Preview"
-        >
-          <Globe size={13} />
-          <span className={workbenchOpen ? "hidden 2xl:inline" : "hidden lg:inline"}>Preview</span>
-          {ports.length > 0 && (
-            <span className="w-1.5 h-1.5 rounded-full" style={{ background: "var(--w-green)" }} />
-          )}
-        </button>
+              <Icon size={15} />
+              <span>{label}</span>
+              {tab === "diff" && fileCount > 0 && <small className="row-count">{fileCount}</small>}
+              {tab === "preview" && ports.length > 0 && (
+                <i className="w-1.5 h-1.5 rounded-full" style={{ background: "var(--w-green)" }} />
+              )}
+            </button>
+          ))}
+        </div>
 
         {inspectTarget && inspectLabel && (
           <button
@@ -462,7 +417,8 @@ export function SessionHeader() {
             style={{
               background: workbenchOpen && workbenchTab === "inspect" ? "var(--w-accent-soft)" : undefined,
               borderColor: workbenchOpen && workbenchTab === "inspect" ? "var(--w-accent-border)" : "transparent",
-              color: workbenchOpen && workbenchTab === "inspect" ? "var(--w-accent-text)" : "var(--w-text-secondary)",
+              color:
+                workbenchOpen && workbenchTab === "inspect" ? "var(--w-accent-text)" : "var(--w-text-secondary)",
             }}
             title={`Inspect: ${inspectLabel}`}
           >
@@ -471,9 +427,7 @@ export function SessionHeader() {
           </button>
         )}
 
-        <span className="w-px h-3.5 mx-1" style={{ background: "var(--w-border)" }} />
-
-        {isRunning && (
+        {!locked && isRunning && (
           <button
             type="button"
             onClick={() => interruptSession(activeSession.session_id)}
@@ -497,176 +451,197 @@ export function SessionHeader() {
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={() => archiveSession(activeSession.session_id, !isArchived)}
-          className="w-btn w-btn-ghost w-btn-icon"
-          title={isArchived ? "Restore from archive" : "Archive session (e)"}
-          aria-label={isArchived ? "Restore session" : "Archive session"}
-        >
-          {isArchived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
-        </button>
+        {!locked && (
+          <>
+            {/* Overflow menu */}
+            <div className="relative" ref={menuRef}>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen((o) => !o);
+                  setConfirmDelete(false);
+                }}
+                className="w-btn w-btn-ghost w-btn-icon"
+                aria-label="More session actions"
+                aria-expanded={menuOpen}
+              >
+                <MoreHorizontal size={15} />
+              </button>
 
-        {/* Overflow menu */}
-        <div className="relative" ref={menuRef}>
-          <button
-            type="button"
-            onClick={() => {
-              setMenuOpen((o) => !o);
-              setConfirmDelete(false);
-            }}
-            className="w-btn w-btn-ghost w-btn-icon"
-            aria-label="More session actions"
-            aria-expanded={menuOpen}
-          >
-            <MoreHorizontal size={15} />
-          </button>
-
-          {menuOpen && (
-            <div
-              className="absolute right-0 mt-1.5 w-48 rounded-lg border py-1 z-40 text-[12.5px]"
-              style={{
-                background: "var(--w-bg-panel)",
-                borderColor: "var(--w-border-strong)",
-                boxShadow: "var(--w-shadow)",
-              }}
-            >
-              {canCompact && (
-                <button
-                  type="button"
-                  disabled={compacting || isRunning}
-                  onClick={() => {
-                    setMenuOpen(false);
-                    triggerCompact();
+              {menuOpen && (
+                <div
+                  className="absolute right-0 mt-1.5 w-52 rounded-lg border py-1 z-40 text-[.94rem] overflow-auto max-h-[75dvh]"
+                  style={{
+                    background: "var(--w-bg-panel)",
+                    borderColor: "var(--w-border-strong)",
+                    boxShadow: "var(--w-shadow)",
                   }}
-                  className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left disabled:opacity-40"
                 >
-                  <Minimize2 size={13} className="w-muted" />
-                  <span>Compact context</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  setActiveModal({ kind: "move", sessionId: activeSession.session_id });
-                }}
-                className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
-              >
-                <Server size={13} className="w-muted" />
-                <span>Move to machine…</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  setActiveModal({ kind: "fork", sessionId: activeSession.session_id });
-                }}
-                className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
-              >
-                <GitFork size={13} className="w-muted" />
-                <span>Fork session…</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  setActiveModal({ kind: "message", fromSessionId: activeSession.session_id });
-                }}
-                className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
-              >
-                <MessageSquare size={13} className="w-muted" />
-                <span>Message session…</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  hibernateSession(activeSession.session_id);
-                }}
-                className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
-              >
-                <Pause size={13} className="w-muted" />
-                <span>Pause (hibernate)</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  setActiveModal({ kind: "rename", sessionId: activeSession.session_id });
-                }}
-                className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
-              >
-                <Pencil size={13} className="w-muted" />
-                <span>Rename</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  setActiveModal({ kind: "share", sessionId: activeSession.session_id });
-                }}
-                className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
-              >
-                <Share2 size={13} className="w-muted" />
-                <span>Share file artifact…</span>
-              </button>
-              {isLocal && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    openInEditor(activeSession.session_id);
-                  }}
-                  className="flex xl:hidden items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
-                >
-                  <Code2 size={13} className="w-muted" />
-                  <span>Open in editor</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={async () => {
-                  setMenuOpen(false);
-                  await copyText(activeSession.session_id);
-                  showToast(`Copied ${activeSession.session_id}`);
-                }}
-                className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
-              >
-                <ClipboardCopy size={13} className="w-muted" />
-                <span>Copy session ID</span>
-              </button>
+                  {current && !readOnly(current.root.owner_node) && (
+                    <button
+                      type="button"
+                      className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        void saveTask(current, current.task, true).catch((err) => showToast(err.message));
+                      }}
+                    >
+                      {isArchived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
+                      <span>{isArchived ? "Restore task" : "Archive task"}</span>
+                      <kbd className="ml-auto w-muted">E</kbd>
+                    </button>
+                  )}
+                  {current && current.members.length > 1 && (
+                    <button
+                      type="button"
+                      className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        void archiveSession(activeSession.session_id, !activeSession.archived_at_ms);
+                      }}
+                    >
+                      {activeSession.archived_at_ms ? <ArchiveRestore size={14} /> : <Archive size={14} />}
+                      <span>{activeSession.archived_at_ms ? "Restore agent" : "Archive agent"}</span>
+                    </button>
+                  )}
+                  {canCompact && (
+                    <button
+                      type="button"
+                      disabled={compacting || isRunning}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        triggerCompact();
+                      }}
+                      className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left disabled:opacity-40"
+                    >
+                      <Minimize2 size={13} className="w-muted" />
+                      <span>Compact context</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      open({ kind: "continue", id: activeSession.session_id, mode: "move" });
+                    }}
+                    className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
+                  >
+                    <Server size={13} className="w-muted" />
+                    <span>Move to machine…</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setActiveModal({ kind: "fork", sessionId: activeSession.session_id });
+                    }}
+                    className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
+                  >
+                    <GitFork size={13} className="w-muted" />
+                    <span>Fork session…</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setActiveModal({ kind: "message", fromSessionId: activeSession.session_id });
+                    }}
+                    className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
+                  >
+                    <MessageSquare size={13} className="w-muted" />
+                    <span>Message session…</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      hibernateSession(activeSession.session_id);
+                    }}
+                    className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
+                  >
+                    <Pause size={13} className="w-muted" />
+                    <span>Pause (hibernate)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setActiveModal({ kind: "rename", sessionId: activeSession.session_id });
+                    }}
+                    className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
+                  >
+                    <Pencil size={13} className="w-muted" />
+                    <span>Rename</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setActiveModal({ kind: "share", sessionId: activeSession.session_id });
+                    }}
+                    className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
+                  >
+                    <Share2 size={13} className="w-muted" />
+                    <span>Share file artifact…</span>
+                  </button>
+                  {isLocal && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        openInEditor(activeSession.session_id);
+                      }}
+                      className="flex xl:hidden items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
+                    >
+                      <Code2 size={13} className="w-muted" />
+                      <span>Open in editor</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setMenuOpen(false);
+                      await copyText(activeSession.session_id);
+                      showToast(`Copied ${activeSession.session_id}`);
+                    }}
+                    className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
+                  >
+                    <ClipboardCopy size={13} className="w-muted" />
+                    <span>Copy session ID</span>
+                  </button>
 
-              <div className="my-1 border-t" style={{ borderColor: "var(--w-border)" }} />
+                  <div className="my-1 border-t" style={{ borderColor: "var(--w-border)" }} />
 
-              {!confirmDelete ? (
-                <button
-                  type="button"
-                  onClick={() => setConfirmDelete(true)}
-                  className="flex items-center gap-2 w-full px-3 py-1.5 hover:bg-[var(--w-red-soft)] text-left"
-                  style={{ color: "var(--w-red)" }}
-                >
-                  <Trash2 size={13} />
-                  <span>Delete session…</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    setConfirmDelete(false);
-                    deleteSession(activeSession.session_id);
-                  }}
-                  className="flex items-center gap-2 w-full px-3 py-1.5 font-semibold text-left"
-                  style={{ background: "var(--w-red-soft)", color: "var(--w-red)" }}
-                >
-                  <Trash2 size={13} />
-                  <span>Confirm delete</span>
-                </button>
+                  {!confirmDelete ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(true)}
+                      className="flex items-center gap-2 w-full px-3 py-1.5 hover:bg-[var(--w-red-soft)] text-left"
+                      style={{ color: "var(--w-red)" }}
+                    >
+                      <Trash2 size={13} />
+                      <span>Delete session…</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setConfirmDelete(false);
+                        deleteSession(activeSession.session_id);
+                      }}
+                      className="flex items-center gap-2 w-full px-3 py-1.5 font-semibold text-left"
+                      style={{ background: "var(--w-red-soft)", color: "var(--w-red)" }}
+                    >
+                      <Trash2 size={13} />
+                      <span>Confirm delete</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
-          )}
-        </div>
+          </>
+        )}
       </div>
     </header>
   );

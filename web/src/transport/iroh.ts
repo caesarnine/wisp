@@ -1,3 +1,5 @@
+import { BlobUrls } from "./blobUrls";
+import { version as clientVersion } from "../../package.json";
 import type {
   ApprovalDecision,
   BlobAttachment,
@@ -21,11 +23,10 @@ import type {
   WsServerMessage,
 } from "../types";
 import {
-  getEphemeralPreference,
-  loadOrCreateSecretKey,
-  loadPairedNodes,
+  getKeyStorageIssue,
+  loadIdentity,
   rotateSecretKeyAndClearNodes,
-  savePairedNodes,
+  updatePairedNode,
   switchEphemeralMode,
 } from "./keyStore";
 import type {
@@ -179,7 +180,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
   private nextCallId = 1;
   private pending = new Map<number, PendingWorkerCall>();
   private clientEndpointId = "";
-  private ephemeral = getEphemeralPreference();
+  private ephemeral = false;
   private pairedNodes: PairedIrohNode[] = [];
   private nodeListeners = new Set<(nodes: PairedIrohNode[]) => void>();
   private eventHandlers = new Set<{
@@ -190,7 +191,13 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
   private ptyListeners = new Map<string, PtyCallbacks>();
   private ownerGeneration = new Map<string, number>();
   private sessionOwners = new Map<string, string>(); // sessionId -> paired daemon endpointId
-  private blobUrlCache = new Map<string, string>(); // `${nodeId}:${hash}` -> objectURL
+  // Session directories are authoritative per machine. If one peer is
+  // unreachable, retain its last snapshot in this tab only. Never infer
+  // deletion from a partial snapshot or route an action to another node.
+  private directories = new Map<string, Map<string, SessionSummary>>();
+  private discovery = new Map<string, Promise<RpcResponseEnvelope>>();
+  private online = false;
+  private blobUrlCache = new BlobUrls();
 
   constructor() {
     this.iroh = this;
@@ -206,9 +213,11 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       }
     }
     const anyOnline = this.pairedNodes.some((n) => n.connected);
+    if (this.online === anyOnline) return;
+    this.online = anyOnline;
     for (const h of this.eventHandlers) {
       if (anyOnline) h.onOpen();
-      else if (this.pairedNodes.length > 0) h.onClose();
+      else h.onClose();
     }
   }
 
@@ -231,6 +240,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       if (msg.type === "node_status") {
         const node = this.pairedNodes.find((n) => n.endpoint_id === msg.endpointId);
         if (node) {
+          if (node.connected === !!msg.connected && (node.last_error || null) === (msg.error || null)) return;
           node.connected = Boolean(msg.connected);
           node.last_error = msg.error || null;
           this.notifyNodesChanged();
@@ -239,14 +249,26 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       }
 
       if (msg.type === "ws_event") {
+        if (!this.pairedNodes.some((node) => node.endpoint_id === msg.endpointId)) return;
         const wsMsg = msg.msg as WsServerMessage;
         if (wsMsg?.type === "session_updated" && wsMsg.session) {
           const s = wsMsg.session;
-          if ((s.owner_node && s.owner_node !== msg.endpointId) ||
-            s.generation < (this.ownerGeneration.get(s.session_id) ?? 0)) return;
-          this.ownerGeneration.set(s.session_id,s.generation);
-          this.sessionOwners.set(s.session_id,msg.endpointId);
+          if (
+            (s.owner_node && s.owner_node !== msg.endpointId) ||
+            s.generation < (this.ownerGeneration.get(s.session_id) ?? 0)
+          )
+            return;
+          this.ownerGeneration.set(s.session_id, s.generation);
+          this.sessionOwners.set(s.session_id, msg.endpointId);
+          let rows = this.directories.get(msg.endpointId);
+          if (!rows) {
+            rows = new Map();
+            this.directories.set(msg.endpointId, rows);
+          }
+          const last = rows.get(s.session_id);
+          if (!last || s.generation > last.generation || s.last_seq >= last.last_seq) rows.set(s.session_id, s);
         } else if (wsMsg?.type === "session_deleted") {
+          this.directories.get(msg.endpointId)?.delete(wsMsg.session_id);
           if (this.sessionOwners.get(wsMsg.session_id) !== msg.endpointId) return;
           this.sessionOwners.delete(wsMsg.session_id);
           this.ownerGeneration.delete(wsMsg.session_id);
@@ -268,9 +290,17 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       if (msg.type === "pty_frame") {
         const cb = this.ptyListeners.get(msg.ptyId);
         if (!cb) return;
-        const f = msg.frame as { type?: string; data?: string; code?: number; message?: string };
+        const f = msg.frame as {
+          writable?: boolean;
+          type?: string;
+          data?: string;
+          code?: number;
+          message?: string;
+        };
         if (f.type === "output" && typeof f.data === "string") {
           cb.onOutput(f.data);
+        } else if (f.type === "control") {
+          cb.onControl?.(!!f.writable);
         } else if (f.type === "exited") {
           this.ptyListeners.delete(msg.ptyId);
           cb.onExited(typeof f.code === "number" ? f.code : 0);
@@ -279,7 +309,8 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
           cb.onError(f.message || "PTY error");
         } else if (f.type === "close") {
           this.ptyListeners.delete(msg.ptyId);
-          cb.onExited(0);
+          if (cb.onDisconnect) cb.onDisconnect();
+          else cb.onExited(0);
         }
       }
     };
@@ -301,6 +332,26 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
         resolve: resolve as (v: unknown) => void,
         reject,
       });
+      if (payload.op === "init") {
+        const timer = setTimeout(() => {
+          if (this.pending.delete(id)) {
+            worker.terminate();
+            this.worker = null;
+            reject(new Error("The connection worker took too long to start."));
+          }
+        }, 15000);
+        const entry = this.pending.get(id)!;
+        this.pending.set(id, {
+          resolve: (v) => {
+            clearTimeout(timer);
+            entry.resolve(v);
+          },
+          reject: (e) => {
+            clearTimeout(timer);
+            entry.reject(e);
+          },
+        });
+      }
       if (transfer && transfer.length > 0) {
         worker.postMessage({ ...payload, id }, transfer);
       } else {
@@ -312,11 +363,8 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
   async ensureInitialized(): Promise<void> {
     if (!this.initPromise) {
       this.initPromise = (async () => {
-        this.ephemeral = getEphemeralPreference();
-        const [secretKey, storedNodes] = await Promise.all([
-          loadOrCreateSecretKey(this.ephemeral),
-          loadPairedNodes(),
-        ]);
+        const { secretKey, storedNodes, ephemeral } = await loadIdentity();
+        this.ephemeral = ephemeral;
         this.pairedNodes = storedNodes;
         const customRelay =
           typeof import.meta !== "undefined" && import.meta.env?.VITE_WISP_RELAY_URL
@@ -360,6 +408,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
 
   private async rpc(node: PairedIrohNode, req: Record<string, unknown>): Promise<RpcResponseEnvelope> {
     await this.ensureInitialized();
+    if (!node.connected && node.last_error) throw new Error(node.node_name + " is offline.");
     const resp = await this.callWorker<RpcResponseEnvelope>({
       op: "callRpc",
       endpointId: node.endpoint_id,
@@ -384,8 +433,12 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
   }
 
   async setEphemeralKey(ephemeral: boolean): Promise<void> {
+    await switchEphemeralMode(ephemeral, this.pairedNodes);
     this.ephemeral = ephemeral;
-    await switchEphemeralMode(ephemeral);
+  }
+
+  getKeyStorageIssue() {
+    return getKeyStorageIssue();
   }
 
   getPairedNodes(): PairedIrohNode[] {
@@ -417,7 +470,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       endpoint_id: res.endpoint_id,
       node_name: res.node_name,
       addr_json: res.addr_json,
-      role: res.role || "client",
+      role: parseTicketPreview(ticket)?.role ?? res.role ?? "client",
       paired_at_ms: Date.now(),
       connected: true,
       last_error: null,
@@ -426,7 +479,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
     const idx = this.pairedNodes.findIndex((n) => n.endpoint_id === node.endpoint_id);
     if (idx >= 0) this.pairedNodes[idx] = node;
     else this.pairedNodes.push(node);
-    await savePairedNodes(this.pairedNodes);
+    await updatePairedNode(node.endpoint_id, node);
     this.notifyNodesChanged();
 
     void this.callWorker({
@@ -440,24 +493,26 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
 
   async forgetPairedNode(endpointId: string): Promise<void> {
     await this.ensureInitialized();
+    await updatePairedNode(endpointId);
     this.pairedNodes = this.pairedNodes.filter((n) => n.endpoint_id !== endpointId);
+    this.directories.delete(endpointId);
+    this.discovery.delete(endpointId);
+    this.blobUrlCache.clear(endpointId);
     for (const [sid, owner] of Array.from(this.sessionOwners.entries())) {
       if (owner === endpointId) this.sessionOwners.delete(sid);
     }
-    await savePairedNodes(this.pairedNodes);
     void this.callWorker({ op: "unsubscribeNode", endpointId });
     this.notifyNodesChanged();
   }
 
   async resetIdentity(): Promise<void> {
-    for (const url of this.blobUrlCache.values()) {
-      URL.revokeObjectURL(url);
-    }
+    const freshKey = await rotateSecretKeyAndClearNodes();
     this.blobUrlCache.clear();
     this.sessionOwners.clear();
+    this.directories.clear();
+    this.discovery.clear();
     this.ownerGeneration.clear();
     this.pairedNodes = [];
-    const freshKey = await rotateSecretKeyAndClearNodes();
     const customRelay =
       typeof import.meta !== "undefined" && import.meta.env?.VITE_WISP_RELAY_URL
         ? String(import.meta.env.VITE_WISP_RELAY_URL)
@@ -475,6 +530,31 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
     await this.callWorker({ op: "resetConnections" });
   }
 
+  async setVisible(visible: boolean) {
+    await this.ensureInitialized();
+    await this.callWorker({ op: "activity", visible });
+  }
+
+  // A single NodeStatus read supplies both drivers and the session list.
+  // Don't block a healthy peer's UI on a sleeping laptop.
+  private status(node: PairedIrohNode): Promise<RpcResponseEnvelope> {
+    const id = node.endpoint_id;
+    if (!node.connected && node.last_error) return Promise.reject(new Error(node.last_error));
+    let pending = this.discovery.get(id);
+    if (pending) return pending;
+    const read = this.rpc(node, { type: "node_status" });
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Waiting for " + node.node_name)), 4500);
+    });
+    pending = Promise.race([read, timeout]).finally(() => {
+      clearTimeout(timer);
+      if (this.discovery.get(id) === pending) this.discovery.delete(id);
+    });
+    this.discovery.set(id, pending);
+    return pending;
+  }
+
   /* ---- Control-plane queries ---- */
 
   async getAuthStatus(): Promise<RemoteAuthStatus | null> {
@@ -488,7 +568,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       return {
         node_id: this.clientEndpointId || "browser",
         node_name: "browser",
-        version: "0.3.0",
+        version: clientVersion,
         drivers: [],
         settings: {
           default_permission_mode: "auto",
@@ -497,7 +577,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       };
     }
     const primary = this.resolveTargetNode();
-    const resp = await this.rpc(primary, { type: "node_status" });
+    const resp = await this.status(primary);
     if (!resp.info) throw new Error("Daemon returned empty node_status");
     return resp.info;
   }
@@ -508,8 +588,10 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
     const results = await Promise.allSettled(
       this.pairedNodes.map(async (node) => {
         const [statusRes, peersRes] = await Promise.allSettled([
-          this.rpc(node, { type: "node_status" }),
-          this.rpc(node, { type: "list_peers" }),
+          this.status(node),
+          node.connected
+            ? this.rpc(node, { type: "list_peers" })
+            : Promise.resolve<RpcResponseEnvelope>({ type: "peers", peers: [] }),
         ]);
         const out: PeerInfo[] = [];
         if (statusRes.status === "fulfilled" && statusRes.value.info) {
@@ -565,17 +647,35 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
   async listSessions(): Promise<SessionSummary[]> {
     await this.ensureInitialized();
     if (this.pairedNodes.length === 0) return [];
-    const results = await Promise.allSettled(
+    await Promise.allSettled(
       this.pairedNodes.map(async (node) => {
-        const resp = await this.rpc(node, { type: "list_sessions" });
-        const list = resp.sessions || [];
-        return list.map(s => ({ ...s, owner_node: s.owner_node || node.endpoint_id }));
+        const id = node.endpoint_id;
+        const before = new Map(this.directories.get(id));
+        const resp = await this.status(node);
+        if (!resp.sessions || !this.pairedNodes.includes(node)) return;
+        const rows = new Map<string, SessionSummary>();
+        for (const s of resp.sessions) {
+          if (s.owner_node && s.owner_node !== id) continue;
+          rows.set(s.session_id, { ...s, owner_node: id });
+        }
+        const live = this.directories.get(id);
+        for (const [sid, s] of live || []) {
+          const old = rows.get(sid);
+          if (
+            s !== before.get(sid) &&
+            (!old ||
+              s.generation > old.generation ||
+              (s.generation === old.generation && s.last_seq >= old.last_seq))
+          )
+            rows.set(sid, s);
+        }
+        for (const sid of before.keys()) if (!live?.has(sid)) rows.delete(sid);
+        this.directories.set(id, rows);
       })
     );
     const byId = new Map<string, SessionSummary>();
-    for (const r of results) {
-      if (r.status !== "fulfilled") continue;
-      for (const s of r.value) {
+    for (const node of this.pairedNodes) {
+      for (const s of this.directories.get(node.endpoint_id)?.values() || []) {
         const prev = byId.get(s.session_id);
         if (!prev || s.generation > prev.generation ||
             (s.generation === prev.generation && s.updated_at_ms >= prev.updated_at_ms)) {
@@ -933,19 +1033,18 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
   ): Promise<string> {
     await this.ensureInitialized();
     const node = this.resolveTargetNode(ownerNodeId);
-    const key = `${node.endpoint_id}:${blobHash}`;
-    const cached = this.blobUrlCache.get(key);
-    if (cached) return cached;
+    return this.blobUrlCache.acquire(node.endpoint_id, blobHash, mime, () =>
+      this.callWorker<ArrayBuffer>({
+        op: "fetchBlob",
+        endpointId: node.endpoint_id,
+        addrJson: node.addr_json,
+        hash: blobHash,
+      })
+    );
+  }
 
-    const buf = await this.callWorker<ArrayBuffer>({
-      op: "fetchBlob",
-      endpointId: node.endpoint_id,
-      addrJson: node.addr_json,
-      hash: blobHash,
-    });
-    const url = URL.createObjectURL(new Blob([buf], { type: mime }));
-    this.blobUrlCache.set(key, url);
-    return url;
+  releaseBlobUrl(url: string) {
+    this.blobUrlCache.release(url);
   }
 
   /* ---- Tunnels, settings, drivers, pairing ---- */
@@ -1072,6 +1171,7 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       )
       .then(() => {
         if (!closed) cb.onOpen?.();
+        else void this.callWorker({ op: "ptyClose", ptyId }).catch(() => {});
       })
       .catch((err) => {
         if (!closed) {
@@ -1098,12 +1198,24 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
     };
   }
 
-  openSessionPty(sessionId: string, cols: number, rows: number, cb: PtyCallbacks): PtyConnection {
-    const node = this.resolveNodeForSession(sessionId);
+  openSessionPty(
+    sessionId: string,
+    cols: number,
+    rows: number,
+    cb: PtyCallbacks,
+    terminalId?: string,
+    takeControl = false,
+    nodeId?: string,
+    viewId?: string
+  ): PtyConnection {
+    const node = nodeId ? this.resolveTargetNode(nodeId) : this.resolveNodeForSession(sessionId);
     return this.openPtyInternal(
       node,
       {
         session_id: sessionId,
+        terminal_id: terminalId,
+        take_control: takeControl,
+        view_id: viewId,
         setup_driver: null,
         setup_action: null,
         cols,

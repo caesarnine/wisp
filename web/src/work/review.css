@@ -1,0 +1,729 @@
+.changes-panel,
+.git-form,
+.git-review {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.git-tools,
+.change-count,
+.git-links,
+.review-state,
+.review-actions,
+.change-file,
+.compare-branch,
+.pull-row a {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.git-tools,
+.review-actions,
+.review-state {
+  flex: none;
+  padding: 5px 9px;
+  min-height: 44px;
+}
+.git-tools .w-btn {
+  max-width: 62%;
+  font-size: 0.92rem;
+}
+.git-tools svg,
+.change-file svg,
+.pull-row svg,
+.git-form svg {
+  flex-shrink: 0;
+}
+.git-tools .task-sub,
+.change-open > span,
+.review-state > span {
+  flex: 1;
+  min-width: 0;
+}
+.change-modes {
+  display: flex;
+  align-items: stretch;
+  flex: none;
+  padding: 0 11px;
+  gap: 13px;
+  border-bottom: 1px solid var(--w-border);
+}
+.change-modes button {
+  color: var(--w-muted);
+  border-bottom: 2px solid transparent;
+  min-height: 36px;
+  font-size: 0.88rem;
+}
+.change-modes [aria-pressed="true"] {
+  color: var(--w-accent-text);
+  border-color: var(--w-accent);
+  font-weight: 550;
+}
+.changes-scroll,
+.git-form .w-work-body,
+.patch-lines {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.changes-scroll {
+  font-size: 0.92rem;
+  line-height: 1.52;
+  padding: 8px 13px;
+  overflow-wrap: anywhere;
+}
+.changes-scroll .nav-empty {
+  margin: 10px 0;
+  text-align: left;
+}
+.change-file {
+  border-bottom: 1px solid var(--w-border);
+  gap: 3px;
+}
+.change-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 49px;
+  text-align: left;
+  border-radius: 7px;
+  padding: 7px 4px;
+}
+.change-open:hover {
+  background: var(--w-bg-hover);
+}
+.change-open strong {
+  display: block;
+  white-space: pre-wrap;
+  font-size: 0.92rem;
+  font-weight: 530;
+}
+.change-open small,
+.change-count small {
+  display: block;
+  font-size: 0.8rem;
+  color: var(--w-muted);
+}
+.change-open ins,
+.change-open del {
+  text-decoration: none;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+.change-open ins {
+  color: var(--w-green);
+}
+.change-open del {
+  color: var(--w-red);
+}
+.change-count {
+  min-height: 36px;
+}
+.change-count strong,
+.git-form h3,
+.git-form h4 {
+  font-weight: 600;
+}
+.change-stage {
+  color: var(--w-accent-text);
+  font-size: 0.86rem;
+}
+.git-links {
+  padding: 8px 0;
+  flex-wrap: wrap;
+  gap: 1px;
+  justify-content: space-between;
+}
+.changes-details,
+.pull-row {
+  border-top: 1px solid var(--w-border);
+  padding-block: 5px;
+  margin-top: 4px;
+}
+.changes-details summary,
+.pull-row summary {
+  cursor: pointer;
+  line-height: 2.6;
+  font-size: 0.92rem;
+}
+.changes-details p {
+  font-size: 0.86rem;
+  margin: 7px 0;
+}
+.task-changes .task-sub {
+  display: block;
+}
+.pull-row summary[data-ci="fail"] {
+  color: var(--w-red);
+}
+.pull-row summary[data-ci="pass"] {
+  color: var(--w-green);
+}
+.pull-row summary {
+  line-height: 1.5;
+  padding-block: 9px;
+}
+.pull-row {
+  font-size: 0.92rem;
+  overflow-wrap: anywhere;
+}
+.pull-row a {
+  color: var(--w-accent-text);
+  padding-block: 6px;
+}
+.pull-row a:hover {
+  text-decoration: underline;
+}
+.check-result,
+.send-feedback {
+  margin-block: 5px;
+}
+.send-feedback {
+  display: flex;
+  gap: 7px;
+  flex-direction: column;
+  min-width: 0;
+}
+.check-result > div {
+  flex-wrap: wrap;
+}
+.send-feedback .w-input {
+  display: block;
+  width: 100%;
+  margin-top: 5px;
+}
+/* Keep the checkout, host and ref visible. Expand long paths on demand. */
+.w-work-body > details.delivery-target {
+  padding: 0 0 9px;
+  border-top: 0;
+  border-bottom: 1px solid var(--w-border);
+  overflow-wrap: anywhere;
+}
+.w-work-body .delivery-target summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+  min-height: 44px;
+  line-height: 1.55;
+  list-style: none;
+}
+.delivery-target summary::-webkit-details-marker {
+  display: none;
+}
+.delivery-target[open] summary > svg {
+  transform: rotate(180deg);
+}
+.delivery-target summary span span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--w-muted);
+  font-size: 0.87rem;
+  font-weight: 400;
+}
+.delivery-target small {
+  display: block;
+  margin-top: 6px;
+  color: var(--w-muted);
+  user-select: text;
+}
+.git-confirm {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 12px;
+  border-top: 1px solid var(--w-border);
+  max-height: 34%;
+  overflow: auto;
+}
+.git-confirm .w-btn-primary {
+  min-width: 0;
+  flex: 1;
+  line-height: 1.35;
+}
+@media (max-width: 767px), (pointer: coarse) {
+  .git-confirm .w-btn {
+    min-height: 44px;
+  }
+  .git-form .w-work-body {
+    padding-top: 10px;
+  }
+}
+.git-path {
+  font: 0.87rem/1.5 var(--font-mono, monospace);
+  padding: 3px 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.git-form .w-work-body {
+  gap: 13px;
+  font-size: 0.93rem;
+}
+.git-form .w-work-body > * {
+  flex: none;
+}
+.git-form .w-btn {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.git-form textarea {
+  resize: vertical;
+}
+.git-warning {
+  color: var(--w-amber);
+  font-weight: 550;
+}
+.git-notice {
+  flex: none;
+  max-height: 25dvh;
+  overflow: auto;
+  background: var(--w-bg-elev);
+  font-size: 0.9rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  padding: 8px 12px;
+}
+.git-notice[role="alert"] {
+  color: var(--w-red);
+}
+.git-notice button {
+  margin: 3px;
+}
+.review-state {
+  font-size: 0.88rem;
+  color: var(--w-muted);
+  border-bottom: 1px solid var(--w-border);
+}
+.review-state [aria-pressed="true"] {
+  background: var(--w-accent-soft);
+  color: var(--w-accent-text);
+}
+.review-actions {
+  justify-content: space-between;
+  border-top: 1px solid var(--w-border);
+  flex-wrap: wrap;
+}
+.patch-lines {
+  font-size: 0.88rem;
+  line-height: 1.6;
+  tab-size: 2;
+}
+.patch-hunk,
+.patch-line {
+  width: max-content;
+  min-width: 100%;
+  display: flex;
+  align-items: stretch;
+}
+.patch-hunk {
+  padding: 6px 10px;
+  background: var(--w-bg-elev);
+  color: var(--w-muted);
+}
+.patch-cell {
+  flex: 1;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  min-width: 0;
+}
+.patch-cell.add {
+  background: var(--w-green-soft);
+}
+.patch-cell.del {
+  background: var(--w-red-soft);
+}
+.patch-cell > button {
+  display: inline-flex;
+  user-select: none;
+  color: var(--w-muted);
+  font-size: 0.9em;
+}
+.patch-cell > button:not(:disabled):hover,
+.patch-cell[data-active="true"] button {
+  background: var(--w-accent);
+  color: var(--w-bg);
+}
+.patch-cell > button span {
+  display: block;
+  text-align: right;
+  min-width: 3.3em;
+}
+.patch-cell > button span:last-child {
+  text-align: center;
+  min-width: 1.7em;
+}
+.patch-cell code {
+  white-space: pre;
+  font: inherit;
+  padding: 0 8px 0 0;
+  cursor: text;
+}
+.patch-lines.wrap .patch-line,
+.patch-lines.wrap .patch-hunk {
+  width: 100%;
+}
+.patch-lines.wrap code,
+.patch-lines.wrap .patch-hunk {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.patch-lines.split .patch-cell + .patch-cell {
+  border-left: 1px solid var(--w-border-strong);
+}
+.patch-cell[data-active="true"] {
+  box-shadow: inset 3px 0 var(--w-accent);
+}
+.inline-note {
+  grid-column: 1/-1;
+  background: var(--w-accent-soft);
+  color: var(--w-accent-text);
+  padding: 6px 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.line-comment {
+  flex: none;
+  overflow: auto;
+  max-height: 48%;
+  border-top: 1px solid var(--w-border);
+  padding: 6px 12px 10px;
+}
+.line-comment .inline-actions {
+  gap: 6px;
+}
+.line-comment input {
+  width: 4.5em;
+  padding-inline: 6px;
+}
+.line-comment textarea {
+  display: block;
+  height: auto;
+  width: 100%;
+  padding: 7px;
+  margin-block: 5px;
+}
+.git-note {
+  border-bottom: 1px solid var(--w-border);
+  padding: 0 0 9px;
+  white-space: pre-wrap;
+}
+.git-note .nav-icon {
+  float: right;
+}
+.git-note pre {
+  font-size: 0.86rem;
+  color: var(--w-muted);
+  white-space: pre-wrap;
+}
+.compare-branch {
+  margin: 3px 0;
+}
+.compare-branch select {
+  flex: 1;
+  min-width: 0;
+}
+@media (max-width: 767px), (pointer: coarse) and (max-width: 1100px) {
+  .changes-panel .w-btn,
+  .changes-panel input,
+  .changes-panel select,
+  .change-modes button,
+  .changes-panel summary {
+    min-height: 44px;
+  }
+  .changes-panel input,
+  .changes-panel textarea,
+  .changes-panel select {
+    font-size: max(16px, 1rem);
+  }
+  .git-tools,
+  .review-state,
+  .review-actions {
+    padding: 1px 6px;
+    gap: 3px;
+  }
+  .git-tools .w-btn {
+    max-width: 52%;
+  }
+  .change-modes {
+    justify-content: space-around;
+    gap: 5px;
+  }
+  .changes-scroll {
+    padding: 6px 10px;
+  }
+  .review-actions .w-btn,
+  .git-links .w-btn {
+    padding-inline: 7px;
+  }
+  .review-actions .task-sub {
+    flex: 1;
+  }
+  .patch-cell {
+    min-height: 32px;
+  }
+  .patch-cell.add > button,
+  .patch-cell.del > button {
+    min-height: 44px;
+  }
+  .patch-cell.add code,
+  .patch-cell.del code {
+    padding-block: 10px;
+  }
+  .patch-cell > button {
+    font-size: 0.88em;
+    min-height: 32px;
+    align-items: center;
+  }
+  .patch-cell code {
+    padding-block: 5px;
+  }
+  .patch-cell > button span {
+    min-width: 2.85em;
+  }
+  .line-comment {
+    max-height: 58%;
+  }
+  .line-comment .w-btn {
+    width: 100%;
+  }
+}
+
+.check-rows {
+  border-block: 1px solid var(--w-border);
+  padding: 6px 0;
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+.check-rows.compact {
+  border: 0;
+  padding: 0 8px 4px;
+}
+.change-group + .change-group {
+  border-top: 1px solid var(--w-border);
+}
+.run-row {
+  display: flex;
+  gap: 7px;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.9rem;
+  min-width: 0;
+  line-height: 1.5;
+  width: 100%;
+}
+button.run-row {
+  padding: 4px 6px;
+  min-height: 34px;
+  text-align: left;
+  border-radius: 6px;
+}
+button.run-row:hover {
+  background: var(--w-bg-hover);
+}
+.run-row > span:first-child {
+  flex: 1;
+}
+.check-badge {
+  font-size: 0.87rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  max-width: 72%;
+  color: var(--w-muted);
+}
+.check-badge[data-state="fail"] {
+  color: var(--w-red);
+}
+.check-badge[data-state="pass"] {
+  color: var(--w-green);
+}
+.check-badge[data-state="Stale"] {
+  color: var(--w-amber);
+}
+.check-presets {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.check-presets .w-btn {
+  padding-inline: 9px;
+}
+.check-presets [aria-pressed="true"] {
+  background: var(--w-accent-soft);
+  color: var(--w-accent-text);
+  border-color: var(--w-accent);
+}
+.run-inputs {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.run-inputs legend {
+  font-weight: 550;
+  padding-bottom: 4px;
+}
+.run-inputs label {
+  min-height: 32px;
+}
+.run-output,
+.run-script {
+  padding: 8px 10px;
+  background: var(--w-bg-elev);
+  overflow: auto;
+  max-height: 38dvh;
+  font-size: 0.9rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-radius: 7px;
+}
+.run-output {
+  background: var(--w-bg-terminal, #16211f);
+  color: #e2eee9;
+}
+.check-inputs {
+  font-size: 0.87rem;
+}
+.check-inputs summary {
+  line-height: 1.8;
+}
+@media (max-width: 767px), (pointer: coarse) and (max-width: 1100px) {
+  button.run-row,
+  .run-inputs label {
+    min-height: 44px;
+  }
+}
+
+.diff-sections {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  padding: 0 9px;
+  flex: none;
+  cursor: pointer;
+  color: var(--w-text);
+  background: var(--w-bg-panel);
+  border-radius: 6px;
+  min-height: 32px;
+}
+.diff-sections:focus-within {
+  outline: 2px solid var(--w-accent);
+}
+.diff-sections select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.patch-lines[aria-busy="true"] {
+  opacity: 0.72;
+}
+@media (max-width: 767px), (pointer: coarse) {
+  .diff-sections {
+    min-height: 44px;
+    font-size: 0.88rem;
+    padding: 0 5px;
+    overflow-wrap: anywhere;
+    max-width: 36%;
+  }
+  .patch-lines .load-conversation {
+    min-height: 44px;
+  }
+}
+
+.w-work-dialog:has(.rerun-plan) {
+  overflow: hidden;
+}
+.w-work-dialog[open]:has(.rerun-plan) {
+  display: flex;
+  flex-direction: column;
+}
+.rerun-plan {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.rerun-plan .w-work-body {
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.rerun-plan .rerun-item {
+  display: grid;
+  gap: 6px;
+  border-top: 1px solid var(--w-border);
+}
+.rerun-item .w-work-check {
+  min-height: 44px;
+  cursor: pointer;
+}
+.rerun-item summary {
+  min-height: 38px;
+  padding-block: 8px;
+}
+.rerun-item details + details {
+  margin-top: -4px;
+}
+.rerun-item input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--w-accent);
+}
+.rerun-item .run-script {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.rerun-plan footer {
+  flex: none;
+  position: static;
+  margin: 0;
+  padding: 10px 16px max(10px, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--w-border);
+}
+.validation-summary > .w-btn {
+  justify-self: start;
+}
+
+.publish-review summary {
+  padding-block: 8px;
+  cursor: pointer;
+  font-weight: 500;
+}
+.publish-review li {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  line-height: 1.6;
+}
+.publish-review li span {
+  color: var(--w-muted);
+  font-size: 0.86rem;
+  min-width: 5.5em;
+}
+.publish-review code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.publish-review ul {
+  max-height: 25dvh;
+  overflow: auto;
+}
+.publish-review p {
+  overflow-wrap: anywhere;
+}

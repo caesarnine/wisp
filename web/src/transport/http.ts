@@ -25,15 +25,20 @@ import type { PtyCallbacks, PtyConnection, SpawnSessionRequest, WispTransport } 
 
 function openWsPty(url: string, cb: PtyCallbacks): PtyConnection {
   const ws = new WebSocket(url);
+  let ended = false;
   ws.onopen = () => cb.onOpen?.();
   ws.onmessage = (evt) => {
     try {
       const msg = JSON.parse(String(evt.data));
       if (msg.type === "output" && typeof msg.data === "string") {
         cb.onOutput(msg.data);
+      } else if (msg.type === "control") {
+        cb.onControl?.(!!msg.writable);
       } else if (msg.type === "exited") {
+        ended = true;
         cb.onExited(Number(msg.code ?? 0));
       } else if (msg.type === "error") {
+        ended = true;
         cb.onError(String(msg.message || "Terminal error"));
       }
     } catch {
@@ -42,8 +47,10 @@ function openWsPty(url: string, cb: PtyCallbacks): PtyConnection {
   };
   ws.onerror = () => cb.onError("Terminal connection error");
   ws.onclose = () => {
-    // Let TerminalPanel treat close as exited if still connected
-    cb.onExited(0);
+    if (!ended) {
+      if (cb.onDisconnect) cb.onDisconnect();
+      else cb.onExited(0);
+    }
   };
   return {
     sendInput(data: string) {
@@ -57,6 +64,7 @@ function openWsPty(url: string, cb: PtyCallbacks): PtyConnection {
       }
     },
     close() {
+      ended = true;
       try {
         ws.close();
       } catch {
@@ -309,10 +317,10 @@ export class HttpTransport implements WispTransport {
     });
   }
 
-  uploadBlob(name: string, mime: string, dataBase64: string): Promise<BlobAttachment> {
+  uploadBlob(name: string, mime: string, dataBase64: string, node?: string | null): Promise<BlobAttachment> {
     return api<BlobAttachment>("/api/blobs", {
       method: "POST",
-      body: JSON.stringify({ name, mime, data_base64: dataBase64 }),
+      body: JSON.stringify({ node, name, mime, data_base64: dataBase64 }),
     });
   }
 
@@ -502,11 +510,31 @@ export class HttpTransport implements WispTransport {
     };
   }
 
-  openSessionPty(sessionId: string, cols: number, rows: number, cb: PtyCallbacks): PtyConnection {
+  openSessionPty(
+    sessionId: string,
+    cols: number,
+    rows: number,
+    cb: PtyCallbacks,
+    terminalId?: string,
+    takeControl = false,
+    nodeId?: string,
+    viewId?: string
+  ): PtyConnection {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const host = window.location.host;
     const url = `${proto}//${host}/ws/terminal/${encodeURIComponent(sessionId)}?cols=${cols}&rows=${rows}`;
-    return openWsPty(url, cb);
+    return openWsPty(
+      terminalId
+        ? url +
+            "&terminal_id=" +
+            encodeURIComponent(terminalId) +
+            "&take_control=" +
+            takeControl +
+            (viewId ? "&view_id=" + encodeURIComponent(viewId) : "") +
+            (nodeId ? "&node_id=" + encodeURIComponent(nodeId) : "")
+        : url,
+      cb
+    );
   }
 
   openSetupPty(

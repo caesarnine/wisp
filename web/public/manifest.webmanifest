@@ -1,17 +1,20 @@
 {
-  "name": "wisp",
-  "short_name": "wisp",
-  "description": "Claude Code, Codex, Pi, and OpenCode across your machines",
+  "id": "/",
+  "name": "Wisp",
+  "short_name": "Wisp",
+  "description": "Start a task, direct coding agents, check changes and ship from your own machines.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#101114",
-  "theme_color": "#101114",
+  "background_color": "#111416",
+  "theme_color": "#086953",
   "icons": [
-    {
-      "src": "/icon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml",
-      "purpose": "any maskable"
-    }
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" },
+    { "src": "/assets/wisp-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/assets/wisp-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/assets/wisp-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "New task", "url": "/#new" }
   ]
 }

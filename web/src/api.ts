@@ -1,3 +1,4 @@
+import { deviceState } from "./utils/storage";
 import type { DriverDescriptor, PeerInfo, SessionState } from "./types";
 
 export async function api<T = unknown>(path: string, options: RequestInit = {}): Promise<T> {
@@ -456,7 +457,7 @@ export function pickDefaultDriver(drivers: DriverDescriptor[]): string {
 
 export function getRecentFolders(): string[] {
   try {
-    const raw = JSON.parse(localStorage.getItem("wisp-recent-folders") || "[]");
+    const raw = JSON.parse(deviceState.getItem("wisp-recent-folders") || "[]");
     return Array.isArray(raw) ? raw.filter((s): s is string => typeof s === "string" && s.length > 0) : [];
   } catch {
     return [];
@@ -468,7 +469,7 @@ export function recordRecentFolder(path: string | null | undefined): void {
   if (!clean || clean === ".") return;
   const next = [clean, ...getRecentFolders().filter((p) => p !== clean)].slice(0, 6);
   try {
-    localStorage.setItem("wisp-recent-folders", JSON.stringify(next));
+    deviceState.setItem("wisp-recent-folders", JSON.stringify(next));
   } catch {
     // ignore storage errors
   }

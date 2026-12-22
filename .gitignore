@@ -12,3 +12,6 @@ site/app/dist
 web/node_modules
 web/src/wasm
 crates/wisp-wasm/target
+
+# Local test captures and disposable browser reports
+/output/wisp-ui/

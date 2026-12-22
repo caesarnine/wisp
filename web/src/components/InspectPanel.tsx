@@ -1,3 +1,4 @@
+import { useAgentNotes } from "../work/DraftNotice";
 import React, { useEffect, useMemo, useState } from "react";
 import { driverShortTag, formatTime, formatToolDisplayName } from "../api";
 import { useStore } from "../store";
@@ -27,11 +28,11 @@ export function InspectPanel() {
     eventsBySession,
     selectSession,
     sendPrompt,
-    setSessionDraft,
     closeWorkbench,
     showToast,
   } = useStore();
 
+  const addNotes = useAgentNotes();
   const [directInput, setDirectInput] = useState("");
   const [sending, setSending] = useState(false);
   const [linkedEvents, setLinkedEvents] = useState<EventRecord[]>([]);
@@ -209,11 +210,9 @@ export function InspectPanel() {
           <span className="text-[11px] w-muted">Subagents report back to the parent session.</span>
           <button
             type="button"
-            onClick={() => {
-              setSessionDraft(
-                inspectTarget.parentSessionId,
-                `Regarding subagent "${subagent.title}": `
-              );
+            onClick={async () => {
+              if (!(await addNotes(inspectTarget.parentSessionId, `Regarding subagent "${subagent.title}": `)))
+                return;
               closeWorkbench();
               showToast("Draft ready in parent composer");
             }}

@@ -1,14 +1,10 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import { formatTime } from "../api";
 import { useStore } from "../store";
 import { IS_IROH_MODE } from "../transport";
 import { parseTicketPreview, type DecodedTicketPreview } from "../transport/iroh";
-import {
-  captureJoinHashOnChange,
-  clearCapturedJoinHash,
-  peekCapturedJoinHash,
-} from "../transport/joinFragment";
-import { Globe, Lock, Shield, WispLogo, X } from "./Icons";
+import { captureJoinHashOnChange, clearCapturedJoinHash, peekCapturedJoinHash } from "../transport/joinFragment";
+import { Lock, Shield, WispLogo, X } from "./Icons";
 
 function readInitialJoinTicket(): DecodedTicketPreview | null {
   const hash = peekCapturedJoinHash();
@@ -16,16 +12,22 @@ function readInitialJoinTicket(): DecodedTicketPreview | null {
 }
 
 export function IrohConnectGate() {
-  const { transport, transportReady, irohPairedNodes, reloadControlPlane, showToast } = useStore();
+  const {
+    transport,
+    transportReady,
+    transportError,
+    retryTransport,
+    irohPairedNodes,
+    reloadControlPlane,
+    showToast,
+  } = useStore();
 
   const [pendingTicket, setPendingTicket] = useState<DecodedTicketPreview | null>(() =>
     IS_IROH_MODE ? readInitialJoinTicket() : null
   );
   const [manualInput, setManualInput] = useState("");
   const [deviceLabel, setDeviceLabel] = useState("");
-  const [ephemeral, setEphemeral] = useState<boolean>(() =>
-    Boolean(transport.iroh?.isEphemeralKey())
-  );
+  const [ephemeral, setEphemeral] = useState<boolean>(() => Boolean(transport.iroh?.isEphemeralKey()));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -49,8 +51,6 @@ export function IrohConnectGate() {
     }
   }, [transport, transportReady]);
 
-  if (!IS_IROH_MODE) return null;
-
   const confirmPair = async (ticket: DecodedTicketPreview) => {
     if (!transport.iroh || busy) return;
     setBusy(true);
@@ -58,13 +58,17 @@ export function IrohConnectGate() {
     try {
       await transport.iroh.setEphemeralKey(ephemeral);
       const paired = await transport.iroh.pairWithTicket(ticket.raw, deviceLabel.trim() || undefined);
-      clearCapturedJoinHash();
-      setPendingTicket(null);
+      // A second pairing link can arrive while the first host is replying.
+      // Leave its independent consent screen in place.
+      if (readInitialJoinTicket()?.raw === ticket.raw) clearCapturedJoinHash();
+      setPendingTicket((previous) => (previous?.raw === ticket.raw ? null : previous));
       setManualInput("");
       await reloadControlPlane();
-      showToast(`Connected end-to-end to @${paired.node_name}`);
+      showToast((!ephemeral && transport.iroh.getKeyStorageIssue()) || `Connected to @${paired.node_name}`);
     } catch (err) {
-      setError((err as Error).message || "Pairing failed — check that your machine is online and ticket is unused.");
+      setError(
+        (err as Error).message || "Pairing failed — check that your machine is online and ticket is unused."
+      );
     } finally {
       setBusy(false);
     }
@@ -74,259 +78,168 @@ export function IrohConnectGate() {
     e.preventDefault();
     const preview = parseTicketPreview(manualInput);
     if (!preview) {
-      setError("Paste a valid wisp2_… or wisp1_… pairing ticket (or full #join= link).");
+      setError("Paste the full pairing link or ticket from your machine.");
       return;
     }
     setError(null);
     setPendingTicket(preview);
   };
 
-  // 1. Explicit Pairing Confirmation Modal (triggered by `#join=` URL or pasted ticket)
-  if (pendingTicket) {
-    const expired = pendingTicket.expires_at_ms > 0 && Date.now() > pendingTicket.expires_at_ms;
-    return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center p-4 w-backdrop">
-        <div
-          className="w-full max-w-md rounded-xl border p-5 space-y-4"
-          style={{
-            background: "var(--w-bg-panel)",
-            borderColor: "var(--w-border-strong)",
-            boxShadow: "var(--w-card-highlight), var(--w-shadow)",
-          }}
-        >
-          <div className="flex items-start justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <WispLogo size={24} />
-              <div>
-                <div className="text-sm font-semibold">Pair with @{pendingTicket.node_name}</div>
-                <div className="text-xs w-muted">Direct browser-to-machine Iroh link</div>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                clearCapturedJoinHash();
-                setPendingTicket(null);
-                setError(null);
-              }}
-              className="w-btn w-btn-ghost w-btn-icon"
-              aria-label="Cancel pairing"
-            >
-              <X size={15} />
-            </button>
-          </div>
-
-          <div
-            className="rounded-lg border p-3 space-y-1.5 text-xs"
-            style={{ background: "var(--w-bg-elev)", borderColor: "var(--w-border)" }}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="w-muted">Machine</span>
-              <span className="font-semibold">@{pendingTicket.node_name}</span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="w-muted">Permission</span>
-              <span className="w-mono font-medium">
-                {pendingTicket.role === "viewer" ? "Read-only (viewer)" : "Full control (client)"}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="w-muted">Endpoint ID</span>
-              <span className="w-mono text-[11px] w-muted">
-                {pendingTicket.endpoint_id.slice(0, 12)}…{pendingTicket.endpoint_id.slice(-6)}
-              </span>
-            </div>
-            {pendingTicket.expires_at_ms > 0 && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="w-muted">Ticket expires</span>
-                <span className="w-mono" style={{ color: expired ? "var(--w-red)" : undefined }}>
-                  {expired ? "Expired" : formatTime(pendingTicket.expires_at_ms)}
-                </span>
-              </div>
-            )}
-          </div>
-
-          <div
-            className="rounded-lg border p-3 flex items-start gap-2.5 text-[11.5px] leading-relaxed"
-            style={{ background: "var(--w-bg-input)", borderColor: "var(--w-border)" }}
-          >
-            <Lock size={14} className="shrink-0 mt-0.5 w-muted" />
-            <div className="w-muted space-y-1">
-              <p>
-                Traffic is end-to-end TLS 1.3 encrypted directly between this browser and{" "}
-                <strong className="text-[var(--w-text)]">@{pendingTicket.node_name}</strong> over
-                Iroh relays. This static page has no backend and never sees your code or keys.
-              </p>
-              <p>
-                Trust model: like any static web app, verify the open-source build or self-host on
-                your own domain.
-              </p>
-            </div>
-          </div>
-
-          <div className="space-y-2">
-            <input
-              type="text"
-              value={deviceLabel}
-              onChange={(e) => setDeviceLabel(e.target.value)}
-              placeholder="Device label (optional, e.g. iPhone or Work Mac)"
-              className="w-input h-8 text-xs"
-            />
-            <label className="flex items-center gap-2 text-xs w-muted cursor-pointer">
-              <input
-                type="checkbox"
-                checked={ephemeral}
-                onChange={(e) => setEphemeral(e.target.checked)}
-                className="accent-[var(--w-accent)]"
-              />
-              <span>Ephemeral RAM-only key (don&apos;t save key in this browser)</span>
-            </label>
-          </div>
-
-          {error && (
-            <div
-              className="text-xs rounded-md px-2.5 py-2"
-              style={{ background: "var(--w-red-soft)", color: "var(--w-red)" }}
-            >
-              {error}
-            </div>
-          )}
-
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => {
-                clearCapturedJoinHash();
-                setPendingTicket(null);
-                setError(null);
-              }}
-              className="w-btn w-btn-sm"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={busy || !transportReady || expired}
-              onClick={() => confirmPair(pendingTicket)}
-              className="w-btn w-btn-primary w-btn-sm"
-            >
-              <Shield size={13} />
-              <span>{busy ? "Connecting over Iroh…" : `Connect to @${pendingTicket.node_name}`}</span>
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // 2. Full-Screen Zero-Knowledge Connect Gate when no machines are paired yet
-  if (!transportReady) {
-    return (
-      <div
-        className="fixed inset-0 z-40 flex items-center justify-center p-4"
-        style={{ background: "var(--w-bg)" }}
-      >
-        <div className="flex items-center gap-2.5 text-xs w-muted">
-          <WispLogo size={22} />
-          <span>Starting browser Iroh engine…</span>
-        </div>
-      </div>
-    );
-  }
-
-  if (irohPairedNodes.length > 0) return null;
-
+  const gate = useRef<HTMLDialogElement>(null);
+  const visible = IS_IROH_MODE && (!!pendingTicket || !irohPairedNodes.length);
+  useEffect(() => {
+    const element = gate.current;
+    if (!visible || !element) return;
+    element.showModal();
+    return () => element.close();
+  }, [visible]);
+  const cancel = () => {
+    if (busy) return;
+    clearCapturedJoinHash();
+    setPendingTicket(null);
+    setManualInput("");
+    setError(null);
+  };
+  if (!visible) return null;
+  const t = pendingTicket;
+  const expired = !!t && t.expires_at_ms > 0 && Date.now() > t.expires_at_ms;
   return (
-    <div
-      className="fixed inset-0 z-40 flex items-center justify-center p-4"
-      style={{ background: "var(--w-bg)" }}
+    <dialog
+      ref={gate}
+      aria-label="Pair a machine"
+      className="pair-gate"
+      onCancel={(e) => {
+        e.preventDefault();
+        cancel();
+      }}
     >
-      <form
-        onSubmit={handleManualSubmit}
-        className="w-full max-w-md rounded-xl border p-6 space-y-5"
-        style={{
-          background: "var(--w-bg-panel)",
-          borderColor: "var(--w-border)",
-          boxShadow: "var(--w-card-highlight), var(--w-shadow)",
-        }}
-      >
-        <div className="flex items-center gap-3">
-          <WispLogo size={28} />
+      <div className="pair-inner">
+        <header className="flex items-center gap-2">
+          <WispLogo size={32} />
+          <strong className="flex-1">Wisp</strong>
+          {t && (
+            <button className="nav-icon" disabled={busy} aria-label="Cancel pairing" onClick={cancel}>
+              <X size={17} />
+            </button>
+          )}
+        </header>
+        {transportError ? (
           <div>
-            <div className="text-base font-semibold tracking-tight">Wisp · Direct Iroh Web</div>
-            <div className="text-xs w-muted">
-              Steer your coding agents directly from any browser — zero server hosting
-            </div>
+            <h1>Couldn’t start the connection</h1>
+            <p role="alert">{transportError}</p>
+            <p>Check that this site is available over HTTPS or localhost and that WebAssembly is enabled.</p>
+            <button className="w-btn w-btn-primary" onClick={retryTransport}>
+              Try again
+            </button>
           </div>
-        </div>
-
-        <div
-          className="rounded-lg border p-3.5 space-y-2 text-xs"
-          style={{ background: "var(--w-bg-elev)", borderColor: "var(--w-border)" }}
-        >
-          <div className="font-medium flex items-center gap-1.5">
-            <Globe size={13} />
-            <span>How to pair your machine</span>
-          </div>
-          <ol className="list-decimal list-inside space-y-1 w-muted">
-            <li>
-              Run <code className="w-mono text-[var(--w-text)]">wisp pair --web</code> on your
-              computer (or open <strong>Phone &amp; Alerts</strong> in Wisp Desktop).
-            </li>
-            <li>Scan the QR code with your phone or paste the pairing link / ticket below.</li>
-          </ol>
-        </div>
-
-        <div className="space-y-2">
-          <label className="text-xs w-muted block" htmlFor="wisp-iroh-ticket">
-            Pairing link or ticket
-          </label>
-          <input
-            id="wisp-iroh-ticket"
-            type="text"
-            value={manualInput}
-            onChange={(e) => {
-              setManualInput(e.target.value);
-              setError(null);
+        ) : !transportReady ? (
+          <p role="status">Starting the secure connection…</p>
+        ) : t ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void confirmPair(t);
             }}
-            placeholder="Paste wisp2_… ticket or #join=… link"
-            className="w-input text-[16px] md:text-[12.5px] w-mono"
-            autoFocus
-          />
-          <label className="flex items-center gap-2 text-xs w-muted cursor-pointer pt-0.5">
-            <input
-              type="checkbox"
-              checked={ephemeral}
-              onChange={(e) => setEphemeral(e.target.checked)}
-              className="accent-[var(--w-accent)]"
-            />
-            <span>Use ephemeral RAM-only key on this device</span>
-          </label>
-        </div>
-
-        {error && (
-          <div
-            className="text-xs rounded-md px-2.5 py-2"
-            style={{ background: "var(--w-red-soft)", color: "var(--w-red)" }}
           >
-            {error}
-          </div>
+            <div>
+              <h1>Pair with {t.node_name}?</h1>
+              <p>
+                {t.role === "viewer"
+                  ? "Read only. You can follow work and view files."
+                  : "This device can control agents and work with files, subject to the machine’s permissions."}
+              </p>
+            </div>
+            <dl>
+              <dt>Machine ID</dt>
+              <dd className="w-mono" title={t.endpoint_id}>
+                {t.endpoint_id.slice(0, 10)}…{t.endpoint_id.slice(-6)}
+              </dd>
+              {t.expires_at_ms > 0 && (
+                <>
+                  <dt>Link expires</dt>
+                  <dd>{expired ? "Expired" : formatTime(t.expires_at_ms)}</dd>
+                </>
+              )}
+            </dl>
+            <label>
+              Device name <small>Optional</small>
+              <input
+                type="text"
+                className="w-input"
+                placeholder="My phone"
+                value={deviceLabel}
+                onChange={(e) => setDeviceLabel(e.target.value)}
+              />
+            </label>
+            {!irohPairedNodes.length && transport.iroh?.getKeyStorageIssue() && (
+              <p role="alert">{transport.iroh.getKeyStorageIssue()}</p>
+            )}
+            {!irohPairedNodes.length && (
+              <label className="pair-temporary">
+                <input
+                  type="checkbox"
+                  checked={ephemeral}
+                  disabled={busy || !!transport.iroh?.getKeyStorageIssue()}
+                  onChange={(e) => setEphemeral(e.target.checked)}
+                />
+                <span>
+                  Forget the key on reload{" "}
+                  <small>
+                    You’ll need a new link to reconnect.
+                    {ephemeral ? " Open in a full browser to save connections." : ""}
+                  </small>
+                </span>
+              </label>
+            )}
+            {(error || expired) && (
+              <p role="alert">{expired ? "This link expired. Get another link from your machine." : error}</p>
+            )}
+            <button className="w-btn w-btn-primary" disabled={busy || expired}>
+              <Shield size={16} />
+              {busy ? "Connecting…" : "Connect to @" + t.node_name}
+            </button>
+            <p className="pair-caption">Check the machine ID and only pair on a site you trust.</p>
+          </form>
+        ) : (
+          <form onSubmit={handleManualSubmit}>
+            <div>
+              <h1>Pair a machine</h1>
+              <p>Keep your tools and code on your computer. Start and review work from this browser.</p>
+            </div>
+            <div className="pair-guide">
+              <strong>On your computer</strong>
+              <p>Choose Pair phone → Create pairing code in Wisp, or run</p>
+              <code className="w-mono">wisp pair --web</code>
+              <p>Scan the QR code with your phone or paste the link here.</p>
+            </div>
+            <label htmlFor="wisp-iroh-ticket">
+              Pairing link or ticket
+              <input
+                id="wisp-iroh-ticket"
+                type="text"
+                placeholder="Paste link…"
+                className="w-input"
+                value={manualInput}
+                spellCheck={false}
+                autoComplete="off"
+                autoCapitalize="off"
+                onChange={(e) => {
+                  setManualInput(e.target.value);
+                  setError(null);
+                }}
+              />
+            </label>
+            {error && <p role="alert">{error}</p>}
+            <button className="w-btn w-btn-primary" disabled={!manualInput.trim()}>
+              Review &amp; Connect
+            </button>
+            <p className="pair-caption">
+              <Lock size={13} />
+              End-to-end encrypted with Iroh
+            </p>
+          </form>
         )}
-
-        <button
-          type="submit"
-          disabled={!manualInput.trim()}
-          className="w-btn w-btn-primary w-full h-9"
-        >
-          <Lock size={13} />
-          <span>Review &amp; Connect</span>
-        </button>
-
-        <p className="text-[11px] w-muted leading-relaxed text-center">
-          End-to-end TLS 1.3 encrypted over Iroh. Static HTML + WebAssembly only — no backend
-          receives your prompts, diffs, or Ed25519 keys.
-        </p>
-      </form>
-    </div>
+      </div>
+    </dialog>
   );
 }

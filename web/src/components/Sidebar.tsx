@@ -1,794 +1,670 @@
-import { Decisions, MachineInfo, Projects } from "../work/Navigation";
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import {
-  driverShortTag,
-  formatElapsed,
-  formatPermissionDesc,
-  formatPermissionLabel,
-  formatRelativeTime,
-  formatStateLabel,
-} from "../api";
-import { useStore } from "../store";
-import type { ChildRowItem, InboxBucket } from "../types";
-import {
-  buildInboxEntries,
-  buildMachineGroups,
-  childIsWorking,
-  childNeedsAttention,
-  getLatestActivityLabel,
-  type InboxGroupEntry,
-} from "../utils/inbox";
+import { deviceState } from "../utils/storage";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
-  ArchiveRestore,
-  Check,
-  ChevronDown,
+  ArrowLeft,
+  Command,
   ChevronRight,
-  CornerDownRight,
-  Filter,
+  Circle,
+  CircleAlert,
+  CircleCheck,
+  Clock3,
+  Folder,
+  Inbox,
+  ListFilter,
+  ListTodo,
+  MessagesSquare,
+  LoaderCircle,
+  Monitor,
   Moon,
-  PanelLeft,
+  MoreHorizontal,
+  PanelLeftClose,
+  Pin,
   Plus,
   Search,
   Smartphone,
-  StatusGlyph,
+  SquarePen,
   Sun,
-  WispLogo,
   X,
-  Zap,
-} from "./Icons";
+} from "lucide-react";
+import { useStore } from "../store";
+import { useWork } from "../work/context";
+import { shortcut } from "../utils/shortcuts";
+import { inCollection, job, wasInterrupted, workspaceName, type Group } from "../work/model";
+import { AttentionButton } from "../work/Navigation";
+import { WispLogo } from "./Icons";
+import type { SessionSummary } from "../types";
 
-const GLOBAL_MODES = ["auto", "accept_edits", "ask", "plan", "bypass"];
+export function Status({ sessions, failures = 0 }: { sessions: SessionSummary[]; failures?: number }) {
+  const { unreadDoneIds } = useStore();
+  const { machines } = useWork();
+  const [Icon, label, tone] = sessions.some((s) => s.pending_approvals || s.state === "waiting_approval")
+    ? ([CircleAlert, "Decision needed", "amber"] as const)
+    : sessions.some((s) => wasInterrupted(s, machines))
+      ? ([CircleAlert, "Interrupted", "red"] as const)
+      : sessions.some((s) => s.state === "failed")
+        ? ([CircleAlert, "Failed", "red"] as const)
+        : failures
+          ? ([CircleAlert, "Check needs review", "red"] as const)
+          : sessions.some((s) => s.state === "running")
+            ? ([LoaderCircle, "Working", "accent"] as const)
+            : sessions.some((s) => s.state === "migrating")
+              ? ([Clock3, "Moving", "blue"] as const)
+              : sessions.some((s) => unreadDoneIds.has(s.session_id))
+                ? ([CircleCheck, "Ready for review", "green"] as const)
+                : ([Circle, "Open", "muted"] as const);
+  return (
+    <span className="task-status" title={label}>
+      <Icon
+        size={Icon === Circle ? 11 : 15}
+        strokeWidth={Icon === Circle ? 2.5 : 2}
+        className={Icon === LoaderCircle ? "w-spin" : ""}
+        style={{ color: "var(--w-" + tone + ")" }}
+        aria-hidden
+      />
+      <span className="sr-only">{label}</span>
+    </span>
+  );
+}
 
-export function Sidebar() {
-  const {
-    info,
-    settings,
-    hostPeers,
-    sessions,
-    eventsBySession,
-    unreadDoneIds,
-    activeSessionId,
-    selectSession,
-    viewMode,
-    setViewMode,
-    filterQuery,
-    setFilterQuery,
-    filterRepo,
-    setFilterRepo,
-    filterMachine,
-    setFilterMachine,
-    setSidebarCollapsed,
-    theme,
-    toggleTheme,
-    nowMs,
-    openWorkbench,
-    archiveSession,
-    updateGlobalSettings,
-    setConnectModal,
-    setActiveModal,
-  } = useStore();
+function TaskRow({
+  group,
+  expanded,
+  toggle,
+  mobile,
+  failures,
+}: {
+  group: Group;
+  failures: number;
+  expanded: boolean;
+  toggle: () => void;
+  mobile: boolean;
+}) {
+  const { current, pick, open, machines } = useWork();
+  const { activeSessionId, selectSession } = useStore();
+  const pool = group.active.length ? group.active : group.members;
+  const multi = pool.length > 1;
+  const count = group.workspaces.length;
+  const title = group.task.title || group.root.title;
+  const blocked = pool.reduce((n, s) => n + s.pending_approvals, 0);
+  const progress = pool.find((s) => s.state === "running")?.plan_summary?.active;
+  const picked = current?.id === group.id;
+  const scratch = pool.every((s) => machines.get(s.owner_node)?.scratch?.includes(s.session_id));
+  const context =
+    count === 1
+      ? workspaceName(group.workspaces[0])
+      : count
+        ? count + " workspaces"
+        : scratch
+          ? "Scratch"
+          : "No workspace";
+  const state = blocked
+    ? blocked + " waiting"
+    : failures
+      ? failures + (failures === 1 ? " check needs review" : " checks need review")
+      : pool.some((s) => s.state === "failed")
+        ? "Failed"
+        : progress || (pool.some((s) => s.state === "running") ? "Working" : "");
+  const detail = multi ? [pool.length + " agents", context] : [context, pool[0].owner_name];
+  return (
+    <li className="task-entry" data-task-id={group.id}>
+      <div className="task-row" data-selected={picked}>
+        <button
+          className="task-link"
+          title={title}
+          aria-current={picked ? "page" : undefined}
+          onClick={() => pick(group)}
+        >
+          <Status sessions={pool} failures={failures} />
+          <span className="task-label">
+            <span className="truncate">{title}</span>
+            {mobile && <span className="task-sub truncate">{[state, ...detail].filter(Boolean).join(" · ")}</span>}
+          </span>
+        </button>
+        {multi && (
+          <button
+            className="nav-icon disclosure"
+            aria-expanded={expanded}
+            aria-label={(expanded ? "Collapse " : "Expand ") + title}
+            onClick={toggle}
+          >
+            {!mobile && <span className="row-count">{pool.length}</span>}
+            <ChevronRight size={14} />
+          </button>
+        )}
+        <button
+          className="nav-icon row-actions"
+          title="Organize task"
+          aria-label={"Organize " + title}
+          onClick={() => open({ kind: "organize", id: group.id })}
+        >
+          <MoreHorizontal size={16} />
+        </button>
+      </div>
+      {expanded && multi && (
+        <ul className="agent-list">
+          {pool.map((s) => (
+            <li key={s.session_id}>
+              <button
+                className="task-link"
+                data-agent={s.session_id}
+                aria-current={s.session_id === activeSessionId}
+                onClick={() => selectSession(s.session_id)}
+              >
+                <Status sessions={[s]} />
+                <span className="task-label">
+                  <span className="truncate">{job(s, group)}</span>
+                  <span className="task-sub truncate">
+                    {s.driver} · {s.owner_name}
+                  </span>
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
 
-  const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
-  const [settingsPopoverOpen, setSettingsPopoverOpen] = useState(false);
-  const [archivedExpanded, setArchivedExpanded] = useState(false);
-  const [expandedChildParents, setExpandedChildParents] = useState<Set<string>>(() => new Set());
-
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const filterPopRef = useRef<HTMLDivElement | null>(null);
-  const settingsPopRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    const onDown = (e: MouseEvent) => {
-      if (filterPopRef.current && !filterPopRef.current.contains(e.target as Node)) {
-        setFilterPopoverOpen(false);
+function useDisclosure() {
+  const [state, set] = useState<Record<string, boolean>>(() => {
+    try {
+      return JSON.parse(deviceState.getItem("wisp.disclosure") || "{}");
+    } catch {
+      return {};
+    }
+  });
+  const toggle = (key: string) =>
+    set((old) => {
+      const next = { ...old, [key]: !old[key] };
+      try {
+        deviceState.setItem("wisp.disclosure", JSON.stringify(next));
+      } catch {
+        /* private mode */
       }
-      if (settingsPopRef.current && !settingsPopRef.current.contains(e.target as Node)) {
-        setSettingsPopoverOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, []);
-
-  const filters = useMemo(
-    () => ({ query: filterQuery, repo: filterRepo, machine: filterMachine }),
-    [filterQuery, filterRepo, filterMachine]
-  );
-
-  const inbox = useMemo(
-    () =>
-      buildInboxEntries(
-        sessions,
-        eventsBySession,
-        unreadDoneIds,
-        filters,
-        info?.node_id,
-        info?.cwd
-      ),
-    [sessions, eventsBySession, unreadDoneIds, filters, info?.node_id, info?.cwd]
-  );
-
-  const machineGroups = useMemo(
-    () =>
-      buildMachineGroups(
-        sessions,
-        eventsBySession,
-        unreadDoneIds,
-        hostPeers,
-        filters,
-        info?.node_id,
-        info?.cwd
-      ),
-    [sessions, eventsBySession, unreadDoneIds, hostPeers, filters, info?.node_id, info?.cwd]
-  );
-
-  const onlineMachines = hostPeers.filter((p) => p.is_local || p.online).length;
-  const totalMachines = Math.max(1, hostPeers.length);
-  const anyDriverNeedsAttention = useMemo(() => {
-    const drivers = (info?.drivers || []).filter((d) => d.name !== "mock");
-    return drivers.some((d) => d.health === "needs_auth" || d.health === "broken");
-  }, [info]);
-
-  const activeFilterCount = (filterRepo ? 1 : 0) + (filterMachine ? 1 : 0);
-
-  const toggleParentChildren = (parentId: string) => {
-    setExpandedChildParents((prev) => {
-      const next = new Set(prev);
-      if (next.has(parentId)) next.delete(parentId);
-      else next.add(parentId);
       return next;
     });
+  return { state, toggle };
+}
+
+// Keep list position through unmounts (a phone opens the task full screen).
+// Bound this to the current tab and retain only the most recent search.
+const listPlaces = new Map<string, { filter: string; top: number }>();
+
+let returnTo: { task: string; agent?: string; section: string | null; keyboard: boolean } | undefined;
+
+function rememberLink(event: React.MouseEvent) {
+  const link = (event.target as HTMLElement).closest<HTMLElement>(".task-link");
+  const task = link?.closest<HTMLElement>("[data-task-id]")?.dataset.taskId;
+  if (!link || !task) return;
+  returnTo = {
+    task,
+    agent: link.dataset.agent,
+    section: link.closest("ul[aria-label]")?.getAttribute("aria-label") ?? null,
+    keyboard: event.detail === 0,
   };
+}
 
-  const handleInspectChild = async (parentId: string, child: ChildRowItem) => {
-    if (activeSessionId !== parentId) {
-      await selectSession(parentId);
-    }
-    if (child.kind === "linked") {
-      openWorkbench("inspect", { inspect: { kind: "linked", sessionId: child.session.session_id } });
-    } else {
-      openWorkbench("inspect", {
-        inspect: { kind: "subagent", parentSessionId: parentId, callId: child.subagent.callId },
-      });
-    }
-  };
-
-  const renderChildTree = (entry: InboxGroupEntry) => {
-    const { session, children } = entry;
-    if (children.length === 0) return null;
-
-    const isFocused = activeSessionId === session.session_id;
-    const manuallyExpanded = expandedChildParents.has(session.session_id);
-    const hasActiveChild = children.some((c) => childIsWorking(c) || childNeedsAttention(c));
-
-    if (!isFocused && !manuallyExpanded && !hasActiveChild) {
-      return (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            toggleParentChildren(session.session_id);
-          }}
-          className="flex items-center gap-1.5 pl-6 pr-2.5 py-1 text-[11.5px] w-muted hover:text-[var(--w-text)] w-full text-left rounded-md transition-colors"
-        >
-          <CornerDownRight size={11} />
-          <span>{children.length} {children.length === 1 ? "agent" : "agents"} done</span>
-          <ChevronRight size={11} />
-        </button>
+function useTaskList(mobile: boolean, scope: string, filter: string, ready: boolean, agent: string | null) {
+  const list = useRef<HTMLDivElement>(null);
+  const previous = useRef(agent);
+  useLayoutEffect(() => {
+    const node = list.current;
+    if (!ready || !node) return;
+    const key = (mobile ? "touch." : "desktop.") + scope + (filter ? ".search" : "");
+    const place = listPlaces.get(key);
+    node.scrollTop = place?.filter === filter ? place.top : 0;
+    if (mobile && returnTo) {
+      const requested = returnTo;
+      returnTo = undefined;
+      const rows = Array.from(node.querySelectorAll<HTMLElement>("[data-task-id]")).filter(
+        (row) => row.dataset.taskId === requested.task
       );
+      const row =
+        rows.find((r) => r.closest("ul[aria-label]")?.getAttribute("aria-label") === requested.section) ?? rows[0];
+      const link =
+        Array.from(row?.querySelectorAll<HTMLElement>(".task-link") || []).find(
+          (button) => button.dataset.agent === requested.agent
+        ) ?? row?.querySelector<HTMLElement>(".task-link");
+      link?.focus({ preventScroll: true });
+      if (requested.keyboard) link?.scrollIntoView({ block: "nearest" });
     }
+    // React may remove or reorder rows before detaching the ref.
+    let top = node.scrollTop;
+    const save = () => {
+      top = node.scrollTop;
+    };
+    node.addEventListener("scroll", save, { passive: true });
+    return () => {
+      node.removeEventListener("scroll", save);
+      listPlaces.set(key, { filter, top });
+    };
+  }, [ready, mobile, scope, filter]);
+  useLayoutEffect(() => {
+    const node = list.current;
+    const old = previous.current;
+    previous.current = agent;
+    if (mobile || !node || !agent || agent === old) return;
+    // If the task occurs in Recent and a project, prefer the visible row.
+    const rows = Array.from(node.querySelectorAll<HTMLElement>(".agent-list [aria-current=true]"));
+    if (!rows.length) return;
+    const { top, bottom } = node.getBoundingClientRect();
+    const nearest = rows
+      .map((row) => {
+        const r = row.getBoundingClientRect();
+        return r.top < top ? r.top - top : r.bottom > bottom ? r.bottom - bottom : 0;
+      })
+      .sort((a, b) => Math.abs(a) - Math.abs(b))[0];
+    if (nearest) node.scrollTop += nearest;
+  }, [agent, mobile]);
+  return list;
+}
 
-    const cap = manuallyExpanded ? children.length : 5;
-    const visible = children.slice(0, cap);
-    const remaining = children.length - visible.length;
-
-    return (
-      <div className="ml-4 pl-2.5 pr-1 pb-1 space-y-0.5 border-l" style={{ borderColor: "var(--w-border)" }}>
-        {visible.map((child) => {
-          const isLinked = child.kind === "linked";
-          const key = isLinked ? child.session.session_id : child.subagent.id;
-          const title = isLinked ? child.session.title : child.subagent.title;
-          const crossMachine = isLinked && child.session.owner_node !== session.owner_node;
-          const glyphKind = isLinked
-            ? child.status === "needs_you"
-              ? "needs_you"
-              : child.status === "error"
-                ? "error"
-                : child.status === "working"
-                  ? "working"
-                  : "done"
-            : child.subagent.status === "running"
-              ? "working"
-              : child.subagent.status === "error"
-                ? "error"
-                : "done";
-
-          return (
-            <button
-              key={key}
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                handleInspectChild(session.session_id, child);
-              }}
-              className="group flex items-center gap-1.5 w-full px-2 py-1 rounded-md text-left text-[12px] w-row-hover transition-colors"
-              title={
-                isLinked
-                  ? `Linked session on @${child.session.owner_name} (${child.session.driver})`
-                  : `Subagent (${child.subagent.agentType})`
-              }
-            >
-              <StatusGlyph kind={glyphKind} size={11} />
-              <span className="truncate flex-1 w-text-secondary group-hover:text-[var(--w-text)]">
-                {title}
-              </span>
-              {isLinked ? (
-                <span className="text-[10.5px] w-mono w-muted shrink-0">
-                  {crossMachine
-                    ? `@${child.session.owner_name}`
-                    : driverShortTag(child.session.driver)}
-                </span>
-              ) : (
-                <span className="text-[10.5px] w-mono w-muted shrink-0">sub</span>
-              )}
-            </button>
-          );
-        })}
-        {remaining > 0 && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              toggleParentChildren(session.session_id);
-            }}
-            className="px-2 py-0.5 text-[11px] w-muted hover:text-[var(--w-text)]"
-          >
-            +{remaining} more…
-          </button>
-        )}
-      </div>
-    );
+export function Sidebar({ mobile = false }: { mobile?: boolean }) {
+  const {
+    filterQuery,
+    setFilterQuery,
+    setSidebarCollapsed,
+    hostPeers,
+    setConnectModal,
+    setPaletteOpen,
+    toggleTheme,
+    theme,
+    sessionsLoaded,
+    filterMachine,
+    setFilterMachine,
+    filterRepo,
+    setFilterRepo,
+  } = useStore();
+  const { projects, groups, open, scope, setScope, start, launchHosts, visible, readOnly, visits, attention } =
+    useWork();
+  const { state, toggle } = useDisclosure();
+  const [filters, showFilters] = useState(false);
+  const search = useRef<HTMLInputElement>(null);
+  const { activeSessionId } = useStore();
+  const filter =
+    filterQuery || filterMachine || filterRepo ? JSON.stringify([filterQuery, filterMachine, filterRepo]) : "";
+  const list = useTaskList(mobile, scope, filter, sessionsLoaded, activeSessionId);
+  const all = useMemo(
+    () => [...visible].sort((a, b) => b.root.session_id.localeCompare(a.root.session_id)),
+    [visible]
+  );
+  const failures = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const a of attention) if (a.source) counts.set(a.group.id, (counts.get(a.group.id) || 0) + 1);
+    return counts;
+  }, [attention]);
+  const pinned = all.filter((g) => g.task.pinned);
+  const recent = useMemo(() => {
+    const rank = new Map(visits.map((id, i) => [id, i]));
+    return all
+      .filter((g) => !g.task.pinned)
+      .sort((a, b) => (rank.get(a.id) ?? visits.length) - (rank.get(b.id) ?? visits.length))
+      .slice(0, 8);
+  }, [all, visits]);
+  const activeCount = [...groups.values()].filter((g) => g.active.length).length;
+  const filtered = !!(filterQuery || filterMachine || filterRepo);
+  const online = hostPeers.filter((p) => p.online || p.is_local);
+  const locked = !!hostPeers.length && hostPeers.every((p) => readOnly(p.endpoint_id));
+  const folders = [...groups.values()]
+    .flatMap((g) =>
+      g.workspaces.map((w) => ({
+        id: w.id,
+        label: g.task.title + " · " + w.host + " · " + w.source + (w.isolated ? " · " + w.path.slice(-6) : ""),
+      }))
+    )
+    .sort((a, b) => a.label.localeCompare(b.label));
+  const clear = () => {
+    setFilterMachine(null);
+    setFilterRepo(null);
+    setFilterQuery("");
+    showFilters(false);
   };
+  useEffect(() => {
+    if (mobile) return;
+    const focus = (e: KeyboardEvent) => {
+      if (
+        e.key === "/" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !document.querySelector("dialog[open]") &&
+        !(e.target as HTMLElement)?.closest("input,textarea,select,[contenteditable]")
+      ) {
+        e.preventDefault();
+        search.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", focus);
+    return () => window.removeEventListener("keydown", focus);
+  }, [mobile]);
 
-  const renderSessionRow = (entry: InboxGroupEntry, inMachineView = false) => {
-    const { session, bucket, repoName, parentSession } = entry;
-    const isActive = activeSessionId === session.session_id;
-    const isArchived = bucket === "archived";
-    const events = eventsBySession.get(session.session_id) || [];
-
-    const fallbackSubtitle = repoName || formatStateLabel(session.state).toLowerCase();
-    const subtitle =
-      bucket === "working"
-        ? getLatestActivityLabel(session, events) || fallbackSubtitle
-        : session.last_summary || fallbackSubtitle;
-
-    const timeBadge =
-      bucket === "working" && session.turn_started_at_ms
-        ? formatElapsed(session.turn_started_at_ms, nowMs)
-        : formatRelativeTime(session.updated_at_ms, nowMs);
-
+  function rows(items: Group[], section: string) {
     return (
-      <div key={session.session_id} className="rounded-lg">
-        <div
-          role="button"
-          tabIndex={0}
-          onClick={() => selectSession(session.session_id)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              selectSession(session.session_id);
-            }
-          }}
-          className={`group relative flex flex-col gap-0.5 px-2.5 py-2 rounded-lg cursor-pointer transition-colors ${
-            isActive ? "" : "w-row-hover"
-          }`}
-          style={{
-            background: isActive ? "var(--w-sidebar-active-bg)" : undefined,
-            boxShadow: isActive
-              ? "inset 0 0 0 1px var(--w-sidebar-active-border), var(--w-sidebar-active-shadow)"
-              : undefined,
-          }}
-        >
-          {isActive && (
-            <span
-              className="absolute left-1 top-2.5 bottom-2.5 w-[2px] rounded-full opacity-70"
-              style={{ background: "var(--w-text)" }}
-            />
-          )}
-          <div className="flex items-center gap-2 min-w-0">
-            <StatusGlyph kind={bucket} size={13} />
-            <span
-              className={`truncate flex-1 text-[13px] tracking-[-0.005em] ${
-                bucket === "ready" || bucket === "needs_you" || isActive ? "font-medium" : "font-normal"
-              }`}
-              style={{ color: isArchived ? "var(--w-muted)" : "var(--w-text)" }}
-            >
-              {session.title}
-            </span>
-            <span className="text-[11px] w-mono w-muted shrink-0 group-hover:hidden">
-              {timeBadge}
-            </span>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                archiveSession(session.session_id, !isArchived);
-              }}
-              className="hidden group-hover:inline-flex items-center justify-center w-5 h-5 rounded hover:bg-[var(--w-bg-panel)] w-muted hover:text-[var(--w-text)] shrink-0"
-              title={isArchived ? "Restore from archive" : "Archive (e)"}
-              aria-label={isArchived ? "Restore session" : "Archive session"}
-            >
-              {isArchived ? <ArchiveRestore size={12} /> : <Archive size={12} />}
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1.5 pl-5 min-w-0">
-            <span className="truncate flex-1 text-[11.5px] w-muted">
-              {inMachineView && parentSession ? (
-                <span className="inline-flex items-center gap-1 truncate max-w-full">
-                  <CornerDownRight size={10} className="shrink-0 opacity-80" />
-                  <span className="truncate">
-                    from {parentSession.title}
-                  </span>
-                </span>
-              ) : (
-                subtitle
-              )}
-            </span>
-            <span className="text-[10.5px] w-mono w-muted shrink-0 opacity-85">
-              {!inMachineView && <span className="inline-block max-w-20 truncate align-bottom">@{session.owner_name} · </span>} {driverShortTag(session.driver)}
-            </span>
-          </div>
-        </div>
-        {renderChildTree(entry)}
-      </div>
-    );
-  };
-
-  const renderBucket = (key: InboxBucket, label: string, entries: InboxGroupEntry[], toneColor?: string) => {
-    if (entries.length === 0) return null;
-    return (
-      <div className="mb-3.5">
-        <div className="flex items-center justify-between px-2.5 mb-1.5">
-          <span
-            className="text-[10.5px] font-semibold uppercase tracking-[0.07em]"
-            style={{ color: toneColor || "var(--w-muted)" }}
-          >
-            {label}
-          </span>
-          <span className="text-[11px] w-mono w-muted">{entries.length}</span>
-        </div>
-        <div className="space-y-0.5">{entries.map((e) => renderSessionRow(e, false))}</div>
-      </div>
-    );
-  };
-
-  return (
-    <aside
-      className="flex flex-col h-full shrink-0 border-r"
-      style={{
-        width: 276,
-        background: "var(--w-bg-elev)",
-        borderColor: "var(--w-border)",
-      }}
-    >
-      {/* Top Bar (54px aligned cleanly with SessionHeader & WorkbenchDrawer) */}
-      <div
-        className="flex items-center justify-between px-3 h-[54px] shrink-0 border-b"
-        style={{ borderColor: "var(--w-border)" }}
-      >
-        <button
-          type="button"
-          onClick={() => selectSession(null)}
-          className="flex items-center gap-2 rounded-md px-1.5 py-1 hover:bg-[var(--w-bg-hover)] transition-colors"
-          title="Wisp Home / New Session"
-        >
-          <WispLogo size={20} />
-          <span className="font-semibold text-[14px] tracking-[-0.015em]">wisp</span>
-        </button>
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => selectSession(null)}
-            className="w-btn w-btn-primary w-btn-sm h-7 px-2.5 rounded-md"
-            title="New session (⌘N)"
-          >
-            <Plus size={12.5} />
-            <span>New</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setSidebarCollapsed(true, true)}
-            className="w-btn w-btn-ghost w-btn-icon h-7 w-7"
-            title="Collapse sidebar (⌘\)"
-            aria-label="Collapse sidebar"
-          >
-            <PanelLeft size={14} />
-          </button>
-        </div>
-      </div>
-
-      {/* Search + Composable Filter + Inbox | Machines Toggle */}
-      <div className="px-2.5 pt-2.5 pb-2.5 space-y-2 shrink-0">
-        <div className="flex items-center gap-1.5">
-          <div className="relative flex-1">
-            <Search
-              size={13}
-              className="absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-              style={{ color: "var(--w-muted)" }}
-            />
-            <input
-              ref={searchInputRef}
-              type="text"
-              value={filterQuery}
-              onChange={(e) => setFilterQuery(e.target.value)}
-              placeholder="Search sessions…"
-              className="w-input pl-8 pr-6 py-1 text-[12.5px] h-[30px]"
-              aria-label="Filter sessions"
-            />
-            {filterQuery && (
-              <button
-                type="button"
-                onClick={() => setFilterQuery("")}
-                className="absolute right-2 top-1/2 -translate-y-1/2 w-muted hover:text-[var(--w-text)]"
-                aria-label="Clear search"
-              >
-                <X size={12} />
-              </button>
-            )}
-          </div>
-
-          <div className="relative" ref={filterPopRef}>
-            <button
-              type="button"
-              onClick={() => setFilterPopoverOpen((o) => !o)}
-              className="w-btn w-btn-sm h-[30px] px-2"
-              style={{
-                borderColor: activeFilterCount > 0 ? "var(--w-accent-border)" : undefined,
-                background: activeFilterCount > 0 ? "var(--w-accent-soft)" : undefined,
-                color: activeFilterCount > 0 ? "var(--w-accent-text)" : "var(--w-text-secondary)",
-              }}
-              aria-expanded={filterPopoverOpen}
-              title="Filter by repository or machine"
-            >
-              <Filter size={12} />
-              {activeFilterCount > 0 && <span className="text-[11px] w-mono">{activeFilterCount}</span>}
-            </button>
-
-            {filterPopoverOpen && (
-              <div
-                className="absolute right-0 mt-1.5 w-60 rounded-lg border p-3 space-y-3 z-40"
-                style={{
-                  background: "var(--w-bg-panel)",
-                  borderColor: "var(--w-border-strong)",
-                  boxShadow: "var(--w-shadow)",
-                }}
-              >
-                {inbox.repos.length > 0 && (
-                  <div>
-                    <div className="text-[11px] font-medium w-muted mb-1.5">Repository</div>
-                    <div className="flex flex-wrap gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setFilterRepo(null)}
-                        className={`w-btn w-btn-xs ${!filterRepo ? "w-btn-primary" : ""}`}
-                      >
-                        All
-                      </button>
-                      {inbox.repos.map((r) => (
-                        <button
-                          key={r}
-                          type="button"
-                          onClick={() => setFilterRepo(filterRepo === r ? null : r)}
-                          className={`w-btn w-btn-xs ${filterRepo === r ? "w-btn-primary" : ""}`}
-                        >
-                          {r}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                <div>
-                  <div className="text-[11px] font-medium w-muted mb-1.5">Machine</div>
-                  <div className="flex flex-wrap gap-1">
-                    <button
-                      type="button"
-                      onClick={() => setFilterMachine(null)}
-                      className={`w-btn w-btn-xs ${!filterMachine ? "w-btn-primary" : ""}`}
-                    >
-                      All
-                    </button>
-                    {inbox.machines.map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => setFilterMachine(filterMachine === m ? null : m)}
-                        className={`w-btn w-btn-xs ${filterMachine === m ? "w-btn-primary" : ""}`}
-                      >
-                        @{m}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                {activeFilterCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFilterRepo(null);
-                      setFilterMachine(null);
-                    }}
-                    className="text-[11px] w-muted hover:text-[var(--w-text)] underline"
-                  >
-                    Reset filters
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Active facet chips */}
-        {activeFilterCount > 0 && (
-          <div className="flex items-center gap-1 flex-wrap">
-            {filterRepo && (
-              <span
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] border"
-                style={{
-                  background: "var(--w-accent-soft)",
-                  borderColor: "var(--w-accent-border)",
-                  color: "var(--w-accent-text)",
-                }}
-              >
-                {filterRepo}
-                <button type="button" onClick={() => setFilterRepo(null)} aria-label="Remove repo filter">
-                  <X size={10} />
-                </button>
-              </span>
-            )}
-            {filterMachine && (
-              <span
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] border"
-                style={{
-                  background: "var(--w-accent-soft)",
-                  borderColor: "var(--w-accent-border)",
-                  color: "var(--w-accent-text)",
-                }}
-              >
-                @{filterMachine}
-                <button type="button" onClick={() => setFilterMachine(null)} aria-label="Remove machine filter">
-                  <X size={10} />
-                </button>
-              </span>
-            )}
-          </div>
-        )}
-
-        {/* Quiet Inbox | Machines view toggle */}
-        <div className="grid grid-cols-3 w-segment text-[12px]">
-          <button
-            type="button"
-            onClick={() => setViewMode("status")}
-            data-active={viewMode === "status"}
-            className="w-segment-item py-1"
-          >
-            Inbox
-          </button>
-          <button type="button" onClick={() => setViewMode("project")}
-            data-active={viewMode === "project"} className="w-segment-item py-1">Projects</button>
-          <button
-            type="button"
-            onClick={() => setViewMode("machine")}
-            data-active={viewMode === "machine"}
-            className="w-segment-item py-1"
-          >
-            Machines
-          </button>
-        </div>
-      </div>
-
-      {/* Scrollable Session List */}
-      <div className="flex-1 overflow-y-auto px-2 pb-3">
-        {viewMode === "project" ? <Projects /> : viewMode === "status" ? (
-          <>
-            <Decisions />
-            {renderBucket("needs_you", "Needs you", inbox.buckets.needs_you, "var(--w-amber)")}
-            {renderBucket("ready", "Ready", inbox.buckets.ready, "var(--w-blue)")}
-            {renderBucket("working", "Working", inbox.buckets.working, "var(--w-green)")}
-            {renderBucket("open", "Open", inbox.buckets.open)}
-
-            {inbox.totalActive === 0 && (
-              <div className="px-3 py-10 text-center text-xs w-muted">
-                {filterQuery || activeFilterCount > 0
-                  ? "No sessions match your filters."
-                  : "Inbox is clear. Start a new agent session."}
-              </div>
-            )}
-
-            {/* Collapsible Archive section */}
-            {inbox.buckets.archived.length > 0 && (
-              <div className="mt-3 pt-2.5 border-t" style={{ borderColor: "var(--w-border)" }}>
-                <button
-                  type="button"
-                  onClick={() => setArchivedExpanded((v) => !v)}
-                  className="flex items-center justify-between w-full px-2.5 py-1 rounded text-[10.5px] font-semibold uppercase tracking-[0.07em] w-muted hover:text-[var(--w-text)]"
-                >
-                  <span className="flex items-center gap-1.5">
-                    {archivedExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                    Archived
-                  </span>
-                  <span className="w-mono">{inbox.buckets.archived.length}</span>
-                </button>
-                {archivedExpanded && (
-                  <div className="mt-1 space-y-0.5">
-                    {inbox.buckets.archived.map((e) => renderSessionRow(e, false))}
-                  </div>
-                )}
-              </div>
-            )}
-          </>
-        ) : (
-          <div className="space-y-4">
-            {machineGroups.map(({ peer, entries }) => {
-              const online = Boolean(peer.is_local || peer.online);
-              return (
-                <div key={peer.endpoint_id}>
-                  <div className="flex items-center justify-between px-2.5 mb-1.5">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className="w-2 h-2 rounded-full shrink-0"
-                        style={{ background: online ? "var(--w-green)" : "var(--w-muted)" }}
-                      />
-                      <span className="text-[11.5px] font-semibold truncate tracking-[-0.005em]">
-                        @{peer.label}
-                      </span>
-                      {peer.is_local && (
-                        <span
-                          className="text-[10px] px-1.5 py-[1px] rounded-full w-muted border"
-                          style={{ background: "var(--w-bg-surface)", borderColor: "var(--w-border)" }}
-                        >
-                          local
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      {peer.is_local && hostPeers.length > 1 && entries.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setActiveModal({ kind: "drain", sourceNodeId: peer.endpoint_id })}
-                          className="text-[10.5px] w-muted hover:text-[var(--w-text)] px-1.5 py-0.5 rounded border border-transparent hover:border-[var(--w-border)] hover:bg-[var(--w-bg-hover)] transition-colors"
-                          title="Move all local sessions to another machine"
-                        >
-                          Drain
-                        </button>
-                      )}
-                      <span className="text-[11px] w-mono w-muted min-w-[14px] text-right">
-                        {entries.length}
-                      </span>
-                    </div>
-                  </div>
-                  <MachineInfo peer={peer} />
-                  {entries.length > 0 ? (
-                    <div className="space-y-0.5">
-                      {entries.map((e) => renderSessionRow(e, true))}
-                    </div>
-                  ) : (
-                    <div className="px-2.5 py-1.5 text-[11.5px] w-muted opacity-80">
-                      No active sessions
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* Interactive Footer: Machines | Global Default Approvals | Phone | Theme */}
-      <div
-        className="px-2.5 py-2 border-t flex items-center justify-between gap-1 shrink-0"
-        style={{ borderColor: "var(--w-border)" }}
-      >
-        <button
-          type="button"
-          onClick={() => setConnectModal({ tab: anyDriverNeedsAttention ? "agents" : "machines" })}
-          className="w-btn w-btn-ghost w-btn-xs gap-1.5 px-1.5 min-w-0"
-          title="Machines & coding agents"
-        >
-          <span
-            className="w-2 h-2 rounded-full shrink-0"
-            style={{ background: anyDriverNeedsAttention ? "var(--w-amber)" : "var(--w-green)" }}
+      <ul aria-label={section}>
+        {items.map((g) => (
+          <TaskRow
+            key={g.id}
+            group={g}
+            mobile={mobile}
+            failures={failures.get(g.id) || 0}
+            expanded={!!state["task:" + g.id]}
+            toggle={() => toggle("task:" + g.id)}
           />
-          <span className="truncate text-[11.5px]">
-            {totalMachines <= 1 ? info?.node_name || "local" : `${onlineMachines}/${totalMachines} online`}
-          </span>
+        ))}
+      </ul>
+    );
+  }
+  function section(title: string, items: Group[], icon: React.ReactNode) {
+    if (!items.length) return null;
+    return (
+      <section>
+        <button className="section-label" aria-expanded={!state[title]} onClick={() => toggle(title)}>
+          {icon}
+          {title}
+          <ChevronRight size={12} />
         </button>
-
-        <div className="flex items-center gap-0.5">
-          {/* Interactive Global UserSettings Popover */}
-          <div className="relative" ref={settingsPopRef}>
-            <button
-              type="button"
-              onClick={() => setSettingsPopoverOpen((o) => !o)}
-              className="w-btn w-btn-ghost w-btn-xs gap-1 px-1.5"
-              title="Default approvals & worktree settings for new sessions"
-              aria-expanded={settingsPopoverOpen}
-            >
-              <Zap size={11} style={{ color: "var(--w-muted)" }} />
-              <span className="text-[11.5px]">{formatPermissionLabel(settings.default_permission_mode)}</span>
+        {!state[title] && rows(items, title)}
+      </section>
+    );
+  }
+  const disabledReason = locked
+    ? "Read only"
+    : online.length
+      ? "No machine allows starting agents"
+      : "Connect a machine to start";
+  const newTask = (
+    <button
+      className="new-task w-btn w-btn-primary"
+      aria-label="New task"
+      onClick={() => start()}
+      disabled={!launchHosts.length}
+      title={!launchHosts.length ? disabledReason : undefined}
+    >
+      <SquarePen size={16} />
+      New task{!mobile && <kbd aria-hidden>N</kbd>}
+    </button>
+  );
+  function listKeys(e: React.KeyboardEvent) {
+    if (e.metaKey || e.altKey || e.ctrlKey || e.target instanceof HTMLSelectElement) return;
+    const entries = Array.from(list.current?.querySelectorAll<HTMLButtonElement>(".task-link") || []);
+    if (e.key === "Escape" && filtered) {
+      clear();
+      search.current?.focus();
+      return;
+    }
+    if (!entries.length) {
+      if (filterQuery.trim() && e.key === "Enter" && e.target === search.current) {
+        e.preventDefault();
+        open({ kind: "messages", query: filterQuery, host: filterMachine || undefined });
+      }
+      return;
+    }
+    if (e.key === "Enter" && e.target === search.current) {
+      e.preventDefault();
+      entries[0].click();
+      return;
+    }
+    if (!["ArrowUp", "ArrowDown"].includes(e.key)) return;
+    e.preventDefault();
+    const i = entries.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === "ArrowUp" && i === 0) search.current?.focus();
+    else
+      entries[
+        i < 0
+          ? e.key === "ArrowUp"
+            ? entries.length - 1
+            : 0
+          : (i + (e.key === "ArrowUp" ? -1 : 1) + entries.length) % entries.length
+      ].focus();
+  }
+  return (
+    <nav aria-label="Tasks" className={"task-nav" + (mobile ? " mobile-home" : "")} onKeyDown={listKeys}>
+      <header className="brand-row">
+        <WispLogo size={mobile ? 29 : 25} />
+        <strong>Wisp</strong>
+        {locked && <span className="task-sub">Read only</span>}
+        <span className="flex-1" />
+        {mobile && (
+          <button className="nav-icon" aria-label="Command palette" onClick={() => setPaletteOpen(true)}>
+            <Command size={18} />
+          </button>
+        )}
+        {mobile ? (
+          <button className="nav-icon" aria-label="Toggle theme" onClick={toggleTheme}>
+            {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
+          </button>
+        ) : (
+          <button
+            className="nav-icon"
+            aria-label="Collapse sidebar"
+            title="Collapse sidebar"
+            onClick={() => setSidebarCollapsed(true)}
+          >
+            <PanelLeftClose size={16} />
+          </button>
+        )}
+      </header>
+      {!mobile && newTask}
+      <div className="task-search">
+        <Search size={16} aria-hidden />
+        <input
+          ref={search}
+          placeholder="Search tasks"
+          type="search"
+          aria-label="Search tasks"
+          value={filterQuery}
+          onChange={(e) => setFilterQuery(e.target.value)}
+        />
+        {filtered ? (
+          <button className="nav-icon" aria-label="Clear search and filters" onClick={clear}>
+            <X size={15} />
+          </button>
+        ) : (
+          !mobile && (
+            <button onClick={() => setPaletteOpen(true)} title="Command palette" aria-label="Command palette">
+              <kbd>{shortcut("K")}</kbd>
             </button>
-
-            {settingsPopoverOpen && (
-              <div
-                className="absolute bottom-8 right-0 w-64 rounded-lg border p-3 space-y-3 z-50"
-                style={{
-                  background: "var(--w-bg-panel)",
-                  borderColor: "var(--w-border-strong)",
-                  boxShadow: "var(--w-shadow)",
-                }}
-              >
-                <div className="text-[11.5px] font-semibold">New Session Defaults</div>
-                <div className="space-y-1">
-                  <div className="text-[11px] w-muted">Default approvals</div>
-                  {GLOBAL_MODES.map((m) => {
-                    const active = settings.default_permission_mode === m;
-                    return (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => updateGlobalSettings({ default_permission_mode: m })}
-                        className="flex items-start gap-2 w-full text-left px-2 py-1.5 rounded-md w-row-hover transition-colors"
-                        style={{ background: active ? "var(--w-bg-active)" : undefined }}
-                      >
-                        <span className="mt-0.5 w-3.5 shrink-0">
-                          {active && <Check size={12} style={{ color: "var(--w-text)" }} />}
-                        </span>
-                        <span className="min-w-0">
-                          <span className="block text-[12px] font-medium">{formatPermissionLabel(m)}</span>
-                          <span className="block text-[10.5px] w-muted leading-snug">
-                            {formatPermissionDesc(m)}
-                          </span>
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-                <label
-                  className="flex items-center justify-between pt-2 border-t text-[12px] cursor-pointer"
-                  style={{ borderColor: "var(--w-border)" }}
-                >
-                  <span>Isolate git worktree</span>
-                  <input
-                    type="checkbox"
-                    checked={settings.default_worktree}
-                    onChange={(e) => updateGlobalSettings({ default_worktree: e.target.checked })}
-                    className="accent-[var(--w-accent)]"
-                  />
-                </label>
+          )
+        )}
+        <button
+          className="nav-icon"
+          aria-label="Filter tasks"
+          title="Filter tasks"
+          aria-expanded={filters}
+          onClick={() => showFilters(!filters)}
+        >
+          <ListFilter size={16} />
+        </button>
+      </div>
+      {filterQuery.trim() && (
+        <button
+          className="nav-link message-lookup"
+          aria-label="Search messages"
+          onClick={() => open({ kind: "messages", query: filterQuery, host: filterMachine || undefined })}
+        >
+          <MessagesSquare size={16} />
+          <span className="truncate">Search messages for “{filterQuery.trim()}”</span>
+          {!mobile && <kbd>{shortcut("F", true)}</kbd>}
+        </button>
+      )}
+      {(filters || filterRepo || filterMachine) && (
+        <div className="task-filters">
+          <select
+            aria-label="Filter by machine"
+            className="w-input"
+            value={filterMachine ?? ""}
+            onChange={(e) => setFilterMachine(e.target.value || null)}
+          >
+            <option value="">All machines</option>
+            {hostPeers.map((p) => (
+              <option key={p.endpoint_id} value={p.endpoint_id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Filter by workspace"
+            className="w-input"
+            value={filterRepo ?? ""}
+            onChange={(e) => setFilterRepo(e.target.value || null)}
+          >
+            <option value="">All workspaces</option>
+            {folders.map((f) => (
+              <option key={f.id} value={f.id}>
+                {f.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+      <AttentionButton />
+      <div className="task-scroll" ref={list} onClickCapture={mobile ? rememberLink : undefined}>
+        {scope !== "home" && (
+          <button
+            className="nav-link"
+            onClick={() => {
+              setScope("home");
+              clear();
+            }}
+          >
+            <ArrowLeft size={15} />
+            Back to tasks
+          </button>
+        )}
+        {scope === "home" && !filtered && (
+          <button className="nav-link" onClick={() => setScope("all")}>
+            <ListTodo size={16} />
+            All tasks <span className="row-count">{activeCount}</span>
+          </button>
+        )}
+        {!sessionsLoaded ? (
+          <div className="nav-empty" role="status">
+            Connecting to your machines…
+          </div>
+        ) : scope !== "home" || filtered ? (
+          <section>
+            <div className="section-label">
+              {scope === "archive" ? "Archive" : filtered ? "Matches" : "All tasks"} · {all.length}
+            </div>
+            {rows(all, "Task results")}
+            {!all.length && <p className="nav-empty">{filtered ? "No matching tasks" : "Nothing here yet"}</p>}
+          </section>
+        ) : (
+          <>
+            {section("Pinned", pinned, <Pin size={13} />)}
+            {section("Recent", recent, <Clock3 size={13} />)}
+            {!all.length && (
+              <div className="nav-empty">
+                <Inbox size={22} />
+                <strong>No tasks yet</strong>
+                <p>Start with a question or describe a change. You can add code later.</p>
               </div>
             )}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setConnectModal({ tab: "phone" })}
-            className="w-btn w-btn-ghost w-btn-icon w-6 h-6"
-            title="Pair phone & alerts"
-            aria-label="Pair phone"
-          >
-            <Smartphone size={13} />
+            <section>
+              <div className="section-line">
+                <button
+                  className="section-label"
+                  aria-expanded={!state.projects}
+                  onClick={() => toggle("projects")}
+                >
+                  Projects <ChevronRight size={12} />
+                </button>
+                <button
+                  className="nav-icon"
+                  title="New project"
+                  aria-label="New project"
+                  disabled={locked}
+                  onClick={() => open({ kind: "project" })}
+                >
+                  <Plus size={16} />
+                </button>
+              </div>
+              {!state.projects &&
+                projects.map((p) => {
+                  const members = all.filter((g) => inCollection(g.task, p));
+                  const label = p.label || p.name;
+                  const closed = state["proj:" + p.id];
+                  return (
+                    <div className="collection" key={p.id}>
+                      <div className="project-line">
+                        <button className="nav-link" aria-expanded={!closed} onClick={() => toggle("proj:" + p.id)}>
+                          <ChevronRight size={13} />
+                          <Folder size={15} />
+                          <span className="truncate" title={label}>
+                            {label}
+                          </span>
+                          <span className="row-count">{members.length}</span>
+                        </button>
+                        <button
+                          className="nav-icon"
+                          title="Edit project"
+                          aria-label={"Edit project " + label}
+                          onClick={() => open({ kind: "project", id: p.id })}
+                        >
+                          <MoreHorizontal size={16} />
+                        </button>
+                        <button
+                          className="nav-icon"
+                          disabled={!launchHosts.length}
+                          title="Start in project"
+                          aria-label={"New task in " + label}
+                          onClick={() => start(p.id)}
+                        >
+                          <Plus size={15} />
+                        </button>
+                      </div>
+                      {!closed && rows(members, label)}
+                    </div>
+                  );
+                })}
+              {!state.projects && !projects.length && (
+                <button className="project-add" onClick={() => open({ kind: "project" })} disabled={locked}>
+                  Create a project
+                </button>
+              )}
+            </section>
+          </>
+        )}
+        {scope !== "archive" && (
+          <button className="nav-link archive-link" onClick={() => setScope("archive")}>
+            <Archive size={15} />
+            Archive <span className="row-count">{groups.size - activeCount || ""}</span>
           </button>
-          <button
-            type="button"
-            onClick={toggleTheme}
-            className="w-btn w-btn-ghost w-btn-icon w-6 h-6"
-            title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
-            aria-label="Toggle theme"
-          >
-            {theme === "dark" ? <Sun size={13} /> : <Moon size={13} />}
-          </button>
-        </div>
+        )}
       </div>
-    </aside>
+      <footer className="nav-tools">
+        <button
+          className="nav-link"
+          title="Machines"
+          aria-label="Machines"
+          onClick={() => open({ kind: "machines" })}
+        >
+          <Monitor size={16} />
+          <span className="truncate">
+            {online.length || "No"} {online.length === 1 ? "machine" : "machines"}
+          </span>
+          <i className={online.length ? "online" : ""} />
+        </button>
+        {mobile ? (
+          newTask
+        ) : (
+          <>
+            <button
+              className="nav-icon"
+              aria-label="Pair phone"
+              title="Pair phone"
+              onClick={() => setConnectModal({ tab: "phone" })}
+            >
+              <Smartphone size={16} />
+            </button>
+            <button className="nav-icon" aria-label="Toggle theme" onClick={toggleTheme} title="Toggle theme">
+              {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+            </button>
+          </>
+        )}
+      </footer>
+    </nav>
   );
 }

@@ -1,3 +1,4 @@
+import { useAgentNotes } from "../work/DraftNotice";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { formatBytes, formatWorkspaceTail } from "../api";
 import { useStore } from "../store";
@@ -71,12 +72,11 @@ export function DiffPanel({ mobile = false }: { mobile?: boolean }) {
     diffFocusFile,
     setDiffFocusFile,
     refreshDiff,
-    addComposerComment,
-    setSessionDraft,
     setActiveModal,
     showToast,
   } = useStore();
 
+  const addNotes = useAgentNotes();
   const [collapsedFiles, setCollapsedFiles] = useState<Set<string>>(() => new Set());
   const [filesMenuOpen, setFilesMenuOpen] = useState(false);
   const [activeComment, setActiveComment] = useState<{
@@ -196,16 +196,22 @@ export function DiffPanel({ mobile = false }: { mobile?: boolean }) {
     if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
-  const submitComment = (e: React.FormEvent) => {
+  const submitComment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeComment || !commentNote.trim()) return;
-    addComposerComment({
-      file: activeComment.file,
-      line: activeComment.line,
-      side: activeComment.side,
-      snippet: activeComment.snippet.slice(0, 100),
-      note: commentNote.trim(),
-    });
+    if (
+      !(await addNotes(sid, "", [
+        {
+          file: activeComment.file,
+          line: activeComment.line,
+          side: activeComment.side,
+          snippet: activeComment.snippet.slice(0, 100),
+          note: commentNote.trim(),
+        },
+      ]))
+    )
+      return;
+    showToast("Added comment to the draft");
     setActiveComment(null);
     setCommentNote("");
   };
@@ -270,7 +276,7 @@ export function DiffPanel({ mobile = false }: { mobile?: boolean }) {
     }
   };
 
-  const handleReviewWithAgent = () => {
+  const handleReviewWithAgent = async () => {
     const scopeLabel =
       diffScope === "branch"
         ? `the branch diff${data?.base_ref ? ` against ${data.base_ref}` : ""}`
@@ -279,10 +285,13 @@ export function DiffPanel({ mobile = false }: { mobile?: boolean }) {
       .slice(0, 12)
       .map((f) => `- ${f.path} (+${f.insertions} -${f.deletions})`)
       .join("\n");
-    setSessionDraft(
-      sid,
-      `Please review ${scopeLabel} for bugs, edge cases, regressions, and missing tests.${list ? `\n\nChanged files:\n${list}` : ""}`
-    );
+    if (
+      !(await addNotes(
+        sid,
+        `Please review ${scopeLabel} for bugs, edge cases, regressions, and missing tests.${list ? `\n\nChanged files:\n${list}` : ""}`
+      ))
+    )
+      return;
     showToast("Review prompt loaded in composer");
   };
 

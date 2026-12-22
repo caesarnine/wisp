@@ -76,7 +76,7 @@
 .w-decisions { border-radius: 9px; border: 1px solid var(--w-amber-border); background: var(--w-amber-soft); margin: 4px 0 12px; }
 .w-decisions .w-work-heading { padding: 8px 10px 0; color: var(--w-amber); }
 .w-profile { border: 1px solid var(--w-border); margin-bottom: 6px; }
-@media (max-width: 767px) {
+@media (max-width: 767px), (pointer:coarse) and (max-width:1100px) {
   .w-task-bar { padding: 3px 8px; }
   .w-task-bar button { min-height: 36px; }
   .w-work-body .w-input { font-size: 16px; }
@@ -107,7 +107,7 @@
 .w-transfer summary { cursor: pointer; padding: 5px 2px; }
 .w-transfer summary:hover { color: var(--w-text); }
 .w-transfer > div { padding: 10px; text-align: left; border-radius: 6px; background: var(--w-bg-elev); }
-@media (max-width: 767px) {
+@media (max-width: 767px), (pointer:coarse) and (max-width:1100px) {
   .w-work-dialog .w-btn, #approval-dock .w-btn { min-height: 38px; }
   .w-approval-code { font-size: 12px; }
 }

@@ -1,4 +1,3 @@
-import React from "react";
 import {
   AlertTriangle,
   Archive,
@@ -166,16 +165,12 @@ export {
 export function WispLogo({ size = 18 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 64 64" fill="none" aria-hidden="true">
-      <rect width="64" height="64" rx="15" fill="var(--w-bg-active)" />
-      <circle cx="22" cy="32" r="7" fill="var(--w-text)" />
-      <circle cx="43" cy="22" r="5" fill="var(--w-blue)" />
-      <circle cx="43" cy="42" r="5" fill="var(--w-green)" />
-      <path
-        d="M28 29l10-5M28 35l10 5"
-        stroke="var(--w-muted)"
-        strokeWidth="2.8"
-        strokeLinecap="round"
-      />
+      <rect width="64" height="64" rx="17" fill="var(--w-cta-bg)" />
+      <g stroke="var(--w-cta-ink)" strokeWidth="5" strokeLinecap="round">
+        <path d="M12 27C22 37 19 15 36 16" />
+        <path d="M13 37C29 49 27 16 47 24" />
+        <path d="M25 48C37 48 36 30 51 36" />
+      </g>
     </svg>
   );
 }

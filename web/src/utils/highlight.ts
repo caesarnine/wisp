@@ -1,3 +1,4 @@
+import { candidateFile } from "../work/locations";
 import hljs from "highlight.js/lib/core";
 import bash from "highlight.js/lib/languages/bash";
 import c from "highlight.js/lib/languages/c";
@@ -143,7 +144,7 @@ export function highlightCodeBlock(code: string, langHint?: string | null): { ht
 }
 
 /* Safe, lightweight Markdown renderer with syntax-highlighted fenced code blocks */
-function renderInlineMarkdown(raw: string): string {
+function renderInlineMarkdown(raw: string, fileLinks: boolean): string {
   const tokens: string[] = [];
   const stash = (html: string) => {
     const idx = tokens.length;
@@ -151,14 +152,24 @@ function renderInlineMarkdown(raw: string): string {
     return `\u0000${idx}\u0000`;
   };
 
-  let text = escapeHtml(raw);
+  let text = escapeHtml(raw.replaceAll("\u0000", ""));
+  // Both arguments come from escaped Markdown. The click handler resolves
+  // each path against the active agent’s granted directories on the host.
+  const file = (path: string, label: string) =>
+    stash(
+      `<button type="button" class="inline-file" data-wisp-file="${path}" title="Open ${path} in Files">${label}</button>`
+    );
 
   // Inline code first so contents aren't transformed
-  text = text.replace(/`([^`\n]+)`/g, (_m, code) => stash(`<code>${code}</code>`));
+  text = text.replace(/`([^`\n]+)`/g, (_m, code) =>
+    fileLinks && candidateFile(code) ? file(code, `<code>${code}</code>`) : stash(`<code>${code}</code>`)
+  );
 
   // Links [label](url) - allow only http(s) or relative
   text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, url) => {
-    const safeUrl = /^(https?:\/\/|\/|#)/i.test(url) ? url : "";
+    label = label.replace(/\u0000(\d+)\u0000/g, (_: string, i: string) => tokens[Number(i)] || "");
+    if (fileLinks && candidateFile(url)) return file(url, label);
+    const safeUrl = /^(https?:\/\/|#)/i.test(url) ? url : "";
     if (!safeUrl) return label;
     const ext = /^https?:\/\//i.test(safeUrl) ? ` target="_blank" rel="noopener noreferrer"` : "";
     return stash(`<a href="${safeUrl}"${ext}>${label}</a>`);
@@ -178,8 +189,9 @@ function renderInlineMarkdown(raw: string): string {
   return text.replace(/\u0000(\d+)\u0000/g, (_m, i) => tokens[Number(i)] || "");
 }
 
-export function renderMarkdownHtml(source: string): string {
+export function renderMarkdownHtml(source: string, fileLinks = false): string {
   if (!source) return "";
+  const inline = (text: string) => renderInlineMarkdown(text, fileLinks);
   const lines = source.replace(/\r\n/g, "\n").split("\n");
   const out: string[] = [];
   let i = 0;
@@ -224,7 +236,7 @@ export function renderMarkdownHtml(source: string): string {
     const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
     if (hMatch) {
       const level = hMatch[1].length;
-      out.push(`<h${level}>${renderInlineMarkdown(hMatch[2])}</h${level}>`);
+      out.push(`<h${level}>${inline(hMatch[2])}</h${level}>`);
       i++;
       continue;
     }
@@ -236,7 +248,7 @@ export function renderMarkdownHtml(source: string): string {
         qLines.push(lines[i].replace(/^>\s?/, ""));
         i++;
       }
-      out.push(`<blockquote>${renderInlineMarkdown(qLines.join("<br/>"))}</blockquote>`);
+      out.push(`<blockquote>${qLines.map(inline).join("<br/>")}</blockquote>`);
       continue;
     }
 
@@ -256,9 +268,9 @@ export function renderMarkdownHtml(source: string): string {
         rows.push(parseCells(lines[i]));
         i++;
       }
-      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(h)}</th>`).join("")}</tr></thead>`;
+      const thead = `<thead><tr>${headers.map((h) => `<th>${inline(h)}</th>`).join("")}</tr></thead>`;
       const tbody = `<tbody>${rows
-        .map((r) => `<tr>${r.map((c) => `<td>${renderInlineMarkdown(c)}</td>`).join("")}</tr>`)
+        .map((r) => `<tr>${r.map((c) => `<td>${inline(c)}</td>`).join("")}</tr>`)
         .join("")}</tbody>`;
       out.push(`<table>${thead}${tbody}</table>`);
       continue;
@@ -268,7 +280,7 @@ export function renderMarkdownHtml(source: string): string {
     if (/^\s*[-*+]\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*[-*+]\s+/, ""))}</li>`);
+        items.push(`<li>${inline(lines[i].replace(/^\s*[-*+]\s+/, ""))}</li>`);
         i++;
       }
       out.push(`<ul>${items.join("")}</ul>`);
@@ -279,7 +291,7 @@ export function renderMarkdownHtml(source: string): string {
     if (/^\s*\d+\.\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
+        items.push(`<li>${inline(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
         i++;
       }
       out.push(`<ol>${items.join("")}</ol>`);
@@ -300,7 +312,7 @@ export function renderMarkdownHtml(source: string): string {
       pLines.push(lines[i]);
       i++;
     }
-    out.push(`<p>${pLines.map(renderInlineMarkdown).join("<br/>")}</p>`);
+    out.push(`<p>${pLines.map(inline).join("<br/>")}</p>`);
   }
 
   return out.join("\n");
@@ -329,7 +341,7 @@ export interface ParsedDiffFile {
   isBinary: boolean;
 }
 
-export function parseUnifiedDiff(raw: string): ParsedDiffFile[] {
+export function parseUnifiedDiff(raw: string, cursor?: { old: number; new: number }): ParsedDiffFile[] {
   if (!raw) return [];
   const files: ParsedDiffFile[] = [];
   const lines = raw.replace(/\r\n/g, "\n").split("\n");
@@ -338,6 +350,16 @@ export function parseUnifiedDiff(raw: string): ParsedDiffFile[] {
   let oldNum = 0;
   let newNum = 0;
 
+  if (cursor && (cursor.old || cursor.new)) {
+    oldNum = cursor.old;
+    newNum = cursor.new;
+    current = { path: "", oldPath: "", isBinary: false, hunks: [] };
+    files.push(current);
+    if (!lines[0].startsWith("@@ ")) {
+      hunk = { header: "Continued at −" + oldNum + " +" + newNum, oldStart: oldNum, newStart: newNum, lines: [] };
+      current.hunks.push(hunk);
+    }
+  }
   for (const line of lines) {
     if (line.startsWith("diff --git ")) {
       const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
@@ -359,11 +381,11 @@ export function parseUnifiedDiff(raw: string): ParsedDiffFile[] {
       current.isBinary = true;
       continue;
     }
-    if (line.startsWith("+++ b/")) {
+    if (!hunk && line.startsWith("+++ b/")) {
       current.path = line.slice(6);
       continue;
     }
-    if (line.startsWith("--- a/")) {
+    if (!hunk && line.startsWith("--- a/")) {
       current.oldPath = line.slice(6);
       continue;
     }
@@ -376,9 +398,9 @@ export function parseUnifiedDiff(raw: string): ParsedDiffFile[] {
       continue;
     }
     if (!hunk) continue;
-    if (line.startsWith("+") && !line.startsWith("+++")) {
+    if (line.startsWith("+")) {
       hunk.lines.push({ type: "add", oldLine: null, newLine: newNum++, text: line.slice(1) });
-    } else if (line.startsWith("-") && !line.startsWith("---")) {
+    } else if (line.startsWith("-")) {
       hunk.lines.push({ type: "del", oldLine: oldNum++, newLine: null, text: line.slice(1) });
     } else if (line.startsWith(" ")) {
       hunk.lines.push({ type: "ctx", oldLine: oldNum++, newLine: newNum++, text: line.slice(1) });

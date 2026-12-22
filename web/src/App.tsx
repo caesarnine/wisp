@@ -1,53 +1,37 @@
-import React, { Suspense, useEffect, useState } from "react";
+import { useTouchLayout } from "./work/viewport";
+import { DeliveryProvider } from "./work/delivery";
+import React, { Suspense, useEffect } from "react";
 import { AuthGate, ToastHost, TopBanners } from "./components/AuthGate";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
-import { FleetConnectModal } from "./components/FleetConnectModal";
-import { MobileNewDispatchSheet, MobileShell } from "./components/MobileShell";
+import { Setup } from "./components/Setup";
+import { MobileShell } from "./components/MobileShell";
 import { NewSessionCanvas } from "./components/NewSessionCanvas";
 import { SessionHeader } from "./components/SessionHeader";
 import { SessionModals } from "./components/SessionModals";
 import { Sidebar } from "./components/Sidebar";
 import { Timeline } from "./components/Timeline";
 import { WorkbenchDrawer } from "./components/WorkbenchDrawer";
-import { WorkProvider } from "./work/context";
+import { useWork, WorkProvider } from "./work/context";
 import { WorkDialogs } from "./work/Dialogs";
+import { TaskRoute } from "./work/TaskRoute";
 import { TaskBar, WorkShortcuts } from "./work/Navigation";
 import { StoreProvider, useStore } from "./store";
 import { IS_IROH_MODE } from "./transport";
 
 const LazyIrohConnectGate = IS_IROH_MODE
-  ? React.lazy(() =>
-      import("#wisp-iroh-gate").then((m) => ({ default: m.IrohConnectGate }))
-    )
+  ? React.lazy(() => import("#wisp-iroh-gate").then((m) => ({ default: m.IrohConnectGate })))
   : null;
 
-function useIsMobile() {
-  const [isMobile, setIsMobile] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth < 768 : false
-  );
-  useEffect(() => {
-    const mq = window.matchMedia("(max-width: 767px)");
-    const sync = () => setIsMobile(mq.matches || window.innerWidth < 768);
-    sync();
-    mq.addEventListener("change", sync);
-    window.addEventListener("resize", sync);
-    return () => {
-      mq.removeEventListener("change", sync);
-      window.removeEventListener("resize", sync);
-    };
-  }, []);
-  return isMobile;
-}
-
 function WispShell() {
-  const isMobile = useIsMobile();
+  const isMobile = useTouchLayout();
+  const { start, readOnly, current, launchHosts, open } = useWork();
+  const hasFiles = !!current?.workspaces.length;
   const {
     activeSession,
     sidebarCollapsed,
     setSidebarCollapsed,
     selectSession,
-    archiveSession,
     toggleWorkbenchTab,
     setPaletteOpen,
     paletteOpen,
@@ -59,21 +43,6 @@ function WispShell() {
     setMobileNewSheetOpen,
   } = useStore();
 
-  // iOS Safari visualViewport height sync so mobile keyboard never pushes header offscreen
-  const [viewportHeight, setViewportHeight] = useState<number | null>(null);
-  useEffect(() => {
-    if (!isMobile || !window.visualViewport) {
-      setViewportHeight(null);
-      return;
-    }
-    const vv = window.visualViewport;
-    const sync = () => setViewportHeight(Math.round(vv.height));
-    sync();
-    vv.addEventListener("resize", sync);
-    return () => vv.removeEventListener("resize", sync);
-  }, [isMobile]);
-
-  // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (document.querySelector("dialog[open]")) return;
@@ -85,17 +54,29 @@ function WispShell() {
             target.tagName === "SELECT" ||
             target.isContentEditable)
       );
+      if (e.isComposing || e.defaultPrevented || target?.closest(".xterm")) return;
       const meta = e.metaKey || e.ctrlKey;
 
+      if (meta && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p" && hasFiles) {
+        e.preventDefault();
+        setPaletteOpen("files");
+        return;
+      }
       if (meta && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen(!paletteOpen);
         return;
       }
-      if (meta && e.key.toLowerCase() === "n" && !e.shiftKey) {
+      if (
+        launchHosts.length &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "n" &&
+        (meta || !inEditable) &&
+        !e.repeat
+      ) {
         e.preventDefault();
-        if (isMobile) setMobileNewSheetOpen(true);
-        else selectSession(null);
+        start();
         return;
       }
       if (meta && e.key === "\\") {
@@ -106,6 +87,11 @@ function WispShell() {
       if (meta && e.shiftKey && e.key.toLowerCase() === "d") {
         e.preventDefault();
         if (activeSession) toggleWorkbenchTab("diff");
+        return;
+      }
+      if (meta && e.shiftKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        open({ kind: "messages" });
         return;
       }
       if (meta && e.key.toLowerCase() === "f" && activeSession) {
@@ -130,11 +116,6 @@ function WispShell() {
       }
 
       if (!inEditable && !meta && !e.altKey) {
-        if (e.key === "e" && activeSession) {
-          e.preventDefault();
-          archiveSession(activeSession.session_id, !activeSession.archived_at_ms);
-          return;
-        }
         if (e.key === "?") {
           e.preventDefault();
           setActiveModal({ kind: "shortcuts" });
@@ -145,8 +126,11 @@ function WispShell() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     activeModal,
+    open,
+    hasFiles,
+    launchHosts.length,
+    start,
     activeSession,
-    archiveSession,
     connectModal,
     isMobile,
     paletteOpen,
@@ -164,9 +148,10 @@ function WispShell() {
   return (
     <div
       className="flex flex-col w-full overflow-hidden"
-      style={{ height: viewportHeight ? `${viewportHeight}px` : "100dvh" }}
+      style={{ position: "relative", top: "var(--w-offset,0px)", height: "var(--w-viewport,100dvh)" }}
     >
       <TopBanners />
+      <TaskRoute />
 
       {isMobile ? (
         <div className="flex-1 min-h-0 flex">
@@ -175,13 +160,17 @@ function WispShell() {
       ) : (
         <div className="flex flex-1 min-h-0 overflow-hidden">
           {!sidebarCollapsed && <Sidebar />}
-          <main className="flex flex-col flex-1 min-w-0 min-h-0">
+          <main className="desktop-chat flex flex-col flex-1 min-w-0 min-h-0">
             {activeSession ? (
               <>
                 <SessionHeader />
                 <TaskBar />
                 <Timeline key={"timeline-" + activeSession.session_id} />
-                <Composer key={"composer-" + activeSession.session_id} />
+                {readOnly(activeSession.owner_node) ? (
+                  <p className="read-only">Read only · {activeSession.owner_name}</p>
+                ) : (
+                  <Composer key={"composer-" + activeSession.session_id} />
+                )}
               </>
             ) : (
               <NewSessionCanvas />
@@ -199,9 +188,8 @@ function WispShell() {
       )}
       <AuthGate />
       <CommandPalette />
-      <FleetConnectModal />
+      {connectModal && <Setup />}
       <SessionModals />
-      <MobileNewDispatchSheet />
       <ToastHost />
     </div>
   );
@@ -211,9 +199,11 @@ export function App() {
   return (
     <StoreProvider>
       <WorkProvider>
-        <WispShell />
-        <WorkShortcuts />
-        <WorkDialogs />
+        <DeliveryProvider>
+          <WispShell />
+          <WorkShortcuts />
+          <WorkDialogs />
+        </DeliveryProvider>
       </WorkProvider>
     </StoreProvider>
   );

@@ -1,4 +1,13 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { AddressBar, useAddress } from "../work/Delegation";
+import { useSaveTask } from "../work/Projects";
+import { agentWorkspaces, fileReference, workspaceName, type Workspace } from "../work/model";
+import { useWork } from "../work/context";
+import { useDraft } from "../work/drafts";
+import { MovedDrafts } from "../work/MovedDrafts";
+import { DraftNotice } from "../work/DraftNotice";
+import { AttachmentChip, useComposerFiles } from "./ComposerFiles";
+import { Paperclip } from "lucide-react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   formatEffortLabel,
   formatModelDisplay,
@@ -7,10 +16,9 @@ import {
   fuzzyScore,
   getEffortOptionsFor,
   getPermissionModesFor,
-  pickDefaultDriver,
 } from "../api";
 import { useStore } from "../store";
-import type { BlobAttachment, PlanItem } from "../types";
+import type { PlanItem } from "../types";
 import { extractLatestPlan, extractSessionCommands } from "../utils/inbox";
 import {
   ArrowUp,
@@ -20,7 +28,6 @@ import {
   ChevronUp,
   Circle,
   FileCode2,
-  ImagePlus,
   ListChecks,
   Loader2,
   Mic,
@@ -33,12 +40,14 @@ import {
 
 const WISP_SLASH_COMMANDS = [
   { cmd: "/compact", desc: "Compact conversation context", source: "wisp" as const },
-  { cmd: "/diff", desc: "Toggle Diff panel", source: "wisp" as const },
+  { cmd: "/files", desc: "Browse task files", source: "wisp" as const },
+  { cmd: "/overview", desc: "Open the task overview", source: "wisp" as const },
+  { cmd: "/diff", desc: "Show changes", source: "wisp" as const },
   { cmd: "/terminal", desc: "Toggle Terminal panel", source: "wisp" as const },
-  { cmd: "/preview", desc: "Toggle Port Preview", source: "wisp" as const },
-  { cmd: "/archive", desc: "Archive this session", source: "wisp" as const },
-  { cmd: "/new", desc: "Start a new session", source: "wisp" as const },
-  { cmd: "/rename", desc: "Rename this session", source: "wisp" as const },
+  { cmd: "/preview", desc: "Preview a server", source: "wisp" as const },
+  { cmd: "/archive", desc: "Archive this task", source: "wisp" as const },
+  { cmd: "/new", desc: "Start a new task", source: "wisp" as const },
+  { cmd: "/rename", desc: "Rename this agent", source: "wisp" as const },
   { cmd: "/fork", desc: "Fork this conversation", source: "wisp" as const },
   { cmd: "/pause", desc: "Pause (hibernate) session", source: "wisp" as const },
   { cmd: "/stop", desc: "Stop the running response", source: "wisp" as const },
@@ -47,7 +56,7 @@ const WISP_SLASH_COMMANDS = [
 
 type AutocompleteItem =
   | { type: "slash"; cmd: string; desc: string; source: "wisp" | "agent"; hint?: string | null }
-  | { type: "file"; path: string }
+  | { type: "file"; path: string; label?: string; reference: string }
   | { type: "session"; sessionId: string; title: string; ownerName: string; driver: string }
   | { type: "spawn"; endpointId: string; nodeLabel: string };
 
@@ -170,28 +179,8 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
     getPeerDrivers,
     promptMode,
     setPromptMode,
-    draftsBySession,
-    setSessionDraft,
-    queuedPromptsBySession,
-    removeQueuedPrompt,
-    steerQueuedPromptNow,
-    composerComments,
-    removeComposerComment,
-    composerImages,
-    uploadComposerImage,
-    removeComposerImage,
-    routeTarget,
-    routeKind,
-    routeAttachWs,
-    setRouteTarget,
-    setRouteKind,
-    setRouteAttachWs,
-    sendPrompt,
     compactSession,
     renameSession,
-    spawnSession,
-    selectSession,
-    archiveSession,
     hibernateSession,
     interruptSession,
     updateSessionConfig,
@@ -200,7 +189,6 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
     showToast,
   } = useStore();
 
-  const [sending, setSending] = useState(false);
   const [openPicker, setOpenPicker] = useState<null | "model" | "effort" | "permission">(null);
   const [acItems, setAcItems] = useState<AutocompleteItem[]>([]);
   const [acSelected, setAcSelected] = useState(0);
@@ -215,8 +203,49 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
   const speechRef = useRef<{ stop: () => void } | null>(null);
 
   const sid = activeSession?.session_id || "";
-  const draft = draftsBySession.get(sid) || "";
-  const queued = queuedPromptsBySession.get(sid) || [];
+  const { machines, readOnly, errors, current, start } = useWork();
+  const { wsConnected, wsEverOpened } = useStore();
+  const saveTask = useSaveTask();
+  const requestId = useRef(0);
+  const fileTimer = useRef<number | undefined>(undefined);
+  useEffect(
+    () => () => {
+      requestId.current++;
+      window.clearTimeout(fileTimer.current);
+    },
+    []
+  );
+  const listId = React.useId();
+  const auto = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    auto.current?.children[acSelected]?.scrollIntoView({ block: "nearest" });
+  }, [acSelected, acItems]);
+  const node = activeSession?.owner_node || "";
+  const owner = machines.get(node);
+  const offline = errors.has(node) || (wsEverOpened && !wsConnected);
+  const shared = (owner?.work_version ?? 0) >= 2 && owner?.access?.prompt !== false && !readOnly(node);
+  const draftState = useDraft(transport, node, sid, "agent", shared);
+  const { buffer, queue, value } = draftState;
+  const { text: draft, comments: composerComments, attachments: readyAttachments } = value;
+  const { add: handleImageFiles, pending, blocked } = useComposerFiles(buffer);
+  const route = useAddress(buffer);
+  const routeTarget = route.address;
+  const sending = route.sending || !!draftState.sending;
+  const locked = sending || !!route.pending || !!draftState.outbox || owner?.access?.prompt === false;
+  const setSessionDraft = (_: string, text: string) => buffer.edit({ text });
+  const removeComposerComment = (id: string) =>
+    buffer.edit({ comments: composerComments.filter((c) => c.id !== id) });
+  const queued = queue.pending;
+  const changeQueue = (action: "cancel" | "resume" | "steer", id: string) => {
+    buffer.changeQueue(action, id).catch((err) => {
+      showToast(err.message);
+      void buffer.checkQueue();
+    });
+  };
+  useEffect(() => {
+    if (activeSession?.state !== "running") setPromptMode("follow_up");
+    if (shared) void buffer.checkQueue();
+  }, [activeSession?.state, shared, buffer, setPromptMode]);
   const events = eventsBySession.get(sid) || [];
 
   const latestPlan = useMemo(() => extractLatestPlan(events), [events]);
@@ -266,13 +295,33 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
     return () => document.removeEventListener("mousedown", onDown);
   }, []);
 
-  // Auto-grow textarea height smoothly
-  useEffect(() => {
+  // Reserve the previous row while measuring. Otherwise the transient
+  // one-line height clamps the transcript's scrollTop before a long draft
+  // (or the cleared textarea after sending) gets its actual height.
+  const fitDraft = useCallback(() => {
+    const ta = textareaRef.current;
+    const row = ta?.parentElement;
+    if (!ta || !row) return;
+    const previous = row.style.minHeight;
+    row.style.minHeight = row.getBoundingClientRect().height + "px";
+    const minimum = mobile ? 40 : 44;
+    ta.style.height = minimum + "px";
+    ta.style.height = Math.min(180, Math.max(minimum, ta.scrollHeight)) + "px";
+    row.style.minHeight = previous;
+  }, [mobile]);
+  useLayoutEffect(fitDraft, [fitDraft, draft]);
+  useLayoutEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(180, Math.max(mobile ? 40 : 44, ta.scrollHeight))}px`;
-  }, [draft, mobile]);
+    let width = ta.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (width === ta.clientWidth) return;
+      width = ta.clientWidth;
+      fitDraft();
+    });
+    observer.observe(ta);
+    return () => observer.disconnect();
+  }, [fitDraft]);
 
   // Stop speech recognition on unmount
   useEffect(() => {
@@ -289,12 +338,15 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
 
   const isRunning = activeSession.state === "running";
   const isMoved = activeSession.state === "moved" && !routeTarget;
-  const anyImageUploading = composerImages.some((img) => img.uploading);
+  const queueing = isRunning || activeSession.state === "waiting_approval" || queued.length > 0;
   const effectivePerm = (activeSession.permission_mode || settings.default_permission_mode || "auto").trim();
   const permDeviates = effectivePerm !== settings.default_permission_mode;
 
-  const fetchFiles = async (query: string): Promise<string[]> => {
-    const cached = filesCacheRef.current.get(sid);
+  // A project or another agent's checkout isn't an implicit folder grant.
+  const roots = agentWorkspaces(current, activeSession);
+  const fetchFiles = async (query: string, ws?: Workspace): Promise<string[]> => {
+    const cacheKey = ws?.id || sid;
+    const cached = filesCacheRef.current.get(cacheKey);
     const now = Date.now();
     if (cached && now - cached.ts < 15_000) {
       if (!query) return cached.files.slice(0, 10);
@@ -306,10 +358,17 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
         .map((x) => x.f);
     }
     try {
-      const res = await transport.listWorkspaceFiles(sid, query);
+      const res =
+        ws && (owner?.work_version ?? 0) >= 2
+          ? await transport.work<{ files: string[]; truncated?: boolean }>(ws.node, {
+              op: "file",
+              checkout_id: ws.id,
+              command: { action: "list", query },
+            })
+          : await transport.listWorkspaceFiles(sid, query);
       const files = Array.isArray(res?.files) ? res.files : [];
       if (!query && !res?.truncated) {
-        filesCacheRef.current.set(sid, { ts: now, files });
+        filesCacheRef.current.set(cacheKey, { ts: now, files });
       }
       return files.slice(0, 10);
     } catch {
@@ -318,6 +377,8 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
   };
 
   const updateAutocomplete = (value: string, caret: number) => {
+    const generation = ++requestId.current;
+    window.clearTimeout(fileTimer.current);
     const prefix = value.slice(0, caret);
 
     // Leading /slash command (merges Wisp + dynamic harness commands)
@@ -343,7 +404,13 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
       const immediate: AutocompleteItem[] = [];
       if (atColZero) {
         for (const s of sessions.values()) {
-          if (s.archived_at_ms) continue;
+          if (
+            s.archived_at_ms ||
+            s.session_id === sid ||
+            readOnly(s.owner_node) ||
+            machines.get(s.owner_node)?.access?.prompt === false
+          )
+            continue;
           const hay = `${s.owner_name} ${s.title} ${s.driver}`;
           if (fuzzyScore(hay, query) !== null) {
             immediate.push({
@@ -356,7 +423,12 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
           }
         }
         for (const p of hostPeers) {
-          if (fuzzyScore(p.label, query) !== null) {
+          if (
+            (p.is_local || p.online) &&
+            !readOnly(p.endpoint_id) &&
+            machines.get(p.endpoint_id)?.access?.spawn !== false &&
+            fuzzyScore(p.label, query) !== null
+          ) {
             immediate.push({ type: "spawn", endpointId: p.endpoint_id, nodeLabel: p.label });
           }
         }
@@ -366,14 +438,38 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
       setAcSelected(0);
       setAcRange({ start: tokenStart, end: caret });
 
-      fetchFiles(query).then((files) => {
-        const fileItems: AutocompleteItem[] = files
-          .slice(0, atColZero ? 5 : 10)
-          .map((path) => ({ type: "file", path }));
-        const merged = atColZero ? [...trimmed, ...fileItems] : fileItems;
-        setAcItems(merged);
-        setAcSelected(0);
-      });
+      if (!offline && !routeTarget && owner?.access?.workspace !== false) {
+        fileTimer.current = window.setTimeout(async () => {
+          const matches = await Promise.all(
+            (roots.length ? roots : [undefined]).map(async (ws) => {
+              const names = await fetchFiles(query, ws);
+              const label =
+                ws && current && current.workspaces.length > 1
+                  ? workspaceName(ws, current.workspaces) + " · " + ws.host
+                  : undefined;
+              return names.map(
+                (path): AutocompleteItem => ({
+                  type: "file",
+                  path,
+                  label,
+                  reference: ws && label ? fileReference(ws, activeSession, path, current?.workspaces) : "@" + path,
+                })
+              );
+            })
+          );
+          if (
+            requestId.current !== generation ||
+            textareaRef.current?.value !== value ||
+            textareaRef.current.selectionStart !== caret
+          )
+            return;
+          const files: AutocompleteItem[] = [];
+          // Interleave roots so a common name can appear for every checkout.
+          for (let i = 0; i < 10; i++) for (const list of matches) if (list[i]) files.push(list[i]);
+          const items = files.slice(0, atColZero ? Math.max(5, roots.length) : 10);
+          setAcItems([...trimmed, ...items]);
+        }, 130);
+      }
       return;
     }
 
@@ -382,6 +478,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
   };
 
   const applyAutocomplete = (item: AutocompleteItem) => {
+    requestId.current++;
     const range = acRange;
     setAcItems([]);
     setAcRange(null);
@@ -393,38 +490,32 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
       return;
     }
     if (item.type === "file") {
-      const next = `${draft.slice(0, range.start)}@${item.path} ${draft.slice(range.end)}`;
+      const next = `${draft.slice(0, range.start)}${item.reference} ${draft.slice(range.end)}`;
       setSessionDraft(sid, next);
-      textareaRef.current?.focus();
+      textareaRef.current?.focus({ preventScroll: true });
+      const end = range.start + item.reference.length + 1;
+      requestAnimationFrame(() => textareaRef.current?.setSelectionRange(end, end));
       return;
     }
     if (item.type === "session") {
-      setRouteTarget({
+      const agent = sessions.get(item.sessionId);
+      if (!agent) return;
+      route.edit({
         type: "session",
-        sessionId: item.sessionId,
-        title: item.title,
-        ownerName: item.ownerName,
+        session: agent.session_id,
+        node: agent.owner_node,
+        generation: agent.generation,
+        from_agent: false,
+        patch: false,
       });
       setSessionDraft(sid, draft.slice(range.end).trimStart());
       textareaRef.current?.focus();
       return;
     }
     if (item.type === "spawn") {
-      setRouteTarget({
-        type: "spawn",
-        endpointId: item.endpointId,
-        nodeLabel: item.nodeLabel,
-      });
+      route.edit({ type: "spawn", node: item.endpointId });
       setSessionDraft(sid, draft.slice(range.end).trimStart());
       textareaRef.current?.focus();
-    }
-  };
-
-  const handleImageFiles = (files: FileList | File[]) => {
-    for (const file of Array.from(files)) {
-      if (file.type.startsWith("image/")) {
-        uploadComposerImage(file, file.name || "image.png").catch(() => {});
-      }
     }
   };
 
@@ -433,7 +524,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
     if (!items) return;
     const imgs: File[] = [];
     for (const item of Array.from(items)) {
-      if (item.kind === "file" && item.type.startsWith("image/")) {
+      if (item.kind === "file") {
         const file = item.getAsFile();
         if (file) imgs.push(file);
       }
@@ -498,7 +589,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
           }
         }
         if (added.trim()) {
-          const cur = draftsBySession.get(sid) || "";
+          const cur = buffer.snapshot().value.text;
           setSessionDraft(sid, (cur ? `${cur.trimEnd()} ` : "") + added.trim());
         }
       };
@@ -519,6 +610,12 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
       case "/compact":
         await compactSession(sid, arg || null);
         return true;
+      case "/overview":
+        toggleWorkbenchTab("task");
+        return true;
+      case "/files":
+        toggleWorkbenchTab("files");
+        return true;
       case "/diff":
         toggleWorkbenchTab("diff");
         return true;
@@ -529,10 +626,10 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
         toggleWorkbenchTab("preview");
         return true;
       case "/archive":
-        await archiveSession(sid, true);
+        if (current) await saveTask(current, current.task, true);
         return true;
       case "/new":
-        await selectSession(null);
+        start();
         return true;
       case "/rename":
         if (arg) {
@@ -561,15 +658,18 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (sending || isMoved || anyImageUploading) return;
+    // Let people type while the overview loads, but don't submit through
+    // the legacy path before the host has advertised draft support.
+    if (!owner || locked || offline || isMoved || blocked || draftState.conflict) return;
     const trimmed = draft.trim();
-    const readyAttachments: BlobAttachment[] = composerImages
-      .map((img) => img.attachment)
-      .filter((a): a is BlobAttachment => Boolean(a));
     if (!trimmed && composerComments.length === 0 && readyAttachments.length === 0) return;
 
-    if (trimmed.startsWith("/") && !routeTarget) {
-      const handled = await executeSlash(trimmed);
+    if (trimmed.startsWith("/") && !routeTarget && !composerComments.length && !readyAttachments.length) {
+      const handled = await executeSlash(trimmed).catch((err) => {
+        showToast((err as Error).message);
+        return null;
+      });
+      if (handled === null) return;
       if (handled) {
         setSessionDraft(sid, "");
         return;
@@ -584,69 +684,39 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
       sections.push(`Review comments:\n${commentBlock}`);
     }
     if (trimmed) sections.push(trimmed);
-    const payloadText = sections.join("\n\n");
-
-    setSending(true);
-    try {
-      if (routeTarget) {
-        if (routeTarget.type === "spawn") {
-          const drivers = getPeerDrivers(routeTarget.endpointId);
-          await spawnSession({
-            node_id: routeTarget.endpointId,
-            title: (payloadText || "Image task").slice(0, 42),
-            driver: pickDefaultDriver(drivers),
-            workspace: { path: "." },
-            initial_prompt: payloadText,
-          });
-          showToast(`Started session on @${routeTarget.nodeLabel}`);
-        } else if (routeKind === "envelope" && routeTarget.sessionId !== sid) {
-          await transport.sendEnvelope({
-            from_session_id: sid,
-            to_session_id: routeTarget.sessionId,
-            body: payloadText,
-            attach_workspace: routeAttachWs,
-            priority: promptMode === "steer" ? "interrupt" : "normal",
-          });
-          showToast(`Sent envelope to @${routeTarget.ownerName} / ${routeTarget.title}`, {
-            label: "Open",
-            onClick: () => selectSession(routeTarget.sessionId),
-          });
-        } else {
-          await sendPrompt(routeTarget.sessionId, payloadText, undefined, readyAttachments);
-          if (routeTarget.sessionId !== sid) {
-            showToast(`Sent to @${routeTarget.ownerName} / ${routeTarget.title}`, {
-              label: "Open",
-              onClick: () => selectSession(routeTarget.sessionId),
-            });
-          }
-        }
-        setRouteTarget(null);
-      } else {
-        await sendPrompt(sid, payloadText, undefined, readyAttachments);
-      }
-
-      setSessionDraft(sid, "");
-      composerComments.forEach((c) => removeComposerComment(c.id));
-      composerImages.forEach((img) => removeComposerImage(img.id));
-    } catch (err) {
-      showToast(`Send failed: ${(err as Error).message}`);
-    } finally {
-      setSending(false);
+    const payloadText = sections.join("\n\n") || "Review the attached files.";
+    if (!routeTarget) {
+      await buffer.send(payloadText, isRunning ? promptMode : "follow_up");
+      if (!mobile) requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
+      return;
     }
+    if (readyAttachments.length) {
+      showToast("Open the receiving conversation before attaching files.");
+      return;
+    }
+
+    await route.send(payloadText);
   };
 
   return (
     <div
-      className={`shrink-0 border-t ${mobile ? "px-2.5 pt-2 pb-2 safe-bottom" : "px-5 py-3"}`}
+      className={`agent-composer shrink-0 border-t ${mobile ? "px-2.5 pt-2 pb-2 safe-bottom" : "px-5 py-3"}`}
       style={{ borderColor: "var(--w-border)", background: "var(--w-bg)" }}
     >
       <div className="max-w-[760px] mx-auto relative">
         {/* Pinned collapsible Plan / Todo Bar */}
         {latestPlan && <PlanBar plan={latestPlan} mobile={mobile} />}
 
-        {/* Visible Queued Prompts strip */}
+        <DraftNotice buffer={buffer} />
+        {shared && (activeSession?.generation || 0) > 1 && <MovedDrafts current={buffer} />}
+        {pending}
+        {owner?.access?.prompt === false && <p className="task-sub">This machine has not granted prompt access.</p>}
+        <span role="status" className="sr-only">
+          {draftState.outcome}
+        </span>
+        {/* Host-owned queue */}
         {queued.length > 0 && (
-          <div className="mb-2 space-y-1">
+          <div className="follow-ups mb-2 space-y-1">
             {queued.map((q) => (
               <div
                 key={q.id}
@@ -660,13 +730,24 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   >
                     Queued
                   </span>
-                  <span className="truncate w-text-secondary">{q.text}</span>
+                  <details className="min-w-0">
+                    <summary className="truncate w-text-secondary">{q.text}</summary>
+                    <p>{q.text}</p>
+                    {q.attachments.map((a) => (
+                      <span key={a.blob_hash}>{a.name}</span>
+                    ))}
+                  </details>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  {driverDesc?.mid_turn_steer !== false && (
+                  {!isRunning && activeSession.state !== "waiting_approval" && (
+                    <button type="button" className="w-btn w-btn-ghost" onClick={() => changeQueue("resume", q.id)}>
+                      Run
+                    </button>
+                  )}
+                  {isRunning && driverDesc?.mid_turn_steer && (
                     <button
                       type="button"
-                      onClick={() => steerQueuedPromptNow(sid, q.id)}
+                      onClick={() => changeQueue("steer", q.id)}
                       className="w-btn w-btn-ghost w-btn-xs"
                     >
                       Steer now
@@ -674,7 +755,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   )}
                   <button
                     type="button"
-                    onClick={() => removeQueuedPrompt(sid, q.id)}
+                    onClick={() => changeQueue("cancel", q.id)}
                     className="w-btn w-btn-ghost w-btn-xs px-1"
                     aria-label="Remove queued prompt"
                   >
@@ -689,7 +770,11 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
         {/* Autocomplete popover */}
         {acItems.length > 0 && (
           <div
-            className="absolute bottom-full left-0 right-0 mb-1.5 max-h-60 overflow-y-auto rounded-lg border p-1 z-30"
+            ref={auto}
+            id={listId}
+            role="listbox"
+            aria-label="Suggestions"
+            className="composer-suggestions absolute bottom-full left-0 right-0 mb-1.5 max-h-60 overflow-y-auto rounded-lg border p-1 z-30"
             style={{
               background: "var(--w-bg-panel)",
               borderColor: "var(--w-border-strong)",
@@ -702,10 +787,12 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                 <button
                   key={idx}
                   type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applyAutocomplete(item);
-                  }}
+                  id={listId + "-" + idx}
+                  role="option"
+                  aria-selected={sel}
+                  tabIndex={-1}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyAutocomplete(item)}
                   className="flex items-center justify-between gap-2 w-full px-2.5 py-1.5 rounded-md text-xs text-left"
                   style={{ background: sel ? "var(--w-bg-active)" : undefined }}
                 >
@@ -738,7 +825,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                         <FileCode2 size={12} className="w-muted shrink-0" />
                         <span className="w-mono truncate">{item.path}</span>
                       </span>
-                      <span className="w-muted shrink-0">file</span>
+                      <span className="w-muted mention-location">{item.label || "file"}</span>
                     </>
                   )}
                   {item.type === "session" && (
@@ -753,7 +840,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                     <>
                       <span className="flex items-center gap-1.5">
                         <Server size={12} className="w-muted" />
-                        <span>New session on @{item.nodeLabel}</span>
+                        <span>New agent on @{item.nodeLabel}</span>
                       </span>
                       <span className="w-muted">spawn</span>
                     </>
@@ -768,7 +855,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/png,image/jpeg,image/webp,image/gif"
+          aria-label="Choose attachments"
           multiple
           className="hidden"
           onChange={(e) => {
@@ -796,64 +883,11 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
           }}
         >
           {/* @route banner */}
-          {routeTarget && (
-            <div
-              className="flex items-center justify-between gap-2 px-3 py-1.5 border-b text-xs flex-wrap"
-              style={{ borderColor: "var(--w-border)", background: "var(--w-accent-soft)" }}
-            >
-              <span className="font-medium truncate">
-                {routeTarget.type === "session"
-                  ? `↪ @${routeTarget.ownerName} / ${routeTarget.title}`
-                  : `↪ Start new session on @${routeTarget.nodeLabel}`}
-              </span>
-              <div className="flex items-center gap-2">
-                {routeTarget.type === "session" && (
-                  <>
-                    <div className="inline-flex rounded border overflow-hidden text-[11px]" style={{ borderColor: "var(--w-border)" }}>
-                      <button
-                        type="button"
-                        onClick={() => setRouteKind("direct")}
-                        className="px-2 py-0.5"
-                        style={{ background: routeKind === "direct" ? "var(--w-bg-active)" : "transparent" }}
-                      >
-                        Direct
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setRouteKind("envelope")}
-                        className="px-2 py-0.5"
-                        style={{ background: routeKind === "envelope" ? "var(--w-bg-active)" : "transparent" }}
-                      >
-                        Envelope
-                      </button>
-                    </div>
-                    {routeKind === "envelope" && (
-                      <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={routeAttachWs}
-                          onChange={(e) => setRouteAttachWs(e.target.checked)}
-                        />
-                        <span>Attach diff</span>
-                      </label>
-                    )}
-                  </>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setRouteTarget(null)}
-                  className="w-muted hover:text-[var(--w-text)]"
-                  aria-label="Clear route"
-                >
-                  <X size={13} />
-                </button>
-              </div>
-            </div>
-          )}
+          {routeTarget && <AddressBar route={route} />}
 
           {/* Inline diff comments + uploaded image attachment chips */}
-          {(composerComments.length > 0 || composerImages.length > 0) && (
-            <div className="flex items-center gap-1.5 flex-wrap px-3 pt-2">
+          {(composerComments.length > 0 || readyAttachments.length > 0) && (
+            <div className="composer-attachments">
               {composerComments.map((c) => (
                 <span
                   key={c.id}
@@ -874,32 +908,15 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   </button>
                 </span>
               ))}
-              {composerImages.map((img) => (
-                <span
-                  key={img.id}
-                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11.5px] border"
-                  style={{
-                    background: "var(--w-bg-elev)",
-                    borderColor: img.error ? "var(--w-red-border)" : "var(--w-border)",
+              {readyAttachments.map((file, i) => (
+                <AttachmentChip
+                  key={file.blob_hash + i}
+                  node={node}
+                  file={file}
+                  remove={() => {
+                    buffer.edit({ attachments: readyAttachments.filter((_, n) => n !== i) });
                   }}
-                >
-                  <img src={img.dataUrl} alt={img.name} className="w-5 h-5 rounded object-cover" />
-                  <span className="truncate max-w-[140px]">{img.name}</span>
-                  {img.uploading && <Loader2 size={11} className="w-spin w-muted" />}
-                  {img.error && (
-                    <span className="text-[10.5px]" style={{ color: "var(--w-red)" }}>
-                      failed
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => removeComposerImage(img.id)}
-                    className="w-muted hover:text-[var(--w-text)]"
-                    aria-label="Remove image"
-                  >
-                    <X size={11} />
-                  </button>
-                </span>
+                />
               ))}
             </div>
           )}
@@ -917,12 +934,19 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
               ref={textareaRef}
               value={draft}
               disabled={isMoved}
+              readOnly={locked}
+              aria-label="Message agent"
+              aria-autocomplete="list"
+              aria-controls={acItems.length ? listId : undefined}
+              aria-activedescendant={acItems.length ? listId + "-" + acSelected : undefined}
               onPaste={handlePaste}
               onChange={(e) => {
                 setSessionDraft(sid, e.target.value);
                 updateAutocomplete(e.target.value, e.target.selectionStart || 0);
               }}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === "Escape") requestId.current++;
                 if (acItems.length > 0) {
                   if (e.key === "ArrowDown") {
                     e.preventDefault();
@@ -945,7 +969,12 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                     return;
                   }
                 }
-                if (e.key === "Enter" && !e.shiftKey && !mobile && !e.nativeEvent.isComposing) {
+                if (
+                  e.key === "Enter" &&
+                  !e.shiftKey &&
+                  (!mobile || e.metaKey || e.ctrlKey) &&
+                  !e.nativeEvent.isComposing
+                ) {
                   e.preventDefault();
                   handleSubmit();
                 }
@@ -981,7 +1010,11 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   aria-expanded={openPicker === "model"}
                 >
                   <Sparkles size={11} className="w-muted shrink-0" />
-                  <span className="truncate">{formatModelDisplay(driverDesc, activeSession.model)}</span>
+                  <span className="truncate">
+                    {formatModelDisplay(driverDesc, activeSession.model) === "Default"
+                      ? "Default model"
+                      : formatModelDisplay(driverDesc, activeSession.model)}
+                  </span>
                   <ChevronDown size={10} className="w-muted shrink-0" />
                 </button>
 
@@ -992,8 +1025,13 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                     onClick={() => setOpenPicker(openPicker === "effort" ? null : "effort")}
                     className="w-btn w-btn-ghost w-btn-xs gap-1"
                     aria-expanded={openPicker === "effort"}
+                    title="Reasoning effort"
                   >
-                    <span>{formatEffortLabel(activeSession.effort || effortOpts.defaultEffort)}</span>
+                    <span>
+                      {activeSession.effort || effortOpts.defaultEffort
+                        ? formatEffortLabel(activeSession.effort || effortOpts.defaultEffort)
+                        : "Effort"}
+                    </span>
                     <ChevronDown size={10} className="w-muted" />
                   </button>
                 )}
@@ -1030,10 +1068,10 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
                   className="w-btn w-btn-ghost w-btn-xs px-1.5"
-                  title="Attach image (or paste / drop)"
-                  aria-label="Attach image"
+                  title="Attach image or file (or paste / drop)"
+                  aria-label="Attach image or file"
                 >
-                  <ImagePlus size={12.5} className="w-muted" />
+                  <Paperclip size={12.5} className="w-muted" />
                 </button>
 
                 {/* Popover menu */}
@@ -1186,16 +1224,16 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   onClick={() => fileInputRef.current?.click()}
                   className="w-btn w-btn-ghost w-btn-icon w-9 h-9"
                   style={{ color: "var(--w-muted)" }}
-                  aria-label="Attach image"
+                  aria-label="Attach image or file"
                 >
-                  <ImagePlus size={17} />
+                  <Paperclip size={17} />
                 </button>
               </div>
             )}
 
             {/* Right: Queue | Steer switch (when running) + Send button */}
             <div className="flex items-center gap-1.5">
-              {isRunning && !routeTarget && (
+              {isRunning && !routeTarget && !!driverDesc?.mid_turn_steer && shared && (
                 <div className="inline-flex w-segment rounded-md text-[11px]">
                   <button
                     type="button"
@@ -1208,7 +1246,6 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   <button
                     type="button"
                     onClick={() => setPromptMode("steer")}
-                    disabled={driverDesc?.mid_turn_steer === false}
                     data-active={promptMode === "steer"}
                     className="w-segment-item px-2 py-0.5 rounded-[4px] disabled:opacity-40"
                     style={
@@ -1230,20 +1267,27 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
               <button
                 type="submit"
                 disabled={
-                  sending ||
+                  !owner ||
+                  locked ||
+                  !!route.warning ||
+                  offline ||
                   isMoved ||
-                  anyImageUploading ||
-                  (!draft.trim() && composerComments.length === 0 && !composerImages.some((i) => i.attachment))
+                  blocked ||
+                  !!draftState.conflict ||
+                  (!draft.trim() && composerComments.length === 0 && !readyAttachments.length)
                 }
                 className={`w-btn w-btn-primary ${mobile ? "h-9 px-3.5" : "w-btn-sm px-2.5"}`}
-                aria-label="Send message"
+                aria-label={route.include ? "Review message and changes" : "Send message"}
+                title={offline ? "Reconnect before sending" : !owner ? "Checking host access…" : undefined}
               >
-                <ArrowUp size={mobile ? 16 : 13} />
+                {sending ? <Loader2 className="w-spin" size={16} /> : <ArrowUp size={mobile ? 18 : 14} />}
                 {!mobile && (
                   <span>
                     {routeTarget
-                      ? "Route"
-                      : isRunning
+                      ? route.include
+                        ? "Review"
+                        : "Send"
+                      : queueing && shared
                         ? promptMode === "steer"
                           ? "Steer"
                           : "Queue"

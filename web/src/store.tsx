@@ -1,24 +1,29 @@
+import { retainPendingResponses } from "./work/responses";
+import { deviceState } from "./utils/storage";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { peerHostsSessions, recordRecentFolder, sortPeers } from "./api";
-import { getTransport, initTransport, type PairedIrohNode, type SpawnSessionRequest, type WispTransport } from "./transport";
+import {
+  getTransport,
+  initTransport,
+  IS_IROH_MODE,
+  type PairedIrohNode,
+  type SpawnSessionRequest,
+  type WispTransport,
+} from "./transport";
 import type {
   ApprovalDecision,
   BlobAttachment,
   DiscoveredLanPeer,
   DriverDescriptor,
   EventRecord,
-  InlineDiffComment,
   InspectTarget,
   NodeInfo,
-  PastedImage,
   PeerInfo,
   PendingApproval,
   PendingLanPairRequest,
   PortTunnelInfo,
   PromptMode,
-  QueuedPromptItem,
   RemoteAuthStatus,
-  RouteTarget,
   SessionSummary,
   ToastItem,
   UserSettings,
@@ -29,7 +34,6 @@ import type {
 
 export type ActiveModal =
   | null
-  | { kind: "move"; sessionId: string }
   | { kind: "drain"; sourceNodeId?: string }
   | { kind: "fork"; sessionId: string }
   | { kind: "rename"; sessionId: string }
@@ -39,14 +43,14 @@ export type ActiveModal =
   | { kind: "message"; fromSessionId: string; toSessionId?: string }
   | { kind: "shortcuts" };
 
-export type ConnectModalState =
-  | null
-  | { tab: "machines" | "agents" | "phone"; setupAction?: { driver: string; action: string; label: string; nodeId: string | null } };
+export type ConnectModalState = null | { tab: "machines" | "agents" | "phone" };
 
 interface StoreContextValue {
   // Transport & Control plane
   transport: WispTransport;
   transportReady: boolean;
+  transportError: string | null;
+  retryTransport: () => void;
   irohPairedNodes: PairedIrohNode[];
   info: NodeInfo | null;
   settings: UserSettings;
@@ -75,8 +79,6 @@ interface StoreContextValue {
   activeSessionId: string | null;
   activeSession: SessionSummary | null;
   unreadDoneIds: Set<string>;
-  viewMode: "status" | "machine" | "project";
-  setViewMode: (m: "status" | "machine" | "project") => void;
   filterQuery: string;
   setFilterQuery: (q: string) => void;
   filterRepo: string | null;
@@ -121,32 +123,14 @@ interface StoreContextValue {
   // Composer state
   promptMode: PromptMode;
   setPromptMode: (m: PromptMode) => void;
-  draftsBySession: Map<string, string>;
-  setSessionDraft: (sessionId: string, text: string) => void;
-  queuedPromptsBySession: Map<string, QueuedPromptItem[]>;
-  removeQueuedPrompt: (sessionId: string, id: string) => void;
-  steerQueuedPromptNow: (sessionId: string, id: string) => Promise<void>;
-  composerComments: InlineDiffComment[];
-  addComposerComment: (c: Omit<InlineDiffComment, "id">) => void;
-  removeComposerComment: (id: string) => void;
-  composerImages: PastedImage[];
-  uploadComposerImage: (file: Blob, fileName?: string) => Promise<void>;
-  addComposerImage: (img: Omit<PastedImage, "id">) => void;
-  removeComposerImage: (id: string) => void;
-  routeTarget: RouteTarget | null;
-  routeKind: "direct" | "envelope";
-  routeAttachWs: boolean;
-  setRouteTarget: (t: RouteTarget | null) => void;
-  setRouteKind: (k: "direct" | "envelope") => void;
-  setRouteAttachWs: (b: boolean) => void;
 
   // Search, Modals, Toasts
   threadSearchOpen: boolean;
   threadSearchQuery: string;
   setThreadSearchOpen: (open: boolean) => void;
   setThreadSearchQuery: (q: string) => void;
-  paletteOpen: boolean;
-  setPaletteOpen: (open: boolean) => void;
+  paletteOpen: boolean | "files";
+  setPaletteOpen: (open: boolean | "files") => void;
   connectModal: ConnectModalState;
   setConnectModal: (s: ConnectModalState) => void;
   activeModal: ActiveModal;
@@ -199,7 +183,7 @@ const StoreContext = createContext<StoreContextValue | null>(null);
 
 function loadJsonSet(key: string): Set<string> {
   try {
-    const raw = JSON.parse(localStorage.getItem(key) || "[]");
+    const raw = JSON.parse(deviceState.getItem(key) || "[]");
     return new Set(Array.isArray(raw) ? raw.filter((x) => typeof x === "string") : []);
   } catch {
     return new Set();
@@ -208,7 +192,7 @@ function loadJsonSet(key: string): Set<string> {
 
 function saveJsonSet(key: string, set: Set<string>) {
   try {
-    localStorage.setItem(key, JSON.stringify(Array.from(set)));
+    deviceState.setItem(key, JSON.stringify(Array.from(set)));
   } catch {
     // ignore
   }
@@ -217,7 +201,7 @@ function saveJsonSet(key: string, set: Set<string>) {
 function loadLastSeenSeq(): Map<string, number> {
   const m = new Map<string, number>();
   try {
-    const raw = JSON.parse(localStorage.getItem("wisp-last-seen-seq") || "{}");
+    const raw = JSON.parse(deviceState.getItem("wisp-last-seen-seq") || "{}");
     if (raw && typeof raw === "object") {
       for (const [k, v] of Object.entries(raw)) {
         const n = Number(v);
@@ -234,7 +218,7 @@ function saveLastSeenSeq(m: Map<string, number>) {
   try {
     const obj: Record<string, number> = {};
     for (const [k, v] of m.entries()) obj[k] = v;
-    localStorage.setItem("wisp-last-seen-seq", JSON.stringify(obj));
+    deviceState.setItem("wisp-last-seen-seq", JSON.stringify(obj));
   } catch {
     // ignore
   }
@@ -242,17 +226,10 @@ function saveLastSeenSeq(m: Map<string, number>) {
 
 const MAX_TOOL_DELTA_CHARS = 16_000;
 
-// Capture the session key in each setter, including callbacks that finish after navigation.
-function useSessionValue<T>(key: string | null, initial: T) {
-  const [values, setValues] = useState(new Map<string | null, T>());
-  const set = useCallback((update: (previous: T) => T) => {
-    setValues(old => new Map(old).set(key, update(old.get(key) ?? initial)));
-  }, [key]);
-  return [values.get(key) ?? initial, set] as const;
-}
-
 export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [transport, setTransport] = useState<WispTransport>(() => getTransport());
+  const [transportError, setTransportError] = useState<string | null>(null);
+  const [initAttempt, setInitAttempt] = useState(0);
   const [transportReady, setTransportReady] = useState(false);
   const [irohPairedNodes, setIrohPairedNodes] = useState<PairedIrohNode[]>([]);
   const transportRef = useRef<WispTransport>(transport);
@@ -272,6 +249,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     () => new Map()
   );
   const [approvalsBySession, setApprovalsBySession] = useState<Map<string, PendingApproval[]>>(() => new Map());
+  useEffect(() => retainPendingResponses(approvalsBySession), [approvalsBySession]);
+  const approvalsRef = useRef(approvalsBySession);
+  approvalsRef.current = approvalsBySession;
   const [tunnels, setTunnels] = useState<PortTunnelInfo[]>([]);
   const [lanPeers, setLanPeers] = useState<DiscoveredLanPeer[]>([]);
   const [lanPendingRequests, setLanPendingRequests] = useState<PendingLanPairRequest[]>([]);
@@ -284,59 +264,48 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [unreadDoneIds, setUnreadDoneIds] = useState<Set<string>>(() => loadJsonSet("wisp-unread-done"));
-  const [viewMode, setViewModeState] = useState<"status" | "machine" | "project">(() =>
-    localStorage.getItem("wisp-view-mode") === "machine" ? "machine" : localStorage.getItem("wisp-view-mode") === "project" ? "project" : "status"
-  );
   const [filterQuery, setFilterQuery] = useState("");
   const [filterRepo, setFilterRepo] = useState<string | null>(null);
   const [filterMachine, setFilterMachine] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsedState] = useState(
-    () => localStorage.getItem("wisp-sidebar-collapsed") === "1"
+    () => deviceState.getItem("wisp-sidebar-collapsed") === "1"
   );
   const sidebarAutoCollapsedRef = useRef(false);
 
   const [theme, setTheme] = useState<"dark" | "light">(() => {
-    const saved = localStorage.getItem("wisp-theme");
+    const saved = deviceState.getItem("wisp-theme");
     if (saved === "light" || saved === "dark") return saved;
     return window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
   });
 
   const [alertsEnabled, setAlertsEnabledState] = useState(
-    () => localStorage.getItem("wisp-os-alerts") !== "0"
+    () =>
+      deviceState.getItem("wisp-os-alerts") !== "0" &&
+      typeof Notification !== "undefined" &&
+      Notification.permission === "granted"
   );
-  const [chimeEnabled, setChimeEnabledState] = useState(
-    () => localStorage.getItem("wisp-chime") === "1"
-  );
+  const [chimeEnabled, setChimeEnabledState] = useState(() => deviceState.getItem("wisp-chime") === "1");
 
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
   const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTab>("diff");
   const [workbenchWidth, setWorkbenchWidthState] = useState(
-    () => Number(localStorage.getItem("wisp-workbench-width")) || 480
+    () => Number(deviceState.getItem("wisp-workbench-width")) || 480
   );
   const [workbenchPinned, setWorkbenchPinned] = useState(false);
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
   const [diffScope, setDiffScope] = useState<"working" | "branch">("working");
   const [diffViewMode, setDiffViewModeState] = useState<"unified" | "split">(() =>
-    localStorage.getItem("wisp-diff-mode") === "split" ? "split" : "unified"
+    deviceState.getItem("wisp-diff-mode") === "split" ? "split" : "unified"
   );
-  const [diffWrap, setDiffWrapState] = useState(() => localStorage.getItem("wisp-diff-wrap") !== "0");
+  const [diffWrap, setDiffWrapState] = useState(() => deviceState.getItem("wisp-diff-wrap") !== "0");
   const [diffReviewedFiles, setDiffReviewedFiles] = useState<Set<string>>(() => new Set());
   const [diffFocusFile, setDiffFocusFile] = useState<string | null>(null);
 
   const [promptMode, setPromptMode] = useState<PromptMode>("follow_up");
-  const [draftsBySession, setDraftsBySession] = useState<Map<string, string>>(() => new Map());
-  const [queuedPromptsBySession, setQueuedPromptsBySession] = useState<Map<string, QueuedPromptItem[]>>(
-    () => new Map()
-  );
-  const [composerComments, setComposerComments] = useSessionValue<InlineDiffComment[]>(activeSessionId, []);
-  const [composerImages, setComposerImages] = useSessionValue<PastedImage[]>(activeSessionId, []);
-  const [routeTarget, setRouteTarget] = useState<RouteTarget | null>(null);
-  const [routeKind, setRouteKind] = useState<"direct" | "envelope">("direct");
-  const [routeAttachWs, setRouteAttachWs] = useState(false);
 
   const [threadSearchOpen, setThreadSearchOpen] = useState(false);
   const [threadSearchQuery, setThreadSearchQuery] = useState("");
-  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState<boolean | "files">(false);
   const [connectModal, setConnectModal] = useState<ConnectModalState>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [mobileNewSheetOpen, setMobileNewSheetOpen] = useState(false);
@@ -376,7 +345,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   // Apply theme attribute to documentElement
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem("wisp-theme", theme);
+    deviceState.setItem("wisp-theme", theme);
+    document
+      .querySelector('meta[name="theme-color"]')
+      ?.setAttribute("content", theme === "light" ? "#fefefe" : "#111416");
   }, [theme]);
 
   // 1-second ticker when any session is working so live timers tick smoothly
@@ -389,8 +361,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const interval = hasRunning ? 1000 : 30_000;
-    const id = window.setInterval(() => setNowMs(Date.now()), interval);
-    return () => window.clearInterval(id);
+    const tick = () => {
+      if (!document.hidden) setNowMs(Date.now());
+    };
+    const id = window.setInterval(tick, interval);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", tick);
+    };
   }, [hasRunning]);
 
   const showToast = useCallback((message: string, action?: { label: string; onClick: () => void }) => {
@@ -428,31 +407,38 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const fireOsNotification = useCallback((title: string, body: string, tag: string) => {
-    if (!alertsRef.current.enabled) return;
-    if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
-    if (document.visibilityState === "visible" && document.hasFocus()) return;
+  const fireOsNotification = useCallback(async (title: string, body: string, tag: string, sid: string) => {
+    if (!alertsRef.current.enabled || typeof Notification === "undefined" || Notification.permission !== "granted")
+      return;
+    if (!document.hidden && document.hasFocus()) return;
+    const data = { session_id: sid, thread_id: sessionsRef.current.get(sid)?.thread_id };
+    const options = { body, tag, icon: "/assets/wisp-192.png", data };
     try {
-      const n = new Notification(title, { body, tag, icon: "/icon.svg" });
+      const sw = await navigator.serviceWorker?.getRegistration();
+      if (sw?.active) {
+        await sw.showNotification(title, options);
+        return;
+      }
+    } catch {
+      /* Try a window notification on desktop. */
+    }
+    try {
+      const n = new Notification(title, options);
       n.onclick = () => {
         window.focus();
+        window.dispatchEvent(new CustomEvent("wisp-notification", { detail: data }));
         n.close();
       };
     } catch {
-      // ignore
+      /* The device may not support notifications in a tab. */
     }
-  }, []);
-
-  const setViewMode = useCallback((m: "status" | "machine" | "project") => {
-    setViewModeState(m);
-    localStorage.setItem("wisp-view-mode", m);
   }, []);
 
   const setSidebarCollapsed = useCallback((c: boolean, manual = true) => {
     setSidebarCollapsedState(c);
     if (manual) {
       sidebarAutoCollapsedRef.current = false;
-      localStorage.setItem("wisp-sidebar-collapsed", c ? "1" : "0");
+      deviceState.setItem("wisp-sidebar-collapsed", c ? "1" : "0");
     }
   }, []);
 
@@ -460,33 +446,47 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setTheme((t) => (t === "dark" ? "light" : "dark"));
   }, []);
 
-  const setAlertsEnabled = useCallback((v: boolean) => {
-    setAlertsEnabledState(v);
-    localStorage.setItem("wisp-os-alerts", v ? "1" : "0");
-    if (v && typeof Notification !== "undefined" && Notification.permission === "default") {
-      Notification.requestPermission().catch(() => {});
-    }
-  }, []);
+  const setAlertsEnabled = useCallback(
+    async (v: boolean) => {
+      if (v) {
+        try {
+          if (typeof Notification === "undefined")
+            throw new Error("Notifications are unavailable here. Try installing Wisp on the home screen.");
+          const permission =
+            Notification.permission === "default"
+              ? await Notification.requestPermission()
+              : Notification.permission;
+          if (permission !== "granted") throw new Error("Allow notifications for Wisp in browser settings.");
+        } catch (err) {
+          showToast((err as Error).message);
+          return;
+        }
+      }
+      setAlertsEnabledState(v);
+      deviceState.setItem("wisp-os-alerts", v ? "1" : "0");
+    },
+    [showToast]
+  );
 
   const setChimeEnabled = useCallback((v: boolean) => {
     setChimeEnabledState(v);
-    localStorage.setItem("wisp-chime", v ? "1" : "0");
+    deviceState.setItem("wisp-chime", v ? "1" : "0");
   }, []);
 
   const setWorkbenchWidth = useCallback((w: number) => {
     const clamped = Math.max(320, Math.min(820, Math.round(w)));
     setWorkbenchWidthState(clamped);
-    localStorage.setItem("wisp-workbench-width", String(clamped));
+    deviceState.setItem("wisp-workbench-width", String(clamped));
   }, []);
 
   const setDiffViewMode = useCallback((m: "unified" | "split") => {
     setDiffViewModeState(m);
-    localStorage.setItem("wisp-diff-mode", m);
+    deviceState.setItem("wisp-diff-mode", m);
   }, []);
 
   const setDiffWrap = useCallback((w: boolean) => {
     setDiffWrapState(w);
-    localStorage.setItem("wisp-diff-wrap", w ? "1" : "0");
+    deviceState.setItem("wisp-diff-wrap", w ? "1" : "0");
   }, []);
 
   const toggleFileReviewed = useCallback((sessionId: string, file: string) => {
@@ -560,6 +560,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     if (durable.length === 0) return;
     setEventsBySession((prev) => {
       const existing = prev.get(sessionId) || [];
+      // Most traffic is a contiguous append. A replay can overlap live
+      // events or close an earlier gap, which needs the full merge below.
+      const last = existing.at(-1)?.seq || 0;
+      if (durable[0].seq > last && durable.every((ev, i) => !i || ev.seq > durable[i - 1].seq)) {
+        return new Map(prev).set(sessionId, existing.concat(durable));
+      }
+      if (durable.length === 1 && last === durable[0].seq) return prev;
       const bySeq = new Map<number, EventRecord>();
       for (const ev of existing) bySeq.set(ev.seq, ev);
       let changed = false;
@@ -583,14 +590,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     approvalLoads.current.set(sessionId, version);
     try {
       const list = await transportRef.current.listApprovals(sessionId);
-      if (approvalLoads.current.get(sessionId) !== version) return;
+      if (approvalLoads.current.get(sessionId) !== version) return list;
       setApprovalsBySession((prev) => {
         const next = new Map(prev);
         next.set(sessionId, Array.isArray(list) ? list : []);
         return next;
       });
+      return list;
     } catch {
-      // ignore
+      return undefined;
     }
   }, []);
 
@@ -631,12 +639,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       if (opts?.focusFile) setDiffFocusFile(opts.focusFile);
       setWorkbenchTab(tab);
       setWorkbenchOpen(true);
-      const sid = activeSessionIdRef.current;
-      if (tab === "diff" && sid) {
-        refreshDiff(sid);
-      }
     },
-    [sidebarCollapsed, refreshDiff]
+    [sidebarCollapsed]
   );
 
   const closeWorkbench = useCallback(() => {
@@ -698,9 +702,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       activeSessionIdRef.current = sessionId;
       setActiveSessionId(sessionId);
       setPromptMode("follow_up");
-      setRouteKind("direct");
-      setRouteAttachWs(false);
-      setRouteTarget(null);
       setDiffFocusFile(null);
       setThreadSearchOpen(false);
       setThreadSearchQuery("");
@@ -718,20 +719,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       catchUp(sessionId);
       refreshApprovals(sessionId);
 
-      refreshDiff(sessionId).then((diff) => {
-        if (
-          activeSessionIdRef.current === sessionId &&
-          workbenchOpen &&
-          workbenchTab === "diff" &&
-          !workbenchPinnedRef.current &&
-          diff &&
-          diff.files.length === 0
-        ) {
-          setWorkbenchOpen(false);
-        }
-      });
     },
-    [catchUp, markSessionSeen, refreshApprovals, refreshDiff, workbenchOpen, workbenchTab]
+    [catchUp, markSessionSeen, refreshApprovals, workbenchTab]
   );
 
   const refreshPeers = useCallback(async () => {
@@ -823,9 +812,22 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const controlVersion = useRef(0);
+  // Retain a tiny baseline while asleep, without storing message content.
+  // It lets a snapshot account for completions whose events were missed.
+  const away = useRef(new Map<string, { seq: number; state: SessionSummary["state"] }>());
+  const rememberPlace = useCallback((node?: string) => {
+    for (const [id, s] of sessionsRef.current) {
+      if ((!node || node === s.owner_node) && !away.current.has(id))
+        away.current.set(id, { seq: s.last_seq, state: s.state });
+    }
+  }, []);
   const reloadControlPlane = useCallback(async () => {
+    const request = ++controlVersion.current;
     const t = transportRef.current;
+    if (IS_IROH_MODE && !t.iroh) return;
     const authRes = await t.getAuthStatus().catch(() => null);
+    if (request !== controlVersion.current) return;
     if (authRes) {
       setAuth(authRes);
       if (!authRes.authenticated) {
@@ -833,27 +835,74 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       setAuthRequired(false);
-    } else {
-      setAuthRequired(false);
     }
 
     const before = sessionsRef.current;
     const [nodeInfo, peerList, sessionList, tunnelList] = await Promise.all([
       t.getInfo().catch(() => null),
-      t.listPeers().catch(() => [] as PeerInfo[]),
-      t.listSessions().catch(() => [] as SessionSummary[]),
-      t.listTunnels().catch(() => [] as PortTunnelInfo[]),
+      t.listPeers().catch(() => null),
+      t.listSessions().catch(() => null),
+      t.listTunnels().catch(() => null),
     ]);
 
+    if (request !== controlVersion.current) return;
     if (nodeInfo) {
       setInfo(nodeInfo);
       if (nodeInfo.settings) setSettings(nodeInfo.settings);
     }
-    setPeers(() => {
-      const m = new Map<string, PeerInfo>();
-      for (const p of peerList) m.set(p.endpoint_id, p);
-      return m;
-    });
+    if (peerList)
+      setPeers(() => {
+        const m = new Map<string, PeerInfo>();
+        for (const p of peerList) m.set(p.endpoint_id, p);
+        return m;
+      });
+    if (tunnelList) setTunnels(tunnelList);
+    // A failed snapshot isn't a deletion. Keep in-flight sessions, views and
+    // local drafts until an authenticated host gives an authoritative answer.
+    if (!sessionList) return;
+    const links = t.iroh?.getPairedNodes();
+    const offline = new Set(links?.filter((n) => !n.connected).map((n) => n.endpoint_id));
+    if (!document.hidden && away.current.size) {
+      const updates: SessionSummary[] = [];
+      const completed: string[] = [];
+      for (const s of sessionList) {
+        const previous = away.current.get(s.session_id);
+        if (!previous || offline.has(s.owner_node)) continue;
+        away.current.delete(s.session_id);
+        if (s.archived_at_ms || (s.last_seq <= previous.seq && s.state === previous.state)) continue;
+        updates.push(s);
+        if (
+          s.state === "idle" &&
+          (previous.state === "running" || previous.state === "waiting_approval") &&
+          (lastSeenSeqRef.current.get(s.session_id) ?? 0) < s.last_seq
+        )
+          completed.push(s.session_id);
+      }
+      if (completed.length)
+        setUnreadDoneIds((old) => {
+          const next = new Set([...old, ...completed]);
+          saveJsonSet("wisp-unread-done", next);
+          return next;
+        });
+      if (updates.length) {
+        const waiting = updates.reduce((n, s) => n + s.pending_approvals, 0);
+        const failures = updates.filter((s) => s.state === "failed").length;
+        const counts = [
+          updates.length + (updates.length === 1 ? " agent updated" : " agents updated"),
+          waiting && waiting + " waiting",
+          failures && failures + " failed",
+        ].filter(Boolean);
+        const first = updates.find((s) => s.pending_approvals || s.state === "failed") || updates[0];
+        showToast("While away · " + counts.join(" · "), {
+          label: "View",
+          onClick: () => {
+            setMobileNewSheetOpen(false);
+            closeWorkbench();
+            void selectSession(first.session_id);
+          },
+        });
+      }
+    }
     setSessions(old => {
       const m = new Map(sessionList.map(s => [s.session_id,s]));
       // Preserve events and deletions received while the snapshot was in flight.
@@ -866,31 +915,37 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       return m;
     });
     for (const s of sessionList) {
-      if (s.pending_approvals || approvalLoads.current.has(s.session_id)) void refreshApprovals(s.session_id);
+      if (!offline.has(s.owner_node) && (s.pending_approvals || approvalsRef.current.get(s.session_id)?.length))
+        void refreshApprovals(s.session_id);
     }
     setSessionsLoaded(true);
-    setTunnels(tunnelList);
     refreshLanPeers();
     checkDriverUpdates(false);
-  }, [checkDriverUpdates, refreshLanPeers, refreshApprovals]);
+  }, [checkDriverUpdates, refreshLanPeers, refreshApprovals, showToast, closeWorkbench, selectSession]);
 
-  // Also demote unread Ready session on tab hide & catch up Iroh connections on foreground
   useEffect(() => {
     const onVisChange = () => {
-      if (document.visibilityState === "hidden" && activeSessionIdRef.current) {
-        markSessionSeen(activeSessionIdRef.current);
-      } else if (document.visibilityState === "visible" && transportRef.current.mode === "iroh") {
-        transportRef.current.iroh?.reconnectAll().catch(() => {});
-        const sid = activeSessionIdRef.current;
+      const t = transportRef.current;
+      void t.iroh?.setVisible(!document.hidden).catch(() => {});
+      const sid = activeSessionIdRef.current;
+      if (document.hidden) {
+        rememberPlace();
+        if (sid) markSessionSeen(sid);
+      } else {
+        void reloadControlPlane();
         if (sid) {
           catchUp(sid);
-          refreshApprovals(sid);
+          void refreshApprovals(sid);
         }
       }
     };
     document.addEventListener("visibilitychange", onVisChange);
-    return () => document.removeEventListener("visibilitychange", onVisChange);
-  }, [markSessionSeen, catchUp, refreshApprovals]);
+    window.addEventListener("online", onVisChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisChange);
+      window.removeEventListener("online", onVisChange);
+    };
+  }, [markSessionSeen, catchUp, refreshApprovals, reloadControlPlane, rememberPlace]);
 
   const handleServerMessage = useCallback(
     (msg: WsServerMessage) => {
@@ -916,12 +971,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               });
               fireOsNotification(
                 `${updated.title} is ready`,
-                updated.last_summary || `${updated.driver} finished on @${updated.owner_name}`,
-                `done:${updated.session_id}`
+                `${updated.driver} finished on @${updated.owner_name}`,
+                `done:${updated.session_id}`,
+                updated.session_id
               );
-            }
-            if (activeSessionIdRef.current === updated.session_id) {
-              refreshDiff(updated.session_id);
             }
           }
 
@@ -967,34 +1020,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               seenApprovalsRef.current.add(ev.kind.approval_id);
               if (alertsRef.current.chime) playChime();
               fireOsNotification(
-                `Approval: ${ev.kind.tool}`,
-                ev.kind.summary,
-                `appr:${ev.kind.approval_id}`
+                `Decision needed · ${ev.kind.tool}`,
+                "Review the request in Wisp.",
+                `appr:${ev.kind.approval_id}`,
+                ev.session_id
               );
             }
           } else if (ev.kind.type === "approval_resolved") {
             refreshApprovals(ev.session_id);
-          } else if (ev.kind.type === "prompt_accepted") {
-            const acceptedText = ev.kind.text.trim();
-            setQueuedPromptsBySession((prev) => {
-              const list = prev.get(ev.session_id);
-              if (!list || list.length === 0) return prev;
-              const idx = list.findIndex((q) => q.text.trim() === acceptedText);
-              if (idx === -1) return prev;
-              const next = new Map(prev);
-              next.set(
-                ev.session_id,
-                list.filter((_, i) => i !== idx)
-              );
-              return next;
-            });
-          } else if (ev.kind.type === "turn_completed") {
-            setQueuedPromptsBySession((prev) => {
-              if (!prev.has(ev.session_id)) return prev;
-              const next = new Map(prev);
-              next.delete(ev.session_id);
-              return next;
-            });
           }
           break;
         }
@@ -1083,7 +1116,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       onOpen: () => {
         setWsConnected(true);
         setWsEverOpened(true);
-        if (connectedOnce.current) void reloadControlPlane();
+        if (connectedOnce.current && !transportRef.current.iroh) void reloadControlPlane();
         connectedOnce.current = true;
         const sid = activeSessionIdRef.current;
         if (sid) {
@@ -1092,6 +1125,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
       },
       onClose: () => {
+        rememberPlace();
         setWsConnected(false);
       },
       onMessage: handleServerMessage,
@@ -1102,6 +1136,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false;
     let unsubIrohNodes: (() => void) | null = null;
 
+    setTransportError(null);
     initTransport()
       .then(async (t) => {
         if (cancelled) return;
@@ -1110,12 +1145,20 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setTransportReady(true);
 
         if (t.iroh) {
-          setIrohPairedNodes(t.iroh.getPairedNodes());
+          let previous = t.iroh.getPairedNodes();
           unsubIrohNodes = t.iroh.onPairedNodesChange((nodes) => {
             setIrohPairedNodes(nodes);
-            if (nodes.length > 0) {
-              reloadControlPlane().catch(() => {});
+            const prior = new Map(previous.map((n) => [n.endpoint_id, n.connected]));
+            previous = nodes;
+            if (nodes.length === prior.size && nodes.every((n) => prior.get(n.endpoint_id) === n.connected)) return;
+            for (const node of nodes) {
+              if (!node.connected && prior.get(node.endpoint_id)) rememberPlace(node.endpoint_id);
+              if (node.connected && prior.get(node.endpoint_id) === false) {
+                const sid = activeSessionIdRef.current;
+                if (sid && sessionsRef.current.get(sid)?.owner_node === node.endpoint_id) catchUp(sid);
+              }
             }
+            void reloadControlPlane().catch(() => {});
           });
         }
 
@@ -1124,8 +1167,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       })
       .catch((err) => {
         if (!cancelled) {
-          setTransportReady(true);
-          showToast(`Transport init failed: ${(err as Error).message}`);
+          setTransportReady(false);
+          setTransportError((err as Error).message || "Connection unavailable.");
         }
       });
 
@@ -1136,7 +1179,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       eventsDisconnectRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [initAttempt]);
 
   const sortedPeers = useMemo(() => sortPeers(peers.values()), [peers]);
   const hostPeers = useMemo(() => sortedPeers.filter((p) => peerHostsSessions(p)), [sortedPeers]);
@@ -1195,32 +1238,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       attachments?: BlobAttachment[]
     ) => {
       const mode = modeOverride || promptMode;
-      const targetSession = sessionsRef.current.get(sessionId);
-      const isQueued = Boolean(targetSession?.state === "running" && mode === "follow_up");
-      const qId = `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      if (isQueued) {
-        setQueuedPromptsBySession((prev) => {
-          const next = new Map(prev);
-          const list = next.get(sessionId) || [];
-          next.set(sessionId, [...list, { id: qId, text, createdAtMs: Date.now() }]);
-          return next;
-        });
-      }
-      try {
-        await transportRef.current.sendPrompt(sessionId, text, mode, attachments);
-      } catch (err) {
-        if (isQueued) {
-          setQueuedPromptsBySession((prev) => {
-            const next = new Map(prev);
-            next.set(
-              sessionId,
-              (next.get(sessionId) || []).filter((q) => q.id !== qId)
-            );
-            return next;
-          });
-        }
-        throw err;
-      }
+      await transportRef.current.sendPrompt(sessionId, text, mode, attachments);
     },
     [promptMode]
   );
@@ -1231,34 +1249,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       showToast("Compacting session context…");
     },
     [showToast]
-  );
-
-  const removeQueuedPrompt = useCallback((sessionId: string, id: string) => {
-    setQueuedPromptsBySession((prev) => {
-      const list = prev.get(sessionId);
-      if (!list) return prev;
-      const next = new Map(prev);
-      next.set(
-        sessionId,
-        list.filter((q) => q.id !== id)
-      );
-      return next;
-    });
-  }, []);
-
-  const steerQueuedPromptNow = useCallback(
-    async (sessionId: string, id: string) => {
-      const item = (queuedPromptsBySession.get(sessionId) || []).find((q) => q.id === id);
-      if (!item) return;
-      removeQueuedPrompt(sessionId, id);
-      try {
-        await transportRef.current.sendPrompt(sessionId, item.text, "steer");
-        showToast("Steered agent with queued message");
-      } catch (err) {
-        showToast(`Steer failed: ${(err as Error).message}`);
-      }
-    },
-    [queuedPromptsBySession, removeQueuedPrompt, showToast]
   );
 
   const interruptSession = useCallback(
@@ -1370,17 +1360,35 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [showToast]
   );
 
+  const sendingApprovals = useRef(new Set<string>());
   const resolveApproval = useCallback(
     async (sessionId: string, approvalId: string, decision: ApprovalDecision) => {
+      if (sendingApprovals.current.has(approvalId)) return;
+      sendingApprovals.current.add(approvalId);
       try {
         await transportRef.current.resolveApproval(sessionId, approvalId, decision);
-      } finally {
+        // Acknowledged decisions stay resolved even when the next read fails.
+        setApprovalsBySession((old) => {
+          const next = new Map(old);
+          next.set(
+            sessionId,
+            (old.get(sessionId) || []).filter((a) => a.approval_id !== approvalId)
+          );
+          return next;
+        });
         await refreshApprovals(sessionId);
+      } catch (error) {
+        const pending = await refreshApprovals(sessionId);
+        if (!pending) throw new Error("Delivery unconfirmed. Check the conversation after reconnecting.");
+        if (pending.some((a) => a.approval_id === approvalId))
+          throw new Error("The host is still waiting. " + (error as Error).message);
+        showToast("Decision no longer pending. Check the conversation for the result.");
+      } finally {
+        sendingApprovals.current.delete(approvalId);
       }
     },
-    [refreshApprovals]
+    [refreshApprovals, showToast]
   );
-
   const openInEditor = useCallback(
     async (sessionId: string, editor?: string) => {
       try {
@@ -1432,82 +1440,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     await refreshAuth();
   }, [refreshAuth]);
 
-  const setSessionDraft = useCallback((sessionId: string, text: string) => {
-    setDraftsBySession((prev) => {
-      const next = new Map(prev);
-      if (text) next.set(sessionId, text);
-      else next.delete(sessionId);
-      return next;
-    });
-  }, []);
-
-  const addComposerComment = useCallback(
-    (c: Omit<InlineDiffComment, "id">) => {
-      const id = `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      setComposerComments((prev) => [...prev, { ...c, id }]);
-      showToast(`Added comment on ${c.file.split("/").pop()}:${c.line}`);
-    },
-    [showToast, setComposerComments]
-  );
-
-  const removeComposerComment = useCallback((id: string) => {
-    setComposerComments((prev) => prev.filter((c) => c.id !== id));
-  }, [setComposerComments]);
-
-  const addComposerImage = useCallback((img: Omit<PastedImage, "id">) => {
-    const id = `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    setComposerImages((prev) => [...prev, { ...img, id }]);
-  }, [setComposerImages]);
-
-  const uploadComposerImage = useCallback(
-    async (file: Blob, fileName?: string) => {
-      const mime = file.type || "image/png";
-      const ext = mime.split("/")[1]?.replace("jpeg", "jpg") || "png";
-      const name = fileName || `image.${ext}`;
-      if (file.size > 15 * 1024 * 1024) {
-        showToast("Image exceeds 15 MB limit");
-        return;
-      }
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ""));
-        reader.onerror = () => reject(new Error("Could not read image"));
-        reader.readAsDataURL(file);
-      });
-
-      const id = `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      setComposerImages((prev) => [
-        ...prev,
-        { id, name, mime, dataUrl, width: 0, height: 0, bytes: file.size || 0, uploading: true, attachment: null },
-      ]);
-
-      try {
-        const activeSid = activeSessionId;
-        const ownerNode = activeSid ? sessionsRef.current.get(activeSid)?.owner_node : null;
-        const attachment = await transportRef.current.uploadBlob(name, mime, dataUrl, ownerNode);
-        setComposerImages((prev) =>
-          prev.map((img) => (img.id === id ? { ...img, uploading: false, attachment, error: null } : img))
-        );
-      } catch (err) {
-        const message = (err as Error).message || "Upload failed";
-        setComposerImages((prev) =>
-          prev.map((img) => (img.id === id ? { ...img, uploading: false, error: message } : img))
-        );
-        showToast(`Image upload failed: ${message}`);
-      }
-    },
-    [showToast, activeSessionId, setComposerImages]
-  );
-
-  const removeComposerImage = useCallback((id: string) => {
-    setComposerImages((prev) => prev.filter((img) => img.id !== id));
-  }, [setComposerImages]);
-
   const activeSession = activeSessionId ? sessions.get(activeSessionId) || null : null;
 
   const value: StoreContextValue = {
     transport,
     transportReady,
+    transportError,
+    retryTransport: () => setInitAttempt((n) => n + 1),
     irohPairedNodes,
     info,
     settings,
@@ -1534,8 +1473,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     activeSessionId,
     activeSession,
     unreadDoneIds,
-    viewMode,
-    setViewMode,
     filterQuery,
     setFilterQuery,
     filterRepo,
@@ -1574,24 +1511,6 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setDiffFocusFile,
     promptMode,
     setPromptMode,
-    draftsBySession,
-    setSessionDraft,
-    queuedPromptsBySession,
-    removeQueuedPrompt,
-    steerQueuedPromptNow,
-    composerComments,
-    addComposerComment,
-    removeComposerComment,
-    composerImages,
-    uploadComposerImage,
-    addComposerImage,
-    removeComposerImage,
-    routeTarget,
-    routeKind,
-    routeAttachWs,
-    setRouteTarget,
-    setRouteKind,
-    setRouteAttachWs,
     threadSearchOpen,
     threadSearchQuery,
     setThreadSearchOpen,

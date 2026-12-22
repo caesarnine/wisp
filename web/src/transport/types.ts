@@ -26,6 +26,8 @@ export type TransportMode = "http" | "iroh";
 
 export interface PtyCallbacks {
   onOpen?: () => void;
+  onControl?: (writable: boolean) => void;
+  onDisconnect?: () => void;
   onOutput: (data: string) => void;
   onExited: (code: number) => void;
   onError: (message: string) => void;
@@ -66,6 +68,7 @@ export interface PairedIrohNode {
 export interface IrohTransportExtras {
   getClientEndpointId(): Promise<string>;
   isEphemeralKey(): boolean;
+  getKeyStorageIssue(): string | null;
   setEphemeralKey(ephemeral: boolean): Promise<void>;
   getPairedNodes(): PairedIrohNode[];
   onPairedNodesChange(cb: (nodes: PairedIrohNode[]) => void): () => void;
@@ -73,6 +76,7 @@ export interface IrohTransportExtras {
   forgetPairedNode(endpointId: string): Promise<void>;
   resetIdentity(): Promise<void>;
   reconnectAll(): Promise<void>;
+  setVisible(visible: boolean): Promise<void>;
 }
 
 export interface WispTransport {
@@ -157,6 +161,7 @@ export interface WispTransport {
     dataBase64: string,
     targetNodeId?: string | null
   ): Promise<BlobAttachment>;
+  releaseBlobUrl?(url: string): void;
   resolveBlobUrl(blobHash: string, ownerNodeId?: string | null, mime?: string): Promise<string>;
 
   /* Tunnels */
@@ -197,7 +202,16 @@ export interface WispTransport {
     onClose: () => void;
     onMessage: (msg: WsServerMessage) => void;
   }): () => void;
-  openSessionPty(sessionId: string, cols: number, rows: number, cb: PtyCallbacks): PtyConnection;
+  openSessionPty(
+    sessionId: string,
+    cols: number,
+    rows: number,
+    cb: PtyCallbacks,
+    terminalId?: string,
+    takeControl?: boolean,
+    nodeId?: string,
+    viewId?: string
+  ): PtyConnection;
   openSetupPty(
     opts: { driver: string; action: string; nodeId?: string | null; cols: number; rows: number },
     cb: PtyCallbacks

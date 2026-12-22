@@ -1,0 +1,48 @@
+const { runLab, assert, until, button, field, join, noOverflow } = require("./lab.cjs");
+const { setupAgent } = require("./agent.cjs");
+runLab("suggestions", async (lab) => {
+  const { daemon, repo, page, shot } = lab;
+  const host = await daemon("studio", { env: setupAgent(lab) });
+  const src = repo(join(host.home, "shared-sdk"));
+  const phone = await page(host, 320, 660, "dark");
+  const tap = (name) => button(phone, name).first().tap();
+  await tap("New task");
+  await field(phone, "Objective").fill("Suggest the SDK");
+  await tap("Send objective");
+  await phone.getByText(/I proposed the SDK/).waitFor();
+  await phone.getByText("The SDK owns the billing response type.").waitFor();
+  const [s] = await host.call("sessions");
+  const overview = () => host.work({ op: "overview" });
+  const before = await overview();
+  assert.equal(before.suggestions.length, 1);
+  assert.deepEqual(before.checkouts, {});
+  assert(s.workspace_path.includes("/scratch/"));
+  await shot(phone, "suggestion");
+  await tap("Choose folder");
+  await phone.getByText(/The suggestion grants no access/).waitFor();
+  await noOverflow(phone);
+  await button(phone.locator("dialog"), "Back").tap();
+  assert.deepEqual((await overview()).checkouts, {});
+  const desktop = await page(host, 1240, 860);
+  await desktop.locator(".task-link").first().click();
+  await button(desktop, "Overview").first().click();
+  const panel = desktop.locator(".w-task-panel");
+  await panel.getByText("The SDK owns the billing response type.").waitFor();
+  await shot(desktop, "visible");
+  await button(panel, "Choose folder").click();
+  await button(desktop, "shared-sdk").click();
+  await button(desktop, "Use worktree").click();
+  await button(desktop, "Attach only").click();
+  await until(async () => Object.values((await overview()).checkouts).length === 1);
+  const after = await overview();
+  assert.deepEqual(before.agent_workspaces, after.agent_workspaces);
+  const [ws] = Object.values(after.checkouts);
+  assert.equal(ws.source, src);
+  assert.equal(ws.thread_id, s.thread_id);
+  const [agent] = await host.call("sessions");
+  assert.equal(agent.workspace_path, s.workspace_path);
+  assert.equal(agent.permission_mode, s.permission_mode);
+  console.log(
+    "Rejected invalid session token and absolute path. Real MCP suggestion, explicit attachment, unchanged agent grants."
+  );
+});

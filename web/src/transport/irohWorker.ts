@@ -21,6 +21,7 @@ type WorkerRequest =
   | { id: number; op: "ptyInput"; ptyId: string; data: string }
   | { id: number; op: "ptyResize"; ptyId: string; cols: number; rows: number }
   | { id: number; op: "ptyClose"; ptyId: string }
+  | { id: number; op: "activity"; visible: boolean }
   | { id: number; op: "resetConnections" };
 
 let wasmReady: Promise<unknown> | null = null;
@@ -33,8 +34,11 @@ interface SubState {
   handle: SubscriptionHandle | null;
   retryTimer: ReturnType<typeof setTimeout> | null;
   attempt: number;
+  connecting: boolean;
+  generation: number;
 }
 
+let visible = true;
 const subscriptions = new Map<string, SubState>();
 const ptys = new Map<string, PtyHandle>();
 
@@ -64,13 +68,16 @@ function postNodeStatus(endpointId: string, connected: boolean, error?: string |
 }
 
 async function runSubscribeLoop(state: SubState) {
-  if (!state.active || !client) return;
+  if (!state.active || !client || !visible || state.connecting || state.handle) return;
+  state.connecting = true;
+  const generation = ++state.generation;
+  const current = () => state.active && state.generation === generation;
   try {
     const handle = await client.subscribe(
       state.endpointId,
       state.addrJson || undefined,
       (jsonStr: string) => {
-        if (!state.active) return;
+        if (!current()) return;
         try {
           const msg = JSON.parse(jsonStr);
           self.postMessage({ type: "ws_event", endpointId: state.endpointId, msg });
@@ -79,23 +86,27 @@ async function runSubscribeLoop(state: SubState) {
         }
       },
       (reason: string | null) => {
+        if (!current()) return;
+        state.generation++;
+        state.connecting = false;
         state.handle = null;
-        if (!state.active) return;
         postNodeStatus(state.endpointId, false, reason || "stream closed");
         scheduleResubscribe(state);
       }
     );
 
-    if (!state.active) {
+    if (!current()) {
       handle.close();
       return;
     }
 
+    state.connecting = false;
     state.handle = handle;
     state.attempt = 0;
     postNodeStatus(state.endpointId, true, null);
   } catch (err) {
-    if (!state.active) return;
+    if (!current()) return;
+    state.connecting = false;
     const msg = err instanceof Error ? err.message : String(err);
     postNodeStatus(state.endpointId, false, msg);
     scheduleResubscribe(state);
@@ -103,7 +114,7 @@ async function runSubscribeLoop(state: SubState) {
 }
 
 function scheduleResubscribe(state: SubState) {
-  if (!state.active) return;
+  if (!state.active || !visible) return;
   if (state.retryTimer) {
     clearTimeout(state.retryTimer);
     state.retryTimer = null;
@@ -204,6 +215,8 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
           handle: null,
           retryTimer: null,
           attempt: 0,
+          connecting: false,
+          generation: 0,
         };
         subscriptions.set(req.endpointId, state);
         void runSubscribeLoop(state);
@@ -277,11 +290,25 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
         return;
       }
 
+      case "activity": {
+        // Don't tear down an active QUIC stream or PTY on every tab switch.
+        // Resume failed subscriptions immediately without a second dial.
+        visible = req.visible;
+        for (const st of subscriptions.values()) {
+          if (st.retryTimer) clearTimeout(st.retryTimer);
+          st.retryTimer = null;
+          if (visible) void runSubscribeLoop(st);
+        }
+        postReply(req.id, true, null);
+        return;
+      }
       case "resetConnections": {
         if (client) {
           await client.reset_connections();
         }
         for (const st of subscriptions.values()) {
+          st.generation++;
+          st.connecting = false;
           if (st.retryTimer) {
             clearTimeout(st.retryTimer);
             st.retryTimer = null;
