@@ -1,3 +1,5 @@
+pub mod changes;
+pub mod transfer;
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -13,6 +15,28 @@ use wisp_proto::{
     WorkspaceFileChange, WorkspaceFilesResult, WorkspacePrResult, WorkspacePullResult,
     WorkspacePushResult,
 };
+
+// A daemon launched from a hook, worktree shell or a CLI with an alternate
+// index can inherit unrelated Git selectors. The chosen checkout owns these.
+// Keep host credentials and helpers intact.
+fn checkout_command(tool: &str) -> Command {
+    let mut cmd = Command::new(tool);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_PREFIX",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_SHALLOW_FILE",
+        "GH_REPO",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
 
 const MAX_SINGLE_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SNAPSHOT_TOTAL_BYTES: u64 = 25 * 1024 * 1024;
@@ -164,6 +188,10 @@ pub struct WorkspaceManifest {
     pub branch: Option<String>,
     pub head_subject: Option<String>,
     pub has_patch: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_index: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executables: Vec<String>,
     pub has_bundle: bool,
     pub untracked_files: Vec<String>,
 }
@@ -186,7 +214,7 @@ pub fn pack_workspace_delta(
     }
     if let Some(git_root) = detect_git_root(workspace) {
         if let Some(head_commit) = git_stdout(&git_root, &["rev-parse", "HEAD"]) {
-            return pack_git_delta(&git_root, &head_commit, store, source_node);
+            return pack_git_delta(&git_root, &head_commit, store, source_node, None);
         }
     }
     pack_folder_snapshot(workspace, store, source_node)
@@ -197,46 +225,32 @@ fn pack_git_delta(
     base_commit: &str,
     store: &BlobStore,
     source_node: &str,
+    selection: Option<&[String]>,
 ) -> Result<WorkspaceDeltaRef> {
-    let repo_url = git_stdout(git_root, &["remote", "get-url", "origin"]);
+    let repo_url = git_stdout(git_root, &["remote", "get-url", "origin"])
+        .map(|url| changes::display_url(&url));
     let branch = git_stdout(git_root, &["rev-parse", "--abbrev-ref", "HEAD"]);
     let head_subject = git_stdout(git_root, &["log", "-1", "--pretty=%s"]);
-
-    // Staged + unstaged changes vs HEAD (including binary files)
-    let diff_out = Command::new("git")
-        .arg("-C")
-        .arg(git_root)
-        .args([
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--full-index",
-            "--binary",
-            "HEAD",
-            "--",
-        ])
-        .output()
-        .context("running git diff HEAD --binary")?;
-    let patch_bytes = if diff_out.status.success() {
-        diff_out.stdout
-    } else {
-        bail!(
-            "could not read git changes: {}",
-            String::from_utf8_lossy(&diff_out.stderr)
-        );
-    };
+    let patch_bytes = transfer::diff(git_root, base_commit, selection, false)?;
+    let index_bytes = transfer::diff(git_root, base_commit, selection, true)?;
+    if (patch_bytes.len() + index_bytes.len()) as u64 > MAX_DECOMPRESSED_ARCHIVE_BYTES / 2 {
+        bail!("The patch is too large. Send fewer files at a time.");
+    }
 
     // Unpushed commits relative to upstream if one exists
     let mut bundle_bytes: Option<Vec<u8>> = None;
-    if let Some(upstream) = git_stdout(git_root, &["rev-parse", "--abbrev-ref", "@{u}"]) {
+    if let Some(upstream) = selection
+        .is_none()
+        .then(|| git_stdout(git_root, &["rev-parse", "--abbrev-ref", "@{u}"]))
+        .flatten()
+    {
         if let Some(ahead) = git_stdout(
             git_root,
             &["rev-list", "--count", &format!("{upstream}..HEAD")],
         ) {
             if ahead.parse::<u64>().unwrap_or(0) > 0 {
                 let tmp_bundle = store.temp_path();
-                let status = Command::new("git")
+                let status = checkout_command("git")
                     .arg("-C")
                     .arg(git_root)
                     .args([
@@ -261,7 +275,7 @@ fn pack_git_delta(
     }
 
     // Non-ignored untracked files
-    let untracked_out = Command::new("git")
+    let untracked_out = checkout_command("git")
         .arg("-C")
         .arg(git_root)
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
@@ -269,6 +283,8 @@ fn pack_git_delta(
         .context("running git ls-files for untracked files")?;
 
     let mut untracked_files = Vec::new();
+    let mut executables = Vec::new();
+    let selected = selection.map(|paths| paths.iter().collect::<std::collections::HashSet<_>>());
     let mut untracked_entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut total_untracked: u64 = 0;
 
@@ -283,18 +299,17 @@ fn pack_git_delta(
             let rel = std::str::from_utf8(raw)
                 .context("untracked path is not UTF-8")?
                 .to_string();
-            let full = git_root.join(&rel);
-            let meta = fs::symlink_metadata(&full)?;
-            if !meta.is_file()
-                || meta.len() > MAX_SINGLE_FILE_BYTES
-                || total_untracked + meta.len() > MAX_SNAPSHOT_TOTAL_BYTES
-            {
-                bail!(
-                    "cannot transfer untracked file {rel}: unsupported type or snapshot size exceeded"
-                );
+            if selected.as_ref().is_some_and(|paths| !paths.contains(&rel)) {
+                continue;
             }
-            let bytes = fs::read(&full)?;
+            let (bytes, executable) = transfer::read_new_file(git_root, &rel)?;
             total_untracked += bytes.len() as u64;
+            if total_untracked > MAX_SNAPSHOT_TOTAL_BYTES {
+                bail!("More than 25 MiB of untracked files. Choose fewer files.");
+            }
+            if executable {
+                executables.push(rel.clone());
+            }
             untracked_files.push(rel.clone());
             untracked_entries.push((rel, bytes));
         }
@@ -307,6 +322,11 @@ fn pack_git_delta(
         digest.update(blake3::hash(path.as_bytes()).as_bytes());
         digest.update(blake3::hash(contents).as_bytes());
     }
+    if !index_bytes.is_empty() || !executables.is_empty() {
+        digest.update(b"wisp-index-v1");
+        digest.update(blake3::hash(&index_bytes).as_bytes());
+        digest.update(blake3::hash(&serde_json::to_vec(&executables)?).as_bytes());
+    }
     let manifest = WorkspaceManifest {
         kind: "git_delta".into(),
         repo_url: repo_url.clone(),
@@ -314,6 +334,8 @@ fn pack_git_delta(
         branch,
         head_subject,
         has_patch: !patch_bytes.is_empty(),
+        has_index: !index_bytes.is_empty(),
+        executables,
         has_bundle: bundle_bytes.is_some(),
         untracked_files,
     };
@@ -329,6 +351,9 @@ fn pack_git_delta(
         if !patch_bytes.is_empty() {
             append_tar_bytes(&mut builder, "diff.patch", &patch_bytes)?;
         }
+        if !index_bytes.is_empty() {
+            append_tar_bytes(&mut builder, "index.patch", &index_bytes)?;
+        }
         if let Some(ref b) = bundle_bytes {
             append_tar_bytes(&mut builder, "commits.bundle", b)?;
         }
@@ -343,6 +368,7 @@ fn pack_git_delta(
     Ok(WorkspaceDeltaRef {
         revision: digest.finalize().to_hex().to_string(),
         has_bundle: manifest.has_bundle,
+        has_index: manifest.has_index,
         source_node: source_node.to_string(),
         kind: "git_delta".into(),
         repo_url,
@@ -357,11 +383,14 @@ fn pack_folder_snapshot(
     store: &BlobStore,
     source_node: &str,
 ) -> Result<WorkspaceDeltaRef> {
-    let mut files = Vec::new();
-    let mut total: u64 = 0;
-    collect_files(workspace, workspace, &mut files, &mut total)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    pack_snapshot_entries(transfer::folder_files(workspace)?, store, source_node)
+}
 
+fn pack_snapshot_entries(
+    files: Vec<(String, Vec<u8>, bool)>,
+    store: &BlobStore,
+    source_node: &str,
+) -> Result<WorkspaceDeltaRef> {
     let manifest = WorkspaceManifest {
         kind: "snapshot".into(),
         repo_url: None,
@@ -369,8 +398,10 @@ fn pack_folder_snapshot(
         branch: None,
         head_subject: None,
         has_patch: false,
+        executables: files.iter().filter(|f| f.2).map(|f| f.0.clone()).collect(),
         has_bundle: false,
-        untracked_files: files.iter().map(|(rel, _)| rel.clone()).collect(),
+        has_index: false,
+        untracked_files: files.iter().map(|f| f.0.clone()).collect(),
     };
 
     let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
@@ -381,7 +412,7 @@ fn pack_folder_snapshot(
             "manifest.json",
             &serde_json::to_vec_pretty(&manifest)?,
         )?;
-        for (rel, bytes) in files {
+        for (rel, bytes, _) in files {
             append_tar_bytes(&mut builder, &format!("files/{rel}"), &bytes)?;
         }
         builder.finish()?;
@@ -392,6 +423,7 @@ fn pack_folder_snapshot(
     Ok(WorkspaceDeltaRef {
         revision: meta.hash.clone(),
         has_bundle: false,
+        has_index: false,
         source_node: source_node.to_string(),
         kind: "snapshot".into(),
         repo_url: None,
@@ -415,6 +447,7 @@ pub fn materialize_workspace_delta(
 
     let mut manifest: Option<WorkspaceManifest> = None;
     let mut patch_bytes: Option<Vec<u8>> = None;
+    let mut index_bytes: Option<Vec<u8>> = None;
     let mut bundle_bytes: Option<Vec<u8>> = None;
     let mut untracked: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut snapshot_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
@@ -441,6 +474,8 @@ pub fn materialize_workspace_delta(
             manifest = Some(serde_json::from_slice(&data)?);
         } else if path == Path::new("diff.patch") {
             patch_bytes = Some(data);
+        } else if path == Path::new("index.patch") {
+            index_bytes = Some(data);
         } else if path == Path::new("commits.bundle") {
             bundle_bytes = Some(data);
         } else if let Ok(rel) = path.strip_prefix("untracked") {
@@ -456,6 +491,9 @@ pub fn materialize_workspace_delta(
         || manifest.base_commit != delta.base_commit
         || manifest.has_patch != patch_bytes.is_some()
         || manifest.has_bundle != bundle_bytes.is_some()
+        || manifest.has_bundle != delta.has_bundle
+        || manifest.has_index != index_bytes.is_some()
+        || manifest.has_index != delta.has_index
     {
         bail!("workspace archive does not match the transfer manifest");
     }
@@ -471,7 +509,7 @@ pub fn materialize_workspace_delta(
                 if let Some(ref bundle) = bundle_bytes {
                     let tmp_b = store.temp_path();
                     if fs::write(&tmp_b, bundle).is_ok() {
-                        let _ = Command::new("git")
+                        let _ = checkout_command("git")
                             .arg("-C")
                             .arg(&repo_root)
                             .args(["fetch", &tmp_b.to_string_lossy()])
@@ -481,7 +519,7 @@ pub fn materialize_workspace_delta(
                 }
 
                 // Check whether the local repo contains `base_commit`
-                let has_commit = Command::new("git")
+                let has_commit = checkout_command("git")
                     .arg("-C")
                     .arg(&repo_root)
                     .args(["cat-file", "-e", &format!("{base_commit}^{{commit}}")])
@@ -493,7 +531,7 @@ pub fn materialize_workspace_delta(
                     if let Some(parent) = dest_dir.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    let wt = Command::new("git")
+                    let wt = checkout_command("git")
                         .arg("-C")
                         .arg(&repo_root)
                         .args([
@@ -506,32 +544,30 @@ pub fn materialize_workspace_delta(
                         .output()
                         .context("creating git worktree for workspace delta")?;
                     if wt.status.success() {
-                        if let Some(ref patch) = patch_bytes {
-                            if !patch.is_empty() {
-                                let tmp_patch = store.temp_path();
-                                fs::write(&tmp_patch, patch)?;
-                                let apply = Command::new("git")
-                                    .arg("-C")
-                                    .arg(dest_dir)
-                                    .args([
-                                        "apply",
-                                        "--binary",
-                                        "--whitespace=nowarn",
-                                        &tmp_patch.to_string_lossy(),
-                                    ])
-                                    .output();
-                                let _ = fs::remove_file(&tmp_patch);
-                                let out = apply.context("applying workspace patch")?;
-                                if !out.status.success() {
-                                    bail!(
-                                        "could not apply workspace patch: {}",
-                                        String::from_utf8_lossy(&out.stderr).trim()
-                                    );
+                        let apply = || -> Result<()> {
+                            if let Some(ref patch) = patch_bytes {
+                                transfer::apply(store, dest_dir, patch, false)?;
+                            }
+                            if let Some(ref patch) = index_bytes {
+                                transfer::apply(store, dest_dir, patch, true)?;
+                            }
+                            for (rel, data) in &untracked {
+                                write_new_entry(dest_dir, rel, data)?;
+                                #[cfg(unix)]
+                                if manifest.executables.iter().any(|p| Path::new(p) == rel) {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    fs::set_permissions(
+                                        dest_dir.join(rel),
+                                        fs::Permissions::from_mode(0o755),
+                                    )?;
                                 }
                             }
-                        }
-                        for (rel, data) in &untracked {
-                            write_new_entry(dest_dir, rel, data)?;
+                            Ok(())
+                        };
+                        // This worktree was just created above and is not in use yet.
+                        if let Err(error) = apply() {
+                            transfer::remove_incomplete(&repo_root, dest_dir);
+                            return Err(error);
                         }
                         let short_sha = &base_commit[..base_commit.len().min(8)];
                         return Ok(MaterializedWorkspace {
@@ -557,6 +593,9 @@ pub fn materialize_workspace_delta(
         )?;
         if let Some(ref patch) = patch_bytes {
             fs::write(dest_dir.join("diff.patch"), patch)?;
+        }
+        if let Some(ref patch) = index_bytes {
+            fs::write(dest_dir.join("index.patch"), patch)?;
         }
         for (rel, data) in &untracked {
             let target = dest_dir.join("untracked").join(rel);
@@ -588,6 +627,11 @@ pub fn materialize_workspace_delta(
     fs::create_dir_all(dest_dir)?;
     for (rel, data) in &snapshot_files {
         write_new_entry(dest_dir, rel, data)?;
+        #[cfg(unix)]
+        if manifest.executables.iter().any(|p| Path::new(p) == rel) {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dest_dir.join(rel), fs::Permissions::from_mode(0o755))?;
+        }
     }
     Ok(MaterializedWorkspace {
         path: dest_dir.to_path_buf(),
@@ -648,10 +692,45 @@ fn sanitize_rel_path(rel: &Path) -> Result<PathBuf> {
     Ok(clean)
 }
 
+/// Open every component relative to a pinned directory. A concurrent
+/// edit must not redirect a review or transfer through a symbolic link.
+fn open_regular_file(root: &Path, rel: &str) -> Result<File> {
+    let path = sanitize_rel_path(Path::new(rel))?;
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{self, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let mut parent = fs::open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
+        for part in path.parent().context("Invalid file")?.iter() {
+            parent = fs::openat(&parent, part, flags | OFlags::DIRECTORY, Mode::empty())?;
+        }
+        File::from(
+            fs::openat(
+                &parent,
+                path.file_name().context("Invalid file")?,
+                flags,
+                Mode::empty(),
+            )
+            .with_context(|| format!("Cannot read {rel}. Select a regular file."))?,
+        )
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if root.join(&path).canonicalize()? != root.canonicalize()?.join(&path) {
+            bail!("Select a regular file inside the workspace.");
+        }
+        File::open(root.join(&path))?
+    };
+    if !file.metadata()?.is_file() {
+        bail!("Select a regular file inside the workspace.");
+    }
+    Ok(file)
+}
+
 fn collect_files(
     root: &Path,
     dir: &Path,
-    out: &mut Vec<(String, Vec<u8>)>,
+    out: &mut Vec<(String, Vec<u8>, bool)>,
     total: &mut u64,
 ) -> Result<()> {
     for entry in fs::read_dir(dir)? {
@@ -669,21 +748,16 @@ fn collect_files(
             }
             collect_files(root, &path, out, total)?;
         } else if ft.is_file() {
-            let meta = entry.metadata()?;
-            if meta.len() > MAX_SINGLE_FILE_BYTES || *total + meta.len() > MAX_SNAPSHOT_TOTAL_BYTES
-            {
-                bail!(
-                    "folder snapshot exceeds transfer limits at {}",
-                    path.display()
-                );
+            let rel = path
+                .strip_prefix(root)?
+                .to_str()
+                .context("File path is not UTF-8")?;
+            let (bytes, executable) = transfer::read_new_file(root, rel)?;
+            *total += bytes.len() as u64;
+            if *total > MAX_SNAPSHOT_TOTAL_BYTES || out.len() >= 16_000 {
+                bail!("Folder snapshots support up to 25 MiB and 16,000 files.");
             }
-            if let Ok(rel) = path.strip_prefix(root) {
-                {
-                    let bytes = fs::read(&path)?;
-                    *total += bytes.len() as u64;
-                    out.push((rel.to_string_lossy().replace('\\', "/"), bytes));
-                }
-            }
+            out.push((rel.to_string(), bytes, executable));
         }
     }
     Ok(())
@@ -694,7 +768,12 @@ fn detect_git_root(dir: &Path) -> Option<PathBuf> {
 }
 
 fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+    let out = checkout_command("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -729,13 +808,48 @@ pub fn create_session_worktree(
     session_id: &str,
     branch_override: Option<&str>,
 ) -> Result<PathBuf> {
+    create_session_worktree_from(base_workspace, data_dir, session_id, branch_override, None)
+}
+
+pub fn create_session_worktree_from(
+    base_workspace: &Path,
+    data_dir: &Path,
+    session_id: &str,
+    branch_override: Option<&str>,
+    base: Option<&wisp_proto::work::WorktreeBase>,
+) -> Result<PathBuf> {
     let Some(git_root) = detect_git_root(base_workspace) else {
         bail!(
             "Isolation requires a Git checkout. Choose a repository or turn off Worktree to share this folder."
         );
     };
-    let head = git_stdout(&git_root, &["rev-parse", "HEAD"])
-        .ok_or_else(|| anyhow!("git repository has no HEAD commit yet"))?;
+    let head = if let Some(base) = base {
+        let name = &base.reference;
+        if !(name.starts_with("refs/heads/") || name.starts_with("refs/remotes/"))
+            || name.len() > 1024
+            || !checkout_command("git")
+                .arg("-C")
+                .arg(&git_root)
+                .args(["check-ref-format", name])
+                .output()?
+                .status
+                .success()
+        {
+            bail!("Choose a local or remote-tracking branch.");
+        }
+        let oid = git_stdout(
+            &git_root,
+            &["rev-parse", "--verify", &format!("{name}^{{commit}}")],
+        )
+        .ok_or_else(|| anyhow!("That branch is unavailable. Choose the starting branch again."))?;
+        if oid != base.revision {
+            bail!("The starting branch changed. Choose it again to review the new revision.");
+        }
+        oid
+    } else {
+        git_stdout(&git_root, &["rev-parse", "--verify", "HEAD"])
+            .ok_or_else(|| anyhow!("git repository has no HEAD commit yet"))?
+    };
 
     let wt_root = data_dir.join("worktrees");
     fs::create_dir_all(&wt_root)?;
@@ -753,12 +867,15 @@ pub fn create_session_worktree(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or_else(|| {
-            let short = &safe_sid[..safe_sid.len().min(14)];
+            // The suffix of a ULID carries entropy even for concurrent requests.
+            let short = &safe_sid[safe_sid.len().saturating_sub(14)..];
             format!("wisp/{short}")
         });
+    if branch_name.starts_with('-') || branch_name.len() > 1024 || branch_name.contains("@{") {
+        bail!("Choose a valid new branch name.");
+    }
 
-    // Try creating new branch at HEAD; if branch already exists, attach detached worktree at HEAD
-    let status = Command::new("git")
+    let status = checkout_command("git")
         .arg("-C")
         .arg(&git_root)
         .args([
@@ -773,30 +890,10 @@ pub fn create_session_worktree(
         .context("running git worktree add")?;
 
     if !status.status.success() {
-        if branch_override.is_some_and(|name| !name.trim().is_empty()) {
-            bail!(
-                "creating requested branch failed: {}",
-                String::from_utf8_lossy(&status.stderr).trim()
-            );
-        }
-        let fallback = Command::new("git")
-            .arg("-C")
-            .arg(&git_root)
-            .args([
-                "worktree",
-                "add",
-                "--detach",
-                &wt_path.to_string_lossy(),
-                &head,
-            ])
-            .output()
-            .context("running git worktree add --detach")?;
-        if !fallback.status.success() {
-            bail!(
-                "git worktree add failed: {}",
-                String::from_utf8_lossy(&fallback.stderr).trim()
-            );
-        }
+        bail!(
+            "Could not create worktree on {branch_name}: {}",
+            String::from_utf8_lossy(&status.stderr).trim()
+        );
     }
 
     Ok(wt_path)
@@ -875,7 +972,7 @@ pub fn inspect_workspace_diff_scoped(workspace: &Path, scope: &str) -> Result<Wo
 
     // Per-file numstat for tracked changes vs target
     let mut numstats: HashMap<String, (u32, u32)> = HashMap::new();
-    if let Ok(out) = Command::new("git")
+    if let Ok(out) = checkout_command("git")
         .arg("-C")
         .arg(&git_root)
         .args(["diff", &diff_target, "--numstat"])
@@ -901,7 +998,7 @@ pub fn inspect_workspace_diff_scoped(workspace: &Path, scope: &str) -> Result<Wo
 
     if normalized_scope == "branch" {
         let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
-        if let Ok(out) = Command::new("git")
+        if let Ok(out) = checkout_command("git")
             .arg("-C")
             .arg(&git_root)
             .args(["diff", &diff_target, "--name-status"])
@@ -940,7 +1037,7 @@ pub fn inspect_workspace_diff_scoped(workspace: &Path, scope: &str) -> Result<Wo
             }
         }
         // Include untracked working tree files as well so nothing is missed in branch view
-        if let Ok(out) = Command::new("git")
+        if let Ok(out) = checkout_command("git")
             .arg("-C")
             .arg(&git_root)
             .args(["ls-files", "--others", "--exclude-standard", "-z"])
@@ -969,7 +1066,7 @@ pub fn inspect_workspace_diff_scoped(workspace: &Path, scope: &str) -> Result<Wo
                 }
             }
         }
-    } else if let Ok(out) = Command::new("git")
+    } else if let Ok(out) = checkout_command("git")
         .arg("-C")
         .arg(&git_root)
         .args(["status", "--porcelain=v1", "-uall"])
@@ -1022,7 +1119,7 @@ pub fn inspect_workspace_diff_scoped(workspace: &Path, scope: &str) -> Result<Wo
     // Unified diff vs target (capped cleanly at 512 KB for snappy UI streaming)
     const MAX_DIFF_BYTES: usize = 512 * 1024;
     let mut diff = String::new();
-    if let Ok(out) = Command::new("git")
+    if let Ok(out) = checkout_command("git")
         .arg("-C")
         .arg(&git_root)
         .args(["diff", &diff_target])
@@ -1107,7 +1204,7 @@ pub fn push_workspace_branch(workspace: &Path) -> Result<WorkspacePushResult> {
         bail!("no git remote configured — add an 'origin' remote before pushing");
     };
 
-    let out = Command::new("git")
+    let out = checkout_command("git")
         .arg("-C")
         .arg(&git_root)
         .args(["push", "-u", &remote, "HEAD"])
@@ -1161,7 +1258,7 @@ pub fn create_workspace_pr(
     let git_root = detect_git_root(workspace)
         .ok_or_else(|| anyhow!("workspace '{}' is not a git repository", workspace.display()))?;
 
-    match Command::new("gh").arg("--version").output() {
+    match checkout_command("gh").arg("--version").output() {
         Ok(o) if o.status.success() => {}
         _ => {
             bail!(
@@ -1170,9 +1267,15 @@ pub fn create_workspace_pr(
         }
     }
 
-    let mut cmd = Command::new("gh");
-    cmd.current_dir(&git_root)
-        .args(["pr", "create", "--title", clean_title, "--body", body.unwrap_or("").trim()]);
+    let mut cmd = checkout_command("gh");
+    cmd.current_dir(&git_root).args([
+        "pr",
+        "create",
+        "--title",
+        clean_title,
+        "--body",
+        body.unwrap_or("").trim(),
+    ]);
     if draft {
         cmd.arg("--draft");
     }
@@ -1209,11 +1312,17 @@ pub fn list_workspace_files(workspace: &Path, query: Option<&str>) -> Result<Wor
     const MAX_FILES: usize = 200;
     let mut all_paths: Vec<String> = Vec::new();
 
-    if let Some(git_root) = detect_git_root(workspace) {
-        if let Ok(out) = Command::new("git")
+    if detect_git_root(workspace).is_some() {
+        if let Ok(out) = checkout_command("git")
             .arg("-C")
-            .arg(&git_root)
-            .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+            .arg(workspace)
+            .args([
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ])
             .output()
         {
             if out.status.success() {
@@ -1349,7 +1458,7 @@ pub fn commit_workspace_changes(
     let git_root = detect_git_root(workspace)
         .ok_or_else(|| anyhow!("workspace '{}' is not a git repository", workspace.display()))?;
 
-    let mut add = Command::new("git");
+    let mut add = checkout_command("git");
     add.arg("-C").arg(&git_root).arg("add");
     if paths.is_empty() {
         add.arg("-A");
@@ -1368,7 +1477,7 @@ pub fn commit_workspace_changes(
         );
     }
 
-    let mut commit = Command::new("git");
+    let mut commit = checkout_command("git");
     commit.arg("-C").arg(&git_root).args(["commit", "-m", msg]);
     // Ensure commits succeed cleanly even in fresh containers without global git user config
     if git_stdout(&git_root, &["config", "user.name"]).is_none() {
@@ -1415,7 +1524,7 @@ pub fn revert_workspace_changes(workspace: &Path, path: Option<&str>) -> Result<
         let rel = sanitize_rel_path(Path::new(raw_rel))?;
         let target = git_root.join(&rel);
         // Check if file is tracked in HEAD
-        let tracked = Command::new("git")
+        let tracked = checkout_command("git")
             .arg("-C")
             .arg(&git_root)
             .args(["ls-files", "--error-unmatch", "--", &rel.to_string_lossy()])
@@ -1423,12 +1532,12 @@ pub fn revert_workspace_changes(workspace: &Path, path: Option<&str>) -> Result<
             .map(|o| o.status.success())
             .unwrap_or(false);
         if tracked {
-            let _ = Command::new("git")
+            let _ = checkout_command("git")
                 .arg("-C")
                 .arg(&git_root)
                 .args(["reset", "HEAD", "--", &rel.to_string_lossy()])
                 .output();
-            let out = Command::new("git")
+            let out = checkout_command("git")
                 .arg("-C")
                 .arg(&git_root)
                 .args(["checkout", "HEAD", "--", &rel.to_string_lossy()])
@@ -1457,7 +1566,7 @@ pub fn revert_workspace_changes(workspace: &Path, path: Option<&str>) -> Result<
     }
 
     // Revert entire working tree to HEAD (tracked files)
-    let out = Command::new("git")
+    let out = checkout_command("git")
         .arg("-C")
         .arg(&git_root)
         .args(["reset", "--hard", "HEAD"])
@@ -1528,7 +1637,7 @@ pub fn apply_delta_to_workspace(
                     .lines()
                     .filter(|l| l.starts_with("diff --git "))
                     .count();
-                let apply = Command::new("git")
+                let apply = checkout_command("git")
                     .arg("-C")
                     .arg(&git_root)
                     .args([

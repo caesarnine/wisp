@@ -23,36 +23,168 @@ impl Supervisor {
         body: String,
         opts: EnvelopeOptions,
     ) -> Result<AgentEnvelope> {
-        let (thread_id, from_label, from_is_local, from_workspace) =
-            if let Some(row) = self.store.get_session(from_session_id)? {
-                (
-                    row.summary.thread_id.clone(),
-                    format!(
-                        "{}@{} ({})",
-                        row.summary.title, self.node_name, row.summary.driver
-                    ),
-                    row.summary.state != SessionState::Moved,
-                    Some(PathBuf::from(&row.summary.workspace_path)),
-                )
-            } else {
-                let remote = self
-                    .list_sessions()?
-                    .into_iter()
-                    .find(|s| s.session_id == from_session_id)
-                    .ok_or_else(|| anyhow!("sender session {from_session_id} not found"))?;
-                (
-                    remote.thread_id,
-                    format!("{}@{} ({})", remote.title, remote.owner_name, remote.driver),
-                    false,
-                    None,
-                )
-            };
+        self.dispatch_message(
+            from_session_id,
+            to_session_id,
+            body,
+            opts,
+            new_message_id(),
+            None,
+        )
+        .await
+    }
 
+    pub(super) async fn contact(
+        self: &Arc<Self>,
+        actor: &str,
+        sid: &str,
+        request: &str,
+        message: Option<wisp_proto::work::Contact>,
+    ) -> Result<Value> {
+        if !is_safe_id(request) || !is_safe_id(sid) {
+            bail!("Invalid question ID")
+        }
+        // An addressed draft is shared across paired clients. The same
+        // version must have one receipt even if a phone and a desktop submit
+        // it together. Independent questions remain private to each sender.
+        let shared = request.starts_with("address_");
+        if let Some(m) = &message {
+            match m.draft_version {
+                Some(v) if request != format!("address_{sid}_{}_{v}", m.generation) => {
+                    bail!("The addressed draft has changed. Review it before sending.")
+                }
+                None if shared => bail!("Addressed messages require a draft version."),
+                _ => {}
+            }
+        }
+        let sender = if shared { None } else { Some(actor) };
+        let id = format!(
+            "msg_{}",
+            blake3::hash(&serde_json::to_vec(&(sender, sid, request))?).to_hex()
+        );
+        let lock = self.session_wake_lock(&format!("contact:{sid}")).await;
+        let _guard = lock.lock().await;
+        let receipt = || -> Result<Option<Value>> {
+            Ok(self.store.outgoing_message(&id)?.map(|(status, env)| {
+                let error = self
+                    .store
+                    .work_value::<String>(&format!("outbox-error:{}", env.msg_id))
+                    .ok()
+                    .flatten();
+                json!({"msg_id":env.msg_id,"status":status,"message":error})
+            }))
+        };
+        if let Some(result) = receipt()? {
+            return Ok(result);
+        }
+        let Some(m) = message else {
+            return Ok(json!({"status":"unknown"}));
+        };
+        let source = self.local_work_session(sid)?;
+        if let Some(version) = m.draft_version {
+            let draft = self
+                .store
+                .work_value::<wisp_proto::work::Draft>(&format!("draft:{sid}"))?
+                .unwrap_or_default();
+            if draft.version != version
+                || !matches!(draft.address,Some(wisp_proto::work::DraftAddress::Session{session,node,from_agent:true,generation,patch})
+                if session==m.target_session && node==m.target_node && generation==m.target_generation && patch==m.attach_workspace)
+            {
+                bail!(
+                    "The draft or its addressee changed. Check the latest version before sending."
+                )
+            }
+        }
+        if source.generation != m.generation
+            || m.target_session == sid
+            || m.body.trim().is_empty()
+            || m.body.len() > 256 * 1024
+        {
+            bail!("Check the sender, recipient and message before sending")
+        }
+        let dest = self
+            .list_sessions()?
+            .into_iter()
+            .find(|s| s.session_id == m.target_session)
+            .context("Unknown destination. Pair the two hosts first.")?;
+        if dest.owner_node != m.target_node
+            || dest.generation != m.target_generation
+            || matches!(dest.state, SessionState::Moved | SessionState::Migrating)
+        {
+            bail!("The destination has changed. Check its current machine.")
+        }
+        if m.attach_workspace && m.revision.is_none() {
+            bail!("Review the current changes before attaching them")
+        }
+        let opts = EnvelopeOptions {
+            correlation_id: None,
+            attach_workspace: m.attach_workspace,
+            priority: if m.interrupt {
+                DeliveryPriority::Interrupt
+            } else {
+                DeliveryPriority::Normal
+            },
+        };
+        let result = self
+            .dispatch_message(
+                sid,
+                &m.target_session,
+                m.body.clone(),
+                opts,
+                id.clone(),
+                Some(&m),
+            )
+            .await;
+        // Consume the submitted route on the host. A phone can close before
+        // the UI receives our response. Leave any newer concurrent edit alone.
+        if result.is_ok() && m.draft_version.is_some() {
+            let source_lock = self.session_wake_lock(sid).await;
+            let _source_guard = source_lock.lock().await;
+            if self
+                .local_work_session(sid)
+                .is_ok_and(|s| s.generation == m.generation)
+            {
+                self.clear_acknowledged_draft(sid, m.draft_version)?;
+            }
+        }
+        if let Some(record) = receipt()? {
+            return Ok(record);
+        }
+        if let Err(error) = result {
+            return Ok(json!({"status":"failed","message":error.to_string()}));
+        }
+        Ok(json!({"status":"unknown"}))
+    }
+
+    async fn dispatch_message(
+        self: &Arc<Self>,
+        from_session_id: &str,
+        to_session_id: &str,
+        body: String,
+        opts: EnvelopeOptions,
+        id: String,
+        reviewed: Option<&wisp_proto::work::Contact>,
+    ) -> Result<AgentEnvelope> {
+        let source = self.local_work_session(from_session_id)?;
+        if body.trim().is_empty() || body.len() > 256 * 1024 || from_session_id == to_session_id {
+            bail!("Choose another agent and a message up to 256 KiB.")
+        }
+        let from_label = format!("{}@{} ({})", source.title, self.node_name, source.driver);
+        let thread_id = source.thread_id;
         let workspace_ref = if opts.attach_workspace {
-            let ws = from_workspace.ok_or_else(|| {
-                anyhow!("attach_workspace requires sender session to be hosted on this node")
-            })?;
-            Some(self.pack_local_workspace(&ws).await?)
+            let (delta, preview) = self.preview_attachment(from_session_id).await?;
+            if reviewed
+                .and_then(|m| m.revision.as_deref())
+                .is_some_and(|stamp| stamp != delta.blob_hash)
+            {
+                bail!("The patch changed. Review it again before sending.")
+            }
+            self.store
+                .edit_work(&format!("shared:{id}"), |v: &mut Value| {
+                    *v = preview;
+                    Ok(())
+                })?;
+            Some(delta)
         } else {
             None
         };
@@ -63,8 +195,20 @@ impl Supervisor {
             SessionOwner::Remote(peer_id) => peer_id.clone(),
         };
 
+        if let Some(m) = reviewed {
+            if target_endpoint != m.target_node
+                || !self.list_sessions()?.iter().any(|s| {
+                    s.session_id == to_session_id
+                        && s.owner_node == m.target_node
+                        && s.generation == m.target_generation
+                        && !matches!(s.state, SessionState::Moved | SessionState::Migrating)
+                })
+            {
+                bail!("The destination changed. Review the current host before sharing.")
+            }
+        }
         let envelope = AgentEnvelope {
-            msg_id: new_message_id(),
+            msg_id: id,
             thread_id,
             correlation_id: opts.correlation_id,
             from: ActorRef {
@@ -83,22 +227,36 @@ impl Supervisor {
             expires_at_ms: now_ms() + 24 * 60 * 60 * 1000,
         };
 
-        self.store
-            .record_outbox(&target_endpoint, Some(to_session_id), &envelope)?;
-        if from_is_local {
-            let (sent_ev, sent_sum) = self.store.append_event(
-                from_session_id,
-                EventKind::EnvelopeSent {
-                    envelope: envelope.clone(),
-                },
-                None,
-            )?;
-            self.emit_local(sent_ev, sent_sum);
-        }
-
+        // Packing a patch may take seconds. Re-check the source under the
+        // same lock used to save drafts, then release it before any delivery.
+        let (sent_ev, sent_sum) = {
+            let lock;
+            let _guard;
+            if let Some(m) = reviewed {
+                lock = self.session_wake_lock(from_session_id).await;
+                _guard = lock.lock().await;
+                if self.local_work_session(from_session_id)?.generation != m.generation {
+                    bail!("The sender moved. Confirm its current machine.")
+                }
+                if let Some(version) = m.draft_version {
+                    let current = self.store.work_value::<wisp_proto::work::Draft>(&format!(
+                        "draft:{from_session_id}"
+                    ))?;
+                    if current.is_none_or(|draft| draft.version != version) {
+                        bail!("The draft changed. Check the latest version before sharing.")
+                    }
+                }
+            }
+            self.store
+                .post_message(&target_endpoint, from_session_id, &envelope)?
+        };
+        self.emit_local(sent_ev, sent_sum);
         match target_owner {
             SessionOwner::Local => {
-                self.deliver_envelope(envelope.clone()).await?;
+                if let Err(err) = self.deliver_envelope(envelope.clone()).await {
+                    self.store.fail_outbox(&envelope.msg_id, &err.to_string())?;
+                    return Err(err);
+                }
                 self.store.mark_outbox_acked(&envelope.msg_id)?;
             }
             SessionOwner::Remote(peer_id) => {
@@ -113,6 +271,10 @@ impl Supervisor {
                 {
                     Ok(RpcResponse::Ok) => {
                         self.store.mark_outbox_acked(&envelope.msg_id)?;
+                    }
+                    Err(err) if err.is::<super::mesh::PeerRejected>() => {
+                        self.store.fail_outbox(&envelope.msg_id, &err.to_string())?;
+                        return Err(err);
                     }
                     Err(err) => {
                         warn!(
@@ -135,6 +297,11 @@ impl Supervisor {
         if !is_safe_id(&envelope.msg_id) {
             bail!("invalid envelope msg_id '{}'", envelope.msg_id);
         }
+        // A lost ACK can be retried after a move, expiry or the last
+        // permitted turn. Never charge another turn or wake an agent twice.
+        if self.store.has_received(&envelope)? {
+            return Ok(());
+        }
         let target_session = match &envelope.to {
             TargetRef::Session { session_id } => session_id.clone(),
             TargetRef::Role { .. } => bail!("role-based routing not yet implemented"),
@@ -150,14 +317,11 @@ impl Supervisor {
             bail!("handoff in progress");
         }
         if target.summary.state == SessionState::Moved {
-            if let Some(new_owner) = target.summary.moved_to_endpoint {
-                drop(receiving);
-                self.call_remote(&new_owner, RpcRequest::DeliverEnvelope { envelope })
-                    .await?;
-                return Ok(());
-            }
+            bail!("The destination moved. Confirm the new machine before sharing.");
         }
-
+        if envelope.body.trim().is_empty() || envelope.body.len() > 256 * 1024 {
+            bail!("Message content is empty or exceeds 256 KiB.");
+        }
         let existing_count = self.store.count_thread_envelopes(&envelope.thread_id)?;
         if envelope.hop_count > target.policy.max_hops
             || existing_count >= target.policy.max_thread_turns
@@ -180,18 +344,10 @@ impl Supervisor {
             bail!("thread budget reached for {}", envelope.thread_id);
         }
 
-        let is_new = self.store.enqueue_inbox(&target_session, &envelope)?;
-        if !is_new {
+        let Some((recv_ev, recv_sum)) = self.store.receive_message(&target_session, &envelope)?
+        else {
             return Ok(());
-        }
-
-        let (recv_ev, recv_sum) = self.store.append_event(
-            &target_session,
-            EventKind::EnvelopeReceived {
-                envelope: envelope.clone(),
-            },
-            None,
-        )?;
+        };
         self.emit_local(recv_ev, recv_sum);
 
         drop(receiving);
@@ -199,7 +355,11 @@ impl Supervisor {
             target.summary.state,
             SessionState::Cold | SessionState::Idle
         ) {
-            self.drain_inbox(&target_session).await?;
+            if let Err(err) = self.drain_inbox(&target_session).await {
+                // Acknowledged at the durable inbox. Delivery to the driver has
+                // its own receipt and is never repeated because the turn failed.
+                warn!(?err, "cannot start inbox turn");
+            }
         }
         Ok(())
     }
@@ -241,6 +401,12 @@ impl Supervisor {
                 .await
             {
                 Ok(mat) => {
+                    if let Err(err) = self
+                        .record_attachment(&row.summary, &envelope.msg_id, delta, &mat)
+                        .await
+                    {
+                        self.save_evidence(&envelope.msg_id, json!({"error":err.to_string()}))?;
+                    }
                     let note = format!(
                         "Workspace delta {} materialized at {} ({})",
                         &delta.blob_hash[..delta.blob_hash.len().min(12)],
@@ -262,8 +428,14 @@ impl Supervisor {
                     );
                 }
                 Err(err) => {
-                    warn!(session_id, ?err, "failed materializing attached workspace delta");
-                    ws_block = format!("\n[Warning: failed to fetch attached workspace blob: {err}]");
+                    self.save_evidence(&envelope.msg_id, json!({"error":err.to_string()}))?;
+                    warn!(
+                        session_id,
+                        ?err,
+                        "failed materializing attached workspace delta"
+                    );
+                    ws_block =
+                        format!("\n[Warning: failed to fetch attached workspace blob: {err}]");
                 }
             }
         }
@@ -301,5 +473,4 @@ impl Supervisor {
             }
         }
     }
-
 }

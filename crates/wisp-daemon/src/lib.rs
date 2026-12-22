@@ -125,7 +125,7 @@ async fn boot_daemon(config: &DaemonConfig, drivers: Arc<DriverRegistry>) -> Res
     supervisor.set_remote_auth(remote_auth.clone()).await;
     supervisor.set_local_http_url(format!("http://{local_addr}"));
     supervisor.set_http_port(local_addr.port());
-    if config.net_mode != NetMode::LocalOnly {
+    if matches!(config.net_mode, NetMode::N0 | NetMode::CustomRelay(_)) {
         supervisor.start_lan_discovery();
     }
 

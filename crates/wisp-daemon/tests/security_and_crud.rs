@@ -269,7 +269,21 @@ async fn cswsh_csrf_preview_scrubbing_artifact_confinement_logout_and_session_cr
 #[tokio::test]
 async fn session_model_and_effort_config_end_to_end() -> Result<()> {
     let tmp = TempDirGuard::new("model_effort_e2e")?;
-    let (base_url, sup) = spawn_test_node("cfg-node", tmp.path(), None, false).await?;
+    // A clean home has no model catalog. The driver correctly leaves it
+    // empty until the CLI reports models or the operator configures one.
+    let config_dir = tmp.path().join("codex");
+    std::fs::create_dir_all(&config_dir)?;
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "model = \"test-configured\"\n",
+    )?;
+    let mut drivers = wisp_drivers::DriverRegistry::default();
+    drivers.register(std::sync::Arc::new(wisp_drivers::codex::CodexDriver {
+        config_dir: Some(config_dir),
+        ..Default::default()
+    }));
+    let (base_url, sup) =
+        common::spawn_node_with_registry("cfg-node", tmp.path(), None, false, drivers).await?;
     let http = reqwest::Client::new();
 
     // 1. /api/info advertises per-driver model catalogs and effort levels
@@ -306,7 +320,12 @@ async fn session_model_and_effort_config_end_to_end() -> Result<()> {
         .iter()
         .find(|d| d.name == "codex")
         .expect("codex driver present");
-    assert!(!codex_drv.models.is_empty());
+    assert!(
+        codex_drv
+            .models
+            .iter()
+            .any(|m| m.id == "test-configured" && m.is_default)
+    );
     assert!(codex_drv.effort_levels.iter().any(|e| e == "high"));
     assert!(codex_drv.permission_modes.iter().any(|m| m == "auto"));
     assert!(codex_drv.permission_modes.iter().any(|m| m == "bypass"));

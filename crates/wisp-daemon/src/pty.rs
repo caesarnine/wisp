@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -18,7 +18,7 @@ pub fn spawn_workspace_pty(
     cols: u16,
     rows: u16,
 ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
-    spawn_pty_internal(workspace, None, cols, rows)
+    spawn_pty_internal(workspace, None, None, cols, rows).map(|(tx, rx, _)| (tx, rx))
 }
 
 /// Spawn a POSIX PTY executing a single allowlisted command (`<shell> -lc <command>`) so
@@ -29,15 +29,69 @@ pub fn spawn_command_pty(
     cols: u16,
     rows: u16,
 ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
-    spawn_pty_internal(workspace, Some(command_str), cols, rows)
+    spawn_pty_internal(workspace, Some(command_str), None, cols, rows).map(|(tx, rx, _)| (tx, rx))
+}
+
+/// The daemon must be able to stop a shell even when a large paste has
+/// filled the PTY's input buffer and the writer thread is blocked.
+pub(crate) struct PtyProcess {
+    pid: libc::pid_t,
+    master: File,
+    reaped: Arc<AtomicBool>,
+    stopping: AtomicBool,
+}
+
+impl PtyProcess {
+    pub(crate) fn stop(&self) {
+        if self.stopping.swap(true, Ordering::AcqRel) || self.reaped.load(Ordering::Acquire) {
+            return;
+        }
+        // Interactive shells start foreground programs in a new process
+        // group. Capture that group before the shell releases the terminal.
+        let fg = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        let pid = self.pid;
+        let foreground = fg > 1 && fg != pid && fg != unsafe { libc::getpgrp() };
+        let signal = move |sig| {
+            if foreground {
+                unsafe {
+                    libc::kill(-fg, sig);
+                }
+            }
+            signal_process_group(pid, sig);
+        };
+        signal(libc::SIGHUP);
+        let reaped = self.reaped.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            if !reaped.load(Ordering::Acquire) {
+                signal(libc::SIGKILL);
+            }
+        });
+    }
+}
+
+type SpawnedPty = (
+    mpsc::Sender<PtyFrame>,
+    mpsc::Receiver<PtyFrame>,
+    Arc<PtyProcess>,
+);
+
+pub(crate) const MANAGED_SIZE: (u16, u16) = (100, 28);
+
+/// An explicitly authorized program is launched directly. No implicit shell
+/// evaluation takes place for its arguments.
+pub(crate) fn spawn_managed_pty(workspace: &Path, argv: Option<&[String]>) -> Result<SpawnedPty> {
+    let (cols, rows) = MANAGED_SIZE;
+    spawn_pty_internal(workspace, None, argv, cols, rows)
 }
 
 fn spawn_pty_internal(
     workspace: &Path,
     command_str: Option<&str>,
+    argv: Option<&[String]>,
     cols: u16,
     rows: u16,
-) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+) -> Result<SpawnedPty> {
     let mut master_raw: libc::c_int = -1;
     let mut slave_raw: libc::c_int = -1;
     let mut ws = libc::winsize {
@@ -62,9 +116,17 @@ fn spawn_pty_internal(
 
     let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
     let slave_fd = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+    // A second long-lived shell must never inherit a sibling's terminal.
+    for fd in [master_raw, slave_raw] {
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(std::io::Error::last_os_error()).context("marking PTY close-on-exec");
+        }
+    }
 
     // Duplicate slave fd for stdin/stdout/stderr of the child process
-    let stdin_fd = slave_fd.try_clone().context("duplicating PTY slave stdin")?;
+    let stdin_fd = slave_fd
+        .try_clone()
+        .context("duplicating PTY slave stdin")?;
     let stdout_fd = slave_fd
         .try_clone()
         .context("duplicating PTY slave stdout")?;
@@ -90,7 +152,13 @@ fn spawn_pty_internal(
         std::env::current_dir().unwrap_or_else(|_| Path::new("/").to_path_buf())
     };
 
-    let mut cmd = Command::new(&shell);
+    let mut cmd = if let Some((program, args)) = argv.and_then(|a| a.split_first()) {
+        let mut command = Command::new(program);
+        command.args(args);
+        command
+    } else {
+        Command::new(&shell)
+    };
     if let Some(script) = command_str {
         cmd.args(["-lc", script]);
     }
@@ -116,7 +184,7 @@ fn spawn_pty_internal(
 
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("spawning interactive shell '{shell}'"))?;
+        .with_context(|| format!("starting terminal program {:?}", cmd.get_program()))?;
     let child_pid = child.id() as libc::pid_t;
     let reaped = Arc::new(AtomicBool::new(false));
 
@@ -124,8 +192,12 @@ fn spawn_pty_internal(
     drop(slave_fd);
 
     let reader_fd = master_fd.try_clone().context("duplicating PTY master")?;
-    let writer_fd = master_fd;
-    let resize_raw = writer_fd.as_raw_fd();
+    let process = Arc::new(PtyProcess {
+        pid: child_pid,
+        master: File::from(master_fd),
+        reaped: reaped.clone(),
+        stopping: AtomicBool::new(false),
+    });
 
     let (in_tx, mut in_rx) = mpsc::channel::<PtyFrame>(64);
     let (out_tx, out_rx) = mpsc::channel::<PtyFrame>(128);
@@ -162,7 +234,10 @@ fn spawn_pty_internal(
             signal_process_group(child_pid, libc::SIGKILL);
         }
 
-        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(0);
+        let code = child
+            .wait()
+            .map(|s| s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0)))
+            .unwrap_or(-1);
         reaped_read.store(true, Ordering::Release);
         if !receiver_closed {
             let _ = out_tx.blocking_send(PtyFrame::Exited { code });
@@ -171,9 +246,10 @@ fn spawn_pty_internal(
 
     // Writer thread: forwards input & TIOCSWINSZ resizes. On input channel drop, signals the
     // child's process group lock-free so the reader/reaper unblocks immediately (zero deadlock).
-    let reaped_write = Arc::clone(&reaped);
+    let writer_process = process.clone();
     std::thread::spawn(move || {
-        let mut writer = File::from(writer_fd);
+        let mut writer = &writer_process.master;
+        let resize_raw = writer.as_raw_fd();
         while let Some(frame) = in_rx.blocking_recv() {
             match frame {
                 PtyFrame::Input { data } => {
@@ -197,17 +273,10 @@ fn spawn_pty_internal(
                 _ => {}
             }
         }
-        drop(writer);
-        if !reaped_write.load(Ordering::Acquire) {
-            signal_process_group(child_pid, libc::SIGHUP);
-            std::thread::sleep(Duration::from_millis(60));
-            if !reaped_write.load(Ordering::Acquire) {
-                signal_process_group(child_pid, libc::SIGKILL);
-            }
-        }
+        writer_process.stop();
     });
 
-    Ok((in_tx, out_rx))
+    Ok((in_tx, out_rx, process))
 }
 
 fn signal_process_group(pid: libc::pid_t, sig: libc::c_int) {
@@ -226,8 +295,7 @@ mod tests {
     #[tokio::test]
     async fn disconnect_while_streaming_does_not_deadlock_and_reaps_child() -> Result<()> {
         let cwd = std::env::temp_dir();
-        let (in_tx, mut out_rx) =
-            spawn_command_pty(&cwd, "yes wisp_pty_stream_test", 80, 24)?;
+        let (in_tx, mut out_rx) = spawn_command_pty(&cwd, "yes wisp_pty_stream_test", 80, 24)?;
 
         // Wait until at least one output chunk arrives so the child is actively writing.
         let first = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await?;

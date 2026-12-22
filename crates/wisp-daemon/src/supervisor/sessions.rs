@@ -236,6 +236,7 @@ impl Supervisor {
             isolate_worktree,
             branch,
             parent_session_id,
+            None,
         )
         .await
     }
@@ -324,6 +325,7 @@ impl Supervisor {
             isolate_worktree,
             branch,
             None,
+            None,
         )
         .await
     }
@@ -344,7 +346,11 @@ impl Supervisor {
         isolate_worktree: bool,
         branch: Option<String>,
         parent_session_id: Option<SessionId>,
+        start: Option<wisp_proto::work::WorktreeBase>,
     ) -> Result<SessionSummary> {
+        if start.is_some() && (!isolate_worktree || workspace_delta.is_some()) {
+            bail!("A starting branch requires an isolated worktree.");
+        }
         if self.drivers.get(&driver_name).is_none() {
             bail!("unknown driver '{driver_name}'");
         }
@@ -371,13 +377,29 @@ impl Supervisor {
             }
             materialized_note = Some(mat.summary);
             mat.path
+        } else if workspace.path.trim().is_empty() {
+            if isolate_worktree || branch.as_ref().is_some_and(|b| !b.trim().is_empty()) {
+                bail!("Choose a Git checkout before requesting a worktree or branch");
+            }
+            let path = self
+                .data_dir
+                .join("scratch")
+                .join(ulid::Ulid::new().to_string());
+            std::fs::create_dir_all(&path).context("creating private scratch folder")?;
+            std::fs::canonicalize(path)?
         } else if isolate_worktree {
             let base = resolve_workspace_path(&workspace.path);
             let wt_tag = format!("wt_{}", ulid::Ulid::new().to_string().to_lowercase());
             let data_dir = self.data_dir.clone();
             let br = branch.clone();
             let wt = tokio::task::spawn_blocking(move || {
-                create_session_worktree(&base, &data_dir, &wt_tag, br.as_deref())
+                create_session_worktree_from(
+                    &base,
+                    &data_dir,
+                    &wt_tag,
+                    br.as_deref(),
+                    start.as_ref(),
+                )
             })
             .await??;
             materialized_note = Some(format!(
@@ -415,6 +437,20 @@ impl Supervisor {
             parent_session_id,
         )?;
         let tagged = self.tag_local(summary);
+        if isolate_worktree || workspace_delta.is_some() {
+            // Also remember the original checkout for future clean starts.
+            // The session itself is authoritative even if this hint cannot be stored.
+            if let Err(error) = self.remember_checkout(
+                &tagged.thread_id,
+                &tagged.workspace_path,
+                &resolve_workspace_path(&workspace.path)
+                    .display()
+                    .to_string(),
+                true,
+            ) {
+                warn!(?error, "could not remember original checkout");
+            }
+        }
         self.emit_local(created_ev, tagged.clone());
 
         if let Some(note) = materialized_note {
@@ -483,6 +519,7 @@ impl Supervisor {
             .get(&row.summary.driver)
             .ok_or_else(|| anyhow!("driver '{}' not registered", row.summary.driver))?;
 
+        let additional = self.additional_paths(&row.summary)?;
         let mcp = self.prepare_mcp_injection(session_id).await;
 
         let ctx = DriverStartContext {
@@ -496,7 +533,7 @@ impl Supervisor {
             mcp,
         };
 
-        let (handle, rx) = match driver.start(ctx).await {
+        let (handle, rx) = match driver.start_with_workspaces(ctx, additional).await {
             Ok(pair) => pair,
             Err(err) => {
                 self.cleanup_mcp_session(session_id).await;
@@ -766,6 +803,10 @@ impl Supervisor {
                         raw,
                     } => {
                         let failed = matches!(stop_reason.as_str(), "failed" | "error");
+                        let interrupted = matches!(
+                            stop_reason.as_str(),
+                            "interrupted" | "cancelled" | "canceled" | "aborted"
+                        );
                         if !failed
                             && let Some(snippet) = extract_summary_snippet(&turn_assistant_buf)
                         {
@@ -800,6 +841,11 @@ impl Supervisor {
                         let sup_drain = Arc::clone(&sup);
                         let sid_drain = session_id.clone();
                         tokio::spawn(async move {
+                            if !interrupted {
+                                if let Err(err) = sup_drain.start_next_prompt(&sid_drain).await {
+                                    warn!(session_id=%sid_drain,?err,"queued follow-up paused");
+                                }
+                            }
                             sup_drain.sync_driver_catalogs_if_changed().await;
                             if let Err(err) = sup_drain.drain_inbox(&sid_drain).await {
                                 warn!(session_id = %sid_drain, ?err, "inbox drain failed");
@@ -924,24 +970,32 @@ impl Supervisor {
                 // remote driver can access them on disk.
                 let mut remote_attachments = Vec::with_capacity(attachments.len());
                 for att in attachments {
-                    if let Ok(bytes) = self.blobs.read_bytes(&att.blob_hash) {
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                        if let Ok(RpcResponse::Blob { attachment }) = self
-                            .call_remote(
-                                &peer_id,
-                                RpcRequest::UploadBlob {
-                                    name: att.name.clone(),
-                                    mime: att.mime.clone(),
-                                    data_base64: b64,
-                                },
-                            )
-                            .await
-                        {
-                            remote_attachments.push(attachment);
-                            continue;
-                        }
+                    // A retried prompt may reference a file that already lives only on the
+                    // session owner. The owner validates every reference before acceptance.
+                    if !self.blobs.has(&att.blob_hash) {
+                        remote_attachments.push(att);
+                        continue;
                     }
-                    remote_attachments.push(att);
+                    self.validate_attachment(&att)?;
+                    let bytes = self.blobs.read_bytes(&att.blob_hash)?;
+                    let reply = self
+                        .call_remote(
+                            &peer_id,
+                            RpcRequest::UploadBlob {
+                                name: att.name,
+                                mime: att.mime,
+                                data_base64: base64::engine::general_purpose::STANDARD
+                                    .encode(bytes),
+                            },
+                        )
+                        .await?;
+                    let RpcResponse::Blob { attachment } = reply else {
+                        bail!("the remote host did not accept the file");
+                    };
+                    if attachment.blob_hash != att.blob_hash {
+                        bail!("the remote file does not match the upload");
+                    }
+                    remote_attachments.push(attachment);
                 }
                 match self
                     .call_remote(
@@ -984,24 +1038,29 @@ impl Supervisor {
     ) -> Result<EventRecord> {
         let lock = self.session_wake_lock(session_id).await;
         let _sending = lock.lock().await;
+        self.send_prompt_locked(session_id, text, mode, source_label, attachments)
+            .await
+    }
+
+    pub(super) async fn send_prompt_locked(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+        mode: PromptMode,
+        source_label: String,
+        attachments: Vec<BlobAttachment>,
+    ) -> Result<EventRecord> {
         let session = self.local_work_session(session_id)?;
+        let additional = self.additional_paths(&session)?;
         let was_cold = !self.actors.read().await.contains_key(session_id);
 
-        // Resolve local disk paths for any uploaded blob attachments so drivers can pass them
-        // natively as image blocks or localImage paths.
-        let mut attachment_paths: Vec<PathBuf> = Vec::with_capacity(attachments.len());
-        for att in &attachments {
-            if let Ok(path) = self.blobs.blob_path(&att.blob_hash) {
-                if path.is_file() {
-                    attachment_paths.push(path);
-                }
-            }
-        }
+        let (attachment_paths, file_context) =
+            self.prepare_attachments(&session.driver, &attachments)?;
 
         // Build Tier-2 checkpoint ONLY when cold-waking a session that has prior history
         // and no native session ID to resume — and build it BEFORE appending the new prompt
         // so the prompt isn't duplicated inside its own checkpoint.
-        let effective_prompt =
+        let mut effective_prompt =
             if was_cold && session.native_session_id.is_none() && session.last_seq > 1 {
                 let cp = self.build_tier2_checkpoint(session_id)?;
                 if cp.is_empty() {
@@ -1013,6 +1072,12 @@ impl Supervisor {
                 text.clone()
             };
 
+        // Keep host-specific paths out of the timeline and re-resolve them on retry.
+        if !additional.is_empty() {
+            effective_prompt.push_str(&format!("\n\n[Additional task folders on this host, subject to current tool permissions]\n{}",
+                serde_json::to_string(&additional)?));
+        }
+        effective_prompt.push_str(&file_context);
         let (prompt_ev, sum) = self.store.append_event(
             session_id,
             EventKind::PromptAccepted {
@@ -1047,7 +1112,9 @@ impl Supervisor {
             .await
         {
             error!(session_id, ?err, "driver send_turn failed");
-            self.record_failure(session_id, format!("Driver rejected turn: {err}"))?;
+            if mode != PromptMode::Steer {
+                self.record_failure(session_id, format!("Driver rejected turn: {err}"))?;
+            }
             return Err(err);
         }
 
@@ -1451,6 +1518,7 @@ impl Supervisor {
         }
         self.cleanup_mcp_session(session_id).await;
         let deleted = self.store.delete_session(session_id)?;
+        self.terminals.forget_session(session_id);
         drop(_wake_guard);
         self.wake_locks.lock().await.remove(session_id);
         if deleted {

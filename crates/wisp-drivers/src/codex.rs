@@ -374,6 +374,7 @@ struct PendingCodexApproval {
 type RpcWaiter = oneshot::Sender<std::result::Result<Value, String>>;
 
 struct CodexHandle {
+    additional: Vec<PathBuf>,
     stdin: Arc<Mutex<ChildStdin>>,
     child: Arc<Mutex<Child>>,
     thread_id: Arc<Mutex<Option<String>>>,
@@ -473,25 +474,25 @@ impl DriverHandle for CodexHandle {
         let input = Value::Array(input_items);
 
         if mode == PromptMode::Steer {
-            if let Some(expected_turn_id) = self.active_turn_id.lock().await.clone() {
+            // A turn/started notification can follow the turn/start reply.
+            // The reader needs this lock to consume it before it can dispatch
+            // the steer reply. Never hold the guard while awaiting that RPC.
+            let expected = self.active_turn_id.lock().await.clone();
+            if let Some(expected_turn_id) = expected {
                 let steer_params = json!({
                     "threadId": thread_id,
                     "expectedTurnId": expected_turn_id,
                     "input": input,
                 });
-                match self
-                    .call_rpc("turn/steer", steer_params, Duration::from_secs(15))
-                    .await
-                {
-                    Ok(_) => return Ok(()),
-                    Err(err) => {
-                        tracing::debug!(
-                            ?err,
-                            "codex turn/steer failed (turn may have completed); falling back to turn/start"
-                        );
-                    }
-                }
+                // The RPC may have reached the agent even if the response was
+                // lost. A second turn/start would run the instruction twice.
+                self.call_rpc("turn/steer", steer_params, Duration::from_secs(15))
+                    .await?;
+                return Ok(());
             }
+            anyhow::bail!(
+                "Turn ended before steering. Check the conversation before sending again."
+            );
         }
 
         let mut start_params = json!({
@@ -507,11 +508,16 @@ impl DriverHandle for CodexHandle {
             start_params["effort"] = Value::String(effort.clone());
         }
         if let Some(perm_mode) = self.active_permission_mode.lock().await.clone() {
-            if let Some((approval_policy, reviewer, _thread_sandbox, sandbox_policy)) =
+            if let Some((approval_policy, reviewer, _thread_sandbox, mut sandbox_policy)) =
                 map_codex_permission_mode(&perm_mode)
             {
                 start_params["approvalPolicy"] = Value::String(approval_policy.to_string());
                 start_params["approvalsReviewer"] = Value::String(reviewer.to_string());
+                // Preserve the selected permission mode, reviewer and
+                // network policy. Never broaden a plan/read-only turn.
+                if !self.additional.is_empty() && sandbox_policy["type"] == "workspaceWrite" {
+                    sandbox_policy["writableRoots"] = json!(self.additional);
+                }
                 start_params["sandboxPolicy"] = sandbox_policy;
             }
             if perm_mode.trim().eq_ignore_ascii_case("plan") {
@@ -881,6 +887,14 @@ impl AgentDriver for CodexDriver {
         &self,
         ctx: DriverStartContext,
     ) -> Result<(Box<dyn DriverHandle>, mpsc::Receiver<DriverEvent>)> {
+        self.start_with_workspaces(ctx, Vec::new()).await
+    }
+
+    async fn start_with_workspaces(
+        &self,
+        ctx: DriverStartContext,
+        additional: Vec<PathBuf>,
+    ) -> Result<(Box<dyn DriverHandle>, mpsc::Receiver<DriverEvent>)> {
         let bin = self.resolved_binary();
         let mut cmd = Command::new(&bin);
         cmd.current_dir(&ctx.workspace_path)
@@ -990,6 +1004,7 @@ impl AgentDriver for CodexDriver {
         let pending_manual_compact = Arc::new(AtomicBool::new(false));
         let intentional_shutdown = Arc::new(AtomicBool::new(false));
         let handle = CodexHandle {
+            additional,
             stdin: Arc::clone(&stdin),
             child: Arc::clone(&child),
             thread_id: Arc::clone(&thread_id),

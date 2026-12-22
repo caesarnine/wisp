@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod launch;
 mod preview;
 mod ws;
 
@@ -52,6 +53,10 @@ pub fn build_router(supervisor: Arc<Supervisor>) -> Router {
             get(api::get_driver_updates).post(api::check_driver_updates),
         )
         .route("/api/work", post(api::work))
+        .route(
+            "/api/launch-context",
+            post(launch::context).layer(axum::Extension(launch::Launches::default())),
+        )
         .route("/api/access/{id}", get(api::access).put(api::update_access))
         .route("/api/peers", get(api::list_peers))
         .route("/api/peers/{id}", delete(api::revoke_peer))

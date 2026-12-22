@@ -5,6 +5,10 @@ pub struct SupervisorRpc(pub Arc<Supervisor>);
 
 #[async_trait]
 impl RpcHandler for SupervisorRpc {
+    async fn check_loopback_port(&self, port: u16) -> Result<()> {
+        self.0.check_loopback_port(port).await
+    }
+
     async fn peer_access(&self, id: &str) -> wisp_proto::work::PeerAccess {
         self.0
             .access(id)
@@ -38,11 +42,10 @@ impl RpcHandler for SupervisorRpc {
 
     async fn open_local_pty(
         &self,
-        session_id: &str,
-        cols: u16,
-        rows: u16,
+        actor: &str,
+        req: &wisp_proto::wire::PtyOpenRequest,
     ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
-        self.0.open_local_pty(session_id, cols, rows).await
+        self.0.attach_terminal(actor, req).await
     }
 
     async fn open_local_setup_pty(
@@ -314,6 +317,7 @@ impl SupervisorRpc {
                                 isolate_worktree,
                                 branch,
                                 parent_session_id,
+                                None,
                             )
                             .await?,
                     }),
@@ -403,6 +407,14 @@ impl SupervisorRpc {
                             .await?,
                     }),
                     RpcRequest::DeliverEnvelope { envelope } => {
+                        if envelope.from.node != remote_id
+                            || envelope
+                                .workspace_ref
+                                .as_ref()
+                                .is_some_and(|delta| delta.source_node != remote_id)
+                        {
+                            bail!("The message and its attachment must come from the authenticated machine.");
+                        }
                         sup.deliver_envelope(envelope).await?;
                         Ok(RpcResponse::Ok)
                     }
@@ -413,6 +425,7 @@ impl SupervisorRpc {
                         attach_workspace,
                         priority,
                     } => {
+                        sup.local_work_session(&from_session_id)?;
                         sup.send_inter_agent_message_opts(
                             &from_session_id,
                             &to_session_id,

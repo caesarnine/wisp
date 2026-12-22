@@ -4605,6 +4605,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vt100"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb05cdd19ae8707bf6a0a269972c07e6358103a7079faec749dec318a5b3dc23"
+dependencies = [
+ "itoa",
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
+]
+
+[[package]]
 name = "vtparse"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5216,10 +5237,11 @@ dependencies = [
 
 [[package]]
 name = "wisp-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
+ "crossterm",
  "futures-util",
  "reqwest 0.12.28",
  "serde",
@@ -5237,7 +5259,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-daemon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5248,12 +5270,14 @@ dependencies = [
  "iroh",
  "libc",
  "reqwest 0.12.28",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.26.2",
  "tracing",
  "ulid",
+ "vt100",
  "wisp-drivers",
  "wisp-mcp",
  "wisp-net",
@@ -5264,7 +5288,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-drivers"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5279,7 +5303,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "reqwest 0.12.28",
@@ -5292,7 +5316,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-net"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5309,7 +5333,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -5321,7 +5345,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -5332,7 +5356,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-tui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5350,11 +5374,12 @@ dependencies = [
 
 [[package]]
 name = "wisp-workspace"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
  "flate2",
+ "rustix",
  "serde",
  "serde_json",
  "tar",

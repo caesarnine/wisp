@@ -23,10 +23,66 @@ pub mod wire {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
     pub enum PtyFrame {
-        Input { data: Vec<u8> },
-        Resize { cols: u16, rows: u16 },
-        Output { data: Vec<u8> },
-        Exited { code: i32 },
+        Input {
+            data: Vec<u8>,
+        },
+        Resize {
+            cols: u16,
+            rows: u16,
+        },
+        Output {
+            data: Vec<u8>,
+        },
+        /// Only sent for an explicitly addressed persistent terminal.
+        Control {
+            writable: bool,
+        },
+        Exited {
+            code: i32,
+        },
+    }
+
+    /// The web transports send text, but PTY reads and replay pages can split
+    /// a UTF-8 character at any byte. Keep the incomplete suffix per viewer.
+    #[derive(Default)]
+    pub struct PtyText(Vec<u8>);
+
+    impl PtyText {
+        pub fn decode(&mut self, data: &[u8]) -> String {
+            self.0.extend_from_slice(data);
+            let mut input = self.0.as_slice();
+            let mut text = String::with_capacity(input.len());
+            while !input.is_empty() {
+                match std::str::from_utf8(input) {
+                    Ok(valid) => {
+                        text.push_str(valid);
+                        input = &[];
+                    }
+                    Err(error) => {
+                        let (valid, tail) = input.split_at(error.valid_up_to());
+                        text.push_str(std::str::from_utf8(valid).unwrap());
+                        input = tail;
+                        let Some(n) = error.error_len() else { break };
+                        text.push(char::REPLACEMENT_CHARACTER);
+                        input = &input[n..];
+                    }
+                }
+            }
+            self.0.drain(..self.0.len() - input.len());
+            text
+        }
+    }
+
+    #[test]
+    fn terminal_text_across_frames() {
+        let mut decoder = PtyText::default();
+        let text: String = "→ café 🦀"
+            .as_bytes()
+            .chunks(1)
+            .map(|chunk| decoder.decode(chunk))
+            .collect();
+        assert_eq!(text, "→ café 🦀");
+        assert_eq!(decoder.decode(b"a\xffb"), "a�b");
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,10 +109,17 @@ pub mod wire {
         Error { message: String },
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Debug, Default, Clone, Serialize, Deserialize)]
     pub struct PtyOpenRequest {
         #[serde(default)]
         pub session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub terminal_id: Option<String>,
+        /// Identifies a tab across a reload. Never grants a permission.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub view_id: Option<String>,
+        #[serde(default)]
+        pub take_control: bool,
         #[serde(default)]
         pub setup_driver: Option<String>,
         #[serde(default)]
@@ -254,6 +317,8 @@ pub struct WorkspaceDeltaRef {
     #[serde(default)]
     pub has_bundle: bool,
     #[serde(default)]
+    pub has_index: bool,
+    #[serde(default)]
     pub source_node: EndpointId,
     #[serde(default)]
     pub kind: String, // "git_delta" | "snapshot"
@@ -274,6 +339,10 @@ pub struct BlobAttachment {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionPolicy {
+    /// Require a matching, unused reply to a question sent by this session.
+    /// Operator prompts are independent of the agent inbox.
+    #[serde(default)]
+    pub replies_only: bool,
     #[serde(default)]
     pub auto_approve_safe_tools: bool,
     #[serde(default = "default_max_thread_turns")]
@@ -302,6 +371,7 @@ fn default_idle_hibernate_secs() -> u64 {
 impl Default for SessionPolicy {
     fn default() -> Self {
         Self {
+            replies_only: false,
             auto_approve_safe_tools: false,
             max_thread_turns: default_max_thread_turns(),
             max_hops: default_max_hops(),
@@ -1053,6 +1123,12 @@ pub struct NativeStateRef {
 /// Complete durable payload streamed over Iroh when moving a session between nodes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MigrationBundle {
+    #[serde(default)]
+    pub scratch: bool,
+    #[serde(default)]
+    pub source_key: Option<String>,
+    #[serde(default)]
+    pub draft: Option<work::Draft>,
     #[serde(default)]
     pub task: Option<work::Task>,
     #[serde(default)]

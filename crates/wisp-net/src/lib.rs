@@ -33,11 +33,17 @@ pub enum NetMode {
     LocalOnly,
     /// Custom self-hosted Iroh relay URL alongside N0 address lookup.
     CustomRelay(String),
+    /// Use only a self-hosted relay and explicit addresses. No public discovery.
+    PrivateRelay(String),
 }
 
 /// Application callback implemented by `wisp-daemon` to serve incoming Iroh RPCs and PTYs.
 #[async_trait]
 pub trait RpcHandler: Send + Sync + 'static {
+    async fn check_loopback_port(&self, _port: u16) -> Result<()> {
+        Ok(())
+    }
+
     async fn handle_rpc(&self, remote_id: String, req: RpcRequest) -> RpcResponse;
     async fn authorize_subscriber(&self, remote_id: &str) -> bool;
 
@@ -64,9 +70,8 @@ pub trait RpcHandler: Send + Sync + 'static {
 
     async fn open_local_pty(
         &self,
-        _session_id: &str,
-        _cols: u16,
-        _rows: u16,
+        _actor: &str,
+        _request: &PtyOpenRequest,
     ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
         bail!("interactive PTY is not enabled on this node")
     }
@@ -369,16 +374,26 @@ impl ProtocolHandler for WispTunnelProtocol {
                 Ok(pair) => pair,
                 Err(_) => break,
             };
+            let handler = self.handler.clone();
+            let actor = remote_id.clone();
             tokio::spawn(async move {
                 let req: TunnelRequest = match read_frame(&mut recv).await {
                     Ok(r) => r,
                     Err(_) => return,
                 };
-                if req.port == 0 {
+                // A cached connection can outlive a grant. Recheck on every stream.
+                if req.port == 0
+                    || !handler
+                        .authorize_peer_role(&actor)
+                        .await
+                        .is_some_and(PeerRole::can_open_tunnel)
+                    || !handler.peer_access(&actor).await.tunnel
+                    || handler.check_loopback_port(req.port).await.is_err()
+                {
                     let _ = write_frame(
                         &mut send,
                         &TunnelResponse::Error {
-                            message: "invalid port 0".into(),
+                            message: "Port reserved or access withdrawn".into(),
                         },
                     )
                     .await;
@@ -490,9 +505,7 @@ impl ProtocolHandler for WispPtyProtocol {
                         .open_local_setup_pty(&remote_for_task, drv, act, req.cols, req.rows)
                         .await
                 } else {
-                    handler
-                        .open_local_pty(&req.session_id, req.cols, req.rows)
-                        .await
+                    handler.open_local_pty(&remote_for_task, &req).await
                 };
                 let (pty_tx, mut pty_rx) = match pty_res {
                     Ok(pair) => pair,
@@ -568,12 +581,17 @@ impl NetNode {
                 .bind()
                 .await
                 .context("binding iroh Minimal endpoint")?,
-            NetMode::CustomRelay(url_str) => {
+            NetMode::CustomRelay(url_str) | NetMode::PrivateRelay(url_str) => {
                 let relay_url: RelayUrl = url_str
                     .parse()
                     .with_context(|| format!("invalid custom relay URL '{url_str}'"))?;
                 let relay_map = RelayMap::from(relay_url);
-                Endpoint::builder(presets::N0)
+                let endpoint = if matches!(mode, NetMode::PrivateRelay(_)) {
+                    Endpoint::builder(presets::Minimal)
+                } else {
+                    Endpoint::builder(presets::N0)
+                };
+                endpoint
                     .relay_mode(RelayMode::Custom(relay_map))
                     .secret_key(secret_key)
                     .bind()
@@ -927,6 +945,9 @@ impl NetNode {
             endpoint_id,
             addr_json,
             PtyOpenRequest {
+                terminal_id: None,
+                view_id: None,
+                take_control: false,
                 session_id: session_id.to_string(),
                 setup_driver: None,
                 setup_action: None,
@@ -951,6 +972,9 @@ impl NetNode {
             endpoint_id,
             addr_json,
             PtyOpenRequest {
+                terminal_id: None,
+                view_id: None,
+                take_control: false,
                 session_id: String::new(),
                 setup_driver: Some(driver.to_string()),
                 setup_action: Some(action.to_string()),
@@ -961,7 +985,7 @@ impl NetNode {
         .await
     }
 
-    async fn open_remote_pty_req(
+    pub async fn open_remote_pty_req(
         &self,
         endpoint_id: &str,
         addr_json: Option<&str>,

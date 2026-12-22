@@ -192,6 +192,9 @@ async fn proxy_preview_impl(
                 | "transfer-encoding"
                 | "connection"
                 | "x-frame-options"
+                | "set-cookie"
+                | "clear-site-data"
+                | "service-worker-allowed"
                 | "content-security-policy"
         ) {
             continue;
@@ -215,7 +218,14 @@ async fn proxy_preview_impl(
         }
     }
 
+    // A proxied app must not inherit Wisp's origin, cookies or storage,
+    // including when the preview URL is opened as its own document.
     response
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "sandbox allow-scripts allow-forms",
+        )
+        .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(payload))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

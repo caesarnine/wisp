@@ -50,6 +50,9 @@ struct DaemonArgs {
     /// Optional self-hosted Iroh relay URL (overrides default n0 public relays).
     #[arg(long, env = "WISP_RELAY_URL")]
     relay_url: Option<String>,
+    /// Use only this self-hosted relay and explicit addresses. Disables public and LAN discovery.
+    #[arg(long, env = "WISP_PRIVATE_RELAY_URL", conflicts_with_all=["relay_url","local_only"])]
+    private_relay_url: Option<String>,
     /// Optional static access token for remote/mobile clients.
     #[arg(long, env = "WISP_AUTH_TOKEN")]
     auth_token: Option<String>,
@@ -70,6 +73,7 @@ impl Default for DaemonArgs {
             node_name: None,
             local_only: false,
             relay_url: std::env::var("WISP_RELAY_URL").ok(),
+            private_relay_url: std::env::var("WISP_PRIVATE_RELAY_URL").ok(),
             auth_token: std::env::var("WISP_AUTH_TOKEN").ok(),
             public_url: std::env::var("WISP_PUBLIC_URL").ok(),
             require_auth: false,
@@ -97,6 +101,8 @@ impl DaemonArgs {
         }
         if self.local_only {
             cfg.net_mode = NetMode::LocalOnly;
+        } else if let Some(url) = self.private_relay_url {
+            cfg.net_mode = NetMode::PrivateRelay(url);
         } else if let Some(url) = self.relay_url.filter(|s| !s.trim().is_empty()) {
             cfg.net_mode = NetMode::CustomRelay(url);
         }
@@ -212,7 +218,7 @@ enum Commands {
         /// Approve an incoming LAN pairing request by its 6-digit code.
         #[arg(long)]
         approve: Option<String>,
-        /// Generate a compact zero-knowledge browser Iroh link (`https://app.wisp.binal.pub/#join=wisp2_...`).
+        /// Print a single-use browser link and a QR code when the terminal can fit it.
         #[arg(long)]
         web: bool,
         /// Peer role to grant (`owner`, `client`, or `viewer`). Defaults to `client` with `--web`, `owner` otherwise.
@@ -434,7 +440,7 @@ async fn main() -> Result<()> {
                 );
                 println!("Web UI: {local_ui_url}");
                 if !no_open {
-                    onboarding::open_in_browser(&local_ui_url);
+                    onboarding::open_local_ui(&probe_client, &local_ui_url).await;
                 }
                 return Ok(());
             }
@@ -448,7 +454,7 @@ async fn main() -> Result<()> {
                     for _ in 0..40 {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         if wait_client.probe_info(None).await.is_some() {
-                            onboarding::open_in_browser(&open_url);
+                            onboarding::open_local_ui(&wait_client, &open_url).await;
                             break;
                         }
                     }

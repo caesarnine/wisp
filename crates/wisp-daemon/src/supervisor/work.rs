@@ -23,6 +23,11 @@ impl Supervisor {
             })?;
         // RPCs consult policy on each request. Only existing streaming connections
         // need invalidating, and only when their permission is withdrawn.
+        if old.terminal && !access.terminal {
+            self.terminals.forget_peer(peer, false);
+        } else if old.commands && !access.commands {
+            self.terminals.forget_peer(peer, true);
+        }
         if (old.workspace && !access.workspace)
             || (old.tunnel && !access.tunnel)
             || (old.terminal && !access.terminal)
@@ -86,8 +91,155 @@ impl Supervisor {
 
     pub(super) async fn work_local(self: &Arc<Self>, actor: &str, action: WorkOp) -> Result<Value> {
         match action {
+            WorkOp::Discussion {
+                checkout_id,
+                command,
+            } => self.discussion(actor, None, &checkout_id, command).await,
+            WorkOp::ReviewAgent {
+                checkout_id,
+                session_id,
+                command,
+            } => {
+                self.peer_review(actor, &checkout_id, &session_id, command)
+                    .await
+            }
+            WorkOp::Exchange { session_id, msg_id } => {
+                self.inspect_exchange(actor, &session_id, &msg_id).await
+            }
+            WorkOp::AttachmentPreview { session_id } => {
+                Ok(self.preview_attachment(&session_id).await?.1)
+            }
+            WorkOp::InboxPolicy {
+                session_id,
+                generation,
+                expected,
+                replies_only,
+            } => {
+                let lock = self.session_wake_lock(&session_id).await;
+                let _guard = lock.lock().await;
+                self.store
+                    .inbox_policy(&session_id, generation, expected, replies_only)?;
+                Ok(json!({"replies_only":replies_only}))
+            }
+            WorkOp::Contact {
+                session_id,
+                request_id,
+                message,
+            } => self.contact(actor, &session_id, &request_id, message).await,
+            WorkOp::SearchMessages { query, before } => {
+                let store = self.store.clone();
+                tokio::task::spawn_blocking(move || store.search_messages(&query, before)).await?
+            }
+            WorkOp::Launch { request_id, plan } => self.launch(actor, &request_id, plan).await,
+            WorkOp::AgentWorkspaces {
+                session_id,
+                generation,
+                expected,
+                checkout_ids,
+                share_writes,
+            } => {
+                self.set_agent_workspaces(
+                    &session_id,
+                    generation,
+                    expected,
+                    checkout_ids,
+                    share_writes,
+                )
+                .await
+            }
+            WorkOp::Handoff { command } => self.handoff(actor, command).await,
+            WorkOp::MoveStatus {
+                session_id,
+                target,
+                generation,
+            } => {
+                let lock = self.session_wake_lock(&session_id).await;
+                let Ok(_guard) = lock.try_lock() else {
+                    return Ok(json!({"status":"running"}));
+                };
+                let row = self
+                    .store
+                    .get_session(&session_id)?
+                    .context("Source session no longer available")?;
+                let status = match row.summary {
+                    s if s.state == SessionState::Moved
+                        && s.generation == generation.saturating_add(1)
+                        && s.moved_to_endpoint.as_deref() == Some(&target) =>
+                    {
+                        "complete"
+                    }
+                    s if s.generation != generation => "unknown",
+                    s if s.state == SessionState::Migrating => "pending",
+                    _ => "original",
+                };
+                Ok(json!({"status":status}))
+            }
+            WorkOp::MoveConfirmed {
+                session_id,
+                target,
+                workspace,
+                confirmation,
+            } => {
+                // Keep the durable move running if the browser goes away.
+                let sup = Arc::clone(self);
+                let ack = tokio::spawn(async move {
+                    sup.move_session_checked(&session_id, &target, workspace, Some(&confirmation))
+                        .await
+                })
+                .await??;
+                Ok(json!(ack))
+            }
+            WorkOp::Draft { id, scope, value } => self.sync_draft(&id, scope, value).await,
+            WorkOp::Prompt {
+                session_id,
+                command,
+            } => self.prompt_action(actor, &session_id, command).await,
+            WorkOp::Check {
+                checkout_id,
+                command,
+            } => self.check(actor, &checkout_id, command).await,
+            WorkOp::Git {
+                checkout_id,
+                command,
+            } => self.git(&checkout_id, command).await,
+            WorkOp::File {
+                checkout_id,
+                command,
+            } => {
+                let checkout = self.checkout(&checkout_id)?;
+                let lock = self
+                    .session_wake_lock(&format!("files:{}", checkout.path))
+                    .await;
+                let _guard = lock.lock().await;
+                tokio::task::spawn_blocking(move || {
+                    super::files::operate(Path::new(&checkout.path), command)
+                })
+                .await?
+            }
+            WorkOp::Terminal { command } => self.terminal_command(actor, command).await,
+            WorkOp::SaveProjects { projects } => self.save_projects(projects),
+            WorkOp::Folders { path, hidden } => {
+                tokio::task::spawn_blocking(move || super::checkouts::browse(path, hidden)).await?
+            }
+            WorkOp::Attach {
+                thread_id,
+                path,
+                isolated,
+                branch,
+                base,
+            } => {
+                self.attach_checkout(thread_id, path, isolated, branch, base)
+                    .await
+            }
+            WorkOp::Detach { checkout_id } => {
+                let lock = self.session_wake_lock("workspace-links").await;
+                let _guard = lock.lock().await;
+                self.detach_checkout(&checkout_id)
+            }
             WorkOp::Describe => Ok(json!({
                 "node": self.node_name, "endpoint_id": self.node_id, "profile": self.machine_profile()?,
+                "restricted_inboxes":self.store.restricted_inboxes()?,
+                "can_message":self.access(actor)?.prompt && (actor==self.node_id || self.store.get_peer_role(actor)?.is_some_and(|r|r.can_mutate())),
                 "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
                 "can_run":self.access(actor)?.commands && (actor==self.node_id || self.store.get_peer_role(actor)?.is_some_and(|r|r.can_mutate()))
             })),
@@ -113,13 +265,45 @@ impl Supervisor {
             WorkOp::Overview => {
                 let mut tasks = HashMap::new();
                 let mut reviews = HashMap::new();
-                for s in self.list_local_sessions()? {
+                let sessions = self.list_local_sessions()?;
+                let access = self.access(actor)?;
+                let read_only = actor != self.node_id
+                    && !self
+                        .store
+                        .get_peer_role(actor)?
+                        .is_some_and(|r| r.can_mutate());
+                let checkouts = self.checkouts(&sessions)?;
+                let agent_workspaces = self.agent_workspaces(&sessions)?;
+                let mut issues = Vec::new();
+                if access.workspace {
+                    for w in checkouts.values().filter(|w| !w.detached) {
+                        self.check_issues(&w.id, &mut issues)?;
+                        self.ci_issues(&w.id, &mut issues)?;
+                    }
+                }
+                let keys: HashMap<_, _> = checkouts
+                    .iter()
+                    .map(|(id, ws)| (id, self.source_key(&ws.source)))
+                    .collect();
+                let destinations = if access.workspace && !read_only {
+                    self.store
+                        .work_value::<HashMap<String, String>>("destinations")?
+                        .unwrap_or_default()
+                } else {
+                    HashMap::new()
+                };
+                let scratch: Vec<_> = sessions
+                    .iter()
+                    .filter(|s| self.is_scratch(&s.workspace_path))
+                    .map(|s| &s.session_id)
+                    .collect();
+                for s in &sessions {
                     if let Some(task) = self
                         .store
                         .work_value::<Task>(&format!("task:{}", s.thread_id))?
                     {
                         if task.anchor == s.session_id {
-                            tasks.insert(s.thread_id, task);
+                            tasks.insert(&s.thread_id, task);
                         }
                     }
                     if let Some(list) = self
@@ -127,7 +311,7 @@ impl Supervisor {
                         .work_value::<Vec<Review>>(&format!("reviews:{}", s.session_id))?
                     {
                         if !list.is_empty() {
-                            reviews.insert(s.session_id, list);
+                            reviews.insert(&s.session_id, list);
                         }
                     }
                 }
@@ -140,6 +324,14 @@ impl Supervisor {
                     .collect();
                 Ok(
                     json!({"tasks":tasks,"reviews":reviews,"profile":self.machine_profile()?,
+                    "suggestions":self.store.workspace_suggestions()?,
+                    "issues":issues,"interrupted":self.store.interrupted_turns()?,
+                    "can_capture":!read_only && access.workspace && access.commands && access.tunnel && super::preview::browser().is_some(),
+                    "can_terminal":self.can_terminal(actor),
+                    "terminals":if self.can_terminal(actor) { self.terminals.list(None, None) } else { vec![] },
+                    "work_version":12,"restricted_inboxes":self.store.restricted_inboxes()?,"agent_workspaces":agent_workspaces,"source_keys":keys,"destinations":destinations,"access":access,"read_only":read_only,
+                    "checkouts":checkouts,"scratch":scratch,"projects":self.projects()?,
+                    "launch_path":super::checkouts::launch_path(),
                     "os":std::env::consts::OS,"arch":std::env::consts::ARCH,
                     "node_id":self.node_id,"name":self.node_name,"runs":runs,
                     "can_run":self.access(actor)?.commands && (actor==self.node_id || self.store.get_peer_role(actor)?.is_some_and(|r|r.can_mutate()))}),
@@ -152,23 +344,30 @@ impl Supervisor {
                 let lock = self.session_wake_lock(&session_id).await;
                 let _guard = lock.lock().await;
                 let row = self.local_work_session(&session_id)?;
-                if row.parent_session_id.as_ref().is_some_and(|parent| {
-                    self.list_sessions().is_ok_and(|all| {
-                        all.iter()
-                            .any(|s| &s.session_id == parent && s.thread_id == row.thread_id)
-                    })
-                }) {
-                    bail!("edit task notes through the root session");
-                }
                 if serde_json::to_vec(&task)?.len() > 32768 {
                     bail!("task notes exceed 32 KiB");
                 }
-                task.anchor = session_id;
+                task.title = task.title.trim().to_owned();
+                task.project = task.project.trim().to_owned();
+                if task.project.is_empty() {
+                    task.project_id = None;
+                }
+                task.anchor = session_id.clone();
                 let saved = self.store.edit_work(
                     &format!("task:{}", row.thread_id),
                     |prev: &mut Task| {
+                        // A missing parent can be remote or temporarily offline.
+                        // Its absence never promotes a child to task owner.
+                        if (!prev.anchor.is_empty() && prev.anchor != session_id)
+                            || (prev.anchor.is_empty() && row.parent_session_id.is_some())
+                        {
+                            bail!("Reconnect the original task owner to edit this brief.");
+                        }
                         if prev.revision != task.revision {
                             bail!("task changed on another client. Reload before saving.");
+                        }
+                        if task.project_id.is_none() && task.project == prev.project {
+                            task.project_id = prev.project_id.clone();
                         }
                         task.revision += 1;
                         task.updated_at_ms = now_ms();
@@ -351,7 +550,7 @@ impl Supervisor {
         let run_id = id.clone();
         tokio::spawn(async move {
             let mut stop = sup.subscribe_shutdown();
-            let output = execute(&mut cmd, rx, &mut stop)
+            let output = execute(&mut cmd, rx, &mut stop, None, Some(300))
                 .await
                 .unwrap_or_else(|e| json!({"error":e.to_string()}));
             let is_error = output["exit_code"] != 0;
@@ -373,20 +572,49 @@ impl Supervisor {
     }
 }
 
+#[derive(Default, Clone)]
+pub(super) struct LiveLog(Arc<std::sync::Mutex<[Vec<u8>; 2]>>);
+impl LiveLog {
+    pub(super) fn snapshot(&self) -> Value {
+        let data = self.0.lock().unwrap();
+        json!({"stdout":String::from_utf8_lossy(&data[0]),"stderr":String::from_utf8_lossy(&data[1])})
+    }
+}
+
 async fn capture(
     mut pipe: impl tokio::io::AsyncRead + Unpin,
     output: &mut Vec<u8>,
+    log: Option<&LiveLog>,
+    stream: usize,
 ) -> std::io::Result<()> {
-    (&mut pipe).take(65537).read_to_end(output).await?;
-    // Drain excess bytes so a verbose child cannot block on a full pipe.
-    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    let mut buf = [0; 8192];
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = 65537usize.saturating_sub(output.len());
+        if remaining > 0 {
+            output.extend_from_slice(&buf[..n.min(remaining)]);
+        }
+        if let Some(view) = log {
+            let mut guard = view.0.lock().unwrap();
+            let tail = &mut guard[stream];
+            tail.extend_from_slice(&buf[..n]);
+            if tail.len() > 65536 {
+                tail.drain(..16384);
+            }
+        }
+    }
     Ok(())
 }
 
-async fn execute(
+pub(super) async fn execute(
     cmd: &mut tokio::process::Command,
     cancel: tokio::sync::oneshot::Receiver<()>,
     stop: &mut watch::Receiver<bool>,
+    log: Option<LiveLog>,
+    timeout: Option<u64>,
 ) -> Result<Value> {
     let mut child = cmd.spawn()?;
     let stdout = child.stdout.take().context("stdout unavailable")?;
@@ -394,11 +622,12 @@ async fn execute(
     let (mut out, mut err) = (vec![], vec![]);
     #[cfg(unix)]
     let pid = child.id();
+    let mut reason = None;
     let result = tokio::select! {
-        r=async {tokio::try_join!(capture(stdout,&mut out),capture(stderr,&mut err),child.wait())}=>Some(r?),
-        _=cancel=>None,
-        _=stop.changed()=>None,
-        _=tokio::time::sleep(Duration::from_secs(300))=>None,
+        r=async {tokio::try_join!(capture(stdout,&mut out,log.as_ref(),0),capture(stderr,&mut err,log.as_ref(),1),child.wait())}=>Some(r?),
+        _=cancel=>{reason=Some("stopped");None},
+        _=stop.changed()=>{reason=Some("host stopped");None},
+        _=tokio::time::sleep(Duration::from_secs(timeout.unwrap_or(0))), if timeout.is_some()=>{reason=Some("timed out");None},
     };
     if result.is_none() {
         #[cfg(unix)]
@@ -411,10 +640,20 @@ async fn execute(
         let _ = child.kill().await;
     }
     let truncated = out.len() > 65536 || err.len() > 65536;
-    out.truncate(65536);
-    err.truncate(65536);
+    for (i, data) in [&mut out, &mut err].into_iter().enumerate() {
+        if data.len() > 65536
+            && let Some(view) = &log
+        {
+            let guard = view.0.lock().unwrap();
+            let tail = &guard[i];
+            data.truncate(16384);
+            data.extend_from_slice(b"\n... output truncated ...\n");
+            data.extend_from_slice(&tail[tail.len().saturating_sub(49000)..]);
+        }
+        data.truncate(65536);
+    }
     Ok(
-        json!({"exit_code":result.and_then(|(_,_,s)|s.code()),"cancelled_or_timed_out":result.is_none(),
+        json!({"exit_code":result.and_then(|(_,_,s)|s.code()),"cancelled_or_timed_out":result.is_none(),"reason":reason,
         "stdout":String::from_utf8_lossy(&out),"stderr":String::from_utf8_lossy(&err),"truncated":truncated}),
     )
 }

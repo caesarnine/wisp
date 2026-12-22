@@ -1,5 +1,5 @@
 use super::*;
-use wisp_proto::work::{Task, WorkOp};
+use wisp_proto::work::{Draft, GitScope, Task, WorkOp};
 
 impl Supervisor {
     /// Migrate either a locally-owned session or ask a remote owner peer to migrate it to `target_node_query`.
@@ -140,7 +140,8 @@ impl Supervisor {
         }
         Ok(
             json!({"driver": driver, "target": self.node_name, "workspace":hint,
-            "kind": delta.kind,"base":delta.base_commit,"bytes":delta.bytes,"revision":delta.revision}),
+            "kind": delta.kind,"base":delta.base_commit,"bytes":delta.bytes,"revision":delta.revision,
+            "restores_index":true,"inbox_policy":true}),
         )
     }
 
@@ -151,6 +152,11 @@ impl Supervisor {
         workspace: Option<String>,
     ) -> Result<(WorkspaceDeltaRef, Value)> {
         let s = self.local_work_session(session_id)?;
+        if !self.workspace_grant(&s)?.checkout_ids.is_empty() {
+            bail!(
+                "Send additional workspaces separately, then remove them from this agent before moving. Folder permissions stay on this host."
+            );
+        }
         if s.pending_approvals > 0
             || matches!(
                 s.state,
@@ -168,23 +174,100 @@ impl Supervisor {
         {
             bail!("a command is still running");
         }
-        let delta = self
-            .pack_local_workspace(Path::new(&s.workspace_path))
-            .await?;
+        if self.has_queued_prompts(session_id)? {
+            bail!("Finish or cancel queued follow-ups before moving this session");
+        }
+        let source = PathBuf::from(&s.workspace_path);
+        let store = self.blobs.clone();
+        let node = self.node_id.clone();
+        let (delta, manifest, files) = tokio::task::spawn_blocking(move || -> Result<_> {
+            use wisp_workspace::{changes, transfer};
+            let summary = if source.ancestors().any(|p| p.join(".git").exists()) {
+                if !changes::is_root(&source) {
+                    bail!("This session is in a subfolder. Attach the repository root to send selected changes.");
+                }
+                let summary = changes::inspect(&source, GitScope::Working, None)?;
+                summary.verify(&summary.stamp)?;
+                if summary.head.is_none() {
+                    bail!("Commit a base revision before moving a Git checkout.");
+                }
+                Some(summary)
+            } else {
+                None
+            };
+            let delta = pack_workspace_delta(&source,&store,&node)?;
+            let manifest = transfer::manifest(&store,&delta)?;
+            let files = if let Some(summary) = summary {
+                changes::inspect(&source, GitScope::Working, None)?.verify(&summary.stamp)?;
+                json!(summary.files)
+            } else {
+                json!(manifest.untracked_files.iter().map(|path|json!({"path":path})).collect::<Vec<_>>())
+            };
+            Ok((delta,manifest,files))
+        }).await??;
+        let hint = workspace
+            .filter(|w| !w.trim().is_empty())
+            .unwrap_or_else(|| s.workspace_path.clone());
         let action = WorkOp::CheckTarget {
-            driver: s.driver,
-            workspace: workspace
-                .filter(|w| !w.trim().is_empty())
-                .unwrap_or(s.workspace_path),
+            driver: s.driver.clone(),
+            workspace: hint.clone(),
             delta: delta.clone(),
         };
-        match self
+        let RpcResponse::Work { mut result } = self
             .call_remote(&peer.endpoint_id, RpcRequest::Work { action })
             .await?
-        {
-            RpcResponse::Work { result } => Ok((delta, result)),
-            _ => bail!("destination did not confirm readiness"),
+        else {
+            bail!("destination did not confirm readiness");
+        };
+        let restricted = self
+            .store
+            .get_session(session_id)?
+            .context("Session no longer available")?
+            .policy
+            .replies_only;
+        if restricted && result["inbox_policy"] != true {
+            bail!("Update the destination Wisp host to keep this agent's replies-only inbox.");
         }
+        if delta.has_index && result["restores_index"] != true {
+            bail!("Update the destination Wisp host to preserve staged files.");
+        }
+        // Another device can change a draft without adding a session event.
+        // Bind consent to that exact revision, including any attachments.
+        let draft = self
+            .store
+            .work_value::<Draft>(&format!("draft:{session_id}"))?
+            .unwrap_or_default();
+        result["has_draft"] = json!(
+            !draft.text.is_empty() || !draft.comments.is_empty() || !draft.attachments.is_empty()
+        );
+        result["draft_files"] = json!(draft.attachments.len());
+        let fingerprint = serde_json::to_vec(&(
+            &s.session_id,
+            draft.version,
+            restricted,
+            s.generation,
+            s.last_seq,
+            &peer.endpoint_id,
+            &hint,
+            &delta.revision,
+            &manifest.branch,
+            manifest.has_bundle,
+            &result["workspace"],
+        ))?;
+        result["confirmation"] = json!(blake3::hash(&fingerprint).to_hex().to_string());
+        result["branch"] = json!(manifest.branch);
+        result["has_bundle"] = json!(manifest.has_bundle);
+        result["has_index"] = json!(manifest.has_index);
+        result["files"] = files;
+        result["native"] = json!(
+            s.native_session_id.is_some()
+                && self
+                    .drivers
+                    .descriptors()
+                    .iter()
+                    .any(|d| d.name == s.driver && d.native_teleport)
+        );
+        Ok((delta, result))
     }
 
     pub(super) async fn preflight(
@@ -197,14 +280,16 @@ impl Supervisor {
             .resolve_peer_query(target)
             .await?
             .context("already on this machine")?;
-        if let Some((pending, _)) = self
+        if let Some((pending, bundle)) = self
             .store
             .work_value::<(String, MigrationBundle)>(&format!("move:{sid}"))?
         {
             if pending != peer.endpoint_id {
                 bail!("retry pending handoff to {pending} first");
             }
-            return Ok(json!({"target":peer.label,"kind":"resume pending handoff"}));
+            return Ok(json!({"target":peer.label,"kind":"resume pending handoff",
+                "workspace":bundle.target_workspace_hint,"pending":true,
+                "confirmation":format!("pending-{}",bundle.session.generation)}));
         }
         Ok(self.prepare_move(sid, &peer, hint).await?.1)
     }
@@ -214,6 +299,17 @@ impl Supervisor {
         session_id: &str,
         target_node_query: &str,
         target_workspace_hint: Option<String>,
+    ) -> Result<MigrationAck> {
+        self.move_session_checked(session_id, target_node_query, target_workspace_hint, None)
+            .await
+    }
+
+    pub(super) async fn move_session_checked(
+        self: &Arc<Self>,
+        session_id: &str,
+        target_node_query: &str,
+        target_workspace_hint: Option<String>,
+        expected: Option<&str>,
     ) -> Result<MigrationAck> {
         let target_peer = self
             .resolve_peer_query(target_node_query)
@@ -228,23 +324,32 @@ impl Supervisor {
             if target != target_peer.endpoint_id {
                 bail!("retry pending handoff to {target} first");
             }
-            let result = self
-                .work_on(
-                    &target,
-                    WorkOp::Receipt {
-                        session_id: session_id.to_owned(),
-                        generation: bundle.session.generation + 1,
-                    },
-                )
+            if expected
+                .is_some_and(|value| value != format!("pending-{}", bundle.session.generation))
+            {
+                bail!("A handoff is pending. Check its outcome before continuing.");
+            }
+            let action = WorkOp::Receipt {
+                session_id: session_id.to_owned(),
+                generation: bundle.session.generation + 1,
+            };
+            let RpcResponse::Work { result } = self
+                .call_remote(&target, RpcRequest::Work { action })
                 .await
-                .context("could not check destination receipt, retry when connected")?;
+                .context("could not check destination receipt, retry when connected")?
+            else {
+                bail!("destination did not return a receipt");
+            };
             return self
                 .complete_move(&target_peer, bundle, serde_json::from_value(result)?)
                 .await;
         }
-        let (delta, _) = self
+        let (delta, preview) = self
             .prepare_move(session_id, &target_peer, target_workspace_hint.clone())
             .await?;
+        if expected.is_some_and(|token| preview["confirmation"] != token) {
+            bail!("The session or checkout changed. Review the move again.");
+        }
         let (row, events, pending_inbox) = self.store.export_session_for_migration(session_id)?;
         let ws_path = PathBuf::from(&row.summary.workspace_path);
         let workspace_delta = Some(delta);
@@ -284,7 +389,30 @@ impl Supervisor {
             None
         };
 
+        if self.has_queued_prompts(session_id)? {
+            bail!("Finish or cancel queued follow-ups before moving this session");
+        }
+        let scratch = self.is_scratch(&row.summary.workspace_path);
+        let mut source_key = None;
+        if !scratch {
+            // Keep legacy implicit links after this host no longer owns the agent.
+            if let Some(link) = self
+                .checkouts(std::slice::from_ref(&row.summary))?
+                .values()
+                .find(|w| {
+                    w.thread_id == row.summary.thread_id
+                        && w.path == row.summary.workspace_path
+                        && !w.detached
+                })
+            {
+                self.remember_checkout(&link.thread_id, &link.path, &link.source, link.isolated)?;
+                source_key = Some(self.source_key(&link.source));
+            }
+        }
         let bundle = MigrationBundle {
+            scratch,
+            source_key,
+            draft: self.store.work_value(&format!("draft:{session_id}"))?,
             task: self
                 .store
                 .work_value::<Task>(&format!("task:{}", row.summary.thread_id))?
@@ -433,10 +561,23 @@ impl Supervisor {
             .workspace_delta
             .as_ref()
             .context("missing workspace delta")?;
+        let mut hashes = HashSet::new();
         for ev in &bundle.events {
-            if let EventKind::ArtifactPublished { blob_hash, .. } = &ev.kind {
-                self.ensure_blob_local(&bundle.from_node, blob_hash).await?;
+            match &ev.kind {
+                EventKind::ArtifactPublished { blob_hash, .. } => {
+                    hashes.insert(blob_hash);
+                }
+                EventKind::PromptAccepted { attachments, .. } => {
+                    hashes.extend(attachments.iter().map(|a| &a.blob_hash))
+                }
+                _ => {}
             }
+        }
+        if let Some(draft) = &bundle.draft {
+            hashes.extend(draft.attachments.iter().map(|a| &a.blob_hash));
+        }
+        for hash in hashes {
+            self.ensure_blob_local(&bundle.from_node, hash).await?;
         }
         let hint = bundle
             .target_workspace_hint
@@ -445,7 +586,8 @@ impl Supervisor {
             .unwrap_or(&bundle.session.workspace_path);
         self.check_target(&bundle.session.driver, hint, delta)?;
         let base_hint = resolve_workspace_path(hint);
-        let subdir = format!("mig_{sid}_g{generation}_{}", ulid::Ulid::new());
+        let prefix = if bundle.scratch { "scratch" } else { "mig" };
+        let subdir = format!("{prefix}_{sid}_g{generation}_{}", ulid::Ulid::new());
         let mat = self
             .materialize_incoming_delta(delta, &subdir, Some(&base_hint))
             .await?;
@@ -512,6 +654,23 @@ impl Supervisor {
             imported_native_id.as_deref(),
             tier1_note.as_deref(),
         )?;
+        if !bundle.scratch {
+            let base = if delta.kind == "git_delta" {
+                base_hint.display().to_string()
+            } else {
+                bundle.session.workspace_path.clone()
+            };
+            if let Err(err) =
+                self.remember_checkout(&summary.thread_id, &resolved_ws_str, &base, true)
+            {
+                warn!(?err, "could not save transferred checkout name");
+            }
+            if let Some(key) = &bundle.source_key {
+                if delta.kind == "git_delta" {
+                    self.remember_destination(key, &base);
+                }
+            }
+        }
         let _ = self.store.upsert_directory_summary(&summary);
         for ev in emitted {
             let msg = WsServerMessage::Event { event: ev };

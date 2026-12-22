@@ -34,6 +34,23 @@ pub async fn spawn_test_node(
     auth_token: Option<String>,
     require_auth_always: bool,
 ) -> Result<(String, Arc<Supervisor>)> {
+    spawn_node_with_registry(
+        name,
+        root,
+        auth_token,
+        require_auth_always,
+        DriverRegistry::default(),
+    )
+    .await
+}
+
+pub async fn spawn_node_with_registry(
+    name: &str,
+    root: &Path,
+    auth_token: Option<String>,
+    require_auth_always: bool,
+    drivers: DriverRegistry,
+) -> Result<(String, Arc<Supervisor>)> {
     let node_dir = root.join(name);
     std::fs::create_dir_all(&node_dir)?;
     let cfg = DaemonConfig {
@@ -47,6 +64,6 @@ pub async fn spawn_test_node(
         public_url: None,
         require_auth_always,
     };
-    let (addr, sup) = start_daemon_with_drivers(cfg, Arc::new(DriverRegistry::default())).await?;
+    let (addr, sup) = start_daemon_with_drivers(cfg, Arc::new(drivers)).await?;
     Ok((format!("http://{addr}"), sup))
 }

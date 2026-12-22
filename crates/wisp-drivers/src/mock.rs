@@ -676,9 +676,15 @@ impl AgentDriver for MockDriver {
                                 truncate(&prompt, 72)
                             )
                         } else {
+                            let tip = if lower.contains("plan") || lower.contains("research") {
+                                "**Suggested plan**\n\n1. Define the expected behavior and edge cases.\n2. Add a workspace for each codebase.\n3. Check changes and run the tests together."
+                            } else if turn_counter == 1 {
+                                "Try `wisp:ask` for a question or `wisp:plan` for a checklist. You can add a workspace and start another agent in this task."
+                            } else {
+                                "The conversation is saved. Open **Overview** to add notes or start another agent."
+                            };
                             format!(
-                                "Here's a quick look at what you can do in **wisp** (`{}`){attach_suffix}:\n\n- **Run real agents:** Switch to Claude Code, Codex, Antigravity, or Pi from **+ New Session** (or set them up in **Agents**).\n- **Review & ship code:** Open **Changes** to view live git diffs, revert files, or commit.\n- **Terminal & preview:** Open a shell in **Terminal**, or preview a local dev server in **Preview**.\n- **Try an approval prompt:** Ask me to run `bash` or `deploy` (or try `wisp:plan` / `wisp:ask`) to see approvals and plans across desktop and phone.{steer_suffix}",
-                                ctx.workspace_path.display()
+                                "**Simulator** · Received your prompt{attach_suffix}. No files changed.\n\n{tip}{steer_suffix}"
                             )
                         };
 

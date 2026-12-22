@@ -13,3 +13,6 @@ serde_json.workspace = true
 tar.workspace = true
 ulid.workspace = true
 wisp-proto.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true

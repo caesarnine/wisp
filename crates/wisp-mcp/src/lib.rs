@@ -194,7 +194,7 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "wisp_list_peers",
-            "description": "List all paired Iroh nodes (names, endpoint IDs, online status, available drivers, declared capabilities, agent observations) and active agent sessions across the fleet.",
+            "description": "List paired machines, drivers, capabilities and sessions. Check agent_inbox before sending. A replies_only session accepts one text reply per unexpired reply_options entry with wisp_reply. Never send files or interrupts to it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -206,6 +206,16 @@ pub fn tool_definitions() -> Vec<Value> {
                 "idempotentHint": true,
                 "openWorldHint": false
             }
+        }),
+        json!({
+            "name":"wisp_suggest_workspace",
+            "description":"Propose a codebase for the current task and explain its relevance. Supply a short display name, never a path, URL or command. A human chooses the machine and checkout. A suggestion grants no access.",
+            "inputSchema":{
+                "type":"object",
+                "properties":{"name":{"type":"string","maxLength":100},"reason":{"type":"string","maxLength":500}},
+                "required":["name","reason"],"additionalProperties":false
+            },
+            "annotations":{"destructiveHint":false,"openWorldHint":false}
         }),
         json!({
             "name":"wisp_update_knowledge",
@@ -244,6 +254,30 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "wisp_review",
+            "description": "List and participate in persistent line discussions. Invitations supply host and checkout_id. List returns assigned threads and versions. For reply, resolve or reopen, include thread_id and its latest version as expected. Use message to propose a fix. Start a new thread only on an authorized local checkout with file, version from list, side, line and message. This tool never edits files.",
+            "inputSchema": {
+                "type":"object",
+                "properties":{
+                    "action":{"type":"string","enum":["list","start","reply","resolve","reopen"]},
+                    "host":{"type":"string","description":"Endpoint ID from invitation, omit on local machine"},
+                    "checkout_id":{"type":"string"},
+                    "thread_id":{"type":"string"},
+                    "expected":{"type":"integer"},
+                    "message":{"type":"string"},
+                    "file":{"type":"string"},
+                    "scope":{"type":"string","enum":["working","staged","branch"]},
+                    "base":{"type":"string"},
+                    "version":{"type":"string","description":"File version from list"},
+                    "side":{"type":"string","enum":["old","new"]},
+                    "start":{"type":"integer","minimum":1},
+                    "line":{"type":"integer","minimum":1}
+                },
+                "required":["action"],
+                "additionalProperties":false
+            }
+        }),
+        json!({
             "name": "wisp_send",
             "description": "Send an asynchronous durable message (AgentEnvelope) to another session on any node, waking it automatically if idle or hibernated. Set attach_workspace=true to transfer your uncommitted changes to the recipient.",
             "inputSchema": {
@@ -266,7 +300,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "wisp_reply",
-            "description": "Reply to an incoming AgentEnvelope from another agent, correlating by msg_id and automatically waking the caller.",
+            "description": "Answer an incoming message using its msg_id as correlation_id. For a replies_only inbox, reply once with text alone.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

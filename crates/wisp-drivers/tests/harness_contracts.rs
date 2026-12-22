@@ -48,6 +48,18 @@ async fn real_pi_binary_rpc_get_state_binds_native_session() -> Result<()> {
         return Ok(());
     }
     let tmp = TempGuard::new("real_pi")?;
+    // Some Pi versions refuse to enter RPC mode without a configured
+    // model. This get_state test must not depend on personal credentials
+    // or send a prompt. The inert local provider has no backing service.
+    std::fs::create_dir_all(tmp.path().join("pi_agent"))?;
+    std::fs::write(
+        tmp.path().join("pi_agent/models.json"),
+        r#"{
+        "providers":{"wisp-test":{"baseUrl":"http://127.0.0.1:1/v1",
+        "api":"openai-completions","apiKey":"fixture",
+        "models":[{"id":"wisp-fixture","name":"Wisp fixture"}]}}
+    }"#,
+    )?;
     let isolated_pi = PiDriver {
         binary: driver.binary,
         config_dir: Some(tmp.path().join("pi_agent")),
@@ -877,6 +889,65 @@ async fn import_native_state_rejects_path_traversal() -> Result<()> {
 }
 
 #[tokio::test]
+async fn pi_reports_unexpected_exit_but_not_requested_shutdown() -> Result<()> {
+    let tmp = TempGuard::new("pi_exit")?;
+    for intentional in [true, false] {
+        let behavior = if intentional {
+            "exec cat >/dev/null"
+        } else {
+            "exit 23"
+        };
+        let shim = write_executable_script(
+            tmp.path(),
+            if intentional {
+                "idle-pi"
+            } else {
+                "crashing-pi"
+            },
+            &format!("#!/bin/sh\nread -r message\n{behavior}\n"),
+        )?;
+        let driver = PiDriver {
+            binary: shim.display().to_string(),
+            config_dir: Some(tmp.path().join("pi_cfg")),
+        };
+        let (handle, mut rx) = driver
+            .start(DriverStartContext {
+                session_id: "ses_pi_exit".into(),
+                workspace_path: tmp.path().to_owned(),
+                native_session_id: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                handoff_context: None,
+                mcp: None,
+            })
+            .await?;
+        if intentional {
+            handle.shutdown().await?;
+        }
+        let mut errors = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await? {
+                Some(DriverEvent::Error { message }) => errors.push(message),
+                Some(DriverEvent::Exited { .. }) => break,
+                Some(_) => {}
+                None => panic!("driver closed without a final exit event"),
+            }
+        }
+        if intentional {
+            assert!(
+                errors.is_empty(),
+                "operator shutdown reported as a failure: {errors:?}"
+            );
+        } else {
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains("status 23"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn pi_driver_drains_large_stderr_without_deadlocking() -> Result<()> {
     let tmp = TempGuard::new("pi_stderr")?;
     let ws = tmp.path().join("ws");
@@ -947,6 +1018,8 @@ for line in sys.stdin:
 #[tokio::test]
 async fn claude_codex_pi_pass_model_and_effort_startup_and_live_updates() -> Result<()> {
     let tmp = TempGuard::new("model_effort_contracts")?;
+    let extra = tmp.path().join("billing api");
+    std::fs::create_dir_all(&extra)?;
     let ws = tmp.path().join("ws");
     std::fs::create_dir_all(&ws)?;
 
@@ -984,16 +1057,19 @@ for line in sys.stdin:
         config_dir: Some(tmp.path().join("claude_cfg")),
     };
     let (h_c, mut rx_c) = claude
-        .start(DriverStartContext {
-            session_id: "ses_cm".into(),
-            workspace_path: ws.clone(),
-            native_session_id: None,
-            model: Some("opus".into()),
-            effort: Some("high".into()),
-            permission_mode: Some("bypass".into()),
-            handoff_context: None,
-            mcp: None,
-        })
+        .start_with_workspaces(
+            DriverStartContext {
+                session_id: "ses_cm".into(),
+                workspace_path: ws.clone(),
+                native_session_id: None,
+                model: Some("opus".into()),
+                effort: Some("high".into()),
+                permission_mode: Some("bypass".into()),
+                handoff_context: None,
+                mcp: None,
+            },
+            vec![extra.clone()],
+        )
         .await?;
     // Wait for shim to emit initial system frame so python3 is fully started
     let _ = tokio::time::timeout(Duration::from_secs(3), rx_c.recv()).await?;
@@ -1022,8 +1098,15 @@ for line in sys.stdin:
     }
     h_c.shutdown().await?;
 
-    assert!(c_raw.contains("--model opus"), "claude argv missing --model: {c_raw}");
-    assert!(c_raw.contains("--effort high"), "claude argv missing --effort: {c_raw}");
+    assert!(c_raw.contains(&format!("--add-dir {}", extra.display())));
+    assert!(
+        c_raw.contains("--model opus"),
+        "claude argv missing --model: {c_raw}"
+    );
+    assert!(
+        c_raw.contains("--effort high"),
+        "claude argv missing --effort: {c_raw}"
+    );
     assert!(
         c_raw.contains("--allow-dangerously-skip-permissions")
             && c_raw.contains("--permission-mode bypassPermissions"),
@@ -1100,17 +1183,25 @@ for line in sys.stdin:
     );
 
     let (h_x, _rx_x) = codex
-        .start(DriverStartContext {
-            session_id: "ses_xm".into(),
-            workspace_path: ws.clone(),
-            native_session_id: None,
-            model: Some("gpt-5.4".into()),
-            effort: Some("high".into()),
-            permission_mode: Some("auto".into()),
-            handoff_context: None,
-            mcp: None,
-        })
+        .start_with_workspaces(
+            DriverStartContext {
+                session_id: "ses_xm".into(),
+                workspace_path: ws.clone(),
+                native_session_id: None,
+                model: Some("gpt-5.4".into()),
+                effort: Some("high".into()),
+                permission_mode: Some("auto".into()),
+                handoff_context: None,
+                mcp: None,
+            },
+            vec![extra.clone()],
+        )
         .await?;
+    h_x.send_turn("coordinate", PromptMode::FollowUp, &[])
+        .await?;
+    h_x.update_config(Some("gpt-5.4"), Some("high"), Some("plan"))
+        .await?;
+    h_x.send_turn("plan", PromptMode::FollowUp, &[]).await?;
     // Updating to explicit permission_mode ("bypass") applies live on next turn/start (Ok(true))
     assert!(
         h_x.update_config(Some("gpt-5.3-codex"), Some("xhigh"), Some("bypass"))
@@ -1125,6 +1216,15 @@ for line in sys.stdin:
     h_x.shutdown().await?;
 
     let x_raw = std::fs::read_to_string(&codex_log)?;
+    let turns: Vec<_> = x_raw
+        .lines()
+        .filter(|line| line.contains(r#""method":"turn/start""#))
+        .collect();
+    assert_eq!(turns.len(), 3);
+    assert!(turns[0].contains(&format!(r#""writableRoots":["{}"]"#, extra.display())));
+    assert!(turns[1].contains("readOnly"));
+    assert!(!turns[1].contains("writableRoots"));
+    assert!(!turns[2].contains("writableRoots"));
     assert!(
         x_raw.contains(r#""method":"thread/start""#)
             && x_raw.contains(r#""model":"gpt-5.4""#)
@@ -1983,4 +2083,3 @@ rl.on("line", (line) => {
     hp.shutdown().await?;
     Ok(())
 }
-

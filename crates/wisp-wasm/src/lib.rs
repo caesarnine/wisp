@@ -294,13 +294,18 @@ impl WispIrohClient {
         let secret_key = SecretKey::from_bytes(&arr);
 
         let relay_map = build_relay_map(custom_relay_url.as_deref()).map_err(js_err)?;
-        let endpoint = Endpoint::builder(presets::Minimal)
+        let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(secret_key)
-            .relay_mode(RelayMode::Custom(relay_map))
-            .address_lookup(PkarrResolver::n0_dns())
-            .bind()
-            .await
-            .map_err(js_err)?;
+            .relay_mode(RelayMode::Custom(relay_map));
+        // A custom build uses the addresses in its pairing tickets without
+        // looking up a private fleet through a public address resolver.
+        if custom_relay_url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+        {
+            builder = builder.address_lookup(PkarrResolver::n0_dns());
+        }
+        let endpoint = builder.bind().await.map_err(js_err)?;
 
         Ok(Self {
             endpoint,
@@ -558,10 +563,15 @@ impl WispIrohClient {
                 let _ = send.finish();
             };
             let from_quic = async {
+                let mut output = wisp_proto::wire::PtyText::default();
                 loop {
                     match read_frame::<PtyFrame>(&mut recv).await {
+                        Ok(PtyFrame::Control { writable }) => {
+                            let msg = serde_json::json!({"type":"control","writable":writable});
+                            let _ = cb.call1(&JsValue::NULL, &JsValue::from_str(&msg.to_string()));
+                        }
                         Ok(PtyFrame::Output { data }) => {
-                            let text = String::from_utf8_lossy(&data);
+                            let text = output.decode(&data);
                             let json_str = serde_json::json!({
                                 "type": "output",
                                 "data": text,
@@ -580,17 +590,17 @@ impl WispIrohClient {
                         }
                         Ok(_) => {}
                         Err(_) => {
-                            let _ = cb.call1(
-                                &JsValue::NULL,
-                                &JsValue::from_str(r#"{"type":"exited","code":0}"#),
-                            );
+                            let _ =
+                                cb.call1(&JsValue::NULL, &JsValue::from_str(r#"{"type":"close"}"#));
                             break;
                         }
                     }
                 }
             };
             tokio::select! {
-                _ = to_quic => {}
+                _ = to_quic => {
+                    let _ = cb.call1(&JsValue::NULL, &JsValue::from_str(r#"{"type":"close"}"#));
+                }
                 _ = from_quic => {}
             }
         });

@@ -10,6 +10,9 @@ use wisp_proto::{
     normalize_config_value, now_ms,
 };
 
+mod exchanges;
+mod search;
+
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
     session_id          TEXT PRIMARY KEY,
@@ -41,6 +44,7 @@ CREATE TABLE IF NOT EXISTS events (
     PRIMARY KEY (session_id, seq)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_events_thread ON events (thread_id, timestamp_ms);
+CREATE INDEX IF NOT EXISTS idx_notices ON events (timestamp_ms DESC) WHERE event_type='system_notice';
 
 CREATE TABLE IF NOT EXISTS inbox (
     msg_id          TEXT PRIMARY KEY,
@@ -62,6 +66,12 @@ CREATE TABLE IF NOT EXISTS outbox (
     next_retry_ms   INTEGER NOT NULL,
     expires_at_ms   INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_inbox_replies ON inbox(session_id, json_extract(envelope_json,'$.correlation_id'));
+CREATE INDEX IF NOT EXISTS idx_exchange ON events(session_id,json_extract(payload_json,'$.envelope.msg_id'))
+    WHERE event_type IN ('envelope_sent','envelope_received');
+CREATE INDEX IF NOT EXISTS idx_exchange_replies ON events(session_id,json_extract(payload_json,'$.envelope.correlation_id'))
+    WHERE event_type IN ('envelope_sent','envelope_received');
 
 CREATE TABLE IF NOT EXISTS approvals (
     approval_id       TEXT PRIMARY KEY,
@@ -170,6 +180,7 @@ impl Store {
         .context("configuring sqlite pragmas")?;
         conn.execute_batch(SCHEMA_SQL)
             .context("applying wisp sqlite schema")?;
+        conn.execute_batch(search::SCHEMA).context("creating conversation index")?;
         // Idempotent upgrades for existing SQLite files.
         let _ = conn.execute("ALTER TABLE peers ADD COLUMN addr_json TEXT", []);
         let _ = conn.execute(
@@ -188,6 +199,29 @@ impl Store {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN total_cost_usd REAL", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN plan_summary_json TEXT", []);
         let _ = conn.execute("ALTER TABLE approvals ADD COLUMN prompt_kind_json TEXT", []);
+        // Older forks recorded their source only in the first event. Restore
+        // the explicit relationship within that thread, without guessing
+        // from names or paths, and never replace an existing parent.
+        let restored: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM kv_settings WHERE key='migration:fork-parents-v1')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !restored {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 UPDATE sessions AS child SET parent_session_id = parent.session_id
+                 FROM events AS created JOIN sessions AS parent ON parent.session_id =
+                    CASE WHEN json_valid(created.payload_json)
+                         THEN json_extract(created.payload_json, '$.forked_from') END
+                 WHERE child.parent_session_id IS NULL
+                   AND created.session_id=child.session_id AND created.seq=1
+                   AND created.event_type='session_created'
+                   AND parent.thread_id=child.thread_id AND parent.session_id != child.session_id;
+                 INSERT OR IGNORE INTO kv_settings(key,value_json) VALUES('migration:fork-parents-v1','true');
+                 COMMIT;",
+            ).context("restoring explicit fork relationships")?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -711,6 +745,28 @@ impl Store {
         }
     }
 
+    pub fn workspace_suggestions(&self) -> Result<Vec<serde_json::Value>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT e.session_id, e.seq, json_extract(e.payload_json, '$.title'),
+                json_extract(e.payload_json, '$.body')
+             FROM events e JOIN sessions s ON e.session_id=s.session_id
+             WHERE e.event_type='system_notice'
+                AND json_extract(e.payload_json, '$.category')='workspace_suggestion'
+                AND s.state!='moved'
+             ORDER BY e.timestamp_ms DESC LIMIT 200",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(serde_json::json!({
+                "session_id":row.get::<_,String>(0)?,
+                "seq":row.get::<_,i64>(1)?,
+                "name":row.get::<_,Option<String>>(2)?.unwrap_or_default(),
+                "reason":row.get::<_,String>(3)?,
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn task_artifacts(&self, thread_id: &str) -> Result<Vec<(String, EventKind)>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
@@ -954,18 +1010,9 @@ impl Store {
         Ok(out)
     }
 
-    /// Persist an incoming inter-agent envelope into the target session's inbox.
-    /// Returns `Ok(true)` if newly inserted, `Ok(false)` if deduplicated by `msg_id`.
-    pub fn enqueue_inbox(&self, session_id: &str, envelope: &AgentEnvelope) -> Result<bool> {
-        let conn = self.lock_conn();
-        let envelope_json = serde_json::to_string(envelope)?;
-        let ts = now_ms();
-        let inserted = conn.execute(
-            "INSERT OR IGNORE INTO inbox (msg_id, session_id, thread_id, envelope_json, status, received_at_ms)
-             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
-            params![envelope.msg_id, session_id, envelope.thread_id, envelope_json, ts],
-        )?;
-        Ok(inserted > 0)
+    #[cfg(test)]
+    fn enqueue_inbox(&self, sid: &str, envelope: &AgentEnvelope) -> Result<bool> {
+        Ok(self.receive_message(sid, envelope)?.is_some())
     }
 
     /// Atomically claim the oldest pending inbox envelope for `session_id`, transitioning its status
@@ -1095,8 +1142,9 @@ impl Store {
         tx.execute(
             "INSERT INTO sessions (
                 session_id, thread_id, title, generation, driver, native_session_id, model, effort, permission_mode,
-                workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms
-             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?6, ?7, ?8, ?9, 'cold', NULL, ?10, 0, ?11)",
+                workspace_path, repo_url, state, moved_to_endpoint, policy_json, last_seq, updated_at_ms,
+                parent_session_id
+             ) VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?6, ?7, ?8, ?9, 'cold', NULL, ?10, 0, ?11, ?12)",
             params![
                 new_id,
                 source.summary.thread_id,
@@ -1109,6 +1157,7 @@ impl Store {
                 source.summary.repo_url,
                 policy_json,
                 ts,
+                source_session_id,
             ],
         )?;
 
@@ -1162,6 +1211,20 @@ impl Store {
 
         tx.commit()?;
         Ok((summary, emitted))
+    }
+
+    /// Cold sessions can be idle or interrupted. Only the last event for each
+    /// cold session is needed, including sessions restored by earlier daemons.
+    pub fn interrupted_turns(&self) -> Result<std::collections::HashMap<SessionId, u64>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT s.session_id, s.last_seq FROM sessions s
+             JOIN events e ON s.session_id=e.session_id AND s.last_seq=e.seq
+             WHERE s.state='cold' AND e.event_type='session_state_changed'
+             AND json_extract(e.payload_json, '$.reason')='daemon_restarted_mid_turn'",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Reconcile sessions that were left active when a previous daemon exited.
@@ -1226,24 +1289,18 @@ impl Store {
         Ok(count as u32)
     }
 
-    pub fn record_outbox(&self, target_endpoint: &str, target_session: Option<&str>, envelope: &AgentEnvelope) -> Result<()> {
+    pub fn outgoing_message(&self, id: &str) -> Result<Option<(String, AgentEnvelope)>> {
         let conn = self.lock_conn();
-        let envelope_json = serde_json::to_string(envelope)?;
-        let ts = now_ms();
-        conn.execute(
-            "INSERT OR IGNORE INTO outbox (
-                msg_id, target_endpoint, target_session, envelope_json, status, attempts, next_retry_ms, expires_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, 'queued', 0, ?5, ?6)",
-            params![
-                envelope.msg_id,
-                target_endpoint,
-                target_session,
-                envelope_json,
-                ts,
-                envelope.expires_at_ms,
-            ],
-        )?;
-        Ok(())
+        let result = conn
+            .query_row(
+                "SELECT status,envelope_json FROM outbox WHERE msg_id=?",
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        result
+            .map(|(state, value)| Ok((state, serde_json::from_str(&value)?)))
+            .transpose()
     }
 
     pub fn mark_outbox_acked(&self, msg_id: &MessageId) -> Result<()> {
@@ -1767,7 +1824,7 @@ impl Store {
             &bundle.session.session_id,
             EventKind::MigrationNote {
                 text: format!(
-                    "Session migrated from '{}' to '{}' (gen {}) at {}. Any ephemeral local processes from the prior machine are no longer running.{patch_note}{extra}",
+                    "Session migrated from '{}' to '{}' (gen {}) at {}. Terminal processes stay on the source machine.{patch_note}{extra}",
                     bundle.from_node_name, target_node_name, new_generation, resolved_workspace
                 ),
             },
@@ -1777,6 +1834,15 @@ impl Store {
         summary.owner_node = target_node_id.to_string();
         summary.owner_name = target_node_name.to_string();
 
+        if let Some(draft) = &bundle.draft {
+            tx.execute(
+                "INSERT OR REPLACE INTO kv_settings(key,value_json) VALUES(?1,?2)",
+                params![
+                    format!("draft:{}", summary.session_id),
+                    serde_json::to_string(draft)?
+                ],
+            )?;
+        }
         if let Some(task) = &bundle.task {
             if task.anchor == summary.session_id {
                 tx.execute(
@@ -2178,7 +2244,19 @@ mod tests {
         let reconciled = store.reconcile_after_restart()?;
         assert_eq!(reconciled.len(), 1);
         assert_eq!(reconciled[0].1.state, SessionState::Cold);
-        assert!(store.list_pending_approvals(Some(&summary.session_id))?.is_empty());
+        assert_eq!(
+            store.interrupted_turns()?[&summary.session_id],
+            reconciled[0].0.seq
+        );
+        store.set_state(&summary.session_id, SessionState::Idle, None)?;
+        assert!(store.interrupted_turns()?.is_empty());
+        store.reconcile_after_restart()?;
+        assert!(store.interrupted_turns()?.is_empty());
+        assert!(
+            store
+                .list_pending_approvals(Some(&summary.session_id))?
+                .is_empty()
+        );
         // 'delivering' inbox entry is reset back to 'pending' and reclaimable after restart
         assert!(store.claim_next_pending_inbox(&summary.session_id)?.is_some());
         Ok(())
@@ -2289,6 +2367,10 @@ mod tests {
             None,
             None,
         )?;
+        assert_eq!(
+            same_fork.parent_session_id.as_deref(),
+            Some(summary.session_id.as_str())
+        );
         assert_eq!(same_fork.effort.as_deref(), Some("max"));
         assert_eq!(same_fork.permission_mode.as_deref(), Some("bypass"));
 

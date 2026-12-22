@@ -390,8 +390,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 // ── Pure-Rust ISO-18004 QR Code SVG Encoder (Versions 1..=14, Byte Mode, ECC-L) ─
 
-/// Encode `data` into a clean, scannable ISO-18004 QR Code SVG (ECC Level L, Byte mode).
-pub fn render_qr_svg(data: &str) -> String {
+/// QR modules in byte mode (ECC L), including the four-module quiet zone.
+/// A truncated invite cannot be redeemed. Leave oversized links as text.
+pub fn pairing_modules(data: &str) -> Option<Vec<Vec<bool>>> {
     let bytes = data.as_bytes();
     // (version, size, total_cw, ec_per_block, g1_blocks, g1_data_cw, g2_blocks, g2_data_cw, alignment_centers)
     #[allow(clippy::type_complexity)]
@@ -420,14 +421,12 @@ pub fn render_qr_svg(data: &str) -> String {
             let overhead_bytes = if ver <= 9 { 2 } else { 3 };
             bytes.len() + overhead_bytes <= data_cap
         })
-        .copied()
-        .unwrap_or(SPECS[SPECS.len() - 1]);
+        .copied()?;
 
     let (version, size, total_cw, ec_per_block, g1_blocks, g1_data_cw, g2_blocks, g2_data_cw, align) =
         spec;
     let data_cap = g1_blocks * g1_data_cw + g2_blocks * g2_data_cw;
     let len_bits = if version <= 9 { 8 } else { 16 };
-    let overhead_bytes = if version <= 9 { 2 } else { 3 };
 
     // 1. Encode Byte-mode bitstream
     let mut bits: Vec<bool> = Vec::with_capacity(data_cap * 8);
@@ -437,9 +436,8 @@ pub fn render_qr_svg(data: &str) -> String {
         }
     };
     push_bits(&mut bits, 0b0100, 4); // Byte mode
-    let len_clamped = bytes.len().min(data_cap.saturating_sub(overhead_bytes));
-    push_bits(&mut bits, len_clamped as u32, len_bits);
-    for &b in &bytes[..len_clamped] {
+    push_bits(&mut bits, bytes.len() as u32, len_bits);
+    for &b in bytes {
         push_bits(&mut bits, b as u32, 8);
     }
     // Terminator (up to 4 zero bits)
@@ -621,14 +619,25 @@ pub fn render_qr_svg(data: &str) -> String {
         modules[rb][cb] = dark;
     }
 
-    // 6. Emit crisp compact SVG with 4-module quiet zone
-    let quiet = 4usize;
-    let vb = size + quiet * 2;
-    let mut path = String::with_capacity(size * size * 4);
+    let quiet = 4;
+    let mut padded = vec![vec![false; size + 2 * quiet]; size + 2 * quiet];
+    for (i, row) in modules.iter().enumerate() {
+        padded[i + quiet][quiet..quiet + size].copy_from_slice(row);
+    }
+    Some(padded)
+}
+
+/// Empty when the address needs a larger code than this encoder supports.
+pub fn render_qr_svg(data: &str) -> String {
+    let Some(modules) = pairing_modules(data) else {
+        return String::new();
+    };
+    let vb = modules.len();
+    let mut path = String::with_capacity(vb * vb * 4);
     for (r, row) in modules.iter().enumerate() {
         for (c, &dark) in row.iter().enumerate() {
             if dark {
-                path.push_str(&format!("M{},{}h1v1h-1z", c + quiet, r + quiet));
+                path.push_str(&format!("M{c},{r}h1v1h-1z"));
             }
         }
     }
@@ -753,6 +762,21 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn pairing_codes_never_silently_shorten_an_address() {
+        let grid = pairing_modules(&"x".repeat(458)).unwrap();
+        assert_eq!(grid.len(), 81);
+        for (r, row) in grid.iter().enumerate() {
+            for (c, &dark) in row.iter().enumerate() {
+                if !(4..77).contains(&r) || !(4..77).contains(&c) {
+                    assert!(!dark);
+                }
+            }
+        }
+        assert!(render_qr_svg(&"x".repeat(459)).is_empty());
+        assert!(pairing_modules(&"é".repeat(230)).is_none());
     }
 
     #[test]

@@ -1,5 +1,16 @@
 use super::*;
 
+// An authenticated peer answered. Its rejection must not turn into a
+// background delivery later if the recipient broadens their inbox policy.
+#[derive(Debug)]
+pub(super) struct PeerRejected(String);
+impl std::fmt::Display for PeerRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for PeerRejected {}
+
 impl Supervisor {
     // ── Peers & Pairing ──────────────────────────────────────────────────────
 
@@ -71,6 +82,7 @@ impl Supervisor {
             None => target.to_string(),
         };
         let deleted = self.store.delete_peer(&resolved_id)?;
+        self.terminals.forget_peer(&resolved_id, false);
         self.online_peers.write().await.remove(&resolved_id);
         self.client_subscribers.lock().await.remove(&resolved_id);
         if let Some(net) = self.net.read().await.clone() {
@@ -246,7 +258,9 @@ impl Supervisor {
             .call_peer(&peer.endpoint_id, peer.addr_json.as_deref(), req)
             .await?;
         if let RpcResponse::Error { message } = resp {
-            bail!("remote peer {} error: {message}", peer.label);
+            return Err(
+                PeerRejected(format!("remote peer {} error: {message}", peer.label)).into(),
+            );
         }
         Ok(resp)
     }
@@ -423,8 +437,13 @@ impl Supervisor {
                         continue;
                     }
                     if item.target_endpoint == sup.node_id {
-                        if sup.deliver_envelope(item.envelope).await.is_ok() {
-                            let _ = sup.store.mark_outbox_acked(&item.msg_id);
+                        match sup.deliver_envelope(item.envelope).await {
+                            Ok(()) => {
+                                let _ = sup.store.mark_outbox_acked(&item.msg_id);
+                            }
+                            Err(err) => {
+                                let _ = sup.store.fail_outbox(&item.msg_id, &err.to_string());
+                            }
                         }
                         continue;
                     }
@@ -439,6 +458,9 @@ impl Supervisor {
                     {
                         Ok(RpcResponse::Ok) => {
                             let _ = sup.store.mark_outbox_acked(&item.msg_id);
+                        }
+                        Err(err) if err.is::<PeerRejected>() => {
+                            let _ = sup.store.fail_outbox(&item.msg_id, &err.to_string());
                         }
                         _ => {
                             let next_attempts = item.attempts + 1;

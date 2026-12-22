@@ -1,7 +1,23 @@
 use super::*;
+use wisp_proto::wire::PtyOpenRequest;
 
 impl Supervisor {
     // ── Remote Port Tunnels & Previews (`/wisp/tunnel/1`) ────────────────────
+
+    pub(super) async fn check_loopback_port(&self, port: u16) -> Result<()> {
+        if port == 0
+            || port == self.http_port()
+            || self
+                .tunnels
+                .read()
+                .await
+                .values()
+                .any(|t| t.info.local_port == port)
+        {
+            bail!("This port is reserved by Wisp");
+        }
+        Ok(())
+    }
 
     pub fn expose_session_port(
         &self,
@@ -64,6 +80,10 @@ impl Supervisor {
             Some(peer) => (peer.endpoint_id, peer.label, peer.addr_json, true),
             None => (self.node_id.clone(), self.node_name.clone(), None, false),
         };
+
+        if !is_remote {
+            self.check_loopback_port(remote_port).await?;
+        }
 
         // Serialize check-and-open so concurrent /preview/ requests never bind duplicate listeners.
         let _open_guard = self.tunnel_open_lock.lock().await;
@@ -170,9 +190,6 @@ impl Supervisor {
         Ok(info)
     }
 
-    // ── Live Session Migration (`wisp move` & `wisp drain`) ──────────────────
-
-
     // ── Interactive Session PTY (Local + Remote over `/wisp/pty/1`, Pillar 3) ─
 
     pub async fn open_local_pty(
@@ -181,12 +198,16 @@ impl Supervisor {
         cols: u16,
         rows: u16,
     ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
-        let row = self
-            .store
-            .get_session(session_id)?
-            .ok_or_else(|| anyhow!("session {session_id} not found on this node"))?;
-        let ws = PathBuf::from(row.summary.workspace_path);
-        spawn_workspace_pty(&ws, cols, rows)
+        self.attach_terminal(
+            &self.node_id,
+            &PtyOpenRequest {
+                session_id: session_id.into(),
+                cols,
+                rows,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     pub async fn open_session_pty(
@@ -195,8 +216,33 @@ impl Supervisor {
         cols: u16,
         rows: u16,
     ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
-        match self.route_owner(session_id)? {
-            SessionOwner::Local => self.open_local_pty(session_id, cols, rows).await,
+        self.attach_session_pty(
+            PtyOpenRequest {
+                session_id: session_id.into(),
+                cols,
+                rows,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+    }
+
+    pub async fn attach_session_pty(
+        self: &Arc<Self>,
+        request: PtyOpenRequest,
+        node_id: Option<String>,
+    ) -> Result<(mpsc::Sender<PtyFrame>, mpsc::Receiver<PtyFrame>)> {
+        let owner = if request.session_id.starts_with("ws_") {
+            match node_id {
+                Some(node) if node != self.node_id => SessionOwner::Remote(node),
+                _ => SessionOwner::Local,
+            }
+        } else {
+            self.route_owner(&request.session_id)?
+        };
+        match owner {
+            SessionOwner::Local => self.attach_terminal(&self.node_id, &request).await,
             SessionOwner::Remote(peer_id) => {
                 let net = self
                     .net
@@ -208,14 +254,8 @@ impl Supervisor {
                     .store
                     .get_peer(&peer_id)?
                     .ok_or_else(|| anyhow!("peer '{peer_id}' not found"))?;
-                net.open_remote_pty(
-                    &peer.endpoint_id,
-                    peer.addr_json.as_deref(),
-                    session_id,
-                    cols,
-                    rows,
-                )
-                .await
+                net.open_remote_pty_req(&peer.endpoint_id, peer.addr_json.as_deref(), request)
+                    .await
             }
         }
     }

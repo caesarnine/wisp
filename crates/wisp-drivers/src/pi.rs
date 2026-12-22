@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc};
@@ -237,6 +238,7 @@ impl PiDriver {
 }
 
 struct PiHandle {
+    intentional_shutdown: Arc<AtomicBool>,
     stdin: Arc<Mutex<ChildStdin>>,
     child: Arc<Mutex<Child>>,
     active_model: Arc<Mutex<Option<String>>>,
@@ -438,7 +440,13 @@ impl DriverHandle for PiHandle {
 
     async fn shutdown(&self) -> Result<()> {
         let mut child = self.child.lock().await;
-        let _ = child.kill().await;
+        // An idle CLI is stopped on hibernate, move and daemon shutdown.
+        // Keep failures that happened before we asked the process to exit.
+        if child.try_wait()?.is_none() {
+            child.start_kill()?;
+            self.intentional_shutdown.store(true, Ordering::Release);
+            child.wait().await?;
+        }
         Ok(())
     }
 }
@@ -592,7 +600,9 @@ impl AgentDriver for PiDriver {
         let child_arc = Arc::new(Mutex::new(child));
         let stdin_arc = Arc::new(Mutex::new(stdin));
         let pending_ui: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let intentional_shutdown = Arc::new(AtomicBool::new(false));
         let handle = PiHandle {
+            intentional_shutdown: Arc::clone(&intentional_shutdown),
             stdin: Arc::clone(&stdin_arc),
             child: Arc::clone(&child_arc),
             active_model: Arc::new(Mutex::new(ctx.model)),
@@ -1223,7 +1233,9 @@ impl AgentDriver for PiDriver {
 
             let (err_opt, reason) =
                 crate::process::reap_child_exit(&child_arc, &stderr_tail, "pi").await;
-            if let Some(message) = err_opt {
+            if let Some(message) = err_opt
+                && !intentional_shutdown.load(Ordering::Acquire)
+            {
                 let _ = tx_out.send(DriverEvent::Error { message }).await;
             }
             let _ = tx_out.send(DriverEvent::Exited { reason }).await;
@@ -1398,4 +1410,3 @@ fn extract_pi_partial_output(partial: Option<&Value>) -> Option<String> {
     }
     None
 }
-

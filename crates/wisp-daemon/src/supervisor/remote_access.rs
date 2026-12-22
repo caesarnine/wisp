@@ -209,13 +209,41 @@ impl Supervisor {
 
     /// Store a base64-encoded user upload (e.g., pasted/attached image, max 15 MiB decoded)
     /// into the local BLAKE3 blob store.
+    pub async fn upload_blob_on(
+        self: &Arc<Self>,
+        node: Option<&str>,
+        name: String,
+        mime: String,
+        data_base64: String,
+    ) -> Result<BlobAttachment> {
+        if let Some(node) = node
+            && let Some(peer) = self.resolve_peer_query(node).await?
+        {
+            let reply = self
+                .call_remote(
+                    &peer.endpoint_id,
+                    RpcRequest::UploadBlob {
+                        name,
+                        mime,
+                        data_base64,
+                    },
+                )
+                .await?;
+            let RpcResponse::Blob { attachment } = reply else {
+                bail!("Remote host did not accept the file");
+            };
+            return Ok(attachment);
+        }
+        self.upload_blob_base64(&name, &mime, &data_base64).await
+    }
+
     pub async fn upload_blob_base64(
         &self,
         name: &str,
         mime: &str,
         data_base64: &str,
     ) -> Result<BlobAttachment> {
-        const MAX_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
+        use super::attachments::MAX_UPLOAD_BYTES;
         let trimmed = data_base64.trim();
         // Strip optional data URL prefix (e.g. "data:image/png;base64,...")
         let raw_b64 = trimmed
@@ -242,7 +270,10 @@ impl Supervisor {
             .take(120)
             .collect::<String>();
         let clean_mime = mime.trim();
-        let effective_mime = if clean_mime.is_empty() {
+        let effective_mime = if let Some(safe_mime) = wisp_drivers::image_mime_from_header(&decoded)
+        {
+            safe_mime.to_string()
+        } else if clean_mime.is_empty() || clean_mime.to_ascii_lowercase().starts_with("image/") {
             "application/octet-stream".to_string()
         } else {
             clean_mime.chars().take(128).collect()

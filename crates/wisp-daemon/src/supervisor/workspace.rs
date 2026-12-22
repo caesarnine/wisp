@@ -44,7 +44,12 @@ impl Supervisor {
         }
         self.ensure_blob_local(&delta.source_node, &delta.blob_hash)
             .await?;
-        let dest = self.data_dir.join("workspaces").join(subdir_name);
+        let container = if subdir_name.starts_with("scratch_") {
+            "scratch"
+        } else {
+            "workspaces"
+        };
+        let dest = self.data_dir.join(container).join(subdir_name);
         let blobs = self.blobs.clone();
         let delta_clone = delta.clone();
         let hint_owned = base_repo_hint.map(PathBuf::from);
@@ -53,9 +58,17 @@ impl Supervisor {
         })
         .await??;
         if !delta.revision.is_empty() && mat.mode != "delta_bundle" {
-            let received = self.pack_local_workspace(&mat.path).await?;
-            if received.revision != delta.revision {
-                bail!("workspace content differs after transfer, refusing to start an agent");
+            let received = self.pack_local_workspace(&mat.path).await;
+            if !matches!(&received, Ok(actual) if actual.revision == delta.revision) {
+                if mat.mode == "git_worktree" {
+                    if let Some(repo) = base_repo_hint {
+                        wisp_workspace::transfer::remove_incomplete(repo, &mat.path);
+                    }
+                }
+                received?;
+                bail!(
+                    "The destination could not reproduce the files and staging state. No agent started."
+                );
             }
         }
         if let Ok(canon) = std::fs::canonicalize(&mat.path) {

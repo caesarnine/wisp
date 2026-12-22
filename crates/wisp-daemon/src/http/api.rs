@@ -805,6 +805,7 @@ pub(super) async fn send_envelope(
 
 #[derive(Deserialize)]
 pub(super) struct UploadBlobRequest {
+    node: Option<String>,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -817,7 +818,7 @@ pub(super) async fn upload_blob(
     Json(req): Json<UploadBlobRequest>,
 ) -> Response {
     match sup
-        .upload_blob_base64(&req.name, &req.mime, &req.data_base64)
+        .upload_blob_on(req.node.as_deref(), req.name, req.mime, req.data_base64)
         .await
     {
         Ok(att) => (StatusCode::CREATED, Json(att)).into_response(),

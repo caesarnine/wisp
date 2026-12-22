@@ -1,7 +1,7 @@
 use crate::client::DaemonClient;
 use anyhow::{Result, anyhow};
 use futures_util::{SinkExt, StreamExt};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use wisp_proto::{
@@ -106,6 +106,30 @@ pub async fn cmd_peers(client: &DaemonClient, revoke: Option<String>) -> Result<
     Ok(())
 }
 
+// A cell is approximately twice as high as it is wide. Render two
+// modules per row, with enough room for the full code and the prompt.
+fn terminal_code(link: &str, columns: u16, rows: u16) -> Option<String> {
+    let modules = wisp_daemon::auth::pairing_modules(link)?;
+    if modules.len() >= usize::from(columns) || modules.len().div_ceil(2) + 3 > usize::from(rows) {
+        return None;
+    }
+    let mut code = String::new();
+    for pair in modules.chunks(2) {
+        code.push_str("\x1b[0;30;107m");
+        for (i, &upper) in pair[0].iter().enumerate() {
+            let lower = pair.get(1).is_some_and(|row| row[i]);
+            code.push(match (upper, lower) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+        code.push_str("\x1b[0m\n");
+    }
+    Some(code)
+}
+
 pub async fn cmd_pair(
     client: &DaemonClient,
     ttl: u64,
@@ -154,13 +178,29 @@ pub async fn cmd_pair(
             .await?;
         let pair_url = resp["pair_url"].as_str().unwrap_or("");
         let ticket = resp["ticket"].as_str().unwrap_or("");
-        println!(
-            "Open this zero-knowledge Iroh link in any browser (valid {ttl}s, role: {chosen_role}):\n"
-        );
+        let access = match resp["role"].as_str().unwrap_or(&chosen_role) {
+            "viewer" => "View only",
+            "client" => "Control",
+            role => role,
+        };
+        println!("Pair a browser · {access} · valid for {ttl}s");
+        println!("Keep this single-use link private. Open it on your phone.\n");
         println!("  {pair_url}\n");
-        println!("Or paste the compact ticket directly:\n");
-        println!("  {ticket}\n");
-        println!("Tip: The static site connects end-to-end encrypted over Iroh QUIC — no server ever sees your sessions or tokens.");
+        println!("Or paste this ticket into Wisp.\n\n  {ticket}\n");
+        if std::io::stdout().is_terminal() {
+            let qr = crossterm::terminal::size().ok().and_then(|(width, height)| {
+                terminal_code(pair_url, width, height)
+            });
+            if let Some(code) = qr
+                && std::env::var_os("NO_COLOR").is_none()
+                && std::env::var("TERM").as_deref() != Ok("dumb")
+            {
+                println!("Scan to pair · {access}");
+                print!("{code}");
+            } else {
+                println!("You can also choose Pair phone in the Wisp sidebar.");
+            }
+        }
         return Ok(());
     }
 

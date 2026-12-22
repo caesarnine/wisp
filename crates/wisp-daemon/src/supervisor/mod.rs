@@ -1,11 +1,23 @@
+mod attachments;
+mod changes;
+mod checkouts;
+mod checks;
+mod discussions;
+mod drafts;
 mod envelopes;
+mod exchange;
+mod files;
+mod handoff;
 mod lan;
+mod launch;
 mod mcp;
 mod mesh;
 mod migration;
+mod preview;
 mod remote_access;
 mod rpc;
 mod sessions;
+mod terminals;
 mod tunnels;
 mod work;
 mod workspace;
@@ -16,7 +28,6 @@ use crate::auth::RemoteAuth;
 use crate::network::{
     derive_sas_code, detect_reachable_origins, non_loopback_bind_ips, spawn_lan_discovery,
 };
-use crate::pty::spawn_workspace_pty;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use base64::Engine;
@@ -50,7 +61,7 @@ use wisp_proto::{
 use wisp_store::{ApprovalResolveOutcome, Store};
 use wisp_workspace::{
     BlobStore, MaterializedWorkspace, apply_delta_to_workspace, commit_workspace_changes,
-    create_session_worktree, create_workspace_pr, inspect_workspace_diff_scoped,
+    create_session_worktree_from, create_workspace_pr, inspect_workspace_diff_scoped,
     list_workspace_files, materialize_workspace_delta, pack_workspace_delta, push_workspace_branch,
     revert_workspace_changes,
 };
@@ -112,8 +123,10 @@ pub struct Supervisor {
     client_subscribers: Mutex<HashMap<EndpointId, usize>>,
     /// Commands live until both pipes drain and their final event has been recorded.
     runs: Mutex<HashMap<String, (SessionId, Option<tokio::sync::oneshot::Sender<()>>)>>,
+    check_logs: Mutex<HashMap<String, work::LiveLog>>,
     /// Local listeners forwarding traffic over Iroh port tunnels.
     tunnels: RwLock<HashMap<String, ActiveTunnel>>,
+    terminals: terminals::Terminals,
     /// Serializes tunnel check-and-open so concurrent preview requests never open duplicates.
     tunnel_open_lock: Mutex<()>,
     /// Dual-trust Remote & Phone Access authentication manager.
@@ -191,7 +204,9 @@ impl Supervisor {
             watched_peers: Mutex::new(HashSet::new()),
             client_subscribers: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
+            check_logs: Mutex::new(HashMap::new()),
             tunnels: RwLock::new(HashMap::new()),
+            terminals: terminals::Terminals::default(),
             tunnel_open_lock: Mutex::new(()),
             remote_auth: RwLock::new(None),
             extra_http_listeners: Mutex::new(Vec::new()),
@@ -237,6 +252,7 @@ impl Supervisor {
     /// Gracefully stop background tasks, hot-bound HTTP listeners, tunnels, active drivers, and networking.
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.terminals.clear();
         {
             let mut tasks = self.extra_http_listeners.lock().await;
             for handle in tasks.drain(..) {

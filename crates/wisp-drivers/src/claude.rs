@@ -677,6 +677,14 @@ impl AgentDriver for ClaudeCodeDriver {
         &self,
         ctx: DriverStartContext,
     ) -> Result<(Box<dyn DriverHandle>, mpsc::Receiver<DriverEvent>)> {
+        self.start_with_workspaces(ctx, Vec::new()).await
+    }
+
+    async fn start_with_workspaces(
+        &self,
+        ctx: DriverStartContext,
+        additional: Vec<PathBuf>,
+    ) -> Result<(Box<dyn DriverHandle>, mpsc::Receiver<DriverEvent>)> {
         let bin = self.resolved_binary();
         let mut cmd = Command::new(&bin);
         cmd.current_dir(&ctx.workspace_path)
@@ -700,6 +708,9 @@ impl AgentDriver for ClaudeCodeDriver {
 
         if let Some(ref cfg_dir) = self.config_dir {
             cmd.env("CLAUDE_CONFIG_DIR", cfg_dir);
+        }
+        if !additional.is_empty() {
+            cmd.arg("--add-dir").args(&additional);
         }
         if let Some(native_id) = &ctx.native_session_id {
             cmd.args(["--resume", native_id]);

@@ -105,12 +105,78 @@ impl Supervisor {
                 let peers = self.list_peers().await?;
                 let sessions = self.list_sessions()?;
                 let profiles = self.online_profiles(&peers).await;
+                let options = self.store.reply_options(session_id)?;
+                let sessions = sessions
+                    .into_iter()
+                    .map(|s| {
+                        let host = profiles.iter().find(|p| p["endpoint_id"] == s.owner_node);
+                        let inbox = match host {
+                            Some(p) if p["can_message"] == false => "denied",
+                            Some(p)
+                                if p["restricted_inboxes"].as_array().is_some_and(|rows| {
+                                    rows.iter().any(|row| row == &s.session_id)
+                                }) =>
+                            {
+                                "replies_only"
+                            }
+                            Some(p) if p["can_message"] == true => "open",
+                            _ => "unknown",
+                        };
+                        let mut row = json!(s);
+                        row["agent_inbox"] = json!(inbox);
+                        if inbox == "replies_only" {
+                            row["reply_options"] = json!(
+                                options
+                                    .iter()
+                                    .filter(|item| {
+                                        item["target_session"] == s.session_id
+                                            && item["endpoint"] == s.owner_node
+                                    })
+                                    .collect::<Vec<_>>()
+                            );
+                        }
+                        row
+                    })
+                    .collect::<Vec<_>>();
                 Ok(json!({
                     "profiles":profiles,
                     "local_node": self.node_name,
                     "peers": peers,
                     "sessions": sessions,
                 }))
+            }
+            "wisp_suggest_workspace" => {
+                let name = args["name"].as_str().unwrap_or_default().trim();
+                let reason = args["reason"].as_str().unwrap_or_default().trim();
+                if name.is_empty()
+                    || name.chars().count() > 100
+                    || !name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || " ._-".contains(c))
+                    || matches!(name, "." | "..")
+                    || reason.is_empty()
+                    || reason.chars().count() > 500
+                    || reason.chars().any(char::is_control)
+                {
+                    bail!("Provide a short codebase name and a reason of up to 500 characters.");
+                }
+                // An event is preserved with the session across moves. The
+                // display name is never resolved or used as a filesystem path.
+                let _guard = self.session_wake_lock(session_id).await.lock_owned().await;
+                self.local_work_session(session_id)?;
+                let (event, summary) = self.store.append_event(
+                    session_id,
+                    EventKind::SystemNotice {
+                        category: "workspace_suggestion".into(),
+                        title: Some(name.to_owned()),
+                        body: reason.to_owned(),
+                    },
+                    None,
+                )?;
+                let response =
+                    json!({"status":"suggested","event_seq":event.seq,"access_granted":false});
+                self.emit_local(event, summary);
+                Ok(response)
             }
             "wisp_update_knowledge" => Ok(json!(self.learn(
                 &caller.summary,
@@ -271,6 +337,7 @@ impl Supervisor {
                     "workspace_blob": delta.map(|d| d.blob_hash),
                 }))
             }
+            "wisp_review" => self.review_tool(session_id, args).await,
             "wisp_send" | "wisp_reply" => {
                 let target_session = args
                     .get("target_session")

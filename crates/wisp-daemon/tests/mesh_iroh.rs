@@ -375,6 +375,9 @@ async fn lost_handoff_ack_reuses_receipt_after_restart_reconciliation() -> Resul
         .await?;
     let (row, events, pending_inbox) = store.export_session_for_migration(&id)?;
     let bundle = MigrationBundle {
+        scratch: false,
+        source_key: None,
+        draft: None,
         task: None,
         reviews: vec![],
         from_node: source.node_id.clone(),

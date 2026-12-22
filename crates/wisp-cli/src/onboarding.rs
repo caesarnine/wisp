@@ -14,6 +14,32 @@ pub fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 
+/// A checkout is a suggestion for this browser tab. Other clients and
+/// existing sessions keep their own context. Paths stay out of URLs.
+pub async fn open_local_ui(client: &DaemonClient, url: &str) {
+    let cwd = std::env::current_dir().ok();
+    let checkout = cwd
+        .as_ref()
+        .and_then(|p| p.ancestors().find(|dir| dir.join(".git").exists()));
+    if let Some(path) = checkout.and_then(|p| p.to_str()) {
+        let request = serde_json::json!({"op":"offer","path":path});
+        if let Ok(Ok(reply)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.post_json::<_, serde_json::Value>("/api/launch-context", &request),
+        )
+        .await
+            && let Some(id) = reply["id"].as_str()
+            && id.len() == 26
+            && id.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            open_in_browser(&format!("{url}#launch={id}"));
+            return;
+        }
+        eprintln!("Couldn’t preselect this checkout. Use Add workspace in Wisp.");
+    }
+    open_in_browser(&format!("{url}#new"));
+}
+
 pub fn open_in_browser(url: &str) {
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open")
