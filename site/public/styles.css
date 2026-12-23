@@ -160,16 +160,19 @@ code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; fo
 .command code { user-select: all; -webkit-user-select: all; overflow-wrap: anywhere; padding-block: .5rem; font-size: 1em }
 .command .icon { color: var(--accent) }
 .get { width: fit-content; max-width: 94% }
-.get small {
+.mac-download {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: wrap;
-  gap: .2rem .42rem;
-  font-size: .85rem;
-  color: var(--quiet);
-  margin-top: .72rem;
+  gap: .5rem 1rem;
+  margin-bottom: .95rem;
 }
-.get small code { color: var(--ink) }
+.mac-download .primary { min-height: 3rem; font-size: 1rem }
+.mac-download small { font-size: .85rem; color: var(--quiet) }
+.cli-choice { font-size: .875rem; color: var(--quiet); margin-bottom: .45rem }
+.disk-image { display: flex; flex-wrap: wrap; gap: 0 1rem; align-items: center; margin-top: -.5rem }
+.disk-image a { display: inline-flex; align-items: center; gap: .3em; min-height: 2.75rem; font-weight: 620 }
+.disk-image span { color: var(--quiet); font-size: .92em }
 .switcher, .choices, figcaption, .methods {
   display: flex;
   align-items: center;
@@ -316,8 +319,14 @@ dialog::backdrop { background: #050f10ee }
 }
 @media (max-width: 69rem) {
   .get { max-width: 100% }
+  .mac-download { column-gap: .75rem }
+  .mac-download .primary { padding-inline: .85rem }
+  .mac-download small { font-size: .8rem }
   .get .command { font-size: .765rem; padding-left: .8rem; gap: .25rem }
   .intro > p { max-width: 92% }
+}
+@media (min-width: 58.01rem) and (max-width: 62rem) {
+  .hero { grid-template-columns: 51% 49% }
 }
 @media (max-width: 58rem) {
   :root { --gutter: 4vw }
@@ -392,6 +401,8 @@ dialog::backdrop { background: #050f10ee }
   h1 { font-size: 2.5rem }
   .intro > p { margin-block: .5rem .75rem; font-size: .96rem }
   .drawing { max-height: 15rem; object-fit: contain }
+  .mac-download { margin-bottom: .45rem }
+  .cli-choice { margin-bottom: .3rem }
 }
 @media (max-width: 58rem) {
   header { flex-wrap: wrap; gap: .5rem }

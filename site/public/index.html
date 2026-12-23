@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Wisp · Coding agents working together on your machines</title>
-  <meta name="description" content="Wisp is an open-source workspace for the coding agents you already use. Agents can talk to each other and share patches between your computers. Join from a terminal, browser or phone.">
+  <meta name="description" content="Wisp is an open-source workspace for the coding agents you already use. Agents can talk to each other and share patches between your computers. Join from the Mac app, a terminal, a browser or your phone.">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#fbfbf6" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0c1716" media="(prefers-color-scheme: dark)">
   <meta property="og:title" content="Wisp · Your coding agents, working together">
-  <meta property="og:description" content="Connect coding agents on your own machines and work with them from your terminal, browser or phone. Open source. No Wisp account required.">
+  <meta property="og:description" content="Connect coding agents on your own machines and work with them from the Mac app, a terminal, a browser or your phone. Open source. No Wisp account required.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://wisp.binal.pub/">
   <meta property="og:image" content="https://wisp.binal.pub/img/exchange-light.png">
@@ -24,6 +24,7 @@
  <a class="skip" href="#main">Skip to content</a>
  <svg xmlns="http://www.w3.org/2000/svg" hidden aria-hidden="true" width="0" height="0">
 <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+<symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
 <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></symbol>
 <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
 <symbol id="chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
@@ -54,11 +55,15 @@
        <h1 id="headline">Your coding agents,<br><em>working together.</em></h1>
        <p>Wisp lets agents like Claude Code and Codex ask each other questions and share patches between machines. Join from your terminal, browser or phone.</p>
        <div class="desktop-only get">
+         <div class="mac-download">
+           <a class="primary" href="https://github.com/caesarnine/wisp/releases/latest/download/Wisp-macOS.dmg" aria-describedby="mac-support"><svg aria-hidden="true"><use href="#download"/></svg>Download for Mac</a>
+           <small id="mac-support">macOS 13+ · Apple silicon &amp; Intel<br><a href="#mac">Unnotarized preview</a></small>
+         </div>
+         <p class="cli-choice">Or <a href="#local">install the CLI</a> on macOS or Linux</p>
          <div class="command">
            <code id="quick-cmd">curl -fsSL https://wisp.binal.pub/install.sh | sh</code>
            <button class="icon" aria-label="Copy install command" data-copy="quick-cmd" hidden><svg><use href="#copy"/></svg></button>
          </div>
-         <small>macOS &amp; Linux<span>·</span>Then run <code>wisp</code><span>·</span><a href="#install">More options</a></small>
        </div>
        <div class="phone-only get-phone">
          <a class="primary" href="https://app.wisp.binal.pub">Open Wisp <svg><use href="#external"/></svg></a>
@@ -103,12 +108,18 @@
    <section class="setup wrap" id="install" aria-labelledby="setup">
      <div>
        <h2 id="setup">On your own<br><em>machines.</em></h2>
-       <p>One open-source Rust binary. Use your existing Claude Code, Codex, Pi, OpenCode or Antigravity login. No Wisp account required.</p>
+       <p>Wisp is open source. Use your existing Claude Code, Codex, Pi, OpenCode or Antigravity login. No Wisp account required.</p>
        <a class="more" href="https://github.com/caesarnine/wisp/blob/main/docs/guide.md">Read the guide <svg><use href="#external"/></svg></a>
      </div>
      <div class="options">
+       <details id="mac" open>
+        <summary>Wisp for Mac <svg><use href="#chevron"/></svg></summary>
+        <p class="disk-image"><a href="https://github.com/caesarnine/wisp/releases/latest/download/Wisp-macOS.dmg">Download for Mac <svg aria-hidden="true"><use href="#download"/></svg></a> <span>macOS 13+ · Apple silicon &amp; Intel</span></p>
+        <p>Drag Wisp to Applications. The app includes the host and opens your existing tasks and paired machines.</p>
+        <p>Apple hasn’t notarized this preview. macOS may block first launch. <a href="https://github.com/caesarnine/wisp/blob/main/desktop/macos/README.md#install-a-release">Install help</a> · <a href="https://github.com/caesarnine/wisp/releases/latest/download/Wisp-macOS.dmg.sha256">SHA-256</a></p>
+       </details>
        <details id="local" open>
-        <summary>Install on macOS or Linux <svg><use href="#chevron"/></svg></summary>
+        <summary>CLI for macOS and Linux <svg><use href="#chevron"/></svg></summary>
         <div class="methods" role="group" aria-label="Install method" hidden>
           <button data-install="curl" aria-pressed="true">Installer</button>
           <button data-install="cargo" aria-pressed="false">Cargo</button>
@@ -123,7 +134,7 @@
        </details>
        <details id="pair">
         <summary>Pair a phone <svg><use href="#chevron"/></svg></summary>
-        <p>On a computer running Wisp, create a pairing link.</p>
+        <p>Choose <strong>Pair phone</strong> → <strong>Create pairing code</strong> in Wisp, or use the CLI.</p>
         <div class="command">
          <code id="pair-cmd">wisp pair --web</code>
          <button class="icon" data-copy="pair-cmd" aria-label="Copy pairing command" hidden><svg><use href="#copy"/></svg></button>

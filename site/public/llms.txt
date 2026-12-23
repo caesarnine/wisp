@@ -1,6 +1,6 @@
 # Wisp
 
-> Wisp is an open-source workspace for coding agents. Sessions can message one another, share uncommitted changes and reply across paired machines, even when they use different CLIs. Each machine runs its own agents with their local credentials. Use a phone, browser, full-screen terminal UI or CLI to direct the same work.
+> Wisp is an open-source workspace for coding agents. Sessions can message one another, share uncommitted changes and reply across paired machines, even when they use different CLIs. Each machine runs its own agents with their local credentials. Use the Mac app, phone, browser, full-screen terminal UI or CLI to direct the same work.
 
 - [Wisp](https://wisp.binal.pub/)
 - [Open the browser client](https://app.wisp.binal.pub/)
@@ -12,7 +12,9 @@
 
 ## First use
 
-Install the published macOS or Linux build with `curl -fsSL https://wisp.binal.pub/install.sh | sh`. To install the version in a source checkout, use `cargo install --locked --path crates/wisp-cli`. Run `wisp` to open the daemon UI. Run `wisp doctor` to inspect agent availability or `wisp setup` for help signing in. Wisp uses local Claude Code, Codex, Antigravity, Pi or OpenCode credentials. No Wisp account is required.
+The [Mac preview](https://github.com/caesarnine/wisp/releases/latest/download/Wisp-macOS.dmg) includes its own host for macOS 13 or newer on Apple silicon and Intel. It isn't notarized by Apple. See [Mac setup](https://github.com/caesarnine/wisp/blob/main/desktop/macos/README.md) for first launch, updates and the [checksum](https://github.com/caesarnine/wisp/releases/latest/download/Wisp-macOS.dmg.sha256). The app uses the same sessions and paired machines as the CLI.
+
+Install the macOS or Linux CLI with `curl -fsSL https://wisp.binal.pub/install.sh | sh`. To install the version in a source checkout, use `cargo install --locked --path crates/wisp-cli`. Run `wisp` to open the daemon UI. Run `wisp doctor` to inspect agent availability or `wisp setup` for help signing in. Wisp uses local Claude Code, Codex, Antigravity, Pi or OpenCode credentials. No Wisp account is required.
 
 Select **New task**, type the objective and send. A screenshot or file can start a task too. The Web UI uses a private scratch folder when no workspace is selected. Invoking `wisp` inside a Git checkout suggests that checkout. Check the selected agent, host and approval mode before sending.
 

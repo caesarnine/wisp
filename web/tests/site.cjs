@@ -2,6 +2,9 @@ const { runLab, assert, fs, noOverflow, button, until } = require("./lab.cjs");
 const { createServer } = require("node:http");
 const { resolve, extname } = require("node:path");
 const site = resolve(__dirname, "../../site/public");
+const dmg = process.env.WISP_MAC_DMG;
+const fixture = Buffer.from("Wisp download fixture");
+const macURL = "https://github.com/caesarnine/wisp/releases/latest/download/Wisp-macOS.dmg";
 const mime = {
   ".woff2": "font/woff2",
   ".html": "text/html",
@@ -13,8 +16,24 @@ const mime = {
 };
 
 runLab("site", async ({ browser, shot }) => {
+  for (const path of ["../../README.md", "../../desktop/macos/README.md", "../../site/public/llms.txt"]) {
+    const doc = fs.readFileSync(resolve(__dirname, path), "utf8");
+    for (const target of [macURL, macURL + ".sha256"]) {
+      assert(doc.includes("(" + target + ")"), path + " missing " + target);
+    }
+  }
   const server = createServer((request, response) => {
     const path = new URL(request.url, "http://127.0.0.1").pathname;
+    if (path === "/Wisp-macOS.dmg") {
+      response.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": "attachment; filename=Wisp-macOS.dmg",
+        "Content-Length": dmg ? fs.statSync(dmg).size : fixture.length,
+      });
+      if (dmg) fs.createReadStream(dmg).pipe(response);
+      else response.end(fixture);
+      return;
+    }
     const file = resolve(site, "." + (path === "/" ? "/index.html" : path));
     if (!file.startsWith(site + "/") || !fs.existsSync(file) || !fs.statSync(file).isFile())
       return response.writeHead(404).end();
@@ -71,6 +90,18 @@ runLab("site", async ({ browser, shot }) => {
       await p.evaluate(() => document.fonts.ready);
       const touch = async (locator) =>
         phone ? locator.tap() : process.env.WISP_KEYBOARD ? locator.press("Enter") : locator.click();
+      const mac = p.locator("#mac");
+      const download = (section) => section.getByRole("link", { name: "Download for Mac", exact: true });
+      assert.equal(await download(mac).getAttribute("href"), macURL);
+      assert.equal(await mac.getByRole("link", { name: "SHA-256" }).getAttribute("href"), macURL + ".sha256");
+      assert.match(await mac.innerText(), /macOS 13\+.*Apple silicon.*Intel/);
+      assert((await download(mac).boundingBox()).height >= 44);
+      assert.equal(await download(p.locator(".get")).isVisible(), !phone);
+      if (!phone) {
+        const hero = download(p.locator(".get"));
+        assert.equal(await hero.getAttribute("href"), macURL);
+        assert((await hero.boundingBox()).height >= 44);
+      }
       const desktop = p.locator(".shot.wide");
       const mobile = p.locator(".shot.phone");
       const single = width <= 736;
@@ -117,6 +148,29 @@ runLab("site", async ({ browser, shot }) => {
       assert.equal(new Set(tabs).size, 1, "View controls wrapped at " + width);
       await noOverflow(p);
       await shot(p, "home-" + width);
+      if (width === 1440 || width === 390) {
+        if (!phone) {
+          await touch(mac.locator("summary"));
+          await touch(p.locator('.get a[href="#mac"]'));
+          assert(await mac.locator("summary").evaluate((el) => document.activeElement === el));
+        }
+        await p.locator("#install").evaluate((el) => el.scrollIntoView());
+        await shot(p, "setup-" + width);
+        // Both public URLs were checked above. Serve the download over loopback.
+        // WebKit doesn't handle attachment headers on a Playwright-fulfilled route.
+        const link = download(phone ? mac : p.locator(".get"));
+        await link.evaluate((a) => (a.href = "/Wisp-macOS.dmg"));
+        const [file] = await Promise.all([p.waitForEvent("download"), touch(link)]);
+        assert.equal(file.suggestedFilename(), "Wisp-macOS.dmg");
+        assert.equal(await file.failure(), null);
+        const received = fs.readFileSync(await file.path());
+        if (dmg) {
+          const digest = require("node:crypto").createHash("sha256").update(received).digest("hex");
+          assert.equal(digest, fs.readFileSync(dmg + ".sha256", "utf8").split(" ")[0]);
+        } else assert(received.equals(fixture));
+        await file.delete();
+        await link.evaluate((a, href) => (a.href = href), macURL);
+      }
       await touch(first);
       if (phone) {
         await p.waitForURL(url + "/#pair");
@@ -232,6 +286,7 @@ runLab("site", async ({ browser, shot }) => {
       await page.goto(url);
       assert.equal(await page.locator("button:enabled:visible").count(), 0);
       assert(await page.locator("#install-cmd").isVisible());
+      assert(await page.locator('#mac a[href="' + macURL + '"]').isVisible());
       assert(await page.locator(".shot.phone img").isVisible());
       await page.locator("#pair summary").tap();
       await page.locator("#pair-cmd").waitFor({ state: "visible", timeout: 3000 });

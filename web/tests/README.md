@@ -79,6 +79,8 @@ npm --prefix site run build
 node web/tests/site.cjs
 ```
 
+The site test checks that the Mac guides, README and page agree on the download and checksum links. It serves a local attachment for touch and keyboard tests. Set `WISP_MAC_DMG` to the absolute path of a built `Wisp-macOS.dmg` with its adjacent `.sha256` file to download and verify the actual image over loopback.
+
 ## Installed agent
 
 To exercise the real Pi tool loop with no hosted inference, install Pi on the machine, then run the following from the root.
