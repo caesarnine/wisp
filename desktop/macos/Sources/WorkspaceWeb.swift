@@ -104,13 +104,13 @@ final class WorkspaceWeb: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
 
     func whenReady(_ name: String) {
         guard host.owns(view.url) else { return }
+        // React can paint the shell before installing keyboard handlers. Only
+        // retry an unhandled shortcut, and never queue one past a dialog.
         view.callAsyncJavaScript("""
-            for (let attempt = 0; attempt < 30; attempt++) {
-              if (document.getElementById('wisp-auth-token')) return;
-              if (document.querySelector('.task-nav, .desktop-chat, .phone-task')) {
-                window.wispCommand?.(action);
-                return;
-              }
+            for (let attempt = 0; attempt < 80; attempt++) {
+              if (document.querySelector('#wisp-auth-token, dialog[open]')) return;
+              if (document.querySelector('.task-nav, .desktop-chat, .phone-task') &&
+                  window.wispCommand?.(action)) return;
               await new Promise(done => setTimeout(done, 80));
             }
             """, arguments: ["action": name], in: nil, in: .defaultClient, completionHandler: nil)

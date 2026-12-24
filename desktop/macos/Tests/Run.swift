@@ -282,7 +282,20 @@ private typealias JSON = [String: Any]
         try await terminal(node: node)
         for open in app.windows { open.close() }
         app.openWindow(command: "messages", on: connection)
+        // Simulate a cold start where the first shortcut reaches a visible
+        // shell before the page has a key handler. Leave it unconsumed.
+        let coldStart = WKUserScript(source: """
+            window.addEventListener('keydown', event => {
+              if (event.metaKey && event.shiftKey && event.key === 'f') {
+                document.documentElement.dataset.missedShortcut = 'true';
+                event.stopImmediatePropagation();
+              }
+            }, { capture: true, once: true });
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient)
+        window.web.view.configuration.userContentController.addUserScript(coldStart)
         try await wait("document.querySelector('[aria-label=\"Message text\"]')")
+        try check(try await js("document.documentElement.dataset.missedShortcut") as? String == "true",
+                  "Cold Dock shortcut was not exercised")
         print("PASS  Conversation search opened directly from the Dock action")
         window.close()
         try await lockedHost()

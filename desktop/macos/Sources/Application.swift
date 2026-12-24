@@ -29,12 +29,12 @@ import WebKit
         preferences.set(try? JSONEncoder().encode(Array(saved.prefix(10))), forKey: "Recent.\(local.port)")
     }
 
-    init(home: URL, binary: URL, script: WorkspaceScripts, storage: WKWebsiteDataStore = .default(),
+    init(home: URL, binary: URL, script: WorkspaceScripts, storage: WKWebsiteDataStore? = nil,
          preferences: UserDefaults = .standard) {
         self.home = home
         self.binary = binary
         self.script = script
-        self.storage = storage
+        self.storage = storage ?? .default()
         self.preferences = preferences
     }
 
