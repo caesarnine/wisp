@@ -4,7 +4,6 @@ import { Reruns } from "./Reruns";
 import { dismissStep } from "./back";
 import { AttentionList, AgentPicker, MachineInfo } from "./Navigation";
 import { Organize, ProjectEditor } from "./Projects";
-import { Transfer } from "./Transfer";
 import { AgentFolders, Attach } from "./WorkspacePicker";
 import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
@@ -15,6 +14,9 @@ import { IS_IROH_MODE } from "../transport";
 import type { PeerInfo } from "../types";
 import { useWork } from "./context";
 import { decisionTargets, job, workspaceName, type Profile } from "./model";
+
+// Loading a conversation does not need the machine transfer workflow.
+const Transfer = React.lazy(() => import("./Transfer").then(({ Transfer }) => ({ default: Transfer })));
 
 function Dialog({ title, children }: { title: string; children: React.ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -220,7 +222,9 @@ export function WorkDialogs() {
     if (source && group)
       return (
         <Dialog title="Hand off work">
-          <Transfer key={panel.id} source={source} group={group} preset={panel} />
+          <React.Suspense fallback={<p className="w-work-body" role="status">Loading handoff…</p>}>
+            <Transfer key={panel.id} source={source} group={group} preset={panel} />
+          </React.Suspense>
         </Dialog>
       );
   }

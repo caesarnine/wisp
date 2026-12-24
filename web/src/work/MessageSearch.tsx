@@ -142,6 +142,7 @@ export function MessageSearch({ panel }: { panel: MessageSearchPanel }) {
   const version = useRef(0);
   const tooLong = new TextEncoder().encode(term).length > 256;
   const restore = useRef(panel.focus);
+  const restoreAsk = useRef(!!panel.ask);
   const requestKey = JSON.stringify([term, host, signature, retry]);
   const [loaded, setLoaded] = useState("");
   async function load(node: string, token: number, before?: Cursor) {
@@ -213,22 +214,29 @@ export function MessageSearch({ panel }: { panel: MessageSearchPanel }) {
   });
   const more = hosts.filter((p) => batches.get(p.endpoint_id)?.before);
   useEffect(() => {
-    if (panel.ask) return;
+    // A dialog opens after its children mount. Only focus the filter on
+    // first use. A delayed frame must not steal Enter from a restored hit.
+    if (panel.ask || panel.focus) return;
     const frame = requestAnimationFrame(() => {
-      if (!restore.current) input.current?.focus({ preventScroll: true });
+      if (!input.current?.closest(".message-search")?.contains(document.activeElement)) {
+        input.current?.focus({ preventScroll: true });
+      }
     });
     return () => cancelAnimationFrame(frame);
-  }, [panel.ask]);
+  }, [panel.ask, panel.focus]);
   useLayoutEffect(() => {
     if (!panel.ask && restore.current && !busy && list.current && loaded === requestKey) {
       const item = Array.from(list.current.querySelectorAll<HTMLButtonElement>("[data-search-hit]")).find(
         (el) => el.dataset.searchHit === restore.current
       );
       list.current.scrollTop = panel.scroll || 0;
-      if (item) {
-        item.focus({ preventScroll: true });
-        item.scrollIntoView({ block: "nearest" });
+      const ask = restoreAsk.current && item?.parentElement?.querySelector<HTMLButtonElement>(".ask-from-hit");
+      const target = ask || item;
+      if (target) {
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: "nearest" });
       } else input.current?.focus();
+      restoreAsk.current = false;
       restore.current = undefined;
     }
   }, [busy, loaded, panel, requestKey]);
@@ -243,6 +251,7 @@ export function MessageSearch({ panel }: { panel: MessageSearchPanel }) {
     };
     if (ask) {
       restore.current = state.focus;
+      restoreAsk.current = true;
       open({ ...state, ask: hit });
       return;
     }
@@ -362,7 +371,9 @@ export function MessageSearch({ panel }: { panel: MessageSearchPanel }) {
                     s.driver,
                     s.owner_name,
                     group && !group.active.length ? "Archived" : "",
-                    hit.role === "user"
+                    hit.role === "follow_up"
+                      ? "Wisp follow-up"
+                      : hit.role === "user"
                       ? "You"
                       : hit.role === "received"
                         ? "From " + (agent?.title || "agent")

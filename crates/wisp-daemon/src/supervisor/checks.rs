@@ -86,7 +86,7 @@ pub(super) fn suggestions(root: &Path) -> BTreeMap<String, String> {
     values
 }
 
-fn revision(w: &Checkout) -> Value {
+pub(super) fn revision(w: &Checkout) -> Value {
     let mut row = json!({"id":w.id,"path":w.path});
     match changes::inspect(Path::new(&w.path), GitScope::Working, None) {
         Ok(s) => {
@@ -491,6 +491,7 @@ impl Supervisor {
                     if let Err(err) = result {
                         warn!(?err, "Could not save validation result");
                     }
+                    sup.notify_result(&sup.node_id, &ws.thread_id, &run_id);
                     if let Some(sid) = &sid {
                         if let Ok((ev, sum)) = sup.store.append_event(
                             sid,
@@ -525,5 +526,124 @@ impl Supervisor {
                 Ok(record)
             }
         }
+    }
+}
+
+pub(super) fn recorded_evidence(row: &Value) -> Result<wisp_proto::assignments::Evidence> {
+    use wisp_proto::assignments::{CheckInput, Evidence};
+    let inputs = row["inputs"]
+        .as_array()
+        .context("Missing check inputs")?
+        .iter()
+        .map(|input| {
+            Ok(CheckInput {
+                checkout_id: input["id"].as_str().context("Missing input ID")?.into(),
+                revision: input["revision"].as_str().map(String::from),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Evidence {
+        node: row["node"].as_str().context("Missing check host")?.into(),
+        run_id: row["id"].as_str().context("Missing check ID")?.into(),
+        session_id: row["session_id"].as_str().unwrap_or_default().into(),
+        checkout_id: row["checkout_id"].as_str().map(String::from),
+        exit_code: row["exit_code"].as_i64(),
+        revision: inputs.first().and_then(|input| input.revision.clone()),
+        inputs,
+        finished_at_ms: row["finished_at_ms"].as_i64(),
+    })
+}
+
+impl Supervisor {
+    /// Verification is a read of host records. Recompute the revision once
+    /// per distinct input. Never return shell output or trust a model's
+    /// supplied status, hash or text as proof of a successful check.
+    pub(super) async fn recorded_checks(
+        &self,
+        thread: &str,
+        checkout: Option<&str>,
+        run: Option<&str>,
+        limit: u32,
+    ) -> Result<Value> {
+        let Some(id) = checkout else {
+            if run.is_some() {
+                bail!("Choose a checkout before looking up a run.")
+            }
+            let items = self
+                .checkouts(&self.list_local_sessions()?)?
+                .into_values()
+                .filter(|ws| ws.thread_id == thread && !ws.detached)
+                .map(|w| json!({"checkout_id":w.id,"path":w.path,"isolated":w.isolated}))
+                .collect::<Vec<_>>();
+            return Ok(json!({"node":self.node_id,"workspaces":items}));
+        };
+        if self.checkout(id)?.thread_id != thread {
+            bail!("Choose a checkout in the same task.")
+        }
+        let history = self.check_summary(id).await?;
+        let rows = history["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["preview"].is_null() && run.is_none_or(|v| r["id"] == v))
+            .take(limit.clamp(1, 12) as usize)
+            .map(|r| {
+                Ok((
+                    r["name"].clone(),
+                    r["status"].clone(),
+                    recorded_evidence(r)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ids = rows
+            .iter()
+            .flat_map(|(_, _, e)| e.inputs.iter().map(|i| &i.checkout_id))
+            .collect::<HashSet<_>>();
+        let workspaces = ids
+            .into_iter()
+            .filter_map(|id| self.checkout(id).ok().filter(|w| w.thread_id == thread))
+            .collect::<Vec<_>>();
+        let versions = tokio::task::spawn_blocking(move || {
+            workspaces
+                .iter()
+                .map(|ws| (ws.id.clone(), revision(ws)))
+                .collect::<HashMap<_, _>>()
+        })
+        .await?;
+        let items = rows
+            .into_iter()
+            .map(|(name, status, record)| {
+                let mut stale = false;
+                let mut missing = record.inputs.is_empty() || status == "unknown";
+                for input in &record.inputs {
+                    let current = versions.get(&input.checkout_id);
+                    match (
+                        input.revision.as_deref(),
+                        current.and_then(|v| v["revision"].as_str()),
+                    ) {
+                        (Some(expected), Some(actual))
+                            if !expected.is_empty() && !actual.is_empty() =>
+                        {
+                            stale |= expected != actual;
+                            missing |= current.is_some_and(|v| {
+                                v["warning"].as_str().is_some_and(|w| !w.is_empty())
+                            });
+                        }
+                        _ => missing = true,
+                    }
+                }
+                let freshness = if status == "running" {
+                    "running"
+                } else if stale {
+                    "stale"
+                } else if missing {
+                    "unverified"
+                } else {
+                    "current"
+                };
+                json!({"name":name,"status":status,"freshness":freshness,"record":record})
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"source":"host_command","node":self.node_id,"checkout_id":id,"items":items}))
     }
 }

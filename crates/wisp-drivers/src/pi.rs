@@ -453,6 +453,10 @@ impl DriverHandle for PiHandle {
 
 #[async_trait]
 impl AgentDriver for PiDriver {
+    fn supports_agent_steer(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "pi"
     }

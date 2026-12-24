@@ -7,7 +7,7 @@ import { useStore } from "../store";
 import type { AgentEnvelope, SessionSummary } from "../types";
 import { useWork, type ExchangePanel } from "./context";
 import { useDelivery, type Check } from "./delivery";
-import type { Checkout } from "./model";
+import { agentTitle, type Checkout } from "./model";
 
 type Entry = { seq: number; at_ms: number; sent: boolean; status?: string; envelope: AgentEnvelope };
 type Snapshot = {
@@ -42,8 +42,13 @@ const statusText: Record<string, string> = {
   expired: "Delivery expired",
   acked: "Accepted by inbox",
   pending: "Waiting in inbox",
+  grouped: "Waiting for a scheduled follow-up",
+  recorded: "Saved in the conversation without starting a turn",
   delivering: "Starting agent",
   delivered: "Delivered to agent",
+  withdrawn: "Withdrawn before delivery to the agent",
+  cancelled: "Cancelled before delivery to the agent",
+  unknown: "Driver acceptance unknown",
 };
 type Evidence = { source?: Report; dest?: Report; issue?: string };
 
@@ -160,7 +165,7 @@ export function Exchange({ panel }: { panel: ExchangePanel }) {
     if (needsOverview && destination && wsConnected) void refresh(destination);
   }, [needsOverview, destination, evidence?.workspace?.id, wsConnected, refresh]);
   const ongoing =
-    ["pending", "delivering", "queued"].includes(state || "") || runs?.some((r) => r.status === "running");
+    ["pending", "delivering", "queued", "grouped"].includes(state || "") || runs?.some((r) => r.status === "running");
   useEffect(() => {
     if (busy || !(ongoing || waiting || patch) || document.hidden || !wsConnected) return;
     const timer = window.setTimeout(
@@ -197,7 +202,7 @@ export function Exchange({ panel }: { panel: ExchangePanel }) {
           void selectSession(s.session_id);
         }}
       >
-        <strong>{s.title}</strong>
+        <strong>{agentTitle(s, machines.get(s.owner_node))}</strong>
         <span className="w-muted">
           {s.driver} · {s.owner_name}
         </span>
@@ -244,7 +249,10 @@ export function Exchange({ panel }: { panel: ExchangePanel }) {
       {env && question && (
         <section>
           <h3>
-            {parent ? "Agent reply" : "Request"} <time>{time(question.at_ms)}</time>
+            {env.assignment?.kind === "result" ? "Assignment report"
+              : env.assignment?.kind === "steer" ? "Steer"
+              : env.msg_id.startsWith("asn_") ? "Assignment"
+              : parent ? "Agent reply" : "Request"} <time>{time(question.at_ms)}</time>
           </h3>
           <div className="exchange-body">
             <MessageText text={env.body} />
@@ -254,7 +262,8 @@ export function Exchange({ panel }: { panel: ExchangePanel }) {
       {replies.map((r) => (
         <section key={r.envelope.msg_id}>
           <h3>
-            Agent reply <time>{time(r.at_ms)}</time>
+            {r.envelope.assignment?.kind === "result" ? "Assignment report" : "Agent reply"}{" "}
+            <time>{time(r.at_ms)}</time>
           </h3>
           <div className="exchange-body">
             <MessageText text={r.envelope.body} />
@@ -302,7 +311,7 @@ export function Exchange({ panel }: { panel: ExchangePanel }) {
             </>
           ) : (
             <p>
-              {state === "failed" || state === "expired"
+              {state === "failed" || state === "expired" || state === "withdrawn" || state === "cancelled"
                 ? "No confirmed checkout."
                 : "Waiting for confirmation from the receiving host."}
             </p>

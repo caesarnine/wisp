@@ -21,6 +21,7 @@ impl Supervisor {
                 *p = access;
                 Ok(())
             })?;
+        self.notify_watches();
         // RPCs consult policy on each request. Only existing streaming connections
         // need invalidating, and only when their permission is withdrawn.
         if old.terminal && !access.terminal {
@@ -91,6 +92,14 @@ impl Supervisor {
 
     pub(super) async fn work_local(self: &Arc<Self>, actor: &str, action: WorkOp) -> Result<Value> {
         match action {
+            WorkOp::Team {
+                session_id,
+                generation,
+                command,
+            } => {
+                self.team_action(actor, &session_id, generation, *command)
+                    .await
+            }
             WorkOp::Discussion {
                 checkout_id,
                 command,
@@ -237,6 +246,7 @@ impl Supervisor {
                 self.detach_checkout(&checkout_id)
             }
             WorkOp::Describe => Ok(json!({
+                "agent_protocol":1,
                 "node": self.node_name, "endpoint_id": self.node_id, "profile": self.machine_profile()?,
                 "restricted_inboxes":self.store.restricted_inboxes()?,
                 "can_message":self.access(actor)?.prompt && (actor==self.node_id || self.store.get_peer_role(actor)?.is_some_and(|r|r.can_mutate())),
@@ -274,6 +284,20 @@ impl Supervisor {
                         .is_some_and(|r| r.can_mutate());
                 let checkouts = self.checkouts(&sessions)?;
                 let agent_workspaces = self.agent_workspaces(&sessions)?;
+                let mut agent_names = HashMap::new();
+                let mut addresses = json!(null);
+                if access.workspace {
+                    let dir = self.directory()?;
+                    addresses =
+                        json!({"bindings":dir.bindings,"leads":dir.leads,"inboxes":dir.inboxes});
+                    for session in &sessions {
+                        if let Some(id) = dir.bindings.get(&session.session_id)
+                            && let Some(p) = dir.people.get(id)
+                        {
+                            agent_names.insert(session.session_id.clone(), p.name.clone());
+                        }
+                    }
+                }
                 let mut issues = Vec::new();
                 if access.workspace {
                     for w in checkouts.values().filter(|w| !w.detached) {
@@ -329,7 +353,8 @@ impl Supervisor {
                     "can_capture":!read_only && access.workspace && access.commands && access.tunnel && super::preview::browser().is_some(),
                     "can_terminal":self.can_terminal(actor),
                     "terminals":if self.can_terminal(actor) { self.terminals.list(None, None) } else { vec![] },
-                    "work_version":12,"restricted_inboxes":self.store.restricted_inboxes()?,"agent_workspaces":agent_workspaces,"source_keys":keys,"destinations":destinations,"access":access,"read_only":read_only,
+                    "work_version":12,"agent_protocol":1,"agent_names":agent_names,"addresses":addresses,
+                    "restricted_inboxes":self.store.restricted_inboxes()?,"agent_workspaces":agent_workspaces,"source_keys":keys,"destinations":destinations,"access":access,"read_only":read_only,
                     "checkouts":checkouts,"scratch":scratch,"projects":self.projects()?,
                     "launch_path":super::checkouts::launch_path(),
                     "os":std::env::consts::OS,"arch":std::env::consts::ARCH,
@@ -375,6 +400,9 @@ impl Supervisor {
                         Ok(())
                     },
                 )?;
+                if saved.archived {
+                    self.notify_watches();
+                }
                 Ok(json!(saved))
             }
             WorkOp::SaveProfile { mut profile } => {
@@ -553,17 +581,8 @@ impl Supervisor {
             let output = execute(&mut cmd, rx, &mut stop, None, Some(300))
                 .await
                 .unwrap_or_else(|e| json!({"error":e.to_string()}));
-            let is_error = output["exit_code"] != 0;
-            if let Ok((ev, sum)) = sup.store.append_event(
-                &session_id,
-                EventKind::ToolCallOutput {
-                    call_id: run_id.clone(),
-                    output,
-                    is_error,
-                    parent_call_id: None,
-                },
-                None,
-            ) {
+            if let Ok((ev, sum)) = sup.store.finish_command(&session_id, &run_id, output) {
+                sup.notify_result(&sup.node_id, &ev.thread_id, &run_id);
                 sup.emit_local(ev, sum);
             }
             sup.runs.lock().await.remove(&run_id);

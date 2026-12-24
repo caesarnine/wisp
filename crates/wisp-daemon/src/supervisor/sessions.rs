@@ -358,15 +358,12 @@ impl Supervisor {
         let mut materialized_note: Option<String> = None;
         let resolved_ws = if let Some(ref delta) = workspace_delta {
             let hint_path = resolve_workspace_path(&workspace.path);
-            let hint_opt = if hint_path.exists() {
+            let hint_opt = if !workspace.path.trim().is_empty() && hint_path.exists() {
                 Some(hint_path.as_path())
             } else {
                 None
             };
-            let subdir = format!(
-                "spawn_{}",
-                ulid::Ulid::new().to_string().to_lowercase()
-            );
+            let subdir = format!("spawn_{}", ulid::Ulid::new().to_string().to_lowercase());
             let mat = self
                 .materialize_incoming_delta(delta, &subdir, hint_opt)
                 .await?;
@@ -676,16 +673,19 @@ impl Supervisor {
                         let approval_id = new_approval_id();
                         let snippet = format!("Approval: {tool} — {summary}");
                         let _ = sup.store.set_last_summary(&session_id, Some(&snippet));
-                        if let Ok((_pending, rec, sum)) = sup.store.record_approval_request_with_kind(
-                            &session_id,
-                            approval_id,
-                            vendor_request_id,
-                            tool,
-                            summary,
-                            args,
-                            prompt_kind,
-                        ) {
+                        if let Ok((_pending, rec, sum)) =
+                            sup.store.record_approval_request_with_kind(
+                                &session_id,
+                                approval_id,
+                                vendor_request_id,
+                                tool,
+                                summary,
+                                args,
+                                prompt_kind,
+                            )
+                        {
                             sup.emit_local(rec, sum);
+                            sup.approval_progress(&session_id, true);
                         }
                     }
                     DriverEvent::PlanUpdated { explanation, items } => {
@@ -720,9 +720,9 @@ impl Supervisor {
                                     context_window: None,
                                     cost_usd: None,
                                 };
-                                let _ = sup
-                                    .store
-                                    .update_session_telemetry(&session_id, &usage, false);
+                                let _ =
+                                    sup.store
+                                        .update_session_telemetry(&session_id, &usage, false);
                             }
                         }
                         if let Ok((rec, sum)) = sup.store.append_event(
@@ -802,6 +802,16 @@ impl Supervisor {
                         stop_reason,
                         raw,
                     } => {
+                        let _guard = sup.session_wake_lock(&session_id).await.lock_owned().await;
+                        if !sup
+                            .actors
+                            .read()
+                            .await
+                            .get(&session_id)
+                            .is_some_and(|h| actor.ptr_eq(&Arc::downgrade(h)))
+                        {
+                            break;
+                        }
                         let failed = matches!(stop_reason.as_str(), "failed" | "error");
                         let interrupted = matches!(
                             stop_reason.as_str(),
@@ -815,6 +825,23 @@ impl Supervisor {
                         if let Some(ref u) = usage {
                             let _ = sup.store.update_session_telemetry(&session_id, u, true);
                         }
+                        let (phase, excerpt) = if interrupted {
+                            (
+                                wisp_proto::assignments::Phase::Stopped,
+                                "The assigned turn was interrupted.",
+                            )
+                        } else if failed {
+                            (
+                                wisp_proto::assignments::Phase::Failed,
+                                "The driver reported an error. Inspect the assigned session.",
+                            )
+                        } else {
+                            (
+                                wisp_proto::assignments::Phase::Returned,
+                                turn_assistant_buf.trim(),
+                            )
+                        };
+                        sup.turn_ended(&session_id, None, phase, excerpt);
                         turn_assistant_buf.clear();
                         if let Ok((rec, sum)) = sup.store.append_event(
                             &session_id,
@@ -901,6 +928,12 @@ impl Supervisor {
                                 row.summary.state,
                                 SessionState::Running | SessionState::WaitingApproval
                             ) {
+                                sup.turn_ended(
+                                    &session_id,
+                                    None,
+                                    wisp_proto::assignments::Phase::Failed,
+                                    "The driver exited during the assigned turn.",
+                                );
                                 if row
                                     .summary
                                     .last_summary
@@ -1050,6 +1083,28 @@ impl Supervisor {
         source_label: String,
         attachments: Vec<BlobAttachment>,
     ) -> Result<EventRecord> {
+        self.send_from_locked(
+            session_id,
+            text,
+            mode,
+            ActorRef {
+                node: self.node_id.clone(),
+                session_id: None,
+                label: source_label,
+            },
+            attachments,
+        )
+        .await
+    }
+
+    pub(super) async fn send_from_locked(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+        mode: PromptMode,
+        source: ActorRef,
+        attachments: Vec<BlobAttachment>,
+    ) -> Result<EventRecord> {
         let session = self.local_work_session(session_id)?;
         let additional = self.additional_paths(&session)?;
         let was_cold = !self.actors.read().await.contains_key(session_id);
@@ -1066,7 +1121,14 @@ impl Supervisor {
                 if cp.is_empty() {
                     text.clone()
                 } else {
-                    format!("[Context checkpoint from prior events]\n{cp}\n\n[User prompt]\n{text}")
+                    let origin = if source.label == "Wisp follow-up" {
+                        "Conditional follow-up"
+                    } else if source.session_id.is_some() {
+                        "Agent message"
+                    } else {
+                        "User prompt"
+                    };
+                    format!("[Context checkpoint from prior events]\n{cp}\n\n[{origin}]\n{text}")
                 }
             } else {
                 text.clone()
@@ -1078,14 +1140,13 @@ impl Supervisor {
                 serde_json::to_string(&additional)?));
         }
         effective_prompt.push_str(&file_context);
+        if mode != PromptMode::Steer {
+            effective_prompt.push_str(&self.team_instructions(session_id)?);
+        }
         let (prompt_ev, sum) = self.store.append_event(
             session_id,
             EventKind::PromptAccepted {
-                source: ActorRef {
-                    node: self.node_id.clone(),
-                    session_id: None,
-                    label: source_label,
-                },
+                source,
                 text,
                 mode,
                 attachments,
@@ -1219,6 +1280,7 @@ impl Supervisor {
                 Some("approval_resolved".into()),
             )?;
             self.emit_local(st_ev, st_sum);
+            self.approval_progress(session_id, false);
             handle
                 .resolve_approval(&resolved.vendor_request_id, decision)
                 .await?;
@@ -1293,6 +1355,12 @@ impl Supervisor {
         if let Some(handle) = self.actors.write().await.remove(session_id) {
             let _ = handle.shutdown().await;
         }
+        self.turn_ended(
+            session_id,
+            None,
+            wisp_proto::assignments::Phase::Stopped,
+            "Hibernated by the operator.",
+        );
         self.cleanup_mcp_session(session_id).await;
         let (ev, sum) = self.store.set_state(
             session_id,
@@ -1369,6 +1437,9 @@ impl Supervisor {
 
     pub fn archive_session(&self, session_id: &str, archived: bool) -> Result<SessionSummary> {
         let sum = self.store.set_archived(session_id, archived)?;
+        if archived {
+            self.notify_watches();
+        }
         let tagged = self.tag_local(sum);
         self.emit_summary_only(tagged.clone(), true);
         Ok(tagged)
@@ -1438,7 +1509,11 @@ impl Supervisor {
             {
                 Ok(v) => v,
                 Err(err) => {
-                    warn!(session_id, ?err, "live driver update_config failed; will recycle if idle");
+                    warn!(
+                        session_id,
+                        ?err,
+                        "live driver update_config failed; will recycle if idle"
+                    );
                     false
                 }
             };
@@ -1497,6 +1572,7 @@ impl Supervisor {
     pub async fn delete_session(self: &Arc<Self>, session_id: &str) -> Result<bool> {
         let lock = self.session_wake_lock(session_id).await;
         let _wake_guard = lock.lock().await;
+        self.store.ensure_assignments_settled(session_id)?;
         if self
             .store
             .get_session(session_id)?
@@ -1658,7 +1734,6 @@ impl Supervisor {
         let _ = self.local_origin_bus.send(sum_msg);
         Ok(tagged)
     }
-
 
     fn build_tier2_checkpoint(&self, session_id: &str) -> Result<String> {
         let events = self.store.list_events_after(session_id, 0)?;

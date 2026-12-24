@@ -1,7 +1,10 @@
+mod addresses;
+mod assignments;
 mod attachments;
 mod changes;
 mod checkouts;
 mod checks;
+mod collaboration;
 mod discussions;
 mod drafts;
 mod envelopes;
@@ -17,8 +20,10 @@ mod preview;
 mod remote_access;
 mod rpc;
 mod sessions;
+mod team;
 mod terminals;
 mod tunnels;
+mod watches;
 mod work;
 mod workspace;
 
@@ -65,7 +70,6 @@ use wisp_workspace::{
     list_workspace_files, materialize_workspace_delta, pack_workspace_delta, push_workspace_branch,
     revert_workspace_changes,
 };
-
 
 #[derive(Debug, Clone)]
 enum SessionOwner {
@@ -143,6 +147,7 @@ pub struct Supervisor {
     driver_refresh_lock: Mutex<Option<Instant>>,
     /// Graceful daemon shutdown signal watched by HTTP servers, LAN discovery, and background loops.
     shutdown_tx: watch::Sender<bool>,
+    followups: broadcast::Sender<watches::Hint>,
 }
 
 impl Supervisor {
@@ -157,7 +162,9 @@ impl Supervisor {
             ulid::Ulid::new().to_string().to_lowercase()
         ));
         let blobs = Arc::new(BlobStore::open(data_dir.join("blobs"))?);
-        Self::new_with_data_dir(node_id, node_name, store, drivers, blobs, data_dir)
+        let sup = Self::new_with_data_dir(node_id, node_name, store, drivers, blobs, data_dir)?;
+        sup.resume_watches()?;
+        Ok(sup)
     }
 
     pub fn new_with_data_dir(
@@ -176,6 +183,8 @@ impl Supervisor {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let reconciled = store.reconcile_after_restart()?;
+        store.reconcile_assignments(&node_id)?;
+        store.reconcile_watches()?;
         if !reconciled.is_empty() {
             info!(
                 count = reconciled.len(),
@@ -215,6 +224,7 @@ impl Supervisor {
             driver_updates_cache: Mutex::new(None),
             driver_refresh_lock: Mutex::new(None),
             shutdown_tx,
+            followups: broadcast::channel(128).0,
         });
 
         if let Ok(local_sessions) = sup.list_local_sessions() {
@@ -352,12 +362,22 @@ impl Supervisor {
         // Deltas advance the cursor but do not change session metadata. Sending
         // an entire summary per token dwarfs the actual text over a shared relay.
         let streaming = matches!(event.kind, EventKind::MessageDelta { .. });
+        if matches!(event.kind, EventKind::EnvelopeReceived { .. })
+            || (matches!(event.kind, EventKind::SessionStateChanged { .. })
+                && matches!(tagged.state, SessionState::Cold | SessionState::Idle))
+        {
+            let _ = self
+                .followups
+                .send(watches::Hint::Session(tagged.session_id.clone()));
+        }
         let mut remote = event.clone();
         // The normalized event suffices for live rendering. Full vendor payloads
         // remain in the event log, accessible through ListEvents and migration.
         remote.raw_payload = None;
         let _ = self.bus.send(WsServerMessage::Event { event });
-        let _ = self.local_origin_bus.send(WsServerMessage::Event { event: remote });
+        let _ = self
+            .local_origin_bus
+            .send(WsServerMessage::Event { event: remote });
         let sum_msg = WsServerMessage::SessionUpdated { session: tagged };
         let _ = self.bus.send(sum_msg.clone());
         if !streaming {
@@ -393,13 +413,17 @@ impl Supervisor {
 
     async fn session_wake_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
         let mut map = self.wake_locks.lock().await;
+        // Some keys represent a single assignment, notice, or launch. Drop
+        // idle entries in batches. Every holder and waiter keeps its own Arc.
+        if map.len() >= 256 && !map.contains_key(session_id) {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
         map.entry(session_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
 
     // ── Blobs & Workspace Transfer ───────────────────────────────────────────
-
 }
 
 pub(crate) fn resolve_workspace_path(raw: &str) -> PathBuf {

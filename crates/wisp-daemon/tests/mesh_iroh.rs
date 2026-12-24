@@ -375,6 +375,7 @@ async fn lost_handoff_ack_reuses_receipt_after_restart_reconciliation() -> Resul
         .await?;
     let (row, events, pending_inbox) = store.export_session_for_migration(&id)?;
     let bundle = MigrationBundle {
+        continuity: None,
         scratch: false,
         source_key: None,
         draft: None,
@@ -677,7 +678,62 @@ async fn browser_client_and_viewer_role_acl_and_immediate_revocation() -> Result
             },
         )
         .await?;
-    assert!(matches!(c_spawn, wisp_proto::RpcResponse::Session { .. }));
+    let RpcResponse::Session { session } = c_spawn else {
+        panic!("expected a session")
+    };
+    let team = |command| -> Result<RpcRequest> {
+        Ok(RpcRequest::Work {
+            action: serde_json::from_value(serde_json::json!({
+                "op":"team","session_id":session.session_id,"generation":session.generation,"command":command
+            }))?,
+        })
+    };
+    let profile = serde_json::json!({"action":"bind","expected":0,"profile":{"name":"Kim","instructions":"Operator only"}});
+    let saved = client_net
+        .call_peer(&host.node_id, Some(&host_addr), team(profile.clone())?)
+        .await?;
+    assert!(
+        matches!(saved,RpcResponse::Work{ref result} if result.to_string().contains("Operator only"))
+    );
+    let view = viewer_net
+        .call_peer(
+            &host.node_id,
+            Some(&host_addr),
+            team(serde_json::json!({"action":"snapshot"}))?,
+        )
+        .await?;
+    assert!(
+        matches!(view,RpcResponse::Work{ref result} if result.to_string().contains("Kim") && !result.to_string().contains("Operator only"))
+    );
+    for command in [
+        profile,
+        serde_json::json!({"action":"records","scope":"task","operation":{"action":"write","request_id":"oops","body":"denied"}}),
+        serde_json::json!({"action":"stop","assignment_id":"asn_example"}),
+    ] {
+        let request = team(command)?;
+        assert!(request.is_mutating());
+        let attempted = viewer_net
+            .call_peer(&host.node_id, Some(&host_addr), request)
+            .await?;
+        assert!(
+            matches!(attempted,RpcResponse::Error{ref message} if message.contains("viewer")),
+            "{attempted:?}"
+        );
+    }
+    let forged = RpcRequest::Agent {
+        action: Box::new(wisp_proto::collaboration::AgentOp::History {
+            session: session.session_id,
+            thread: None,
+            before: None,
+            limit: 1,
+        }),
+    };
+    assert!(matches!(
+        client_net
+            .call_peer(&host.node_id, Some(&host_addr), forged)
+            .await?,
+        RpcResponse::Error { .. }
+    ));
 
     // 4. Revoking the Client peer immediately removes authorization and disconnects it
     let revoked = host.revoke_peer(&client.node_id).await?;

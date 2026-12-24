@@ -1,3 +1,4 @@
+import type { NamedAddress } from "./model";
 import type { SessionSummary, WorkbenchTab } from "../types";
 import type { WispTransport } from "../transport";
 
@@ -6,7 +7,7 @@ export type MessageHit = {
   node: string;
   seq: number;
   at_ms: number;
-  role: "user" | "assistant" | "sent" | "received";
+  role: "user" | "follow_up" | "assistant" | "sent" | "received";
   author?: string;
   msg_id?: string;
   excerpt: string;
@@ -32,7 +33,7 @@ export type MessageJump = {
 export type ContactReceipt = { msg_id?: string; status: string; message?: string };
 type Queue = { pending: { id: string }[]; receipts: (ContactReceipt & { id: string })[] };
 export function messageKey(m: MessageHit) {
-  return { user: "u", assistant: "assistant", sent: "es", received: "er" }[m.role] + ":" + m.seq;
+  return { user: "u", follow_up: "u", assistant: "assistant", sent: "es", received: "er" }[m.role] + ":" + m.seq;
 }
 
 // The sender owns an agent-to-agent receipt. Reading it must still work
@@ -45,7 +46,7 @@ export function outgoingReceipt(transport: WispTransport, from: SessionSummary, 
   });
 }
 
-export type ContactOptions = { text: string; version?: number; revision?: string; interrupt?: boolean };
+export type ContactOptions = { address?: NamedAddress; text: string; version?: number; revision?: string; interrupt?: boolean };
 
 // A new operator prompt never acknowledges or replaces the recipient's draft.
 // Without a payload both routes only read a receipt, even after a lost response.
@@ -64,6 +65,7 @@ export async function contact(
       request_id: id,
       message: send && {
         target_session: to.session_id,
+        address: send.address,
         generation: from.generation,
         draft_version: send.version,
         target_generation: to.generation,
@@ -77,7 +79,7 @@ export async function contact(
   const result = await transport.work<Queue>(to.owner_node, {
     op: "prompt",
     session_id: to.session_id,
-    command: send ? { action: "submit", mode: "follow_up", id, text: send.text } : { action: "list" },
+    command: send ? { action: "submit", mode: "follow_up", id, text: send.text, address: send.address } : { action: "list" },
   });
   if (result.pending.some((item) => item.id === id)) return { status: "queued" };
   return result.receipts.find((r) => r.id === id) || { status: "unknown" };

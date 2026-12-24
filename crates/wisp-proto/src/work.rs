@@ -159,6 +159,8 @@ pub enum DraftAddress {
         session: String,
         generation: u64,
         from_agent: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        address: Option<crate::team::Address>,
         patch: bool,
     },
     Spawn {
@@ -197,6 +199,8 @@ pub enum PromptAction {
     Submit {
         id: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        address: Option<crate::team::Address>,
         mode: PromptMode,
         draft_version: Option<u64>,
         #[serde(default)]
@@ -455,6 +459,8 @@ pub struct Contact {
     pub target_session: String,
     pub target_node: String,
     pub target_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<crate::team::Address>,
     pub body: String,
     #[serde(default)]
     pub attach_workspace: bool,
@@ -489,6 +495,11 @@ pub enum DiscussionOp {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkOp {
+    Team {
+        session_id: String,
+        generation: u64,
+        command: Box<crate::team::TeamOp>,
+    },
     Discussion {
         checkout_id: String,
         command: DiscussionOp,
@@ -645,6 +656,9 @@ pub enum WorkOp {
 
 impl WorkOp {
     pub fn mutates(&self) -> bool {
+        if let Self::Team { command, .. } = self {
+            return command.mutates();
+        }
         !matches!(
             self,
             Self::Describe
@@ -710,7 +724,9 @@ impl PeerAccess {
     pub fn permits(&self, req: &RpcRequest) -> bool {
         use RpcRequest::*;
         match req {
+            Agent { action } => action.allowed(self),
             Work { action } => match action {
+                WorkOp::Team { command, .. } => command.allowed(self),
                 WorkOp::Discussion {
                     command: DiscussionOp::List { .. },
                     ..
@@ -773,10 +789,12 @@ impl PeerAccess {
             SpawnSession {
                 workspace_delta,
                 initial_prompt,
+                policy,
                 ..
             } => {
                 self.spawn
-                    && (initial_prompt.is_none() || self.prompt)
+                    && ((initial_prompt.is_none() && policy.opening_message.is_none())
+                        || self.prompt)
                     && (workspace_delta.is_none() || self.workspace)
             }
             ForkSession { .. } => self.spawn,
@@ -785,7 +803,11 @@ impl PeerAccess {
                 self.prompt
             }
             DeliverEnvelope { envelope } => {
-                self.prompt && (envelope.workspace_ref.is_none() || self.workspace)
+                self.prompt
+                    && (self.workspace
+                        || (envelope.workspace_ref.is_none()
+                            && envelope.assignment.is_none()
+                            && !envelope.msg_id.starts_with("asn_")))
             }
             SendInterAgentMessage { .. } => self.prompt && self.workspace,
             RenameSession { .. }
@@ -795,7 +817,17 @@ impl PeerAccess {
             | RevokePeer { .. }
             | UpdateSettings { .. }
             | RefreshDrivers => self.manage,
-            MigrateSession { .. } | RequestMove { .. } | DrainSessions { .. } => {
+            MigrateSession { bundle } => {
+                self.migrate
+                    && self.workspace
+                    && self.spawn
+                    && (self.manage
+                        || bundle
+                            .continuity
+                            .as_ref()
+                            .is_none_or(|c| c.identity.is_none()))
+            }
+            RequestMove { .. } | DrainSessions { .. } => {
                 self.migrate && self.workspace && self.spawn
             }
             WorkspaceDiff { .. }

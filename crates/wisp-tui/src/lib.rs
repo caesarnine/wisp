@@ -99,7 +99,11 @@ fn launch_external_editor(
     let editor = std::env::var("VISUAL")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or_else(|| "vi".into());
     let tmp_path = std::env::temp_dir().join(format!("wisp_draft_{}.md", std::process::id()));
     let _ = std::fs::write(&tmp_path, &app.composer.text);
@@ -373,10 +377,7 @@ fn handle_action_result(app: &mut App, act: ActionResult, ctx: &InputCtx<'_>) {
             } else {
                 "transcript"
             };
-            app.set_toast(
-                format!("Moved → @{} ({kind})", ack.target_node_name),
-                false,
-            );
+            app.set_toast(format!("Moved → @{} ({kind})", ack.target_node_name), false);
             api::spawn_load_control_plane(ctx.api.clone(), ctx.tx.clone());
         }
         ActionResult::Drained { report } => {
@@ -422,7 +423,10 @@ fn handle_action_result(app: &mut App, act: ActionResult, ctx: &InputCtx<'_>) {
         }
         ActionResult::TunnelOpened { info } => {
             app.set_toast(
-                format!("Forwarding {} → @{}:{}", info.local_url, info.node_name, info.remote_port),
+                format!(
+                    "Forwarding {} → @{}:{}",
+                    info.local_url, info.node_name, info.remote_port
+                ),
                 false,
             );
         }
@@ -474,12 +478,20 @@ fn handle_action_result(app: &mut App, act: ActionResult, ctx: &InputCtx<'_>) {
             app.upsert_session(session);
             if archived {
                 app.mark_session_seen(&sid, None);
-                app.last_archived = Some((sid.clone(), title.clone(), Instant::now() + Duration::from_secs(6)));
+                app.last_archived = Some((
+                    sid.clone(),
+                    title.clone(),
+                    Instant::now() + Duration::from_secs(6),
+                ));
                 if app.active_session_id.as_deref() == Some(sid.as_str()) {
                     if let Some(next_id) = app
                         .sessions
                         .iter()
-                        .find(|s| s.session_id != sid && s.archived_at_ms.is_none() && s.parent_session_id.is_none())
+                        .find(|s| {
+                            s.session_id != sid
+                                && s.archived_at_ms.is_none()
+                                && s.parent_session_id.is_none()
+                        })
                         .map(|s| s.session_id.clone())
                     {
                         app.select_session_id(next_id.clone());
@@ -610,7 +622,12 @@ fn handle_ws_notice(app: &mut App, notice: WsNotice, ctx: &InputCtx<'_>) {
                 }
                 if is_apr {
                     let after_seq = app.history_cursor(&sid);
-                    api::spawn_load_session_details(ctx.api.clone(), ctx.tx.clone(), sid, after_seq);
+                    api::spawn_load_session_details(
+                        ctx.api.clone(),
+                        ctx.tx.clone(),
+                        sid,
+                        after_seq,
+                    );
                 }
             }
             WsServerMessage::SessionUpdated { session } => {
@@ -663,7 +680,8 @@ fn handle_ws_notice(app: &mut App, notice: WsNotice, ctx: &InputCtx<'_>) {
             WsServerMessage::LanPairRequested { request } => {
                 let label = request.remote_name.clone();
                 let code = request.sas_code.clone();
-                app.lan_pending.retain(|r| r.request_id != request.request_id);
+                app.lan_pending
+                    .retain(|r| r.request_id != request.request_id);
                 app.lan_pending.push(request);
                 app.set_toast(format!("LAN pair from @{label} ({code}) · press F"), false);
             }
@@ -683,9 +701,8 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use wisp_proto::{
-        ActorRef, DeltaChannel, DriverDescriptor, DriverHealth, EventRecord, ModelOption,
-        NodeInfo, PeerInfo, PeerRole, PendingApproval, PromptMode, SessionState, SessionSummary,
-        TokenUsage,
+        ActorRef, DeltaChannel, DriverDescriptor, DriverHealth, EventRecord, ModelOption, NodeInfo,
+        PeerInfo, PeerRole, PendingApproval, PromptMode, SessionState, SessionSummary, TokenUsage,
     };
 
     #[test]
@@ -864,11 +881,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
         let buf = terminal.backend().buffer();
-        let text: String = buf
-            .content
-            .iter()
-            .map(|c| c.symbol())
-            .collect();
+        let text: String = buf.content.iter().map(|c| c.symbol()).collect();
         assert!(text.contains("wisp"));
         assert!(text.contains("@gpu-box"));
         assert!(text.contains("APPROVAL"));
@@ -1182,6 +1195,8 @@ mod tests {
                     timestamp_ms: 1_765_100_005_000,
                     kind: EventKind::EnvelopeReceived {
                         envelope: AgentEnvelope {
+                            assignment: None,
+                            address: None,
                             msg_id: "msg_bench_1".into(),
                             thread_id: "thr_1".into(),
                             from: ActorRef {
@@ -1393,7 +1408,11 @@ mod tests {
                     let m = cell.modifier;
                     if m.contains(Modifier::REVERSED) {
                         let new_bg = fg.clone();
-                        fg = if bg.is_empty() { bg_page.to_string() } else { bg };
+                        fg = if bg.is_empty() {
+                            bg_page.to_string()
+                        } else {
+                            bg
+                        };
                         bg = new_bg;
                     } else if m.contains(Modifier::DIM) && cell.fg == Color::Reset {
                         fg = dim_col.to_string();
@@ -1416,7 +1435,11 @@ mod tests {
                         .replace('&', "&amp;")
                         .replace('<', "&lt;")
                         .replace('>', "&gt;");
-                    let sym = if sym == " " { "&nbsp;".to_string() } else { sym };
+                    let sym = if sym == " " {
+                        "&nbsp;".to_string()
+                    } else {
+                        sym
+                    };
                     rows_html.push_str(&format!("<span style=\"{style}\">{sym}</span>"));
                 }
                 rows_html.push_str("</div>");
@@ -1454,7 +1477,10 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
         let mut app = App::new("http://127.0.0.1:7420".into());
         let client = ApiClient::new(app.base_url.clone(), None);
         let (tx, _rx) = mpsc::unbounded_channel();
-        let ctx = InputCtx { api: &client, tx: &tx };
+        let ctx = InputCtx {
+            api: &client,
+            tx: &tx,
+        };
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
 
         // 1. Closes open modal without quitting
@@ -1617,7 +1643,10 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
         app.theme_mode = theme::ThemeMode::StudioDark;
         let client = ApiClient::new(app.base_url.clone(), None);
         let (tx, _rx) = mpsc::unbounded_channel();
-        let ctx = InputCtx { api: &client, tx: &tx };
+        let ctx = InputCtx {
+            api: &client,
+            tx: &tx,
+        };
 
         let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         assert!(!input::handle_key(&mut app, esc, &ctx));
@@ -1651,7 +1680,10 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
         assert_eq!(app.input_mode, InputMode::Insert);
         let client = ApiClient::new(app.base_url.clone(), None);
         let (tx, _rx) = mpsc::unbounded_channel();
-        let ctx = InputCtx { api: &client, tx: &tx };
+        let ctx = InputCtx {
+            api: &client,
+            tx: &tx,
+        };
 
         // Ctrl+K opens QuickSwitcher directly from Type mode
         let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
@@ -1809,7 +1841,10 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
         app.select_session_id("local".into());
         app.composer = state::TextInput::new("local only");
         app.composer_comments.push(state::DiffCommentChip {
-            file: "a".into(), line: 1, snippet: String::new(), note: "review".into(),
+            file: "a".into(),
+            line: 1,
+            snippet: String::new(),
+            note: "review".into(),
         });
         app.select_session_id("remote".into());
         assert!(app.composer_comments.is_empty());
@@ -1899,7 +1934,9 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
         // In Inbox mode, child nests under parent rather than duplicating at top level
         app.sort_mode = state::SortMode::Inbox;
         let inbox_rows = app.build_sidebar_rows();
-        assert!(inbox_rows.iter().any(|r| matches!(r, state::SidebarRow::Child { title, .. } if title == "Remote Codex Audit")));
+        assert!(inbox_rows.iter().any(
+            |r| matches!(r, state::SidebarRow::Child { title, .. } if title == "Remote Codex Audit")
+        ));
 
         // In Machines mode, child appears directly under @binal-server with provenance
         app.sort_mode = state::SortMode::ByNode;
@@ -1910,7 +1947,13 @@ html,body{{background:{bg_page};display:flex;align-items:center;justify-content:
         let backend = TestBackend::new(140, 32);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
-        let text: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(text.contains("@binal-server"));
         assert!(text.contains("Remote Codex Audit"));
         assert!(text.contains("from Parent"));

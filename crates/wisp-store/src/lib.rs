@@ -10,8 +10,12 @@ use wisp_proto::{
     normalize_config_value, now_ms,
 };
 
+mod assignments;
+mod continuity;
 mod exchanges;
+mod records;
 mod search;
+mod watches;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -55,6 +59,16 @@ CREATE TABLE IF NOT EXISTS inbox (
     received_at_ms  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_pending ON inbox (session_id, status, received_at_ms);
+CREATE INDEX IF NOT EXISTS idx_inbox_thread_time ON inbox(thread_id,received_at_ms);
+CREATE TABLE IF NOT EXISTS opening_messages (
+    session_id      TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    sender          TEXT NOT NULL,
+    node            TEXT NOT NULL,
+    msg_id          TEXT NOT NULL,
+    body            TEXT NOT NULL,
+    expires_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_operator_prompts ON events(thread_id,timestamp_ms DESC) WHERE event_type='prompt_accepted';
 
 CREATE TABLE IF NOT EXISTS outbox (
     msg_id          TEXT PRIMARY KEY,
@@ -180,7 +194,14 @@ impl Store {
         .context("configuring sqlite pragmas")?;
         conn.execute_batch(SCHEMA_SQL)
             .context("applying wisp sqlite schema")?;
-        conn.execute_batch(search::SCHEMA).context("creating conversation index")?;
+        conn.execute_batch(search::SCHEMA)
+            .context("creating conversation index")?;
+        conn.execute_batch(assignments::SCHEMA)
+            .context("creating assignment ledger")?;
+        conn.execute_batch(watches::SCHEMA)
+            .context("creating follow-up ledger")?;
+        conn.execute_batch(records::SCHEMA)
+            .context("creating shared notes")?;
         // Idempotent upgrades for existing SQLite files.
         let _ = conn.execute("ALTER TABLE peers ADD COLUMN addr_json TEXT", []);
         let _ = conn.execute(
@@ -193,7 +214,10 @@ impl Store {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN archived_at_ms INTEGER", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN last_summary TEXT", []);
-        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN turn_started_at_ms INTEGER", []);
+        let _ = conn.execute(
+            "ALTER TABLE sessions ADD COLUMN turn_started_at_ms INTEGER",
+            [],
+        );
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN context_tokens INTEGER", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN context_window INTEGER", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN total_cost_usd REAL", []);
@@ -476,6 +500,8 @@ impl Store {
     pub fn delete_session(&self, session_id: &str) -> Result<bool> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        assignments::ensure_settled(&tx, session_id)?;
+        continuity::unlink(&tx, session_id)?;
         let deleted = tx.execute(
             "DELETE FROM sessions WHERE session_id = ?1",
             params![session_id],
@@ -547,7 +573,7 @@ impl Store {
         effort: Option<String>,
         permission_mode: Option<String>,
         workspace: WorkspaceSpec,
-        policy: SessionPolicy,
+        mut policy: SessionPolicy,
         forked_from: Option<SessionId>,
         parent_session_id: Option<SessionId>,
     ) -> Result<(SessionSummary, EventRecord)> {
@@ -557,6 +583,9 @@ impl Store {
         let session_id = new_session_id();
         let thread_id = thread_id.unwrap_or_else(new_thread_id);
         let ts = now_ms();
+        // Keep the one-time exception out of the timeline, saved policy,
+        // forks and migration snapshots.
+        let opening = policy.opening_message.take();
         let policy_json = serde_json::to_string(&policy)?;
         let model = normalize_config_value(model);
         let effort = normalize_config_value(effort);
@@ -583,6 +612,23 @@ impl Store {
                 parent_session_id,
             ],
         )?;
+
+        if let Some(m) = opening {
+            if !policy.replies_only
+                || m.body.trim().is_empty()
+                || m.body.len() > 256 * 1024
+                || !wisp_proto::is_safe_id(&m.msg_id)
+                || !wisp_proto::is_safe_id(&m.sender)
+                || !wisp_proto::is_safe_id(&m.node)
+            {
+                bail!("Invalid opening message for a restricted agent.")
+            }
+            tx.execute(
+                "INSERT INTO opening_messages(session_id,sender,node,msg_id,body,expires_at_ms)
+                VALUES(?,?,?,?,?,?)",
+                params![session_id, m.sender, m.node, m.msg_id, m.body, ts + 300_000],
+            )?;
+        }
 
         let kind = EventKind::SessionCreated {
             title: title.clone(),
@@ -1024,7 +1070,7 @@ impl Store {
             .query_row(
                 "SELECT msg_id, envelope_json FROM inbox
                  WHERE session_id = ?1 AND status = 'pending'
-                 ORDER BY received_at_ms ASC
+                 ORDER BY received_at_ms ASC,rowid
                  LIMIT 1",
                 params![session_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -1280,13 +1326,7 @@ impl Store {
     }
 
     pub fn count_thread_envelopes(&self, thread_id: &str) -> Result<u32> {
-        let conn = self.lock_conn();
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM inbox WHERE thread_id = ?1",
-            params![thread_id],
-            |r| r.get(0),
-        )?;
-        Ok(count as u32)
+        exchanges::recent_messages(&self.lock_conn(), thread_id)
     }
 
     pub fn outgoing_message(&self, id: &str) -> Result<Option<(String, AgentEnvelope)>> {
@@ -1306,7 +1346,7 @@ impl Store {
     pub fn mark_outbox_acked(&self, msg_id: &MessageId) -> Result<()> {
         let conn = self.lock_conn();
         conn.execute(
-            "UPDATE outbox SET status = 'acked' WHERE msg_id = ?1",
+            "UPDATE outbox SET status = 'acked' WHERE msg_id = ?1 AND status != 'withdrawn'",
             params![msg_id],
         )?;
         Ok(())
@@ -1337,7 +1377,12 @@ impl Store {
         Ok(out)
     }
 
-    pub fn schedule_outbox_retry(&self, msg_id: &str, attempts: u32, next_retry_ms: i64) -> Result<()> {
+    pub fn schedule_outbox_retry(
+        &self,
+        msg_id: &str,
+        attempts: u32,
+        next_retry_ms: i64,
+    ) -> Result<()> {
         let conn = self.lock_conn();
         conn.execute(
             "UPDATE outbox SET attempts = ?1, next_retry_ms = ?2 WHERE msg_id = ?3",
@@ -1349,7 +1394,7 @@ impl Store {
     pub fn mark_outbox_expired(&self, msg_id: &str) -> Result<()> {
         let conn = self.lock_conn();
         conn.execute(
-            "UPDATE outbox SET status = 'expired' WHERE msg_id = ?1",
+            "UPDATE outbox SET status = 'expired' WHERE msg_id = ?1 AND status = 'queued'",
             params![msg_id],
         )?;
         Ok(())
@@ -1540,7 +1585,10 @@ impl Store {
         .map_err(anyhow::Error::from)
     }
 
-    pub fn list_remote_directory_summaries(&self, local_node_id: &str) -> Result<Vec<SessionSummary>> {
+    pub fn list_remote_directory_summaries(
+        &self,
+        local_node_id: &str,
+    ) -> Result<Vec<SessionSummary>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT summary_json FROM session_directory
@@ -1611,6 +1659,7 @@ impl Store {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let s = &bundle.session;
+        continuity::confirm(&tx, bundle)?;
         if tx.execute(
             "UPDATE sessions SET state='migrating' WHERE session_id=?1 AND generation=?2
             AND last_seq=?3 AND updated_at_ms=?4 AND state IN ('idle','cold','failed')
@@ -1694,6 +1743,7 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let new_generation = bundle.session.generation + 1;
+        continuity::import(&tx, bundle)?;
         let max_seq = bundle.events.iter().map(|e| e.seq).max().unwrap_or(0);
         let ts = now_ms();
         let policy_json = serde_json::to_string(&bundle.policy)?;
@@ -1770,7 +1820,11 @@ impl Store {
 
         for ev in &bundle.events {
             let payload_json = serde_json::to_string(&ev.kind)?;
-            let raw_json = ev.raw_payload.as_ref().map(serde_json::to_string).transpose()?;
+            let raw_json = ev
+                .raw_payload
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
             tx.execute(
                 "INSERT OR IGNORE INTO events (
                     session_id, seq, generation, thread_id, timestamp_ms, event_type, payload_json, raw_json
@@ -1927,7 +1981,10 @@ fn append_event_tx(
     let next_seq = (last_seq as u64) + 1;
     let ts = now_ms();
     let payload_json = serde_json::to_string(&kind)?;
-    let raw_json = raw_payload.as_ref().map(serde_json::to_string).transpose()?;
+    let raw_json = raw_payload
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
 
     tx.execute(
         "INSERT INTO events (
@@ -2015,8 +2072,7 @@ fn fetch_session_row_tx(conn: &Connection, session_id: &str) -> Result<Option<Se
 fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
     let state_str: String = r.get(8)?;
     let plan_summary_json: Option<String> = r.get(23)?;
-    let plan_summary = plan_summary_json
-        .and_then(|s| serde_json::from_str::<PlanSummary>(&s).ok());
+    let plan_summary = plan_summary_json.and_then(|s| serde_json::from_str::<PlanSummary>(&s).ok());
     Ok(SessionSummary {
         session_id: r.get(0)?,
         thread_id: r.get(1)?,
@@ -2050,7 +2106,9 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wisp_proto::{ActorRef, DeliveryPriority, DeltaChannel, TargetRef, new_approval_id, new_message_id};
+    use wisp_proto::{
+        ActorRef, DeliveryPriority, DeltaChannel, TargetRef, new_approval_id, new_message_id,
+    };
 
     #[test]
     fn monotonic_events_and_cursor_replay() -> Result<()> {
@@ -2137,7 +2195,9 @@ mod tests {
         let second = store.resolve_approval_atomic(
             &summary.session_id,
             &apr_id,
-            ApprovalDecision::Deny { reason: Some("late".into()) },
+            ApprovalDecision::Deny {
+                reason: Some("late".into()),
+            },
             "laptop-1".into(),
         )?;
         assert!(matches!(second, ApprovalResolveOutcome::AlreadyResolved));
@@ -2161,6 +2221,8 @@ mod tests {
         store.set_state(&summary.session_id, SessionState::Running, None)?;
 
         let env = AgentEnvelope {
+            assignment: None,
+            address: None,
             msg_id: new_message_id(),
             thread_id: summary.thread_id.clone(),
             correlation_id: None,
@@ -2217,6 +2279,8 @@ mod tests {
             serde_json::json!({"command": "echo hi"}),
         )?;
         let env = AgentEnvelope {
+            assignment: None,
+            address: None,
             msg_id: new_message_id(),
             thread_id: summary.thread_id.clone(),
             correlation_id: None,
@@ -2239,7 +2303,11 @@ mod tests {
         let claimed = store.claim_next_pending_inbox(&summary.session_id)?;
         assert!(claimed.is_some());
         // Second concurrent claim must return None while status is 'delivering'
-        assert!(store.claim_next_pending_inbox(&summary.session_id)?.is_none());
+        assert!(
+            store
+                .claim_next_pending_inbox(&summary.session_id)?
+                .is_none()
+        );
 
         let reconciled = store.reconcile_after_restart()?;
         assert_eq!(reconciled.len(), 1);
@@ -2258,7 +2326,11 @@ mod tests {
                 .is_empty()
         );
         // 'delivering' inbox entry is reset back to 'pending' and reclaimable after restart
-        assert!(store.claim_next_pending_inbox(&summary.session_id)?.is_some());
+        assert!(
+            store
+                .claim_next_pending_inbox(&summary.session_id)?
+                .is_some()
+        );
         Ok(())
     }
 
@@ -2347,12 +2419,8 @@ mod tests {
         assert_eq!(updated.permission_mode.as_deref(), Some("bypass"));
 
         // Clear model back to default, keep effort & permission_mode
-        let (_ev2, updated2) = store.update_session_config(
-            &summary.session_id,
-            Some(None),
-            None,
-            None,
-        )?;
+        let (_ev2, updated2) =
+            store.update_session_config(&summary.session_id, Some(None), None, None)?;
         assert_eq!(updated2.model, None);
         assert_eq!(updated2.effort.as_deref(), Some("max"));
         assert_eq!(updated2.permission_mode.as_deref(), Some("bypass"));

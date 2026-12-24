@@ -106,13 +106,27 @@ impl Store {
                             }
                             continue;
                         }
-                        EventKind::PromptAccepted { text, .. } => {
+                        EventKind::PromptAccepted { text, source, .. } => {
                             // An envelope is displayed once. Its injected prompt can
                             // also contain internal routing and materialization paths.
                             if text.starts_with("[Message from ") && text.contains("(msg_id: ") {
                                 continue;
                             }
-                            ("user", None, text)
+                            if source.label == "Wisp follow-up" {
+                                // Only index the instructions and reason shown in the conversation.
+                                // Never attribute an automatic reminder to a human.
+                                let body = text.split_once('\n').map(|(_, s)| s).unwrap_or(&text);
+                                let body = body
+                                    .rsplit_once("\n[Follow-up details]\n")
+                                    .or_else(|| body.split_once("\n{"))
+                                    .map(|(s, _)| s)
+                                    .unwrap_or(body);
+                                ("follow_up", None, body.to_owned())
+                            } else if source.session_id.is_some() {
+                                ("received", source.session_id, text)
+                            } else {
+                                ("user", None, text)
+                            }
                         }
                         EventKind::EnvelopeSent { envelope } => ("sent", None, envelope.body),
                         EventKind::EnvelopeReceived { envelope } => {
@@ -176,6 +190,18 @@ impl Store {
     }
 
     pub fn search_messages(&self, query: &str, before: Option<(i64, i64)>) -> Result<Value> {
+        self.search_visible(query, before, None, PAGE)
+    }
+
+    /// Page within the authorized task before applying the limit. Keep the
+    /// browser's original pagination and text projection unchanged.
+    pub fn search_visible(
+        &self,
+        query: &str,
+        before: Option<(i64, i64)>,
+        thread: Option<&str>,
+        limit: usize,
+    ) -> Result<Value> {
         let query = query.trim();
         if query.is_empty() || query.len() > 256 || query.contains('\0') {
             bail!("Enter up to 256 bytes of message text");
@@ -184,10 +210,13 @@ impl Store {
             let conn = self.lock_conn();
             let mut stmt=conn.prepare_cached(
                 "SELECT s.session_id,s.last_seq FROM sessions s LEFT JOIN message_cursor c USING(session_id)
-                 WHERE s.state!='moved' AND s.last_seq > coalesce(c.last_seq,0)"
+                 WHERE s.state!='moved' AND s.last_seq > coalesce(c.last_seq,0)
+                 AND (?1 IS NULL OR s.thread_id=?1)"
             )?;
-            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            stmt.query_map([thread], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
         };
         for (id, until) in pending {
             while self.index_batch(&id, until)? {}
@@ -206,7 +235,7 @@ impl Store {
              FROM message_text m JOIN sessions s ON s.session_id=m.session_id {filter}
              LEFT JOIN events e ON m.role IN ('sent','received')
                  AND e.session_id=m.session_id AND e.seq=m.seq
-             WHERE s.state!='moved' AND (m.at_ms,m.id)<(?1,?2)
+             WHERE s.state!='moved' AND (m.at_ms,m.id)<(?1,?2) AND (?4 IS NULL OR s.thread_id=?4)
              ORDER BY m.at_ms DESC,m.id DESC"
         );
         let (time, id) = before.unwrap_or((i64::MAX, i64::MAX));
@@ -214,6 +243,7 @@ impl Store {
         let mut stmt = conn.prepare_cached(&sql)?;
         stmt.raw_bind_parameter(1, time)?;
         stmt.raw_bind_parameter(2, id)?;
+        stmt.raw_bind_parameter(4, thread)?;
         if indexed {
             stmt.raw_bind_parameter(3, format!("\"{}\"", query.replace('"', "\"\"")))?
         }
@@ -226,7 +256,7 @@ impl Store {
             let Some(excerpt) = excerpt(&text, &term) else {
                 continue;
             };
-            if items.len() == PAGE {
+            if items.len() == limit.clamp(1, PAGE) {
                 return Ok(json!({"items":items,"before":cursor}));
             }
             let at_ms = r.get::<_, i64>(3)?;
@@ -238,6 +268,46 @@ impl Store {
             }));
         }
         Ok(json!({"items":items}))
+    }
+
+    /// Bounded, chronological excerpts from the same visible text as search.
+    /// Raw timelines include credentials, reasoning, and tool payloads.
+    pub fn visible_history(
+        &self,
+        session: &str,
+        thread: Option<&str>,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Value> {
+        let limit = limit.clamp(1, 20);
+        let until: i64 = self.lock_conn().query_row(
+            "SELECT last_seq FROM sessions WHERE session_id=?1 AND state NOT IN ('moved','migrating')
+             AND (?2 IS NULL OR thread_id=?2)",params![session,thread],|r|r.get(0))
+            .optional()?.context("Session unavailable in this scope")?;
+        while self.index_batch(session, until)? {}
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT m.seq,m.at_ms,m.role,m.author,substr(m.body,1,1200),length(m.body)>1200,
+             json_extract(e.payload_json,'$.envelope.msg_id'), json_extract(e.payload_json,'$.envelope.correlation_id')
+             FROM message_text m JOIN sessions s USING(session_id)
+             LEFT JOIN events e ON m.role IN ('sent','received') AND e.session_id=m.session_id AND e.seq=m.seq
+             WHERE s.state NOT IN ('moved','migrating') AND m.session_id=?1 AND m.seq<?2
+             ORDER BY m.seq DESC LIMIT ?3",
+        )?;
+        let cursor = before
+            .and_then(|v| i64::try_from(v).ok())
+            .unwrap_or(i64::MAX);
+        let mut items = stmt.query_map(params![session,cursor,limit as i64+1],|r|Ok(json!({
+            "seq":r.get::<_,i64>(0)?,"at_ms":r.get::<_,i64>(1)?,"role":r.get::<_,String>(2)?,
+            "author":r.get::<_,Option<String>>(3)?,"text":r.get::<_,String>(4)?,"truncated":r.get::<_,bool>(5)?,
+            "msg_id":r.get::<_,Option<String>>(6)?,"correlation_id":r.get::<_,Option<String>>(7)?
+        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = items.len() > limit;
+        items.truncate(limit);
+        items.reverse();
+        Ok(
+            json!({"session_id":session,"items":items,"before":more.then(||items[0]["seq"].clone())}),
+        )
     }
 }
 

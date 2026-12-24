@@ -141,7 +141,7 @@ impl Supervisor {
         Ok(
             json!({"driver": driver, "target": self.node_name, "workspace":hint,
             "kind": delta.kind,"base":delta.base_commit,"bytes":delta.bytes,"revision":delta.revision,
-            "restores_index":true,"inbox_policy":true}),
+            "restores_index":true,"inbox_policy":true,"agent_protocol":1}),
         )
     }
 
@@ -150,8 +150,20 @@ impl Supervisor {
         session_id: &str,
         peer: &PeerInfo,
         workspace: Option<String>,
-    ) -> Result<(WorkspaceDeltaRef, Value)> {
+    ) -> Result<(
+        WorkspaceDeltaRef,
+        Value,
+        Option<wisp_proto::team::Continuity>,
+    )> {
         let s = self.local_work_session(session_id)?;
+        if self
+            .store
+            .session_assignments(session_id)?
+            .iter()
+            .any(|a| a.report.phase.active())
+        {
+            bail!("Finish or stop outstanding assignments before moving this session.");
+        }
         if !self.workspace_grant(&s)?.checkout_ids.is_empty() {
             bail!(
                 "Send additional workspaces separately, then remove them from this agent before moving. Folder permissions stay on this host."
@@ -173,6 +185,14 @@ impl Supervisor {
             .any(|(id, _)| id == session_id)
         {
             bail!("a command is still running");
+        }
+        if self
+            .store
+            .session_watches(session_id)?
+            .iter()
+            .any(|w| w.state.active())
+        {
+            bail!("Finish or cancel active follow-ups in Overview before moving this session.");
         }
         if self.has_queued_prompts(session_id)? {
             bail!("Finish or cancel queued follow-ups before moving this session");
@@ -241,8 +261,20 @@ impl Supervisor {
             !draft.text.is_empty() || !draft.comments.is_empty() || !draft.attachments.is_empty()
         );
         result["draft_files"] = json!(draft.attachments.len());
+        let continuity = self.store.move_context(&s, s.parent_session_id.is_none())?;
+        if let Some(c) = &continuity {
+            if result["agent_protocol"] != 1 {
+                bail!(
+                    "Update the destination Wisp host to preserve the agent’s identity, notes and assignments."
+                )
+            }
+            result["identity"] = json!(c.identity.as_ref().map(|(_, profile)| &profile.name));
+            result["note_revisions"] = json!(c.agent_notes.len() + c.task_notes.len());
+            result["assignment_count"] = json!(c.assignments.len());
+        }
         let fingerprint = serde_json::to_vec(&(
             &s.session_id,
+            &continuity,
             draft.version,
             restricted,
             s.generation,
@@ -267,7 +299,7 @@ impl Supervisor {
                     .iter()
                     .any(|d| d.name == s.driver && d.native_teleport)
         );
-        Ok((delta, result))
+        Ok((delta, result, continuity))
     }
 
     pub(super) async fn preflight(
@@ -344,7 +376,7 @@ impl Supervisor {
                 .complete_move(&target_peer, bundle, serde_json::from_value(result)?)
                 .await;
         }
-        let (delta, preview) = self
+        let (delta, preview, continuity) = self
             .prepare_move(session_id, &target_peer, target_workspace_hint.clone())
             .await?;
         if expected.is_some_and(|token| preview["confirmation"] != token) {
@@ -389,6 +421,14 @@ impl Supervisor {
             None
         };
 
+        if self
+            .store
+            .session_watches(session_id)?
+            .iter()
+            .any(|w| w.state.active())
+        {
+            bail!("Finish or cancel active follow-ups in Overview before moving this session.");
+        }
         if self.has_queued_prompts(session_id)? {
             bail!("Finish or cancel queued follow-ups before moving this session");
         }
@@ -410,6 +450,7 @@ impl Supervisor {
             }
         }
         let bundle = MigrationBundle {
+            continuity,
             scratch,
             source_key,
             draft: self.store.work_value(&format!("draft:{session_id}"))?,

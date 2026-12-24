@@ -641,6 +641,9 @@
   background: var(--w-bg-hover);
 }
 .address-from label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   margin-left: auto;
 }
 .address-bar .w-work-check input,
@@ -695,6 +698,7 @@
   }
   .address-from label {
     margin-left: 0;
+    padding-inline: 4px;
   }
   .address-bar {
     padding: 0 8px 7px;

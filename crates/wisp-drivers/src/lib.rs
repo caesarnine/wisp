@@ -210,6 +210,13 @@ pub trait AgentDriver: Send + Sync {
     fn capabilities(&self) -> DriverCapabilities;
     fn is_available(&self) -> bool;
 
+    /// A peer's live correction must use a distinct steer operation.
+    /// Some providers accept human input during streaming by writing
+    /// another ordinary user message, which could start a later turn.
+    fn supports_agent_steer(&self) -> bool {
+        false
+    }
+
     /// Lightweight sub-millisecond re-read of on-disk model/effort catalogs (no subprocesses).
     /// Returns `Some(catalog)` when the driver supports live disk catalog refresh.
     fn refresh_catalog(&self) -> Option<DriverModelCatalog> {

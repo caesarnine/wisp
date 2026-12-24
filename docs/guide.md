@@ -92,9 +92,47 @@ Type `@` at the start of a message and choose a session under the right machine.
 
 Choosing a machine instead of a session starts a linked agent in scratch space when you send. Use **Hand off work** to choose its checkout and driver.
 
+### Delegating work
+
+Ask your agent to handle the work itself or involve others as needed. It can consult an earlier conversation, assign a job to an available agent or start one on a paired machine. An existing agent keeps its own task. A new agent normally joins yours. A role such as reviewer is a description you can give any agent.
+
+Use **Open worker** and **Open requester** on an assignment message to switch conversations. **Overview → Assignments** shows who asked, who took the work, the expected outcome and the latest report. Expand a job to see its exchange, review a pending decision or stop an eligible turn. Stop leaves edits and other agents alone.
+
+**Reported done** is the agent's account. **Turn ended** means the driver finished without an explicit report. A command receipt records the actual exit status. Use **Checks** to verify the inputs still match. For an unknown outcome, inspect the conversation and receipts before starting more work.
+
+### Names, leads and shared notes
+
+In **Overview → Agent identity**, give a recurring collaborator a name and purpose. You can link another session on that machine to the same profile. It shares standing instructions and identity notes. Each conversation retains its own history and permissions.
+
+You can designate a lead for this task, an explicitly assigned project or personal work on this machine. Other agents can find it, and you can open its conversations from Overview. Choosing a lead grants no permissions and starts no work.
+
+Type `@Kei` or a project name such as `@Payments` at the start of the composer. Pick the conversation and machine. With a named recipient, Wisp selects your current agent as the sender so the answer comes back here. Select **Me** to continue the recipient's conversation yourself. If someone changes the recipient before delivery, check the route and choose again.
+
+When an identity has several linked conversations, you can mark one **Default conversation** under **Agent identity**. This is the destination when another agent asks for that name or lead. Leave it unset to keep the choice explicit. A lead can work on a different task without merging either conversation.
+
+In **Shared notes**, choose the task, its project, a named agent or personal work on the host. A post or reply leaves a record without waking anyone. A decision, convention, observation or question can include a source. **Correct** saves a new revision with your reason. Retire outdated entries and use the revision count to read older wording. Unsent notes stay in the current browser tab.
+
+Personal notes apply across this host. Agents with spawn permission on the host can read them. Paired operators and viewers with workspace access can read shared notes, including personal notes. Keep secrets out of notes. Viewers cannot edit notes, change identities, see standing instructions in the directory or stop assignments.
+
+Moving a session copies its profile, identity notes and past assignments. Task notes travel with the task's original session. Personal and project notes and lead selections stay on their host. Later edits to a copied profile or note remain local. Wisp stops a move if the histories conflict.
+
+### Follow-ups
+
+Open **Overview → Follow-ups → Add follow-up** on a phone or desktop. Choose when the agent should return and what to do then. For example, choose **If a check fails**, select the checkout and enter “Find the smallest failing case and tell me what changed.” The check has to run separately. A follow-up starts a normal agent turn, which can use provider credits.
+
+- **Worker reports** collects the selected assignments in a single turn. A blocker or failure brings the requester back early. Remaining reports arrive normally. A coordinator can do the same with its own workers within the slots it was given.
+- **Checks** follows Wisp's recorded results for the selected checkout. A prior failure will not trigger a new watch. If Test and Build are running, choose **When a check finishes** and select both. Wisp returns once when both finish or sooner if one fails or stops. It checks the earlier result against the latest code again. The exit status and whether the code still matches are separate. Hosted CI and an agent saying it ran tests do not trigger this watch.
+- **Code changes** compares the working tree against a verified starting revision. Choose a delay for a reminder that needs no checkout.
+
+By default the agent returns once, when the condition is met or the deadline arrives. Repeating watches on checks or code changes end quietly at the deadline or after the selected number of turns. The host limits each conversation to eight active follow-ups and twelve follow-up turns per hour. No watch lasts longer than seven days. A one-time trigger can wait up to fifteen minutes beyond its deadline for a busy agent. It cannot answer an approval.
+
+The host must be running. You can close the browser. Wisp samples checkout revisions and remote results about every 20 seconds, so brief edits between samples can go unnoticed. Set a workspace follow-up on an agent on that machine. Through the Wisp tools an agent can also watch an authorized remote checkout, a particular command or a reply to its own question.
+
+Use **Cancel follow-up** to end a wait. Collected messages stay in the conversation and other agents keep working. Finish or cancel active follow-ups before moving the session. The host recovers pending watches after restart. If a delivery is marked **Delivery unknown**, inspect the conversation first. Wisp will not send that turn again automatically.
+
 ### Limit incoming messages
 
-In **Overview**, expand **Agent inbox** for the selected session. **Replies only** allows one text answer to each outgoing message, from the addressed agent on the addressed machine, for up to 24 hours. It blocks new agent requests, attachments and interrupts. Personal prompts, pending work and CLI permissions stay the same. This setting requires management access.
+In **Overview**, expand **Agent inbox** for the selected session. **Replies only** allows one text answer to each outgoing message, from the addressed agent on the addressed machine, for up to 24 hours. It blocks new agent requests, attachments and interrupts. A child started by this agent inherits the restriction and can receive its specific opening prompt once. Personal prompts, pending work and CLI permissions stay the same. This setting requires management access.
 
 ### Trying a patch on another machine
 
@@ -115,13 +153,33 @@ Each session gets its own identity for the [MCP bridge](../crates/wisp-mcp/src/l
 
 | Tool | What it does |
 | --- | --- |
+| `wisp_context` | Reads the brief, leads, recent notes, assignments, active follow-ups, available delegation slots and unanswered messages. |
+| `wisp_resolve` | Looks up an exact identity or project lead without waking anyone. Use `target` with `agent:Kei`, `project:Payments`, `lead:personal`, `lead:project` or `lead:task`. Set `node` for a particular host. |
+| `wisp_watch` | Sets a follow-up with a unique `request_id`, a `purpose`, a `condition` and `timeout_seconds`. For two reports use `{"event":"assignments","assignment_ids":["asn_…","asn_…"]}`. For up to four checks on one checkout, use `{"event":"checks","checkout_id":"…","run_ids":["…","…"]}` with IDs from `wisp_checks`. Reuse the same request and ID to check an uncertain submission. |
+| `wisp_watches`, `wisp_unwatch` | List recent and pending requests or cancel one by ID. An agent cannot cancel an operator's request. |
+| `wisp_agents`, `wisp_search`, `wisp_history` | Find a session, search visible messages or read excerpts without waking anyone. Check `partial` for unavailable hosts. Sessions without spawn permission can only search and read conversation content in their own task. |
+| `wisp_delegate` | Assigns an objective to `target_session` or starts a worker in scratch. Choose a task `checkout_id` for an isolated Git worktree or `attach_workspace` to send a copy of the working changes. Use `new_task` for a separate objective. |
+| `wisp_report`, `wisp_status` | Record quiet progress or return a completed, blocked or failed report to the requester. Inspect an assignment or message by ID. A host acknowledgment and delivery to a driver are separate receipts. |
+| `wisp_steer`, `wisp_stop` | Let the requester redirect a supported live turn or stop its own assignment. Neither action grants approval or cascades to other workers. |
+| `wisp_checks` | Reads recorded checks on a task checkout and compares each recorded input with the current revision. |
+| `wisp_identify` | Registers a new name and purpose for an eligible unlinked session. Operators control lead choices, existing links and standing instructions. |
+| `wisp_read`, `wisp_post`, `wisp_remember`, `wisp_follow` | Read, discuss, record or follow a shared scope. Pass the scope key from a read as `expected_scope` for project and agent writes. Follow tracks unread changes in context without sending prompts. |
 | `wisp_list_peers` | Lists machines, sessions, capabilities, inbox policies and unanswered messages addressed to this session. |
 | `wisp_spawn` | Starts a linked agent in the same task. The parent needs permission to spawn. A new child cannot start more agents by default. |
-| `wisp_send` and `wisp_reply` | Address a session by ID. A reply cites the original message ID. Either can include the current workspace with `attach_workspace`. |
+| `wisp_send` and `wisp_reply` | Send a question with a named `target` or an explicit `target_session`. Reply with its message ID as `correlation_id` and Wisp fills in the recipient. Either can include the current workspace with `attach_workspace`. |
+| `wisp_withdraw` | Withdraw your own `wisp_send` request while the other host reports `driver: pending`. The message stays in history. The current turn and other messages are unaffected. |
 | `wisp_review` | Lists assigned discussions, starts one on an authorized local diff, replies, resolves or reopens a thread. |
 | `wisp_thread_status` | Returns the linked sessions, shared task context when available and the remaining constraints on the exchange. |
 | `wisp_share_artifact` | Publishes a file from the session workspace for the task. |
 | `wisp_run` | Runs an argument list in a session in this task, or reads a previous run. Requires spawn permission in the session and command access at the destination. |
+
+Both `wisp_send` and `wisp_delegate` accept a named `target`. A missing host, ambiguous match, closed inbox or unsupported peer prevents automatic delivery. Check `wisp_resolve` before choosing a host or a specific session. A requested name never grants access. Use `identity_id` with a new worker only when you intend to create a conversation under that profile.
+
+Tracked assignments share four concurrent slots per requesting task on a host. Each takes one. A requester can give an agent a share of the remaining budget with `slots`. That agent can divide its share again. An existing coordinator also needs spawn permission. Check `available` and `accepts_slots` in `wisp_agents` before delegating. Results return as messages. If a response is lost, reuse the same `request_id` and arguments to look up the original assignment. Wisp never retries an uncertain live steer or stop.
+
+A coordinator can finish a turn while waiting for a worker and resume when an answer arrives. For a stop or steer based on a particular turn, pass `report.turn` from `wisp_status` as `expected_turn`. A delayed request cannot interrupt a later turn. Progress updates within one turn keep the same number.
+
+Use `supports_steer` in `wisp_agents` for agent-to-agent steering. The Codex and Pi drivers have a dedicated steer operation. The Claude Code adapter writes streaming input as an ordinary prompt, so another agent must use an explicit follow-up there. The human composer keeps its existing controls. A delivery receipt confirms handoff to the driver. Only an answer can confirm what the agent did with the message.
 
 A machine profile can advertise labels such as `gpu` or `integration-tests`. Inspect it with `wisp profile`. The `--capabilities` option replaces the label list. When an agent uses `required_capabilities` without naming a host, exactly one online machine must have all the labels and a ready driver. Labels and agent observations convey information only. They grant no access.
 

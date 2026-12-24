@@ -4,6 +4,21 @@ use super::*;
 use serde_json::{Value, json};
 use wisp_proto::{DeliveryPriority, TargetRef};
 
+// Count automated exchanges since a human last directed this task. A
+// destination that doesn't own the human's session has a rolling guard.
+pub(super) fn recent_messages(conn: &Connection, thread: &str) -> Result<u32> {
+    Ok(conn.query_row(
+        "SELECT count(*) FROM inbox WHERE thread_id=?1 AND received_at_ms>=max(?2,
+            coalesce((SELECT timestamp_ms FROM events WHERE event_type='prompt_accepted'
+            AND thread_id=?1 AND json_extract(payload_json,'$.source.session_id') IS NULL
+            AND json_extract(payload_json,'$.text') NOT LIKE '[Message from %'
+            AND coalesce(json_extract(payload_json,'$.source.label'),'') != 'Wisp follow-up'
+            ORDER BY timestamp_ms DESC LIMIT 1),0))",
+        params![thread, now_ms() - 3_600_000],
+        |r| r.get(0),
+    )?)
+}
+
 fn recipient(env: &AgentEnvelope) -> Option<&str> {
     match &env.to {
         TargetRef::Session { session_id } => Some(session_id),
@@ -28,6 +43,22 @@ fn matches_inbox(conn: &Connection, env: &AgentEnvelope) -> Result<bool> {
         bail!("Message ID was already used.")
     }
     Ok(true)
+}
+
+pub(super) fn permits_opening(
+    tx: &Connection,
+    sid: &str,
+    node: &str,
+    sender: &str,
+    id: &str,
+    body: &str,
+) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_messages
+        WHERE session_id=? AND node=? AND sender=? AND msg_id=? AND body=? AND expires_at_ms>=?)",
+        params![sid, node, sender, id, body, now_ms()],
+        |r| r.get(0),
+    )?)
 }
 
 fn permit_reply(tx: &Connection, sid: &str, env: &AgentEnvelope) -> Result<()> {
@@ -74,8 +105,12 @@ impl Store {
         let mut stmt = conn.prepare_cached(
             "SELECT i.msg_id, json_extract(i.envelope_json,'$.from.node'),
                     json_extract(i.envelope_json,'$.from.session_id'),
-                    json_extract(i.envelope_json,'$.expires_at_ms')
+                    json_extract(i.envelope_json,'$.expires_at_ms'),
+                    i.status, substr(json_extract(i.envelope_json,'$.from.label'),1,140),
+                    CASE WHEN i.status='delivered' THEN substr(json_extract(i.envelope_json,'$.body'),1,240) END
              FROM inbox i WHERE i.session_id=?1 AND json_extract(i.envelope_json,'$.expires_at_ms')>=?2
+             AND i.status NOT IN ('withdrawn','cancelled')
+             AND i.msg_id NOT GLOB 'asn_*' AND json_extract(i.envelope_json,'$.assignment') IS NULL
              AND json_extract(i.envelope_json,'$.from.session_id') IS NOT NULL
              AND NOT EXISTS(SELECT 1 FROM outbox o
                   WHERE o.target_session=json_extract(i.envelope_json,'$.from.session_id')
@@ -89,7 +124,10 @@ impl Store {
             Ok(json!({"correlation_id": row.get::<_, String>(0)?,
                       "endpoint":row.get::<_, String>(1)?,
                       "target_session":row.get::<_, String>(2)?,
-                      "expires_at_ms":row.get::<_,i64>(3)?}))
+                      "expires_at_ms":row.get::<_,i64>(3)?,
+                      "delivery":row.get::<_,String>(4)?,
+                      "from":row.get::<_,Option<String>>(5)?,
+                      "excerpt":row.get::<_,Option<String>>(6)?}))
         })?;
         Ok(items.collect::<rusqlite::Result<_>>()?)
     }
@@ -122,6 +160,7 @@ impl Store {
         }
         let mut policy = session.policy;
         policy.replies_only = replies_only;
+        tx.execute("DELETE FROM opening_messages WHERE session_id=?", [sid])?;
         tx.execute(
             "UPDATE sessions SET policy_json=?1 WHERE session_id=?2",
             params![serde_json::to_string(&policy)?, sid],
@@ -141,8 +180,15 @@ impl Store {
         if env.from.session_id.as_deref() != Some(sid) {
             bail!("Invalid sender")
         }
+        // A steer is tied to the *current* turn. It must never be retried
+        // in the background against a different one, even after a lost ACK.
+        let state = if env.priority == DeliveryPriority::Interrupt {
+            "unknown"
+        } else {
+            "queued"
+        };
         tx.execute("INSERT INTO outbox (msg_id,target_endpoint,target_session,envelope_json,status,attempts,next_retry_ms,expires_at_ms)
-            VALUES (?,?,?,?,'queued',0,?,?)",params![env.msg_id,endpoint,target,serde_json::to_string(env)?,now_ms()+10_000,env.expires_at_ms])?;
+            VALUES (?,?,?,?,?,0,?,?)",params![env.msg_id,endpoint,target,serde_json::to_string(env)?,state,now_ms()+10_000,env.expires_at_ms])?;
         let event = append_event_tx(
             &tx,
             sid,
@@ -160,7 +206,7 @@ impl Store {
             Ok(())
         })?;
         self.lock_conn().execute(
-            "UPDATE outbox SET status='failed' WHERE msg_id=? AND status='queued'",
+            "UPDATE outbox SET status='failed' WHERE msg_id=? AND status IN ('queued','unknown')",
             [id],
         )?;
         Ok(())
@@ -187,12 +233,43 @@ impl Store {
             bail!("Message expired before delivery.")
         }
         if target.policy.replies_only {
-            permit_reply(&tx, sid, env)?
+            let opening = target.summary.generation == 1
+                && env.priority == DeliveryPriority::Normal
+                && env.correlation_id.is_none()
+                && env.assignment.is_none()
+                && env.workspace_ref.is_none()
+                && env.attachments.is_empty()
+                && permits_opening(
+                    &tx,
+                    sid,
+                    &env.from.node,
+                    env.from.session_id.as_deref().unwrap_or(""),
+                    &env.msg_id,
+                    &env.body,
+                )?;
+            if opening {
+                tx.execute("DELETE FROM opening_messages WHERE session_id=?", [sid])?;
+            } else {
+                permit_reply(&tx, sid, env)?
+            }
         }
+        assignments::receive(&tx, &target.summary, env)?;
+        if env.hop_count > target.policy.max_hops
+            || recent_messages(&tx, &env.thread_id)? >= target.policy.max_thread_turns
+        {
+            bail!("thread budget reached")
+        }
+        let status = if env.priority == DeliveryPriority::Interrupt {
+            "unknown"
+        } else if super::watches::group_message(&tx, sid, env)? {
+            "grouped"
+        } else {
+            "pending"
+        };
         tx.execute(
             "INSERT INTO inbox(msg_id,session_id,thread_id,envelope_json,status,received_at_ms)
-               VALUES (?,?,?,?,'pending',?)",
-            params![env.msg_id, sid, env.thread_id, payload, now_ms()],
+               VALUES (?,?,?,?,?,?)",
+            params![env.msg_id, sid, env.thread_id, payload, status, now_ms()],
         )?;
         let event = append_event_tx(
             &tx,
@@ -204,6 +281,98 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(Some(event))
+    }
+
+    pub fn inbox_receipt(
+        &self,
+        node: &str,
+        sender: &str,
+        recipient: &str,
+        id: &str,
+    ) -> Result<Option<String>> {
+        Ok(self.lock_conn().query_row("SELECT status FROM inbox WHERE msg_id=?1 AND session_id=?2
+            AND json_extract(envelope_json,'$.from.node')=?3 AND json_extract(envelope_json,'$.from.session_id')=?4",
+            params![id,recipient,node,sender],|r|r.get(0)).optional()?)
+    }
+
+    pub fn outgoing_receipt(&self, sender: &str, id: &str) -> Result<(String, String, String)> {
+        self.lock_conn()
+            .query_row(
+                "SELECT status,target_endpoint,target_session FROM outbox
+            WHERE msg_id=?1 AND json_extract(envelope_json,'$.from.session_id')=?2",
+                params![id, sender],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .context("Unknown outgoing message")
+    }
+
+    pub fn reply_target(&self, sid: &str, id: &str) -> Result<String> {
+        self.lock_conn()
+            .query_row(
+                "SELECT json_extract(envelope_json,'$.from.session_id') FROM inbox
+             WHERE session_id=? AND msg_id=? AND status NOT IN ('withdrawn','cancelled')
+             AND json_extract(envelope_json,'$.from.session_id') IS NOT NULL",
+                params![sid, id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .context("No incoming message to answer with that ID.")
+    }
+
+    /// Race the normal pending -> delivering claim in one atomic write.
+    /// Only agent-originated questions are eligible. Preserve the receipt
+    /// so a duplicate dispatch or a delayed acknowledgment cannot wake it.
+    pub fn withdraw_inbox(
+        &self,
+        node: &str,
+        sender: &str,
+        recipient: &str,
+        id: &str,
+    ) -> Result<()> {
+        let changed = self.lock_conn().execute(
+            "UPDATE inbox SET status='withdrawn'
+             WHERE msg_id=?1 AND msg_id GLOB 'msg_agent_*' AND session_id=?2
+             AND status IN ('pending','withdrawn')
+             AND json_extract(envelope_json,'$.from.node')=?3
+             AND json_extract(envelope_json,'$.from.session_id')=?4
+             AND json_extract(envelope_json,'$.correlation_id') IS NULL
+             AND json_extract(envelope_json,'$.assignment') IS NULL
+             AND EXISTS (SELECT 1 FROM sessions WHERE session_id=?2 AND state NOT IN ('moved','migrating'))",
+            params![id,recipient,node,sender],
+        )?;
+        if changed != 1 {
+            bail!("Only your pending agent message can be withdrawn. No active turn was stopped.")
+        }
+        Ok(())
+    }
+
+    pub fn confirm_withdrawal(&self, sid: &str, id: &str) -> Result<()> {
+        self.lock_conn().execute(
+            "UPDATE outbox SET status='withdrawn'
+             WHERE msg_id=? AND status='acked' AND json_extract(envelope_json,'$.from.session_id')=?",
+            params![id,sid],
+        )?;
+        Ok(())
+    }
+
+    // Stopping a queued assignment cancels its prompt but still owes one
+    // terminal receipt. An ordinary withdrawn question has no reply route.
+    pub fn reply_hops(&self, sender: &str, id: &str, node: &str, recipient: &str) -> Result<u32> {
+        let previous: u32 = self
+            .lock_conn()
+            .query_row(
+                "SELECT json_extract(envelope_json,'$.hop_count')
+            FROM inbox WHERE msg_id=?1 AND session_id=?2 AND status!='withdrawn'
+            AND (status!='cancelled' OR msg_id GLOB 'asn_*')
+            AND json_extract(envelope_json,'$.from.node')=?3
+            AND json_extract(envelope_json,'$.from.session_id')=?4",
+                params![id, sender, node, recipient],
+                |r| r.get(0),
+            )
+            .optional()?
+            .context("Reply must reference a message from this recipient")?;
+        Ok(previous.saturating_add(1))
     }
 
     /// Locate the question and its direct replies in the *same* timeline.
@@ -279,6 +448,110 @@ mod tests {
     use wisp_proto::{ActorRef, new_message_id};
 
     #[test]
+    fn opening_prompt_is_exact_single_use_and_never_part_of_a_saved_policy() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let opening = wisp_proto::OpeningMessage {
+            node: "home".into(),
+            sender: "lead".into(),
+            msg_id: new_message_id(),
+            body: "Inspect the menu.".into(),
+        };
+        let create = || {
+            store.create_session(
+                "Review".into(),
+                None,
+                "mock".into(),
+                WorkspaceSpec {
+                    path: "/tmp".into(),
+                    repo_url: None,
+                },
+                SessionPolicy {
+                    replies_only: true,
+                    opening_message: Some(opening.clone()),
+                    ..SessionPolicy::default()
+                },
+                None,
+            )
+        };
+        let (child, event) = create()?;
+        let sid = &child.session_id;
+        assert!(!serde_json::to_string(&event)?.contains(&opening.body));
+        assert!(
+            store
+                .get_session(sid)?
+                .unwrap()
+                .policy
+                .opening_message
+                .is_none()
+        );
+        let first = AgentEnvelope {
+            msg_id: opening.msg_id.clone(),
+            assignment: None,
+            address: None,
+            thread_id: child.thread_id.clone(),
+            correlation_id: None,
+            from: ActorRef {
+                node: opening.node.clone(),
+                session_id: Some(opening.sender.clone()),
+                label: "Leader".into(),
+            },
+            to: TargetRef::Session {
+                session_id: sid.clone(),
+            },
+            priority: DeliveryPriority::Normal,
+            body: opening.body.clone(),
+            workspace_ref: None,
+            attachments: vec![],
+            hop_count: 1,
+            expires_at_ms: now_ms() + 600_000,
+        };
+        for field in ["node", "sender", "body", "id", "priority"] {
+            let mut other = first.clone();
+            match field {
+                "node" => other.from.node = "other".into(),
+                "sender" => other.from.session_id = Some("other".into()),
+                "body" => other.body.push('!'),
+                "id" => other.msg_id = new_message_id(),
+                _ => other.priority = DeliveryPriority::Interrupt,
+            }
+            assert!(store.receive_message(sid, &other).is_err(), "{field}");
+        }
+        // An operator policy change also revokes the pending exception.
+        let (second, _) = create()?;
+        let mut later = first.clone();
+        later.to = TargetRef::Session {
+            session_id: second.session_id.clone(),
+        };
+        store.inbox_policy(&second.session_id, 1, true, false)?;
+        store.inbox_policy(&second.session_id, 1, false, true)?;
+        assert!(store.receive_message(&second.session_id, &later).is_err());
+        let (third, _) = create()?;
+        assert!(store.receive_message(sid, &first)?.is_some());
+        assert!(store.receive_message(sid, &first)?.is_none());
+        assert!(!permits_opening(
+            &store.lock_conn(),
+            sid,
+            &opening.node,
+            &opening.sender,
+            &opening.msg_id,
+            &opening.body
+        )?);
+        let mut again = first.clone();
+        again.msg_id = new_message_id();
+        assert!(store.receive_message(sid, &again).is_err());
+        store.expire_reservations(now_ms() + 301_000)?;
+        assert!(!permits_opening(
+            &store.lock_conn(),
+            &third.session_id,
+            &opening.node,
+            &opening.sender,
+            &opening.msg_id,
+            &opening.body
+        )?);
+        Ok(())
+    }
+
+    #[test]
     fn replies_are_for_one_asked_agent_on_one_host_and_once() -> Result<()> {
         let store = Store::open_in_memory()?;
         let (owner, _) = store.create_session(
@@ -299,6 +572,8 @@ mod tests {
             label: id.into(),
         };
         let question = AgentEnvelope {
+            assignment: None,
+            address: None,
             msg_id: new_message_id(),
             thread_id: owner.thread_id.clone(),
             from: actor(sid, "source"),

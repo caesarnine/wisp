@@ -1,4 +1,5 @@
 import { currentExcerpt, reviewAnchors } from "../src/work/reviewAnchors.ts";
+import { orderedAssignments } from "../src/work/assignments.ts";
 import { checkRelation, freshness, hostedSummary, recentChecks } from "../src/work/validation.ts";
 import { agentFile, candidateFile, filePosition } from "../src/work/locations.ts";
 import test from "node:test";
@@ -15,9 +16,55 @@ import {
   groupTasks,
   inCollection,
   includesQuery,
+  namedAddress,
+  validAddress,
   searchable,
   workspaceName,
 } from "../src/work/model.ts";
+
+test("named routes prefer explicit inboxes and stay pinned to a lead, session and host", () => {
+  const root = { session_id: "main", thread_id: "one", generation: 3, owner_node: "lab" };
+  const other = { ...root, session_id: "alt" };
+  const group = { id: "current", task: { project_id: "p" }, root };
+  const host = {
+    node_id: "lab", tasks: {}, projects: { items: [{id: "p",name: "Payments API"}] },
+    addresses: { bindings: { main:"a", alt:"a" }, inboxes: { a:"main" }, leads: { "project:p":"a" } },
+    agent_names: {main:"Kei",alt:"Kei"},
+  };
+  const resolve = (q, session = root) => namedAddress(session,host,group,q);
+  const project = resolve("Payments API");
+  assert.equal(project.address.scope, "project:p");
+  assert.equal(resolve("project:Payments API").address.scope, "project:p");
+  assert.equal(resolve("lead:project").label, "Project lead");
+  assert.equal(resolve("lead:personal"), undefined);
+  assert.equal(resolve("lead:project", { ...root, owner_node:"other" }), undefined);
+  assert.equal(resolve("agent:Kei").address.scope, undefined);
+  assert.equal(resolve("").label,"Kei");
+  assert(resolve("Kei").rank < resolve("Kei",other).rank);
+  assert.equal(validAddress("main",project.address,host),true);
+  host.addresses.leads["project:p"] = "someone_else";
+  assert.equal(validAddress("main",project.address,host),false);
+  assert.equal(resolve("Payments API"),undefined);
+  const direct = resolve("Kei");
+  host.addresses.inboxes.a = "alt";
+  assert.equal(validAddress("main",direct.address,host),false);
+  assert.equal(resolve("kei", { ...root,archived_at_ms:123 }),undefined);
+  assert.equal(namedAddress(root,{...host,addresses:undefined},group,"kei"),undefined);
+});
+
+test("nested assignments retain every level, recent receipts and participants on unreachable hosts", () => {
+  const job = (id, parent_id, created_at_ms, version = 1) => ({ id, parent_id, created_at_ms, report: { version } });
+  const hosts = [
+    { assignments: [job("lead", null, 1), job("worker", "lead", 2), job("check", "worker", 4)] },
+    { assignments: [job("check", "worker", 4, 3), job("other", "lead", 3), job("verify", "check", 5), job("partial", "offline", 6)] },
+  ];
+  const rows = orderedAssignments(hosts);
+  assert.deepEqual(rows.map(a => [a.id, a.depth]), [
+    ["partial", 0], ["lead", 0], ["other", 1], ["worker", 1], ["check", 2], ["verify", 3],
+  ]);
+  assert.equal(rows[4].report.version, 3);
+  assert.deepEqual(orderedAssignments(hosts.reverse()), rows);
+});
 
 test("direct thumbnails share downloads while mounted and release idle data under pressure", async () => {
   const cache = new BlobUrls(7, 2);

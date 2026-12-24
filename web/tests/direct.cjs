@@ -179,6 +179,23 @@ runLab("direct", async (lab) => {
     await button(p, "Resolve").tap();
     await button(p, "Reopen").waitFor();
     await shot(p, "direct-thread");
+    const team = (command) =>
+      host.work({ op: "team", session_id: review.session_id, generation: review.generation, command });
+    await team({
+      action: "bind",
+      expected: 0,
+      profile: { name: "Renewals", purpose: "Subscription dates", instructions: "Private setup detail" },
+    });
+    await team({
+      action: "records",
+      scope: "task",
+      operation: { action: "write", request_id: "terms", body: "Confirm renewal terms with the team." },
+    });
+    const timer = await team({
+      action: "watch",
+      request: { request_id:"reminder", purpose:"Review the last renewal result.",
+        timeout_seconds: 3600, condition: {event:"deadline"} },
+    });
     const viewer = await authorize("viewer", 320, true);
     await field(viewer, "Search tasks").fill("thirty-day");
     await button(viewer, "Search messages").tap();
@@ -237,6 +254,25 @@ runLab("direct", async (lab) => {
     await noOverflow(viewer);
     await shot(viewer, "viewer-thread");
     await button(nav, "Overview").tap();
+    const teamPanel = viewer.locator(".team-tools");
+    const followUps = teamPanel.locator(".team-follow-ups summary");
+    await followUps.tap();
+    await teamPanel.getByText(timer.request.purpose).waitFor();
+    for (const name of ["Add follow-up","Cancel follow-up","Set follow-up"]) {
+      assert.equal(await button(teamPanel, name).count(), 0, name);
+    }
+    await followUps.tap();
+    await teamPanel.locator("summary").filter({ hasText: "Agent identity" }).tap();
+    await teamPanel.getByText("Subscription dates").waitFor();
+    assert.equal(await teamPanel.getByText("Private setup detail").count(), 0);
+    assert.equal(await teamPanel.locator("input:enabled, textarea, select:enabled").count(), 0);
+    await teamPanel.locator("summary").filter({ hasText: "Shared notes" }).tap();
+    await teamPanel.getByText("Confirm renewal terms with the team.").waitFor();
+    for (const name of ["Create identity", "Edit identity", "Add note", "Reply", "Correct", "Stop assignment"]) {
+      assert.equal(await button(teamPanel, name).count(), 0, name);
+    }
+    await noOverflow(viewer);
+    await shot(viewer, "viewer-team");
     assert(await button(viewer.locator(".w-task-panel"), "Add workspace").isDisabled());
     assert(await button(viewer.locator(".w-task-panel"), "Edit task").isDisabled());
     assert.equal(await viewer.locator(".w-task-panel button[aria-label^='Add agent to']").count(), 0);

@@ -83,9 +83,15 @@ runLab("terminal", async ({ tmp, repo, daemon, pair, page, shot }) => {
     () => fs.readFileSync(join(dir, "once"), "utf8") === "verified\npasted\n",
     "Paste did not reach host"
   );
-  assert(await phone.evaluate(() => window.sockets.length > 0));
-  // Close the transport while leaving the process running. Reconnect by ID.
+  // A graceful WebSocket close queues behind buffered input and resize
+  // frames. Drain them before emulating an offline link so this exercises
+  // the disconnect handler rather than the browser's close timeout.
+  await phone.waitForFunction(() => {
+    const view = window.sockets.at(-1);
+    return view?.readyState === WebSocket.OPEN && view.bufferedAmount === 0;
+  });
   await phone.context().setOffline(true);
+  await phone.waitForFunction(() => !navigator.onLine);
   await phone.evaluate(() => window.sockets.at(-1).close(4001, "test interruption"));
   await phone.locator("[data-status=error], [data-status=reconnecting]").waitFor();
   await shot(phone, "terminal-disconnected");

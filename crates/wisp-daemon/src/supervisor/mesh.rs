@@ -389,7 +389,15 @@ impl Supervisor {
                                             sup.bus.send(WsServerMessage::PeerUpdated { peer: p });
                                     }
                                 }
-                                WsServerMessage::Event { .. } => {
+                                WsServerMessage::Event { event } => {
+                                    if let EventKind::ToolCallOutput { call_id, .. } = &event.kind
+                                        && call_id.starts_with("run_")
+                                        && is_safe_id(call_id)
+                                    {
+                                        // A peer event is only a hint. Read the authenticated
+                                        // receipt on that host before acting on a result.
+                                        sup.notify_result(&peer_id, &event.thread_id, call_id);
+                                    }
                                     let _ = sup.bus.send(msg);
                                 }
                                 _ => {}
@@ -428,6 +436,12 @@ impl Supervisor {
                     _ = interval.tick() => {}
                 }
                 let now = now_ms();
+                if sup.local_http_url().is_some() {
+                    sup.resume_results();
+                    if let Err(err) = sup.store.expire_reservations(now) {
+                        warn!(?err, "could not reconcile queued assignments");
+                    }
+                }
                 let Ok(due) = sup.store.list_due_outbox(now) else {
                     continue;
                 };

@@ -268,6 +268,28 @@ impl SupervisorRpc {
                 }
 
                 match other {
+                    RpcRequest::SpawnSession {
+                        ref policy,
+                        ref parent_session_id,
+                        ref initial_prompt,
+                        ..
+                    } if policy.opening_message.as_ref().is_some_and(|m| {
+                        !role.hosts_sessions()
+                            || m.node != remote_id
+                            || parent_session_id.as_ref() != Some(&m.sender)
+                            || initial_prompt.is_some()
+                    }) =>
+                    {
+                        bail!("A restricted opening message must come from the parent host.")
+                    }
+                    RpcRequest::Agent { action } => {
+                        if !role.hosts_sessions() {
+                            bail!("Only a paired Wisp daemon can invoke agent operations.");
+                        }
+                        Ok(RpcResponse::Work {
+                            result: sup.agent_local(&remote_id, *action).await?,
+                        })
+                    }
                     RpcRequest::Work { action } => Ok(RpcResponse::Work {
                         result: sup.work_local(&remote_id, action).await?,
                     }),
@@ -407,13 +429,20 @@ impl SupervisorRpc {
                             .await?,
                     }),
                     RpcRequest::DeliverEnvelope { envelope } => {
+                        if (envelope.assignment.is_some() || envelope.msg_id.starts_with("asn_"))
+                            && !role.hosts_sessions()
+                        {
+                            bail!("Assignments must come from a paired Wisp daemon.")
+                        }
                         if envelope.from.node != remote_id
                             || envelope
                                 .workspace_ref
                                 .as_ref()
                                 .is_some_and(|delta| delta.source_node != remote_id)
                         {
-                            bail!("The message and its attachment must come from the authenticated machine.");
+                            bail!(
+                                "The message and its attachment must come from the authenticated machine."
+                            );
                         }
                         sup.deliver_envelope(envelope).await?;
                         Ok(RpcResponse::Ok)
@@ -484,7 +513,9 @@ impl SupervisorRpc {
                         message,
                         paths,
                     } => Ok(RpcResponse::WorkspaceCommit {
-                        result: sup.workspace_commit_local(&session_id, message, paths).await?,
+                        result: sup
+                            .workspace_commit_local(&session_id, message, paths)
+                            .await?,
                     }),
                     RpcRequest::WorkspaceRevert { session_id, path } => {
                         sup.workspace_revert_local(&session_id, path).await?;

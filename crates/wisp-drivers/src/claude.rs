@@ -517,8 +517,8 @@ impl DriverHandle for ClaudeHandle {
         let mut line = serde_json::to_string(&frame)?;
         line.push('\n');
         let mut stdin = self.stdin.lock().await;
-        let _ = stdin.write_all(line.as_bytes()).await;
-        let _ = stdin.flush().await;
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.flush().await?;
         Ok(())
     }
 

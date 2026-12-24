@@ -226,6 +226,7 @@ impl Supervisor {
                     actor,
                     sid,
                     PromptAction::Submit {
+                        address: None,
                         id: id.to_owned(),
                         text: plan.prompt,
                         mode: PromptMode::FollowUp,

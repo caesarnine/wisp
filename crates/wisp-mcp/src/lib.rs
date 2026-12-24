@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use wisp_proto::SessionId;
 
+mod collaboration;
+
 pub const HEADER_SESSION: &str = "x-wisp-session";
 pub const HEADER_TOKEN: &str = "x-wisp-mcp-token";
 
@@ -110,7 +112,7 @@ where
                             "name": "wisp-mcp",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
-                        "instructions": "Use wisp_* tools to inspect paired mesh nodes, spawn peer agents on remote servers, send async inter-agent messages (with optional workspace diff transfer), and share artifacts."
+                        "instructions": collaboration::GUIDE
                     })),
                     error: None,
                 }
@@ -128,11 +130,7 @@ where
                 error: None,
             },
             "tools/call" => {
-                let name = req
-                    .params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = req
                     .params
                     .get("arguments")
@@ -182,7 +180,10 @@ where
     Ok(())
 }
 
-async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, resp: &JsonRpcResponse) -> Result<()> {
+async fn write_json_line<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    resp: &JsonRpcResponse,
+) -> Result<()> {
     let mut out = serde_json::to_string(resp)?;
     out.push('\n');
     writer.write_all(out.as_bytes()).await?;
@@ -191,7 +192,8 @@ async fn write_json_line<W: AsyncWrite + Unpin>(writer: &mut W, resp: &JsonRpcRe
 }
 
 pub fn tool_definitions() -> Vec<Value> {
-    vec![
+    let mut tools = collaboration::tools();
+    tools.extend([
         json!({
             "name": "wisp_list_peers",
             "description": "List paired machines, drivers, capabilities and sessions. Check agent_inbox before sending. A replies_only session accepts one text reply per unexpired reply_options entry with wisp_reply. Never send files or interrupts to it.",
@@ -229,7 +231,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "wisp_spawn",
-            "description": "Spawn a new durable peer agent session on the local node or any paired remote node. Set attach_workspace=true to pack and transfer your uncommitted git diff and untracked files peer-to-peer over Iroh.",
+            "description": "Start a linked conversation without tracking an assignment. Prefer wisp_delegate when you need a result. Uses scratch by default. attach_workspace copies the current working changes and untracked files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -279,17 +281,19 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "wisp_send",
-            "description": "Send an asynchronous durable message (AgentEnvelope) to another session on any node, waking it automatically if idle or hibernated. Set attach_workspace=true to transfer your uncommitted changes to the recipient.",
+            "description": "Send a question to a named target (see wisp_resolve) or target_session. Wakes an idle or hibernated recipient. Only attach_workspace=true transfers changes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_session": { "type": "string", "description": "Recipient session_id" },
+                    "target":{"type":"string","description":"Exact name, identity ID, project:Payments, lead:project, lead:personal or lead:task. Never combine with target_session."},
+                    "node":{"type":"string","description":"Optional host for a named target."},
                     "message": { "type": "string", "description": "Message body for the recipient agent" },
                     "attach_workspace": { "type": "boolean", "description": "Attach current workspace delta (uncommitted diff + untracked files) over Iroh" },
                     "correlation_id": { "type": "string", "description": "Optional msg_id this message correlates to" },
                     "interrupt": { "type": "boolean", "description": "If true, deliver as mid-turn steer priority" }
                 },
-                "required": ["target_session", "message"],
+                "required": ["message"],
                 "additionalProperties": false
             },
             "annotations": {
@@ -300,7 +304,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "wisp_reply",
-            "description": "Answer an incoming message using its msg_id as correlation_id. For a replies_only inbox, reply once with text alone.",
+            "description": "Answer an incoming question using its msg_id as correlation_id. Wisp routes the answer to the original sender. For a replies_only inbox, reply once with text alone. Use wisp_report on assignments.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -309,7 +313,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "message": { "type": "string", "description": "Reply content (e.g., code review findings)" },
                     "attach_workspace": { "type": "boolean", "description": "Optionally attach workspace changes back to the caller" }
                 },
-                "required": ["target_session", "correlation_id", "message"],
+                "required": ["correlation_id", "message"],
                 "additionalProperties": false
             },
             "annotations": {
@@ -369,7 +373,8 @@ pub fn tool_definitions() -> Vec<Value> {
                 "openWorldHint": false
             }
         }),
-    ]
+    ]);
+    tools
 }
 
 async fn dispatch_tool(

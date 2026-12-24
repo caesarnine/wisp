@@ -90,6 +90,13 @@ export interface Overview {
   can_terminal?: boolean;
   can_capture?: boolean;
   work_version?: number;
+  agent_protocol?: number;
+  agent_names?: Record<string, string>;
+  addresses?: {
+    bindings: Record<string, string>;
+    inboxes: Record<string, string>;
+    leads: Record<string, string>;
+  };
   restricted_inboxes?: string[];
   source_keys?: Record<string, string>;
   agent_workspaces?: Record<string, { revision: number; checkout_ids: string[] }>;
@@ -121,6 +128,7 @@ export interface Review {
 }
 
 export interface Group {
+  names?: Record<string, string>;
   id: string;
   task: Task;
   root: SessionSummary;
@@ -211,6 +219,7 @@ export function groupTasks(sessions: Map<string, SessionSummary>, machines: Map<
     const missingOwner = !task && !members.some((s) => !s.parent_session_id);
     groups.set(id, {
       id,
+      names: Object.fromEntries(members.map((s) => [s.session_id, machines.get(s.owner_node)?.agent_names?.[s.session_id] || ""])),
       members,
       active,
       root,
@@ -423,7 +432,73 @@ export function workspaceName(ws: Workspace, siblings: Workspace[] = []) {
     : label;
 }
 
+export interface NamedAddress {
+  identity_id: string;
+  name: string;
+  generation: number;
+  preferred: boolean;
+  scope?: string;
+}
+
+// Match only explicit leads. Similar paths, repositories and task titles
+// never imply an identity. Keep the concrete host and session in the draft.
+export function namedAddress(
+  s: SessionSummary,
+  host: Overview | undefined,
+  group: Group | undefined,
+  query: string
+) {
+  const d = host?.addresses;
+  const id = d?.bindings[s.session_id];
+  const name = host?.agent_names?.[s.session_id];
+  if (!d || !id || !name || s.archived_at_ms || host?.tasks[s.thread_id]?.archived) return;
+  const preferred = d.inboxes[id] === s.session_id;
+  const q = query.toLowerCase();
+  const roles: [string, string][] = [];
+  if (group && group.root.owner_node === s.owner_node) {
+    roles.push(["task:" + group.id, "Task lead"]);
+    if (group.task.project_id) roles.push(["project:" + group.task.project_id, "Project lead"]);
+  }
+  roles.push(["personal", "Personal lead"]);
+  const projects = host?.projects?.items || [];
+  const aliases: [string, string, boolean][] = [
+    ...roles.map(([key, role]): [string, string, boolean] => [
+      key, role, q.startsWith("lead:") && ("lead:" + key.split(":")[0]).startsWith(q),
+    ]),
+    ...projects.map((p): [string, string, boolean] => [
+      "project:" + p.id, p.name, q.startsWith("project:") && ("project:" + p.name).toLowerCase().startsWith(q),
+    ]),
+  ];
+  const direct = name.toLowerCase();
+  const byName = direct.includes(q) || (q.startsWith("agent:") && ("agent:" + direct).startsWith(q));
+  const lead = aliases
+    .filter(([key, label, scoped]) => d.leads[key] === id && (scoped || label.toLowerCase().includes(q)))
+    .sort((a, b) => Number(b[1].toLowerCase() === q) - Number(a[1].toLowerCase() === q))[0];
+  if (!lead && !byName) return;
+  const useLead = lead && (!byName || (direct !== q && lead[1].toLowerCase() === q));
+  const address: NamedAddress = {
+    identity_id: id, name, generation: s.generation, preferred, scope: useLead ? lead[0] : undefined,
+  };
+  const label = useLead ? lead[1] : name;
+  const exact = label.toLowerCase() === q || direct === q;
+  return { address, label, rank: (exact ? 0 : 4) + (preferred ? 0 : d.inboxes[id] ? 2 : 1) };
+}
+
+export function validAddress(sid: string, a: NamedAddress, host?: Overview) {
+  const d = host?.addresses;
+  return !!d && d.bindings[sid] === a.identity_id && host?.agent_names?.[sid] === a.name &&
+    (!a.preferred || d.inboxes[a.identity_id] === sid) && (!a.scope || d.leads[a.scope] === a.identity_id) &&
+    (!a.scope?.startsWith("project:") || !!host?.projects?.items.some((p) => "project:" + p.id === a.scope));
+}
+
+export function agentTitle(s: Pick<SessionSummary, "session_id" | "title">, host?: Overview) {
+  const name = host?.agent_names?.[s.session_id];
+  return name && name !== s.title ? name + " · " + s.title : s.title;
+}
+
 export function job(s: SessionSummary, group?: Group) {
+  const name = group?.names?.[s.session_id];
+  if (name) return name === s.title ? name : name + " · " + s.title;
   if (group?.root.session_id === s.session_id && group.task.title === s.title && group.members.length > 1) {
     return group.workspaces.some((w) => w.agents.includes(s)) ? "Lead agent" : "Planning";
   }
@@ -440,6 +515,7 @@ export function searchable(group: Group) {
     t.decisions,
     t.next,
     ...group.members.flatMap((s) => [
+      group.names?.[s.session_id],
       s.title,
       s.driver,
       s.owner_name,

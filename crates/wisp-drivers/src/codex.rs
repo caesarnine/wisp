@@ -749,12 +749,11 @@ impl DriverHandle for CodexHandle {
         let thread_id = self.thread_id.lock().await.clone();
         let turn_id = self.active_turn_id.lock().await.clone();
         if let (Some(tid), Some(turn_id)) = (thread_id, turn_id) {
-            let _ = self
-                .send_rpc_only(
-                    "turn/interrupt",
-                    json!({ "threadId": tid, "turnId": turn_id }),
-                )
-                .await;
+            self.send_rpc_only(
+                "turn/interrupt",
+                json!({ "threadId": tid, "turnId": turn_id }),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -769,6 +768,10 @@ impl DriverHandle for CodexHandle {
 
 #[async_trait]
 impl AgentDriver for CodexDriver {
+    fn supports_agent_steer(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "codex"
     }

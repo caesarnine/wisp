@@ -1,3 +1,7 @@
+pub mod assignments;
+pub mod collaboration;
+pub mod team;
+pub mod watches;
 pub mod work;
 use serde::{Deserialize, Serialize};
 use web_time::{SystemTime, UNIX_EPOCH};
@@ -252,7 +256,9 @@ pub enum DeltaChannel {
 pub enum ApprovalDecision {
     AllowOnce,
     AllowSession,
-    Deny { reason: Option<String> },
+    Deny {
+        reason: Option<String>,
+    },
     /// Structured response for interactive questions (AskUserQuestion / requestUserInput),
     /// MCP/Pi forms & elicitations, or Plan Review approvals with feedback/answers.
     Submit {
@@ -337,8 +343,20 @@ pub struct BlobAttachment {
     pub bytes: u64,
 }
 
+/// The one opening prompt authorized when an agent creates a child with a
+/// restricted inbox. Consumed on creation, never part of the saved policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpeningMessage {
+    pub node: EndpointId,
+    pub sender: SessionId,
+    pub msg_id: MessageId,
+    pub body: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_message: Option<OpeningMessage>,
     /// Require a matching, unused reply to a question sent by this session.
     /// Operator prompts are independent of the agent inbox.
     #[serde(default)]
@@ -371,6 +389,7 @@ fn default_idle_hibernate_secs() -> u64 {
 impl Default for SessionPolicy {
     fn default() -> Self {
         Self {
+            opening_message: None,
             replies_only: false,
             auto_approve_safe_tools: false,
             max_thread_turns: default_max_thread_turns(),
@@ -511,6 +530,10 @@ pub struct HarnessCommand {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentEnvelope {
     pub msg_id: MessageId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<assignments::AssignmentSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<team::Address>,
     pub thread_id: ThreadId,
     #[serde(default)]
     pub correlation_id: Option<MessageId>,
@@ -1070,7 +1093,9 @@ impl PairingTicket {
         // Tolerate users pasting a full `wisp join wisp1_...`, URL `#join=wisp2_...`, or quoted command.
         if let Some(idx) = trimmed.find("wisp2_").or_else(|| trimmed.find("wisp1_")) {
             trimmed = trimmed[idx..]
-                .split(|c: char| c.is_whitespace() || matches!(c, '&' | '#' | '\'' | '"' | '`' | ',' | ';' | ')'))
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, '&' | '#' | '\'' | '"' | '`' | ',' | ';' | ')')
+                })
                 .next()
                 .unwrap_or(trimmed);
         }
@@ -1080,11 +1105,10 @@ impl PairingTicket {
                 .map_err(|e| format!("invalid base64 compact ticket: {e}"))?;
             let c: CompactPairingTicket = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("invalid compact ticket JSON: {e}"))?;
-            let addrs: Vec<serde_json::Value> = c
-                .r
-                .filter(|s| !s.trim().is_empty())
-                .map(|url| vec![serde_json::json!({ "Relay": url })])
-                .unwrap_or_default();
+            let addrs: Vec<serde_json::Value> =
+                c.r.filter(|s| !s.trim().is_empty())
+                    .map(|url| vec![serde_json::json!({ "Relay": url })])
+                    .unwrap_or_default();
             let addr_json = serde_json::json!({
                 "id": c.i,
                 "addrs": addrs,
@@ -1123,6 +1147,8 @@ pub struct NativeStateRef {
 /// Complete durable payload streamed over Iroh when moving a session between nodes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MigrationBundle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity: Option<team::Continuity>,
     #[serde(default)]
     pub scratch: bool,
     #[serde(default)]
@@ -1373,6 +1399,9 @@ pub fn normalize_config_value(raw: Option<String>) -> Option<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcRequest {
+    Agent {
+        action: Box<collaboration::AgentOp>,
+    },
     Work {
         action: work::WorkOp,
     },
@@ -1603,6 +1632,7 @@ impl RpcRequest {
     pub fn is_mutating(&self) -> bool {
         match self {
             Self::Work { action } => action.mutates(),
+            Self::Agent { action } => action.mutates(),
             Self::Pair { .. }
             | Self::LanPairPropose { .. }
             | Self::LanPairApprove { .. }
@@ -1741,23 +1771,46 @@ pub enum WsClientMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsServerMessage {
-    Event { event: EventRecord },
-    SessionUpdated { session: SessionSummary },
-    SessionDeleted { session_id: SessionId },
-    PeerUpdated { peer: PeerInfo },
-    PeerRemoved { endpoint_id: EndpointId },
-    ReplayComplete { session_id: SessionId, last_seq: u64 },
-    ClientPaired { client: PairedClientInfo },
-    LanPeerDiscovered { peer: DiscoveredLanPeer },
-    LanPairRequested { request: PendingLanPairRequest },
+    Event {
+        event: EventRecord,
+    },
+    SessionUpdated {
+        session: SessionSummary,
+    },
+    SessionDeleted {
+        session_id: SessionId,
+    },
+    PeerUpdated {
+        peer: PeerInfo,
+    },
+    PeerRemoved {
+        endpoint_id: EndpointId,
+    },
+    ReplayComplete {
+        session_id: SessionId,
+        last_seq: u64,
+    },
+    ClientPaired {
+        client: PairedClientInfo,
+    },
+    LanPeerDiscovered {
+        peer: DiscoveredLanPeer,
+    },
+    LanPairRequested {
+        request: PendingLanPairRequest,
+    },
     LanPairResolved {
         request_id: String,
         approved: bool,
         #[serde(default)]
         peer_label: Option<String>,
     },
-    DriversUpdated { drivers: Vec<DriverDescriptor> },
-    SettingsUpdated { settings: UserSettings },
+    DriversUpdated {
+        drivers: Vec<DriverDescriptor>,
+    },
+    SettingsUpdated {
+        settings: UserSettings,
+    },
     Pong,
 }
 

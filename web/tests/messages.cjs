@@ -69,7 +69,12 @@ runLab("messages", async ({ daemon, pair, page, shot }) => {
   await field(p, "Question").fill("Does February use this rule?");
   await field(p, "Send from").selectOption(active.session_id);
   await activate(button(p, "Search results"));
-  await activate(button(p, "Ask this agent"));
+  await p.locator(".ask-from-hit:focus").waitFor();
+  // Activate the restored control as a keyboard user would. Avoid using
+  // locator.press here, which would refocus the button and mask a race.
+  await p.evaluate(() => new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok))));
+  assert.equal(await p.locator(".ask-from-hit:focus").count(), 1);
+  await p.keyboard.press("Enter");
   assert.equal(await field(p, "Question").inputValue(), "Does February use this rule?");
   await shot(p, "ask-desktop");
   await activate(button(p, "Send question"));
@@ -173,12 +178,19 @@ runLab("messages", async ({ daemon, pair, page, shot }) => {
   // actually contact it, even before the next periodic host refresh.
   const recovery = await page(studio, 320, 668, "dark", { serviceWorkers: "block" });
   let broken = true;
+  let blockedOverview = false;
   await recovery.route("**/api/work", (route) => {
     const { action, node_id } = route.request().postDataJSON();
-    if (broken && node_id === builder.info.node_id && action.op === "overview") return route.abort("failed");
+    if (broken && node_id === builder.info.node_id && action.op === "overview") {
+      blockedOverview = true;
+      return route.abort("failed");
+    }
     return route.continue();
   });
   await recovery.reload();
+  // Search the reloaded session list only once the intended host failure is in effect.
+  await task(recovery, active.title).waitFor();
+  await until(() => blockedOverview, "The recovery test must block an overview request");
   await field(recovery, "Search tasks").fill("clocks changing");
   await button(recovery, "Search messages").tap();
   await recovery

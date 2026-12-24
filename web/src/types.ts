@@ -187,6 +187,7 @@ export interface WorkspaceDeltaRef {
 
 export interface AgentEnvelope {
   msg_id: string;
+  assignment?: { kind: "steer" | "result" };
   thread_id: string;
   correlation_id?: string | null;
   from: ActorRef;

@@ -130,6 +130,8 @@ async fn boot_daemon(config: &DaemonConfig, drivers: Arc<DriverRegistry>) -> Res
     }
 
     let app = http::build_router(supervisor.clone());
+    supervisor.recover_assignments()?;
+    supervisor.resume_watches()?;
 
     info!(
         addr = %local_addr,
@@ -216,7 +218,9 @@ pub async fn start_daemon_with_drivers(
     tokio::spawn(async move {
         let server = axum::serve(
             booted.listener,
-            booted.app.into_make_service_with_connect_info::<SocketAddr>(),
+            booted
+                .app
+                .into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.wait_for(|&v| v).await;
@@ -270,7 +274,9 @@ pub async fn run_daemon_blocking(config: DaemonConfig) -> Result<()> {
     let sup_shutdown = booted.supervisor.clone();
     axum::serve(
         booted.listener,
-        booted.app.into_make_service_with_connect_info::<SocketAddr>(),
+        booted
+            .app
+            .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         wait_for_shutdown_signal().await;

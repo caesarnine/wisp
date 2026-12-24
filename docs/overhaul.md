@@ -52,6 +52,17 @@ Work protocol 12 adds the following operations to the existing authenticated cha
 - [An exchange](../crates/wisp-daemon/src/supervisor/exchange.rs) joins the message with its source manifest, independently materialized checkout and related checks. Each side enforces its own access policy. A command receipt belongs to the checkout and input revisions it actually ran against.
 - [Discussions](../crates/wisp-daemon/src/supervisor/discussions.rs) are stored on the checkout host, separately from review drafts. It reconstructs quoted text from the versioned Git diff. Updates require the current thread version. Remote agents can respond only through their paired host to threads assigned to their session on that host. [Inline placement](../web/src/work/reviewAnchors.ts) preserves the original quote if it cannot identify one unchanged range.
 
+### Agent coordination
+
+Hosts advertise `agent_protocol: 1` separately from the work protocol. The [MCP bridge](../crates/wisp-mcp/src/collaboration.rs) authenticates a session with its local daemon. Only a paired host can call the [agent RPCs](../crates/wisp-proto/src/collaboration.rs). The recipient checks its own grants. A browser uses the narrower `WorkOp::Team` surface. Older hosts still support ordinary messages. A missing capability stops tracked delegation before a reservation is made.
+
+- [Discovery](../crates/wisp-daemon/src/supervisor/collaboration.rs) reads each host independently. Visible messages use the same search projection as the browser. Each host owns its pagination cursor. An agent without spawn permission reads conversation content only within its task.
+- [Assignments](../crates/wisp-daemon/src/supervisor/assignments.rs) connect a requester, a worker and their recorded generations. An existing collaborator keeps its thread. A fresh worker receives no general spawn grant. A parent can divide its reserved capacity among further assignments. The [store](../crates/wisp-store/src/assignments.rs) checks capacity and parentage in a write transaction. Role names have no special behavior.
+- The normal inbox carries a single dispatch and a correlated final result. Progress updates are quiet. The worker records the transition into the driver before handing over a prompt. Restart can resume pending messages. Uncertain execution stays unknown. A command receipt comes from the host runner. An agent report alone cannot establish a passing check.
+- [Identity bindings and leads](../crates/wisp-daemon/src/supervisor/team.rs) point to profiles on a host. The task anchor owns task and project records. [Shared notes](../crates/wisp-store/src/records.rs) keep attributed revisions, reply links, scoped cursors and explicit corrections. The [move snapshot](../crates/wisp-store/src/continuity.rs) checks for changes at confirmation and rejects conflicting imports.
+
+Run the [coordination tests](../crates/wisp-daemon/tests/coordination.rs) for the host boundaries and the [browser fixture](../web/tests/team.cjs) for switching conversations, cross-device edits and stopping a worker.
+
 ### Upgrade an existing host
 
 1. Let running operations finish before stopping the daemon. Save terminal work. A host process cannot survive a daemon restart. Back up the existing database, host identity, data directory and any external worktrees using a consistent snapshot.

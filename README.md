@@ -33,6 +33,8 @@ The [CLI installer](install.sh) puts `wisp` in `~/.local/bin`. Run `wisp doctor`
 ## Working with agents
 
 - [Find an earlier decision](docs/guide.md#find-a-past-conversation) and ask the original agent a follow-up, even from another task.
+- [Ask a named agent or project lead](docs/guide.md#names-leads-and-shared-notes) with `@`. The answer comes back to your conversation.
+- [Delegate work](docs/guide.md#delegating-work) and [bring the agent back](docs/guide.md#follow-ups) when its workers report, a check fails or the code changes.
 - [Send a patch](docs/guide.md#trying-a-patch-on-another-machine) to a paired machine. See the reply, the checkout and the tests that actually ran.
 - [Discuss a line](docs/guide.md#review-discussions) with an agent. Keep the original code and replies together as the diff changes.
 

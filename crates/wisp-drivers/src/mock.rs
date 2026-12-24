@@ -54,6 +54,8 @@ impl DriverHandle for MockHandle {
     ) -> Result<()> {
         if mode == PromptMode::Steer {
             self.steer_notes.lock().await.push(prompt.to_string());
+        } else {
+            *self.interrupted.lock().await = false;
         }
         self.cmd_tx
             .send(MockCommand::Prompt {
@@ -111,6 +113,10 @@ impl DriverHandle for MockHandle {
 
 #[async_trait]
 impl AgentDriver for MockDriver {
+    fn supports_agent_steer(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "mock"
     }
@@ -271,11 +277,13 @@ impl AgentDriver for MockDriver {
                         attachments,
                     } => {
                         if mode == PromptMode::Steer {
-                            // If a steer arrived while idle, treat it as a normal turn
+                            // Dispose of late notes. A live steer is never a new job.
                             let mut notes = steer_clone.lock().await;
-                            notes.retain(|n| n != &prompt);
+                            if let Some(i) = notes.iter().position(|n| n == &prompt) {
+                                notes.remove(i);
+                            }
+                            continue;
                         }
-                        *interrupted_clone.lock().await = false;
                         turn_counter += 1;
                         let turn_id = new_turn_id();
 
@@ -283,7 +291,14 @@ impl AgentDriver for MockDriver {
                             .rsplit_once("[User prompt]\n")
                             .map(|(_, tail)| tail)
                             .unwrap_or(&prompt);
-                        let lower = user_prompt.to_lowercase();
+                        // Returned excerpts can include the simulator's own
+                        // example commands. Quoted examples are not instructions.
+                        let lower = user_prompt
+                            .split('`')
+                            .step_by(2)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .to_lowercase();
 
                         // 1. Stream reasoning delta
                         let cur_model = model_clone.lock().await.clone();

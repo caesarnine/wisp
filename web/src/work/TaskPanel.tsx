@@ -38,6 +38,8 @@ import {
   type Workspace,
 } from "./model";
 
+const Team = React.lazy(() => import("./Team"));
+
 export function TaskPanel() {
   const { current, open, machines, errors, attention, readOnly } = useWork();
   const { activeSession, selectSession, closeWorkbench } = useStore();
@@ -112,6 +114,11 @@ export function TaskPanel() {
             {progress(member) !== member.state && <span className="line-clamp-3">{progress(member)}</span>}
           </button>
         ))}
+        {host?.agent_protocol && (
+          <React.Suspense fallback={null}>
+            <Team key={s.session_id + ":" + s.generation} group={current} session={s} />
+          </React.Suspense>
+        )}
         <InboxSettings key={s.session_id} session={s} />
         {canShareFolders(host, s.driver) &&
           (host?.agent_workspaces?.[s.session_id]?.checkout_ids.length ||

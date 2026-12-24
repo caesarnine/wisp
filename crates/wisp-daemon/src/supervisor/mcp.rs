@@ -79,6 +79,58 @@ impl Supervisor {
         .collect()
     }
 
+    pub(super) async fn choose_worker_host(
+        self: &Arc<Self>,
+        driver: &str,
+        args: &Value,
+    ) -> Result<Option<String>> {
+        let mut node = args.get("node").and_then(Value::as_str).map(String::from);
+        let required: Vec<String> = args
+            .get("required_capabilities")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        if !required.is_empty() {
+            let requested = match node.as_deref() {
+                Some(n) => Some(
+                    self.resolve_peer_query(n)
+                        .await?
+                        .map(|p| p.endpoint_id)
+                        .unwrap_or_else(|| self.node_id.clone()),
+                ),
+                None => None,
+            };
+            let peers = self.list_peers().await?;
+            let profiles = self.online_profiles(&peers).await;
+            let mut matches = peers.iter().filter(|p| {
+                requested.as_ref().is_none_or(|id| id == &p.endpoint_id)
+                    && p.drivers
+                        .iter()
+                        .any(|d| d.name == driver && d.health == DriverHealth::Ready)
+                    && profiles.iter().any(|m| {
+                        m["endpoint_id"] == p.endpoint_id
+                            && m["profile"]["capabilities"]
+                                .as_array()
+                                .is_some_and(|labels| {
+                                    required.iter().all(|tag| labels.iter().any(|l| l == tag))
+                                })
+                    })
+            });
+            node = Some(
+                matches
+                    .next()
+                    .context("no online machine matches those capabilities and driver")?
+                    .endpoint_id
+                    .clone(),
+            );
+            if matches.next().is_some() {
+                bail!("multiple matching machines; specify node explicitly");
+            }
+        }
+        Ok(node)
+    }
+
     pub async fn execute_mcp_tool(
         self: &Arc<Self>,
         session_id: &str,
@@ -99,8 +151,97 @@ impl Supervisor {
             .store
             .get_session(session_id)?
             .ok_or_else(|| anyhow!("caller session '{session_id}' not found"))?;
+        if matches!(
+            caller.summary.state,
+            SessionState::Moved | SessionState::Migrating
+        ) {
+            bail!("Session moved or handoff in progress.");
+        }
 
         match tool_name {
+            "wisp_resolve" => self.resolve_address(&caller, &args).await,
+            "wisp_watch" => {
+                self.create_watch(
+                    &self.node_id,
+                    &caller.summary,
+                    true,
+                    serde_json::from_value(args)?,
+                )
+                .await
+            }
+            "wisp_watches" => Ok(json!({"items":self.watch_list(session_id,false)?})),
+            "wisp_unwatch" => {
+                self.cancel_watch(
+                    session_id,
+                    super::collaboration::identifier(&args, "id")?,
+                    true,
+                )
+                .await
+            }
+            "wisp_identify" => self.identify(&caller, &args).await,
+            "wisp_checks" => {
+                let node = match args["node"].as_str() {
+                    Some(query) => self
+                        .resolve_peer_query(query)
+                        .await?
+                        .map(|p| p.endpoint_id)
+                        .unwrap_or_else(|| self.node_id.clone()),
+                    None => self.node_id.clone(),
+                };
+                let origin = wisp_proto::assignments::Participant::from(
+                    &self.tag_local(caller.summary.clone()),
+                );
+                self.agent_on(
+                    &node,
+                    wisp_proto::collaboration::AgentOp::Checks {
+                        origin,
+                        checkout_id: serde_json::from_value(args["checkout_id"].clone())?,
+                        run_id: serde_json::from_value(args["run_id"].clone())?,
+                        limit: args["limit"].as_u64().unwrap_or(6).clamp(1, 12) as u32,
+                    },
+                )
+                .await
+            }
+            "wisp_read" | "wisp_post" | "wisp_remember" | "wisp_follow" => {
+                self.agent_records(&caller, tool_name, args).await
+            }
+            "wisp_search" | "wisp_agents" | "wisp_history" | "wisp_context" => {
+                self.discover(&caller, tool_name, &args).await
+            }
+            "wisp_status" if !args["msg_id"].is_null() => {
+                self.message_status(
+                    session_id,
+                    super::collaboration::identifier(&args, "msg_id")?,
+                )
+                .await
+            }
+            "wisp_status" if !args["assignment_id"].is_null() => {
+                self.assignment_status(
+                    session_id,
+                    super::collaboration::identifier(&args, "assignment_id")?,
+                )
+                .await
+            }
+            "wisp_status" => self.assignments_for(session_id),
+            "wisp_withdraw" => {
+                self.withdraw_message(
+                    session_id,
+                    super::collaboration::identifier(&args, "msg_id")?,
+                )
+                .await
+            }
+            "wisp_delegate" => self.delegate(&caller, &args).await,
+            "wisp_report" => self.report_assignment(session_id, &args).await,
+            "wisp_steer" | "wisp_stop" => {
+                let id = super::collaboration::identifier(&args, "assignment_id")?;
+                let message = if tool_name == "wisp_steer" {
+                    Some(super::collaboration::required(&args, "message", 8192)?)
+                } else {
+                    None
+                };
+                let turn = serde_json::from_value(args["expected_turn"].clone())?;
+                self.control_assignment(session_id, id, message, turn).await
+            }
             "wisp_list_peers" => {
                 let peers = self.list_peers().await?;
                 let sessions = self.list_sessions()?;
@@ -216,60 +357,18 @@ impl Supervisor {
                 .await
             }
             "wisp_spawn" => {
+                if self.store.active_assignment(session_id)?.is_some() {
+                    bail!("Use wisp_delegate within your assignment's available slots.")
+                }
                 if !caller.policy.can_spawn {
                     bail!("session policy forbids spawning peer sessions (`can_spawn = false`)");
                 }
-                let mut node = args.get("node").and_then(Value::as_str).map(String::from);
                 let driver = args
                     .get("driver")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("missing required argument 'driver'"))?
                     .to_string();
-                let required: Vec<String> = args
-                    .get("required_capabilities")
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()?
-                    .unwrap_or_default();
-                if !required.is_empty() {
-                    let requested = match node.as_deref() {
-                        Some(n) => Some(
-                            self.resolve_peer_query(n)
-                                .await?
-                                .map(|p| p.endpoint_id)
-                                .unwrap_or_else(|| self.node_id.clone()),
-                        ),
-                        None => None,
-                    };
-                    let peers = self.list_peers().await?;
-                    let profiles = self.online_profiles(&peers).await;
-                    let mut matches = peers.iter().filter(|p| {
-                        requested.as_ref().is_none_or(|id| id == &p.endpoint_id)
-                            && p.drivers
-                                .iter()
-                                .any(|d| d.name == driver && d.health == DriverHealth::Ready)
-                            && profiles.iter().any(|m| {
-                                m["endpoint_id"] == p.endpoint_id
-                                    && m["profile"]["capabilities"].as_array().is_some_and(
-                                        |labels| {
-                                            required
-                                                .iter()
-                                                .all(|tag| labels.iter().any(|l| l == tag))
-                                        },
-                                    )
-                            })
-                    });
-                    node = Some(
-                        matches
-                            .next()
-                            .context("no online machine matches those capabilities and driver")?
-                            .endpoint_id
-                            .clone(),
-                    );
-                    if matches.next().is_some() {
-                        bail!("multiple matching machines; specify node explicitly");
-                    }
-                }
+                let node = self.choose_worker_host(&driver, &args).await?;
                 let title = args.get("title").and_then(Value::as_str).map(String::from);
                 let model = args.get("model").and_then(Value::as_str).map(String::from);
                 let effort = args.get("effort").and_then(Value::as_str).map(String::from);
@@ -280,9 +379,12 @@ impl Supervisor {
                 let workspace_path = args
                     .get("workspace")
                     .and_then(Value::as_str)
-                    .unwrap_or(".")
+                    .unwrap_or_default()
                     .to_string();
-                let prompt = args.get("prompt").and_then(Value::as_str).map(String::from);
+                let prompt = args["prompt"].as_str().filter(|p| !p.trim().is_empty());
+                if prompt.is_some_and(|p| p.len() > 256 * 1024) {
+                    bail!("Use an opening prompt up to 256 KiB.")
+                }
                 let attach_ws = args
                     .get("attach_workspace")
                     .and_then(Value::as_bool)
@@ -300,6 +402,16 @@ impl Supervisor {
                 // Spawned children inherit safe policy (reduced spawn permission by default).
                 let mut child_policy = caller.policy.clone();
                 child_policy.can_spawn = false;
+                let msg_id = new_message_id();
+                child_policy.opening_message =
+                    prompt.filter(|_| child_policy.replies_only).map(|text| {
+                        wisp_proto::OpeningMessage {
+                            node: self.node_id.clone(),
+                            sender: session_id.into(),
+                            msg_id: msg_id.clone(),
+                            body: text.into(),
+                        }
+                    });
 
                 let spawned = self
                     .spawn_session_on_opts_with_parent(
@@ -314,7 +426,7 @@ impl Supervisor {
                             path: workspace_path,
                             repo_url: caller.summary.repo_url.clone(),
                         },
-                        prompt,
+                        None,
                         child_policy,
                         delta.clone(),
                         false,
@@ -323,8 +435,28 @@ impl Supervisor {
                     )
                     .await?;
 
+                // A model's assignment is an attributed agent message. The
+                // same initial_prompt field on a human launch is an operator prompt.
+                let receipt = if let Some(text) = prompt {
+                    match self
+                        .dispatch_message(
+                            session_id,
+                            &spawned.session_id,
+                            text.into(),
+                            EnvelopeOptions::default(),
+                            msg_id,
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(env) => self.message_status(session_id, &env.msg_id).await?,
+                        Err(e) => json!({"status":"failed","error":e.to_string()}),
+                    }
+                } else {
+                    json!({"status":"created"})
+                };
                 Ok(json!({
-                    "status": "dispatched",
+                    "status": receipt["status"],"prompt_receipt":receipt,
                     "session_id": spawned.session_id,
                     "thread_id": spawned.thread_id,
                     "owner_node": spawned.owner_node,
@@ -339,10 +471,6 @@ impl Supervisor {
             }
             "wisp_review" => self.review_tool(session_id, args).await,
             "wisp_send" | "wisp_reply" => {
-                let target_session = args
-                    .get("target_session")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("missing required argument 'target_session'"))?;
                 let message = args
                     .get("message")
                     .and_then(Value::as_str)
@@ -355,6 +483,41 @@ impl Supervisor {
                 if tool_name == "wisp_reply" && correlation_id.is_none() {
                     bail!("wisp_reply requires 'correlation_id'");
                 }
+                if correlation_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("asn_"))
+                {
+                    bail!(
+                        "Use wisp_report for assigned work. Its result is delivered once by Wisp."
+                    )
+                }
+                let named = if !args["target"].is_null() {
+                    if correlation_id.is_some() || tool_name == "wisp_reply" {
+                        bail!(
+                            "Replies use the original sender. Use wisp_reply with correlation_id."
+                        )
+                    }
+                    Some(self.named_recipient(&caller, &args).await?)
+                } else {
+                    if !args["node"].is_null() {
+                        bail!("Use node with a named target only.")
+                    }
+                    None
+                };
+                let target_session = match (
+                    tool_name,
+                    args["target_session"].as_str(),
+                    correlation_id.as_deref(),
+                ) {
+                    ("wisp_reply", None, Some(id)) => self.store.reply_target(session_id, id)?,
+                    (_, Some(target), _) => target.to_owned(),
+                    _ => named
+                        .as_ref()
+                        .context("Choose target or target_session.")?
+                        .0
+                        .session_id
+                        .clone(),
+                };
                 let attach_workspace = args
                     .get("attach_workspace")
                     .and_then(Value::as_bool)
@@ -369,26 +532,44 @@ impl Supervisor {
                     DeliveryPriority::Normal
                 };
 
+                // Keep ordinary, withdrawable agent questions distinct from
+                // operator messages, live corrections and assignment traffic.
+                let msg_id = if priority == DeliveryPriority::Normal && correlation_id.is_none() {
+                    format!("msg_agent_{}", ulid::Ulid::new())
+                } else {
+                    new_message_id()
+                };
                 let env = self
-                    .send_inter_agent_message_opts(
+                    .dispatch_message(
                         session_id,
-                        target_session,
+                        &target_session,
                         message,
                         EnvelopeOptions {
                             correlation_id,
                             attach_workspace,
                             priority,
                         },
+                        msg_id,
+                        named
+                            .as_ref()
+                            .map(|(s, address)| super::envelopes::DeliveryGuard {
+                                target_node: &s.owner_node,
+                                target_generation: s.generation,
+                                generation: caller.summary.generation,
+                                draft_version: None,
+                                revision: None,
+                                address: Some(address),
+                            }),
                     )
                     .await?;
 
-                Ok(json!({
-                    "status": "dispatched",
-                    "msg_id": env.msg_id,
-                    "thread_id": env.thread_id,
-                    "target_session": target_session,
-                    "workspace_blob": env.workspace_ref.map(|w| w.blob_hash),
-                }))
+                let mut result = self.message_status(session_id, &env.msg_id).await?;
+                result["thread_id"] = json!(env.thread_id);
+                if let Some(a) = env.address {
+                    result["address"] = json!(a);
+                }
+                result["workspace_blob"] = json!(env.workspace_ref.map(|w| w.blob_hash));
+                Ok(result)
             }
             "wisp_share_artifact" => {
                 let path = args
@@ -433,7 +614,8 @@ impl Supervisor {
                     used_turns,
                     max_thread_turns: caller.policy.max_thread_turns,
                     max_hops: caller.policy.max_hops,
-                    can_spawn: caller.policy.can_spawn,
+                    can_spawn: caller.policy.can_spawn
+                        && self.store.active_assignment(session_id)?.is_none(),
                 };
                 let mut response = serde_json::to_value(&status)?;
                 let mut owners = HashSet::new();

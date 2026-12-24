@@ -26,6 +26,9 @@ interface Preview {
   has_bundle?: boolean;
   has_draft?: boolean;
   draft_files?: number;
+  identity?: string;
+  note_revisions?: number;
+  assignment_count?: number;
   native?: boolean;
   pending?: boolean;
 }
@@ -257,6 +260,13 @@ export function Move({ group, source: live, back }: TransferProps) {
             </p>
           )}
           {preview.has_bundle && <p>Includes unpushed commits needed for this branch.</p>}
+          {(preview.identity || preview.note_revisions || preview.assignment_count) ? (
+            <p>
+              {preview.identity && <>Includes {preview.identity}’s profile and instructions. </>}
+              Copies {preview.note_revisions || 0} note revisions and {preview.assignment_count || 0} past
+              assignments. Later edits stay on each host. Personal and project notes stay here.
+            </p>
+          ) : null}
           <FileSummary files={preview.files} plain={preview.kind !== "git_delta"} />
           {preview.kind === "git_delta" && (
             <p className="task-sub">

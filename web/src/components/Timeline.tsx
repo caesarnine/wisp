@@ -2,6 +2,7 @@ import { MessageText } from "../work/MessageText";
 import { SearchReturn, useMessageJump } from "../work/MessageSearch";
 import { useResponseField } from "../work/responses";
 import { agentFile } from "../work/locations";
+import { agentTitle } from "../work/model";
 import { useDelivery, supported } from "../work/delivery";
 import { useBlobImage } from "./useBlobImage";
 import { tabState } from "../utils/storage";
@@ -200,6 +201,13 @@ function cleanStandaloneEnvelopePrompt(text: string): string {
 function summarizeToolInput(name: string, input: Record<string, unknown>): string {
   if (name === "inspect_workspace") return "Workspace status";
   if (!input || typeof input !== "object") return "";
+  // Prefer the actual job or finding over the first key (often a request ID).
+  const tool = name.split("__").pop();
+  const fields = tool === "wisp_delegate" ? [input.role, input.objective]
+    : tool === "wisp_report" ? [input.status, input.summary]
+    : tool === "wisp_identify" ? [input.name, input.purpose]
+    : null;
+  if (fields) return fields.filter((s) => typeof s === "string").join(" · ").replace(/\s+/g, " ").trim();
   if (typeof input.command === "string" || typeof input.cmd === "string") {
     return `$ ${String(input.command || input.cmd).split("\n")[0].trim()}`;
   }
@@ -1176,6 +1184,7 @@ function RetryTurn({ session, events }: { session: SessionSummary; events: Event
   if (
     prompt?.type !== "prompt_accepted" ||
     prompt.source.session_id ||
+    prompt.source.label === "Wisp follow-up" ||
     !["operator", "web"].includes(prompt.source.label) ||
     parseInjectedEnvelopePrompt(prompt.text) ||
     session.pending_approvals
@@ -1420,14 +1429,34 @@ const MessageBody = React.memo(function MessageBody({ text, fileLinks }: { text:
 
 function ExchangeLink({ envelope, session }: { envelope: AgentEnvelope; session: SessionSummary }) {
   const { open, machines } = useWork();
+  const { sessions, selectSession, closeWorkbench } = useStore();
   if ((machines.get(session.owner_node)?.work_version ?? 0) < 12) return null;
+  const sent = envelope.from.session_id === session.session_id;
+  const target = sent && envelope.to.kind === "session" ? envelope.to.session_id : envelope.from.session_id;
+  const peer = target && sessions.get(target);
+  const result = envelope.assignment?.kind === "result";
+  const assigned = envelope.msg_id.startsWith("asn_") || result || envelope.assignment?.kind === "steer";
   return (
-    <button
-      className="exchange-link"
-      onClick={() => open({ kind: "exchange", session: session.session_id, message: envelope.msg_id })}
-    >
-      {envelope.workspace_ref ? "Patch & checks" : "View exchange"} <ChevronRight size={13} />
-    </button>
+    <div className="flex items-center flex-wrap gap-x-4">
+      <button
+        className="exchange-link"
+        onClick={() => open({ kind: "exchange", session: session.session_id, message: envelope.msg_id })}
+      >
+        {envelope.workspace_ref ? "Patch & checks" : "View exchange"} <ChevronRight size={13} />
+      </button>
+      {assigned && peer && !peer.archived_at_ms && (
+        <button
+          className="exchange-link"
+          title={agentTitle(peer, machines.get(peer.owner_node)) + " · " + peer.owner_name}
+          onClick={() => {
+            if (window.innerWidth < 768) closeWorkbench();
+            void selectSession(peer.session_id);
+          }}
+        >
+          {sent === result ? "Open requester" : "Open worker"} <ChevronRight size={13} />
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -1526,7 +1555,15 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
 
     /* User prompt card + rendered attached image thumbnails */
     if (b.kind === "user") {
-      const context = splitDetails(b.text);
+      const watch = b.sourceLabel === "Wisp follow-up" && b.text.startsWith("[Wisp follow-up ");
+      const separator = "\n[Follow-up details]\n";
+      const marker = watch ? b.text.lastIndexOf(separator) : -1;
+      const end = watch && marker < 0 ? b.text.indexOf("\n{") : marker;
+      const context = end < 0 ? splitDetails(b.text) : {
+        text: b.text.slice(b.text.indexOf("\n") + 1, end),
+        details: b.text.slice(end + (marker < 0 ? 1 : separator.length)),
+        count: 1,
+      };
       return (
         <div
           key={b.key}
@@ -1573,7 +1610,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
                     className="prompt-context"
                     open={!!searchTerm && context.details.toLowerCase().includes(searchTerm)}
                   >
-                    <summary>Checkout details{context.count > 1 ? " · " + context.count : ""}</summary>
+                    <summary>{watch ? "Follow-up details" : "Checkout details"}{context.count > 1 ? " · " + context.count : ""}</summary>
                     <div>{context.details}</div>
                   </details>
                 </>
@@ -2066,6 +2103,19 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
     /* Cross-agent envelope card */
     if (b.kind === "envelope") {
       const to = b.envelope.to.kind === "session" && sessions.get(b.envelope.to.session_id);
+      const assignment = b.envelope.msg_id.startsWith("asn_");
+      const report = b.envelope.assignment?.kind === "result";
+      const steer = b.envelope.assignment?.kind === "steer";
+      const sender = b.envelope.from.session_id && sessions.get(b.envelope.from.session_id);
+      const label = (s: SessionSummary) => agentTitle(s, machines.get(s.owner_node)) + " · " + s.owner_name;
+      const from = sender && sender.owner_node === b.envelope.from.node &&
+          (assignment || report || steer || machines.get(sender.owner_node)?.agent_names?.[sender.session_id])
+        ? label(sender)
+        : b.from;
+      const prefix = report && sender ? sender.title + " · " : "";
+      const text = b.direction === "received" && prefix && b.body.startsWith(prefix)
+        ? b.body.slice(prefix.length)
+        : b.body;
       return (
         <div
           key={b.key}
@@ -2090,15 +2140,15 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
               <span className="truncate">
                 {b.direction === "sent"
                   ? to
-                    ? "To " + to.title + " · " + to.owner_name
+                    ? (assignment ? "Assigned to " : report ? "Report to " : steer ? "Steer to " : "To ") + label(to)
                     : "Sent to agent"
-                  : `Message from ${b.from}`}
+                  : (assignment ? "Assignment from " : report ? "Report from " : steer ? "Steer from " : "Message from ") + from}
               </span>
             </span>
             <span className="w-mono w-muted text-[11px] shrink-0">{formatTime(b.timestampMs)}</span>
           </div>
           <div data-message-text className="whitespace-pre-wrap break-words leading-relaxed">
-            <MessageText text={b.body} />
+            <MessageText text={text} />
           </div>
           <ExchangeLink envelope={b.envelope} session={activeSession} />
         </div>

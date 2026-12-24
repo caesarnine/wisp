@@ -1,6 +1,6 @@
 import { AddressBar, useAddress } from "../work/Delegation";
 import { useSaveTask } from "../work/Projects";
-import { agentWorkspaces, fileReference, workspaceName, type Workspace } from "../work/model";
+import { namedAddress, type NamedAddress, agentTitle, agentWorkspaces, fileReference, workspaceName, type Workspace } from "../work/model";
 import { useWork } from "../work/context";
 import { useDraft } from "../work/drafts";
 import { MovedDrafts } from "../work/MovedDrafts";
@@ -57,7 +57,7 @@ const WISP_SLASH_COMMANDS = [
 type AutocompleteItem =
   | { type: "slash"; cmd: string; desc: string; source: "wisp" | "agent"; hint?: string | null }
   | { type: "file"; path: string; label?: string; reference: string }
-  | { type: "session"; sessionId: string; title: string; ownerName: string; driver: string }
+  | { type: "session"; address?: NamedAddress; label?: string; rank?: number; sessionId: string; title: string; ownerName: string; driver: string }
   | { type: "spawn"; endpointId: string; nodeLabel: string };
 
 function PlanBar({
@@ -396,7 +396,10 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
     }
 
     // @mention for sessions/machines/files
-    const atM = prefix.match(/(?:^|\s)@([^\s]*)$/);
+    // Allow full names such as @Payments API at the start without
+    // turning the rest of an inline file reference into a recipient.
+    const fullName = prefix.match(/^@([^@\n]{1,120} [^@\n]{0,120})$/);
+    const atM = prefix.match(/(?:^|\s)@([^\s]*)$/) || fullName;
     if (atM) {
       const query = atM[1];
       const tokenStart = caret - query.length - 1;
@@ -411,18 +414,23 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
             machines.get(s.owner_node)?.access?.prompt === false
           )
             continue;
-          const hay = `${s.owner_name} ${s.title} ${s.driver}`;
-          if (fuzzyScore(hay, query) !== null) {
+          const title = agentTitle(s, machines.get(s.owner_node));
+          const named = owner?.addresses ? namedAddress(s, machines.get(s.owner_node), current, query) : undefined;
+          const hay = `${s.owner_name} ${title} ${s.driver}`;
+          if (named || (!fullName && fuzzyScore(hay, query) !== null)) {
             immediate.push({
               type: "session",
               sessionId: s.session_id,
-              title: s.title,
+              ...named,
+              title,
               ownerName: s.owner_name || "local",
               driver: s.driver,
             });
           }
         }
-        for (const p of hostPeers) {
+        const rank = (item: AutocompleteItem) => item.type === "session" ? (item.rank ?? 10) : 11;
+        immediate.sort((a,b) => rank(a) - rank(b));
+        for (const p of fullName ? [] : hostPeers) {
           if (
             (p.is_local || p.online) &&
             !readOnly(p.endpoint_id) &&
@@ -438,7 +446,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
       setAcSelected(0);
       setAcRange({ start: tokenStart, end: caret });
 
-      if (!offline && !routeTarget && owner?.access?.workspace !== false) {
+      if (!fullName && !offline && !routeTarget && owner?.access?.workspace !== false) {
         fileTimer.current = window.setTimeout(async () => {
           const matches = await Promise.all(
             (roots.length ? roots : [undefined]).map(async (ws) => {
@@ -505,7 +513,8 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
         session: agent.session_id,
         node: agent.owner_node,
         generation: agent.generation,
-        from_agent: false,
+        from_agent: !!item.address,
+        address: item.address,
         patch: false,
       });
       setSessionDraft(sid, draft.slice(range.end).trimStart());
@@ -828,7 +837,18 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                       <span className="w-muted mention-location">{item.label || "file"}</span>
                     </>
                   )}
-                  {item.type === "session" && (
+                  {item.type === "session" && item.address && (
+                    <span className="flex min-w-0 flex-col">
+                      <span className="truncate font-medium">
+                        @{item.label}{item.label !== item.address.name && " · " + item.address.name}
+                        {item.address.preferred && " · Default"}
+                      </span>
+                      <span className="w-muted truncate">
+                        {item.ownerName} · {item.driver} · {sessions.get(item.sessionId)?.title}
+                      </span>
+                    </span>
+                  )}
+                  {item.type === "session" && !item.address && (
                     <>
                       <span className="truncate font-medium">
                         @{item.ownerName} / {item.title}

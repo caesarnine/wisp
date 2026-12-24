@@ -19,14 +19,15 @@ const groups = {
     "follow",
     "suggestions",
     "collaboration",
+    "team",
     "messages",
     "discussions",
     "delegation",
   ],
   delivery: ["transfer", "moved-draft", "git", "merge", "branches", "checks", "reruns", "receipts", "billing"],
   refinement: ["back", "setup", "install", "large", "scale", "archive", "accessibility", "site", "benchmark", "capture"],
-  direct: ["direct", "pairing", "reconnect", "capture", "merge", "billing", "collaboration"],
-  webkit: ["direct", "billing", "messages", "discussions", "collaboration", "delegation", "site"],
+  direct: ["direct", "pairing", "reconnect", "capture", "merge", "billing", "collaboration", "team"],
+  webkit: ["direct", "billing", "messages", "discussions", "collaboration", "delegation", "team", "site"],
 };
 const requested = process.argv.slice(2);
 if (!requested.length) requested.push("core", "daily", "delivery", "refinement");

@@ -1,5 +1,16 @@
 use super::*;
 
+/// What the sender saw before a transfer. Compare these again at the
+/// boundary, whether the route came from a shared draft or tool lookup.
+pub(super) struct DeliveryGuard<'a> {
+    pub(super) target_node: &'a str,
+    pub(super) target_generation: u64,
+    pub(super) generation: u64,
+    pub(super) draft_version: Option<u64>,
+    pub(super) revision: Option<&'a str>,
+    pub(super) address: Option<&'a wisp_proto::team::Address>,
+}
+
 impl Supervisor {
     pub async fn send_inter_agent_message(
         self: &Arc<Self>,
@@ -87,8 +98,8 @@ impl Supervisor {
                 .work_value::<wisp_proto::work::Draft>(&format!("draft:{sid}"))?
                 .unwrap_or_default();
             if draft.version != version
-                || !matches!(draft.address,Some(wisp_proto::work::DraftAddress::Session{session,node,from_agent:true,generation,patch})
-                if session==m.target_session && node==m.target_node && generation==m.target_generation && patch==m.attach_workspace)
+                || !matches!(draft.address,Some(wisp_proto::work::DraftAddress::Session{session,node,from_agent:true,generation,patch,address})
+                if session==m.target_session && node==m.target_node && generation==m.target_generation && patch==m.attach_workspace && address==m.address)
             {
                 bail!(
                     "The draft or its addressee changed. Check the latest version before sending."
@@ -132,7 +143,14 @@ impl Supervisor {
                 m.body.clone(),
                 opts,
                 id.clone(),
-                Some(&m),
+                Some(DeliveryGuard {
+                    target_node: &m.target_node,
+                    target_generation: m.target_generation,
+                    generation: m.generation,
+                    draft_version: m.draft_version,
+                    revision: m.revision.as_deref(),
+                    address: m.address.as_ref(),
+                }),
             )
             .await;
         // Consume the submitted route on the host. A phone can close before
@@ -156,25 +174,29 @@ impl Supervisor {
         Ok(json!({"status":"unknown"}))
     }
 
-    async fn dispatch_message(
+    pub(super) async fn dispatch_message(
         self: &Arc<Self>,
         from_session_id: &str,
         to_session_id: &str,
         body: String,
         opts: EnvelopeOptions,
         id: String,
-        reviewed: Option<&wisp_proto::work::Contact>,
+        reviewed: Option<DeliveryGuard<'_>>,
     ) -> Result<AgentEnvelope> {
         let source = self.local_work_session(from_session_id)?;
         if body.trim().is_empty() || body.len() > 256 * 1024 || from_session_id == to_session_id {
             bail!("Choose another agent and a message up to 256 KiB.")
         }
         let from_label = format!("{}@{} ({})", source.title, self.node_name, source.driver);
+        if opts.priority == DeliveryPriority::Interrupt && opts.attach_workspace {
+            bail!("A live steer can only contain text. Send changes as a follow-up.")
+        }
         let thread_id = source.thread_id;
         let workspace_ref = if opts.attach_workspace {
             let (delta, preview) = self.preview_attachment(from_session_id).await?;
             if reviewed
-                .and_then(|m| m.revision.as_deref())
+                .as_ref()
+                .and_then(|m| m.revision)
                 .is_some_and(|stamp| stamp != delta.blob_hash)
             {
                 bail!("The patch changed. Review it again before sending.")
@@ -195,7 +217,7 @@ impl Supervisor {
             SessionOwner::Remote(peer_id) => peer_id.clone(),
         };
 
-        if let Some(m) = reviewed {
+        if let Some(m) = &reviewed {
             if target_endpoint != m.target_node
                 || !self.list_sessions()?.iter().any(|s| {
                     s.session_id == to_session_id
@@ -207,8 +229,17 @@ impl Supervisor {
                 bail!("The destination changed. Review the current host before sharing.")
             }
         }
+        let hop_count = match &opts.correlation_id {
+            Some(id) => {
+                self.store
+                    .reply_hops(from_session_id, id, &target_endpoint, to_session_id)?
+            }
+            None => 1,
+        };
         let envelope = AgentEnvelope {
             msg_id: id,
+            assignment: None,
+            address: reviewed.as_ref().and_then(|m| m.address.cloned()),
             thread_id,
             correlation_id: opts.correlation_id,
             from: ActorRef {
@@ -223,7 +254,7 @@ impl Supervisor {
             body,
             workspace_ref,
             attachments: vec![],
-            hop_count: 1,
+            hop_count,
             expires_at_ms: now_ms() + 24 * 60 * 60 * 1000,
         };
 
@@ -251,6 +282,14 @@ impl Supervisor {
                 .post_message(&target_endpoint, from_session_id, &envelope)?
         };
         self.emit_local(sent_ev, sent_sum);
+        self.send_posted(target_owner, envelope).await
+    }
+
+    pub(super) async fn send_posted(
+        self: &Arc<Self>,
+        target_owner: SessionOwner,
+        envelope: AgentEnvelope,
+    ) -> Result<AgentEnvelope> {
         match target_owner {
             SessionOwner::Local => {
                 if let Err(err) = self.deliver_envelope(envelope.clone()).await {
@@ -275,6 +314,9 @@ impl Supervisor {
                     Err(err) if err.is::<super::mesh::PeerRejected>() => {
                         self.store.fail_outbox(&envelope.msg_id, &err.to_string())?;
                         return Err(err);
+                    }
+                    Err(err) if envelope.priority == DeliveryPriority::Interrupt => {
+                        warn!(?err, "uncertain live steer outcome; will not retry");
                     }
                     Err(err) => {
                         warn!(
@@ -313,6 +355,9 @@ impl Supervisor {
             .store
             .get_session(&target_session)?
             .ok_or_else(|| anyhow!("target session {target_session} not found"))?;
+        if let Some(a) = &envelope.address {
+            self.check_address(&target.summary, a)?;
+        }
         if target.summary.state == SessionState::Migrating {
             bail!("handoff in progress");
         }
@@ -321,6 +366,25 @@ impl Supervisor {
         }
         if envelope.body.trim().is_empty() || envelope.body.len() > 256 * 1024 {
             bail!("Message content is empty or exceeds 256 KiB.");
+        }
+        let steer = envelope.priority == DeliveryPriority::Interrupt;
+        if steer && !target.policy.replies_only {
+            if target.summary.state != SessionState::Running
+                || !self.actors.read().await.contains_key(&target_session)
+            {
+                bail!("No running turn to steer. Send a normal follow-up instead.");
+            }
+            if envelope.workspace_ref.is_some()
+                || !envelope.attachments.is_empty()
+                || !self
+                    .drivers
+                    .get(&target.summary.driver)
+                    .is_some_and(|d| d.supports_agent_steer())
+            {
+                bail!(
+                    "Live agent steering requires text and a dedicated steer operation. Send a normal follow-up instead."
+                );
+            }
         }
         let existing_count = self.store.count_thread_envelopes(&envelope.thread_id)?;
         if envelope.hop_count > target.policy.max_hops
@@ -350,6 +414,16 @@ impl Supervisor {
         };
         self.emit_local(recv_ev, recv_sum);
 
+        if steer {
+            if let Err(err) = self
+                .dispatch_inbox_prompt(&target_session, envelope, String::new())
+                .await
+            {
+                warn!(?err, "driver steer outcome uncertain; check the receipt");
+            }
+            return Ok(());
+        }
+
         drop(receiving);
         if matches!(
             target.summary.state,
@@ -365,6 +439,7 @@ impl Supervisor {
     }
 
     pub(super) async fn drain_inbox(self: &Arc<Self>, session_id: &str) -> Result<()> {
+        let _sending = self.session_wake_lock(session_id).await.lock_owned().await;
         let row = self
             .store
             .get_session(session_id)?
@@ -382,8 +457,48 @@ impl Supervisor {
 
         // Atomically claim the next pending inbox entry ('pending' -> 'delivering')
         // so concurrent TurnCompleted + DeliverEnvelope callers cannot double-deliver.
-        let Some(envelope) = self.store.claim_next_pending_inbox(session_id)? else {
-            return Ok(());
+        let envelope = loop {
+            let Some(envelope) = self.store.claim_next_pending_inbox(session_id)? else {
+                return Ok(());
+            };
+            if envelope.address.is_some()
+                || envelope.msg_id.starts_with("asn_")
+                || envelope.assignment.is_some()
+            {
+                let stale = envelope
+                    .address
+                    .as_ref()
+                    .is_some_and(|a| self.check_address(&row.summary, a).is_err());
+                let peer = &envelope.from.node;
+                let permitted = if peer == &self.node_id {
+                    true
+                } else {
+                    let access = self.access(peer)?;
+                    self.store
+                        .get_peer_role(peer)?
+                        .is_some_and(|p| p.hosts_sessions())
+                        && access.prompt
+                        && access.workspace
+                };
+                if stale || !permitted || envelope.expires_at_ms < now_ms() {
+                    self.store
+                        .mark_inbox_status(&envelope.msg_id, "cancelled")?;
+                    if let Some(a) = self.store.assignment(&envelope.msg_id)?
+                        && a.report.phase == wisp_proto::assignments::Phase::Queued
+                    {
+                        let mut failed = a.clone();
+                        failed.update(
+                        wisp_proto::assignments::Phase::Failed,
+                        "Delivery expired, the address changed or the sender no longer has access.".into(),
+                    );
+                        self.store.update_assignment(&a, failed.report, true)?;
+                        self.resume_results();
+                    }
+                    // A cancelled message must not strand later valid mail.
+                    continue;
+                }
+            }
+            break envelope;
         };
 
         // If the sender attached a workspace delta, fetch the BLAKE3 blob over Iroh & materialize it!
@@ -440,6 +555,19 @@ impl Supervisor {
             }
         }
 
+        self.dispatch_inbox_prompt(session_id, envelope, ws_block)
+            .await
+    }
+
+    // Called under the target's wake lock. Once we cross into a driver, a
+    // process exit can leave us uncertain, so restart must not replay it.
+    async fn dispatch_inbox_prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+        envelope: AgentEnvelope,
+        ws_block: String,
+    ) -> Result<()> {
+        let assignment = self.store.begin_message(session_id, &envelope)?;
         let corr = envelope
             .correlation_id
             .as_deref()
@@ -460,15 +588,35 @@ impl Supervisor {
             DeliveryPriority::Normal => PromptMode::FollowUp,
         };
         match self
-            .send_prompt(session_id, prompt, mode, envelope.from.label)
+            .send_from_locked(session_id, prompt, mode, envelope.from, vec![])
             .await
         {
             Ok(_) => {
                 let _ = self.store.mark_inbox_status(&envelope.msg_id, "delivered");
+                if let Some(id) = assignment
+                    && let Some(a) = self.store.assignment(&id)?
+                {
+                    self.share_progress(&a);
+                }
                 Ok(())
             }
             Err(err) => {
-                let _ = self.store.mark_inbox_status(&envelope.msg_id, "failed");
+                // A driver transport error is not proof of non-execution.
+                if let Some(id) = assignment {
+                    self.turn_ended(
+                        session_id,
+                        Some(&id),
+                        wisp_proto::assignments::Phase::Unknown,
+                        "Driver acceptance is uncertain. Check the session before retrying.",
+                    );
+                }
+                let _ = self.store.edit_work(
+                    &format!("inbox-error:{}", envelope.msg_id),
+                    |message: &mut String| {
+                        *message = err.to_string().chars().take(512).collect();
+                        Ok(())
+                    },
+                );
                 Err(err)
             }
         }

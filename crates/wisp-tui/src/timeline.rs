@@ -3,9 +3,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use wisp_proto::assignments::AssignmentSignal;
 use wisp_proto::{
-    ApprovalDecision, DeltaChannel, EventKind, EventRecord, PendingApproval, PromptMode,
-    SessionState, SessionSummary, TokenUsage,
+    AgentEnvelope, ApprovalDecision, DeltaChannel, EventKind, EventRecord, PendingApproval,
+    PromptMode, SessionState, SessionSummary, TokenUsage,
 };
 
 enum BlockItem {
@@ -73,6 +74,19 @@ struct PendingEnvelopeRecord {
     from_session_id: Option<String>,
     from_label: String,
     body: String,
+}
+
+fn envelope_direction(envelope: &AgentEnvelope, outgoing: bool) -> &'static str {
+    match (&envelope.assignment, outgoing) {
+        (Some(AssignmentSignal::Result { .. }), true) => "→ Report to",
+        (Some(AssignmentSignal::Result { .. }), false) => "← Report from",
+        (Some(AssignmentSignal::Steer { .. }), true) => "→ Steer to",
+        (Some(AssignmentSignal::Steer { .. }), false) => "← Steer from",
+        (None, true) if envelope.msg_id.starts_with("asn_") => "→ Assigned to",
+        (None, false) if envelope.msg_id.starts_with("asn_") => "← Assignment from",
+        (None, true) => "→ Sent to",
+        (None, false) => "← From",
+    }
 }
 
 fn extract_meta_field<'a>(header: &'a str, key: &str) -> Option<&'a str> {
@@ -261,7 +275,10 @@ pub fn build_wrapped_timeline(
                     bits.push(format!("{e} effort"));
                 }
                 if let Some(p) = permission_mode {
-                    bits.push(format!("review: {}", theme::format_permission_mode(Some(p))));
+                    bits.push(format!(
+                        "review: {}",
+                        theme::format_permission_mode(Some(p))
+                    ));
                 }
                 bits.push(theme::short_workspace(&workspace.path));
                 blocks.push(BlockItem::System {
@@ -530,10 +547,9 @@ pub fn build_wrapped_timeline(
                         }
                         (s, SystemTone::Muted)
                     }
-                    wisp_proto::CompactionPhase::Failed => (
-                        "Compaction failed".into(),
-                        SystemTone::Warn,
-                    ),
+                    wisp_proto::CompactionPhase::Failed => {
+                        ("Compaction failed".into(), SystemTone::Warn)
+                    }
                 };
                 blocks.push(BlockItem::Compaction {
                     label,
@@ -595,7 +611,7 @@ pub fn build_wrapped_timeline(
                     }
                 };
                 blocks.push(BlockItem::Envelope {
-                    direction: "→ Sent to",
+                    direction: envelope_direction(envelope, true),
                     peer,
                     time: ts,
                     body: envelope.body.clone(),
@@ -622,7 +638,7 @@ pub fn build_wrapped_timeline(
                     &envelope.from.label,
                 );
                 blocks.push(BlockItem::Envelope {
-                    direction: "← From",
+                    direction: envelope_direction(envelope, false),
                     peer,
                     time: ts,
                     body: envelope.body.clone(),
@@ -711,7 +727,13 @@ pub fn build_wrapped_timeline(
                     if end - b_idx >= 2 {
                         let summary = summarize_explore_cluster(&blocks[b_idx..end]);
                         let any_running = blocks[b_idx..end].iter().any(|b| {
-                            matches!(b, BlockItem::ToolCall { completed: false, .. })
+                            matches!(
+                                b,
+                                BlockItem::ToolCall {
+                                    completed: false,
+                                    ..
+                                }
+                            )
                         });
                         let rail = if any_running { th.warn } else { th.hairline };
                         let sym = if any_running {
@@ -761,10 +783,16 @@ pub fn build_wrapped_timeline(
                         .add_modifier(Modifier::BOLD),
                 )];
                 if *is_steer {
-                    hdr.push(Span::styled("  steer", Style::default().fg(th.warn).bg(th.user_bubble)));
+                    hdr.push(Span::styled(
+                        "  steer",
+                        Style::default().fg(th.warn).bg(th.user_bubble),
+                    ));
                 }
                 if !time.is_empty() {
-                    hdr.push(Span::styled(format!(" · {time}"), th.muted_on(th.user_bubble)));
+                    hdr.push(Span::styled(
+                        format!(" · {time}"),
+                        th.muted_on(th.user_bubble),
+                    ));
                 }
                 lines.push(card_line(th, th.user_bubble, rail, hdr, card_w));
                 for wrapped in wrap_plain(text, card_text_w) {
@@ -784,10 +812,7 @@ pub fn build_wrapped_timeline(
                 }
                 let line_count = cleaned.lines().count();
                 if !expand_thinking {
-                    let preview = cleaned
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("");
+                    let preview = cleaned.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
                     let max_p = card_text_w.saturating_sub(24).max(12);
                     lines.push(Line::from(vec![
                         Span::raw("  "),
@@ -834,7 +859,14 @@ pub fn build_wrapped_timeline(
                     hdr.push(Span::styled(format!(" · {time}"), th.muted()));
                 }
                 lines.push(Line::from(hdr));
-                render_markdown_lines(text, inner_w.saturating_sub(4), "  ", card_w, th, &mut lines);
+                render_markdown_lines(
+                    text,
+                    inner_w.saturating_sub(4),
+                    "  ",
+                    card_w,
+                    th,
+                    &mut lines,
+                );
                 if let Some(u) = usage {
                     let mut stats = format!(
                         "  {} in · {} out",
@@ -960,9 +992,9 @@ pub fn build_wrapped_timeline(
                     SystemTone::Accent => th.accent(),
                     SystemTone::Ok => Style::default().fg(th.ok),
                     SystemTone::Warn => Style::default().fg(th.warn),
-                    SystemTone::Danger => Style::default()
-                        .fg(th.danger)
-                        .add_modifier(Modifier::BOLD),
+                    SystemTone::Danger => {
+                        Style::default().fg(th.danger).add_modifier(Modifier::BOLD)
+                    }
                     SystemTone::Violet => Style::default().fg(th.violet),
                 };
                 for wl in wrap_plain(text, inner_w.saturating_sub(6)) {
@@ -1032,7 +1064,10 @@ fn summarize_explore_cluster(items: &[BlockItem]) -> String {
                 running += 1;
             }
             let n = name.to_ascii_lowercase();
-            if n.contains("grep") || n.contains("glob") || n.contains("search") || n.contains("find")
+            if n.contains("grep")
+                || n.contains("glob")
+                || n.contains("search")
+                || n.contains("find")
             {
                 searches += 1;
             } else if n == "ls" || n.starts_with("list") {
@@ -1189,10 +1224,7 @@ pub fn build_approval_inspect_lines(
             Span::styled(fp.to_string(), th.accent_on(bg)),
         ]));
     }
-    lines.push(Line::from(Span::styled(
-        "─".repeat(w),
-        th.hairline_on(bg),
-    )));
+    lines.push(Line::from(Span::styled("─".repeat(w), th.hairline_on(bg))));
 
     if let Some(cmd) = apr
         .args
@@ -1259,7 +1291,7 @@ fn render_tool_block(
     // Compact 1-line summary for collapsed JSON / MCP tool outputs so real sessions
     // never dump multi-line `{ "peers": ...` blobs unless `[e]` is expanded (or error).
     let collapsed_json_badge = if !expand_tools && !is_error {
-        output.and_then(compact_json_tool_summary)
+        output.and_then(|v| compact_json_tool_summary(name, v))
     } else {
         None
     };
@@ -1335,7 +1367,14 @@ fn render_tool_block(
     // Live streaming output tail while running (last 4 lines)
     if !completed {
         if let Some(delta) = live_delta {
-            let tail: Vec<&str> = delta.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+            let tail: Vec<&str> = delta
+                .lines()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
             for l in tail {
                 out.push(card_line(
                     th,
@@ -1405,7 +1444,7 @@ fn render_tool_block(
     }
 }
 
-fn compact_json_tool_summary(val: &Value) -> Option<String> {
+fn compact_json_tool_summary(name: &str, val: &Value) -> Option<String> {
     // Unwrap MCP structured text or direct JSON objects/arrays
     let parsed: Option<Value> = if let Some(s) = val.as_str() {
         let t = s.trim();
@@ -1434,6 +1473,50 @@ fn compact_json_tool_summary(val: &Value) -> Option<String> {
     let obj = parsed?;
     if let Some(map) = obj.as_object() {
         // Friendly summaries for wisp_* MCP tools
+        let tool = name.rsplit("__").next().unwrap_or(name);
+        match tool {
+            "wisp_context" => {
+                let n = obj["collaborators"].as_u64()?;
+                return Some(if n == 1 {
+                    "1 collaborator".into()
+                } else {
+                    format!("{n} collaborators")
+                });
+            }
+            "wisp_search" | "wisp_agents" => {
+                let count: usize = obj["hosts"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|host| host["items"].as_array())
+                    .map(Vec::len)
+                    .sum();
+                let partial = if obj["partial"] == true {
+                    " · partial"
+                } else {
+                    ""
+                };
+                let noun = if count == 1 { "match" } else { "matches" };
+                return Some(format!("{count} {noun}{partial}"));
+            }
+            "wisp_history" | "wisp_read" => {
+                let n = obj["items"].as_array()?.len();
+                return Some(if n == 1 {
+                    "1 entry".into()
+                } else {
+                    format!("{n} entries")
+                });
+            }
+            "wisp_delegate" | "wisp_report" | "wisp_status" | "wisp_stop"
+                if map.contains_key("report") =>
+            {
+                return Some(match obj["report"]["phase"].as_str()? {
+                    "completed" => "reported done".into(),
+                    "returned" => "turn ended".into(),
+                    phase => phase.replace('_', " "),
+                });
+            }
+            _ => {}
+        }
         if let Some(peers) = map.get("peers").and_then(Value::as_array) {
             let sess = map
                 .get("sessions")
@@ -1445,6 +1528,15 @@ fn compact_json_tool_summary(val: &Value) -> Option<String> {
             }
             return Some(format!("{} peers", peers.len()));
         }
+        if map.contains_key("msg_id")
+            && let Some(delivery) = obj["driver"].as_str()
+        {
+            return Some(match delivery {
+                "pending" => "in inbox".into(),
+                "delivered" => "delivered to agent".into(),
+                other => other.into(),
+            });
+        }
         if let Some(st) = map.get("status").and_then(Value::as_str) {
             return Some(st.to_string());
         }
@@ -1452,7 +1544,7 @@ fn compact_json_tool_summary(val: &Value) -> Option<String> {
             return Some("delivered".to_string());
         }
         if let Some(sid) = map.get("session_id").and_then(Value::as_str) {
-            return Some(format!("spawned {sid}"));
+            return Some(format!("session {sid}"));
         }
         if let Some(hash) = map.get("blob_hash").and_then(Value::as_str) {
             let short = &hash[..hash.len().min(10)];
@@ -1474,6 +1566,22 @@ fn compact_json_tool_summary(val: &Value) -> Option<String> {
 }
 
 pub fn summarize_tool_input(name: &str, input: &Value) -> String {
+    let fields: &[&str] = match name.rsplit("__").next() {
+        Some("wisp_delegate") => &["role", "objective"],
+        Some("wisp_report") => &["status", "summary"],
+        Some("wisp_identify") => &["name", "purpose"],
+        Some("wisp_send" | "wisp_reply" | "wisp_steer") => &["message"],
+        Some("wisp_post" | "wisp_remember") => &["scope", "body"],
+        _ => &[],
+    };
+    if !fields.is_empty() {
+        return fields
+            .iter()
+            .filter_map(|field| input.get(*field)?.as_str())
+            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join(" · ");
+    }
     if let Some(cmd) = input.get("command").and_then(Value::as_str) {
         return format!("$ {}", cmd.trim());
     }
@@ -1872,7 +1980,55 @@ pub fn wrap_plain(text: &str, max_width: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::theme::ThemeMode;
-    use wisp_proto::{ActorRef, AgentEnvelope, DeliveryPriority, TargetRef};
+    use wisp_proto::{ActorRef, DeliveryPriority, TargetRef};
+
+    #[test]
+    fn coordination_summaries_describe_the_action_and_the_actual_receipt() {
+        let summary = |name, value| compact_json_tool_summary(name, &value).unwrap();
+        use serde_json::json;
+        assert_eq!(
+            summary(
+                "mcp__wisp__wisp_context",
+                json!({"session_id":"me","collaborators":1})
+            ),
+            "1 collaborator"
+        );
+        assert_eq!(
+            summary(
+                "wisp_agents",
+                json!({"hosts":[{"items":[{},{}]},{"unavailable":"offline"}],"partial":true})
+            ),
+            "2 matches · partial"
+        );
+        assert_eq!(
+            summary("wisp_history", json!({"session_id":"past","items":[{}]})),
+            "1 entry"
+        );
+        assert_eq!(
+            summary(
+                "wisp_send",
+                json!({"msg_id":"msg_q","status":"acked","driver":"pending"})
+            ),
+            "in inbox"
+        );
+        assert_eq!(
+            summary("wisp_report", json!({"report":{"phase":"completed"}})),
+            "reported done"
+        );
+        assert_eq!(
+            summary("wisp_status", json!({"report":{"phase":"returned"}})),
+            "turn ended"
+        );
+        assert_eq!(
+            summarize_tool_input(
+                "mcp__wisp__wisp_delegate",
+                &json!({
+                    "request_id":"hidden","role":"Review","objective":"Check\nEscape"
+                })
+            ),
+            "Review · Check Escape"
+        );
+    }
 
     fn sample_session() -> SessionSummary {
         SessionSummary {
@@ -1998,10 +2154,18 @@ mod tests {
         let lines = build_wrapped_timeline(&s, &events, None, &[], 56, 0, false, false, &th);
         let joined: String = lines
             .iter()
-            .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect::<String>())
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|sp| sp.content.as_ref())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(joined.contains("Bash  $ cargo test --workspace"), "{joined}");
+        assert!(
+            joined.contains("Bash  $ cargo test --workspace"),
+            "{joined}"
+        );
         assert!(joined.contains("43 passed"));
         assert!(joined.contains("43 tests"));
         assert!(joined.contains("1.4k in · 120 out"));
@@ -2026,6 +2190,8 @@ mod tests {
                 timestamp_ms: 1_700_000_000_000,
                 kind: EventKind::EnvelopeReceived {
                     envelope: AgentEnvelope {
+                        assignment: None,
+                        address: None,
                         msg_id: "msg_abc123".into(),
                         thread_id: "thr_test".into(),
                         from: ActorRef {
@@ -2102,17 +2268,29 @@ mod tests {
         let lines = build_wrapped_timeline(&s, &events, None, &[peer], 80, 0, false, false, &th);
         let joined: String = lines
             .iter()
-            .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect::<String>())
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|sp| sp.content.as_ref())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n");
 
         // Envelope card rendered once with resolved peer name
         assert!(joined.contains("← From @macbook/Test2"), "{joined}");
-        assert_eq!(joined.matches("Please verify the framing fix.").count(), 1, "{joined}");
+        assert_eq!(
+            joined.matches("Please verify the framing fix.").count(),
+            1,
+            "{joined}"
+        );
         assert!(!joined.contains("msg_abc123"), "{joined}");
 
         // Standalone prompt rendered cleanly with metadata noise stripped
-        assert!(joined.contains("[Message from Test2@macbook (claude)]"), "{joined}");
+        assert!(
+            joined.contains("[Message from Test2@macbook (claude)]"),
+            "{joined}"
+        );
         assert!(joined.contains("Standalone follow-up body."), "{joined}");
         assert!(!joined.contains("msg_orphan"), "{joined}");
         assert!(!joined.contains("correlation_id:"), "{joined}");

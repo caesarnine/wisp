@@ -179,6 +179,7 @@ fn collaboration_respects_viewer_and_per_peer_access() {
             session_id: "source".into(),
             request_id: "request".into(),
             message: Some(Contact {
+                address: None,
                 generation: 1,
                 draft_version: None,
                 target_session: "peer".into(),
@@ -407,6 +408,7 @@ async fn drafts_detect_concurrent_edits_and_queue_claims_each_prompt_once() -> R
     assert_eq!(saved, first.or(second)?);
 
     let submit = |id: &str, text: &str| PromptAction::Submit {
+        address: None,
         id: id.to_owned(),
         text: text.to_owned(),
         mode: PromptMode::FollowUp,

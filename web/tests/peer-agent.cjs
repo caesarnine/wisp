@@ -74,6 +74,110 @@ function check(cwd, expected) {
 }
 
 async function implement(text, call) {
+  if (text.includes("Which element gets focus after Escape?")) {
+    const me = await call("wisp_resolve", { target: "lead:project" });
+    assert.equal(me.status, "self");
+    assert.equal(me.choices[0].address.name, "Kei");
+    const [, correlation_id] = text.match(/msg_id: ([\w-]+)/);
+    await call("wisp_reply", { correlation_id, message: "The menu trigger, if it still exists." });
+    return "Answered the focus question.";
+  }
+  if (text.includes("Coordinate a second accessibility review.")) {
+    const review = await call("wisp_delegate", {
+      request_id: "a11y",
+      node: "builder",
+      driver: "codex",
+      role: "Accessibility review",
+      slots: 1,
+      objective: "Find out if high contrast has been verified.",
+    });
+    assert(review.worker, JSON.stringify(review.report));
+    return "The reviewer is checking high contrast support.";
+  }
+  if (text.includes("Look for a high contrast result.")) {
+    const ctx = await call("wisp_context");
+    assert.equal(ctx.delegation.available, 0);
+    assert.equal(ctx.can_spawn, false);
+    await call("wisp_report", {
+      status: "blocked",
+      summary: "Missing a high contrast test on Windows.",
+    });
+    return "I found no recorded result for high contrast.";
+  }
+  if (text.includes("Check older host support.")) {
+    await assert.rejects(
+      call("wisp_delegate", {
+        request_id: "legacy",
+        node: "older",
+        driver: "mock",
+        objective: "Check protocol support.",
+      }),
+      /Update Wisp.*No work sent/
+    );
+    return "The older host needs an update to accept assignments.";
+  }
+  if (text.includes("Watch for more focus changes.")) {
+    const current = await call("wisp_context");
+    assert.equal(current.identity.name, "Kei");
+    assert.equal(current.project_notes.lead.id, current.identity.id);
+    const audit = await call("wisp_delegate", {
+      request_id: "watch",
+      node: "builder",
+      driver: "codex",
+      role: "Focus monitor",
+      objective: "Watch the focus events until interrupted.",
+    });
+    assert(audit.worker, JSON.stringify(audit.report));
+    const assignment_id = audit.id;
+    const status = await call("wisp_status", { assignment_id });
+    assert.equal(status.report.phase, "running");
+    const steer = await call("wisp_steer", {
+      assignment_id,
+      expected_turn: status.report.turn,
+      message: "Focus on menu events only.",
+    });
+    assert.equal(steer.driver, "delivered");
+    const queued = await call("wisp_send", {
+      target_session: audit.worker.session_id,
+      message: "Also check the filter control.",
+    });
+    assert.equal(queued.driver, "pending");
+    const withdrawn = await call("wisp_withdraw", { msg_id: queued.msg_id });
+    assert.equal(withdrawn.status, "withdrawn");
+    return "The focus monitor is running.";
+  }
+  if (text.includes("Check the keyboard flow on builder.")) {
+    const context = await call("wisp_context");
+    const args = {
+      request_id: "keyboard",
+      driver: "codex",
+      node: "builder",
+      role: "Keyboard review",
+      objective: "Inspect focus after the menu closes.",
+      acceptance: "Explain how to get back to the trigger.",
+    };
+    const assignment = await call("wisp_delegate", args);
+    assert.equal(assignment.requester.session_id, context.session_id);
+    assert(assignment.worker, JSON.stringify(assignment.report));
+    assert.equal((await call("wisp_delegate", args)).id, assignment.id);
+    return "I asked the reviewer on builder to check focus.";
+  }
+  if (text.includes("correlation_id: asn_")) {
+    const assignment_id = text.match(/correlation_id: (asn_[\w-]+)/)[1];
+    const result = await call("wisp_status", { assignment_id });
+    if (result.role === "Accessibility review") {
+      assert.equal(result.report.phase, "blocked");
+      return "High contrast is still unverified. The keyboard review is complete.";
+    }
+    if (result.role === "Focus monitor") {
+      assert.equal(result.report.phase, "stopped");
+      return "The monitor stopped. The previous review is still available.";
+    }
+    assert.equal(result.report.phase, "completed");
+    const notes = await call("wisp_read", { query: "Escape" });
+    assert.equal(notes.items[0].author.session_id, result.worker.session_id);
+    return "The reviewer recommends restoring focus to the trigger.";
+  }
   if (text.includes("Review rounding")) {
     const result = await call("wisp_review", { action: "list" });
     const file = result.files.find((f) => f.file === "renewal.ts");
@@ -99,11 +203,13 @@ async function implement(text, call) {
       );
       assert(inbox.reply_options[0].expires_at_ms > Date.now());
     }
-    await call("wisp_reply", {
-      target_session,
+    // The incoming message is enough to route a reply. This still has to
+    // satisfy the other host's replies-only policy.
+    const answer = await call("wisp_reply", {
       correlation_id,
       message: "Only the display format changed. The stored date stayed the same.",
     });
+    assert.equal(answer.target_session, target_session);
     if (inbox.agent_inbox === "replies_only") {
       assert.deepEqual((await sender()).reply_options, []);
       trace({ reply_used: correlation_id });
@@ -156,6 +262,52 @@ async function implement(text, call) {
 }
 
 async function verify(text, call) {
+  if (text.includes("Find out if high contrast has been verified.")) {
+    const ctx = await call("wisp_context");
+    assert.equal(ctx.delegation.available, 1);
+    const result = await call("wisp_delegate", {
+      request_id: "contrast",
+      node: "studio",
+      driver: "claude",
+      role: "Contrast check",
+      objective: "Look for a high contrast result.",
+    });
+    assert.equal(result.parent_id, ctx.delegation.assignment_id);
+    assert(result.worker, JSON.stringify(result.report));
+    const request = {
+      request_id: "follow-contrast",
+      purpose: "Return the contrast finding to the project lead.",
+      condition: { event: "assignments", assignment_ids: [result.id] },
+      timeout_seconds: 300,
+    };
+    const watch = await call("wisp_watch", request);
+    assert.equal(watch.parent_id, result.parent_id);
+    assert.equal((await call("wisp_watch", request)).id, watch.id);
+    assert.equal((await call("wisp_context")).follow_ups[0].id, watch.id);
+    return "I asked for a separate check of the evidence.";
+  }
+  if (text.includes("[Wisp follow-up ") && text.includes("Return the contrast finding")) {
+    const watch = (await call("wisp_watches")).items[0];
+    assert.equal(watch.wakes, 1);
+    assert.equal(watch.state, "completed");
+    const [assignment_id] = watch.request.condition.assignment_ids;
+    const result = await call("wisp_status", { assignment_id });
+    assert.equal(result.report.phase, "blocked");
+    await call("wisp_report", { status: "blocked", summary: result.report.summary });
+    return "I passed the missing check back to the project lead.";
+  }
+  if (text.includes("Inspect focus after the menu closes.")) {
+    const context = await call("wisp_context");
+    assert.equal(context.assignments[0].role, "Keyboard review");
+    await call("wisp_remember", {
+      kind: "observation",
+      request_id: "focus",
+      body: "Escape should restore focus to the menu trigger.",
+      evidence: "Keyboard walkthrough",
+    });
+    await call("wisp_report", { status: "completed", summary: "Restore focus to the trigger after Escape." });
+    return "I sent the finding to the requester.";
+  }
   if (text.includes("Use wisp_review with host")) {
     const [, host, checkout_id] = text.match(/Use wisp_review with host (\S+) and checkout_id ([\w-]+)/);
     const list = await call("wisp_review", { action: "list", host, checkout_id });
@@ -208,6 +360,7 @@ async function main() {
   if (!args.includes(claude ? "stream-json" : "app-server")) return;
   const call = await connect();
   const uuid = () => require("node:crypto").randomUUID();
+  let active;
   if (claude) emit({ type: "system", subtype: "init", session_id: uuid(), model: "sonnet" });
   for await (const line of createInterface({ input: process.stdin })) {
     const { type, message, id, method, params } = JSON.parse(line);
@@ -224,9 +377,28 @@ async function main() {
       const turn = { id: uuid(), status: "inProgress" };
       emit({ id, result: { turn } });
       emit({ method: "turn/started", params: { turn } });
+      if (params.input[0].text.includes("Watch the focus events until interrupted.")) {
+        active = turn.id;
+        trace({ monitor: active });
+        continue;
+      }
       const delta = await verify(params.input[0].text, call);
       emit({ method: "item/agentMessage/delta", params: { itemId: uuid(), delta } });
       emit({ method: "turn/completed", params: { turn: { ...turn, status: "completed" } } });
+    } else if (method === "turn/steer") {
+      assert(active);
+      assert.equal(params.expectedTurnId, active);
+      assert.match(params.input[0].text, /Focus on menu events only/);
+      trace({ steer: active });
+      emit({ id, result: { turnId: active } });
+      await call("wisp_report", { status: "progress", summary: "Watching for menu focus events." });
+    } else if (method === "turn/interrupt") {
+      assert(active);
+      assert.equal(params.turnId, active);
+      trace({ interrupt: active });
+      emit({ id, result: {} });
+      emit({ method: "turn/completed", params: { turn: { id: active, status: "interrupted" } } });
+      active = undefined;
     } else if (id !== undefined) {
       const result = method === "thread/start" ? { thread: { id: uuid() } } : { data: [] };
       emit({ id, result });

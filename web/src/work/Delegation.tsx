@@ -3,6 +3,7 @@ import { ArrowRight, ChevronRight, Inbox, Send, X } from "lucide-react";
 import { useStore } from "../store";
 import { formatBytes, pickDefaultDriver } from "../api";
 import type { SessionSummary } from "../types";
+import { validAddress } from "./model";
 import { useWork } from "./context";
 import { contact, outgoingReceipt, type ContactReceipt } from "./messages";
 import { useBackLayer } from "./back";
@@ -149,7 +150,9 @@ export function useAddress(buffer: DraftBuffer) {
       to.access?.prompt === false ||
       (address.type === "session" &&
         (!agent || agent.owner_node !== address.node || agent.generation !== address.generation)));
-  const warning = unavailable
+  const renamed = address?.type === "session" && address.address &&
+    (!host?.addresses || !validAddress(address.session, address.address, to));
+  const warning = renamed ? "This name or lead changed. Clear the route and select the recipient again." : unavailable
     ? "Destination changed or unavailable. Check the agent and machine."
     : restricted && fromAgent
       ? "This agent only accepts replies. You can ask as yourself."
@@ -287,6 +290,7 @@ export function useAddress(buffer: DraftBuffer) {
           rememberPending(request);
           const result = await contact(transport, agent, fromAgent ? source : undefined, request.id, {
             text,
+            address: address.address,
             revision: approval,
             version,
           });
@@ -337,6 +341,7 @@ export function AddressBar({ route: r }: { route: Route }) {
     <div className="address-bar">
       <div className="address-line">
         <span className="truncate">
+          {a.type === "session" && a.address && <strong>@{a.address.name} · </strong>}
           {a.type === "spawn" ? "Start linked agent" : agent?.title || "Unavailable agent"} ·{" "}
           {r.name || r.to?.name || "Unknown host"}
         </span>

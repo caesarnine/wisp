@@ -152,7 +152,10 @@ runLab("site", async ({ browser, shot }) => {
         if (!phone) {
           await touch(mac.locator("summary"));
           await touch(p.locator('.get a[href="#mac"]'));
-          assert(await mac.locator("summary").evaluate((el) => document.activeElement === el));
+          // Chromium can complete fragment navigation after the click promise.
+          // Check the final focus from the hashchange handler.
+          await p.waitForURL(url + "/#mac");
+          await p.locator("#mac[open] > summary:focus").waitFor();
         }
         await p.locator("#install").evaluate((el) => el.scrollIntoView());
         await shot(p, "setup-" + width);

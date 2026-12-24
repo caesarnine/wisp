@@ -7,6 +7,8 @@ use wisp_proto::work::{Draft, DraftScope, PromptAction};
 #[derive(Serialize, Deserialize, Clone)]
 struct QueuedPrompt {
     id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    address: Option<wisp_proto::team::Address>,
     actor: String,
     text: String,
     mode: PromptMode,
@@ -134,6 +136,12 @@ impl Supervisor {
             self.persist_queue(sid, queue)?;
             return Ok(());
         }
+        if let Some(pin) = &item.address
+            && let Err(error) = self.check_address(&self.local_work_session(sid)?, pin)
+        {
+            queue.record(&id, "canceled", None, Some(error.to_string()));
+            return self.persist_queue(sid, queue);
+        }
         queue.record(&id, "sending", None, None);
         self.persist_queue(sid, queue)?;
         let result = self
@@ -159,9 +167,17 @@ impl Supervisor {
             return Ok(());
         }
         let mut queue = self.queue(sid)?;
-        if !queue.pending.is_empty() {
+        while !queue.pending.is_empty() {
             let item = queue.pending.remove(0);
             self.deliver(sid, &mut queue, item).await?;
+            // Only a pre-dispatch cancellation can advance safely.
+            if !queue
+                .receipts
+                .first()
+                .is_some_and(|r| r.status == "canceled")
+            {
+                break;
+            }
         }
         Ok(())
     }
@@ -215,6 +231,7 @@ impl Supervisor {
             PromptAction::List => return Ok(json!(queue)),
             PromptAction::Submit {
                 id,
+                address,
                 text,
                 mode,
                 attachments,
@@ -248,8 +265,12 @@ impl Supervisor {
                 if mode == PromptMode::Steer {
                     can_steer()?;
                 }
+                if let Some(pin) = &address {
+                    self.check_address(&session, pin)?;
+                }
                 let item = QueuedPrompt {
                     id,
+                    address,
                     text,
                     attachments,
                     mode,

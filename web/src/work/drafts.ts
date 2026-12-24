@@ -1,3 +1,4 @@
+import type { NamedAddress } from "./model";
 import { tabState } from "../utils/storage";
 import { useEffect, useSyncExternalStore } from "react";
 import type { BlobAttachment, InlineDiffComment, PromptMode } from "../types";
@@ -5,7 +6,7 @@ import type { WispTransport } from "../transport";
 
 export type Scope = "agent" | "working" | "staged" | "branch" | "commit" | "pull_request";
 export type DraftAddress =
-  | { type: "session"; node: string; session: string; generation: number; from_agent: boolean; patch: boolean }
+  | { type: "session"; node: string; session: string; generation: number; from_agent: boolean; patch: boolean; address?: NamedAddress }
   | { type: "spawn"; node: string };
 export interface Draft {
   address?: DraftAddress;
@@ -66,6 +67,11 @@ export function sameContent(a: Draft, b: Draft) {
         a.address.session === b.address.session &&
         a.address.generation === b.address.generation &&
         a.address.from_agent === b.address.from_agent &&
+        a.address.address?.identity_id === b.address.address?.identity_id &&
+        a.address.address?.name === b.address.address?.name &&
+        a.address.address?.scope === b.address.address?.scope &&
+        a.address.address?.preferred === b.address.address?.preferred &&
+        a.address.address?.generation === b.address.address?.generation &&
         a.address.patch === b.address.patch)) &&
     a.attachments.length === b.attachments.length &&
     a.attachments.every((file, i) => {
