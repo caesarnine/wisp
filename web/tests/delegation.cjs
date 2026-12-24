@@ -22,13 +22,30 @@ runLab("delegation", async ({ daemon, pair, tmp, repo, git, write, page, shot })
   const outgoing = async () => (await events(studio, s)).filter((e) => e.kind.type === "envelope_sent");
   const task = (p) => p.locator(".task-link").filter({ hasText: s.title }).first();
   const phone = await page(studio, 375, 812, "light", { serviceWorkers: "block" });
+  // Open the inbox before the lazy team controls above it arrive.
+  let releaseTeam;
+  const ready = new Promise((resolve) => (releaseTeam = resolve));
+  await phone.route("**/assets/Team-*.js", async (route) => {
+    await ready;
+    await route.fallback();
+  });
   await task(phone).tap();
   await button(phone, "Overview").first().tap();
   await phone.locator(".inbox-settings summary").tap();
-  await until(async () => {
-    const bounds = await phone.locator(".inbox-settings").boundingBox();
-    return bounds && bounds.y >= 0 && bounds.y + bounds.height <= 812;
-  }, "Inbox permissions stayed below the viewport");
+  const visible = async () => {
+    const bounds = await phone.locator(".inbox-settings[open]").boundingBox();
+    const panel = await phone.locator(".w-task-panel").boundingBox();
+    return (
+      bounds && panel && bounds.y >= panel.y - 1 && bounds.y + bounds.height <= panel.y + panel.height + 1
+    );
+  };
+  try {
+    await until(visible, "Inbox permissions stayed below the viewport");
+  } finally {
+    releaseTeam();
+  }
+  await phone.locator(".team-tools summary").first().waitFor();
+  await until(visible, "Loading the team hid the inbox permissions");
   await field(phone, "Replies only").tap();
   await until(async () => (await studio.work({ op: "overview" })).restricted_inboxes.includes(s.session_id));
   await phone.locator(".inbox-settings summary").getByText("Replies only").waitFor();

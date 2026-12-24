@@ -34,6 +34,25 @@ export function InboxSettings({ session: s }: { session: SessionSummary }) {
   const { transport } = useStore();
   const [busy, wait] = useState(false);
   const [error, fail] = useState("");
+  const [expanded, setExpanded] = useState<HTMLDetailsElement | null>(null);
+  useEffect(() => {
+    if (!expanded) return;
+    // Checkout summaries and the lazy team panel can arrive after the user
+    // opens the inbox. Keep it in view only until their next interaction.
+    const pane = expanded.closest(".w-task-panel");
+    const observer = new ResizeObserver(() => {
+      if (expanded.open && expanded.isConnected) expanded.scrollIntoView({ block: "nearest" });
+    });
+    observer.observe(expanded);
+    if (pane) for (const section of pane.children) observer.observe(section);
+    const stop = () => observer.disconnect();
+    const events = ["pointerdown", "wheel", "keydown", "touchmove"];
+    for (const type of events) window.addEventListener(type, stop, { passive: true, once: true });
+    return () => {
+      stop();
+      for (const type of events) window.removeEventListener(type, stop);
+    };
+  }, [expanded]);
   const host = machines.get(s.owner_node);
   if ((host?.work_version || 0) < 12) return null;
   const restricted = host?.restricted_inboxes?.includes(s.session_id) || false;
@@ -59,13 +78,7 @@ export function InboxSettings({ session: s }: { session: SessionSummary }) {
   return (
     <details
       className="inbox-settings"
-      onToggle={(e) => {
-        const details = e.currentTarget;
-        if (details.open)
-          requestAnimationFrame(() => {
-            if (details.isConnected && details.open) details.scrollIntoView({ block: "nearest" });
-          });
-      }}
+      onToggle={(e) => setExpanded(e.currentTarget.open ? e.currentTarget : null)}
     >
       <summary>
         <Inbox size={15} /> Agent inbox{" "}
