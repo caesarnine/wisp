@@ -262,6 +262,15 @@ async function implement(text, call) {
 }
 
 async function verify(text, call) {
+  if (text.includes("Where should the focus ring go?"))
+    return "Kei reviewed how the menu closes.";
+  if (text.includes("The menu trigger, if it still exists."))
+    return "Then the ring goes on the button.";
+  if (text.includes("[Wisp follow-up ") && text.includes("Report both results together.")) {
+    const [watch] = (await call("wisp_watches")).items;
+    assert.equal(watch.last_reason.match(/passed/g)?.length, 2);
+    return "Both commands passed. The menu tests and build finished on studio.";
+  }
   if (text.includes("Find out if high contrast has been verified.")) {
     const ctx = await call("wisp_context");
     assert.equal(ctx.delegation.available, 1);

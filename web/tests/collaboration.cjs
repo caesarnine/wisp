@@ -193,6 +193,23 @@ module.exports = renewal;
     const s = await laptop.create({ title: name, workspace: { path: "" } });
     if (project) await laptop.work({ op: "save_task", session_id: s.session_id, task: { title: name, project } });
   }
+  if (process.env.WISP_GALLERY && process.env.WISP_MAC_GALLERY) {
+    const build = join(__dirname, "../../desktop/macos/.build");
+    require("node:child_process").execFileSync(
+      join(build, "WispTests"),
+      [tmp, join(build, "Wisp.app/Contents/Resources")],
+      {
+        env: {
+          ...lab.env,
+          CFFIXED_USER_HOME: tmp,
+          WISP_SHOTS: process.env.WISP_SHOTS,
+          WISP_GALLERY_PORT: new URL(laptop.url).port,
+        },
+        stdio: "inherit",
+        timeout: 60000,
+      }
+    );
+  }
   for (const theme of ["light", "dark"]) {
     for (const mobile of [false, true]) {
       const p = await page(laptop, mobile ? 390 : 1440, mobile ? 844 : 912, theme, {
@@ -309,8 +326,25 @@ module.exports = renewal;
         return /pass 1/.test(output);
       }, "Shell did not run the regression test");
       await noOverflow(term);
-      await shot(term, "shell-" + theme);
+      await shot(term, "terminal-phone-" + theme);
       await term.close();
+
+      const bench = await page(laptop, 1440, 912, theme, { deviceScaleFactor: 1.5 });
+      await activate(bench.locator(".task-link").filter({ hasText: title }).first());
+      await activate(button(bench, "Expand " + title).first());
+      await activate(button(bench, "Overview").first());
+      await activate(button(bench.locator(".bench-tools"), "Terminal"));
+      await bench.locator('[data-status="connected"]').waitFor();
+      await until(async () => {
+        await activate(button(bench, "Copy selection or screen"));
+        const output = await field(bench, "Terminal text").inputValue();
+        await activate(button(bench.locator(".shell-entry"), "Close"));
+        return /pass 1/.test(output);
+      }, "Desktop did not recover the phone shell");
+      await bench.mouse.move(0, 0);
+      await noOverflow(bench);
+      await shot(bench, "terminal-" + theme);
+      await bench.close();
     }
   }
 

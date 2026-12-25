@@ -72,11 +72,24 @@ The other collaboration fixtures run independently with the same build.
 - [Delegation](delegation.cjs) checks confirmation after a file changes, a shared draft submitted through two hosts, partial staging, one text reply and a return patch.
 - [Discussions](discussions.cjs) checks published line ranges, stale quotes, concurrent edits, restricted access, remote replies, resolve and reopen, plus inspecting the current code and validation after a commit. [Direct](direct.cjs) repeats browser-direct actions with a read-only peer.
 
-To regenerate the gallery images in a disposable directory, set `WISP_SHOTS` to its absolute path and run both fixtures with `WISP_GALLERY=1`. Inspect the PNGs before updating `docs/img`. The site build copies those files into the static page.
+## Gallery screenshots
+
+The gallery uses real Wisp screens and scripted provider responses. The collaboration fixture opens a shell on the phone and reattaches on desktop. The team fixture addresses a project lead, corrects a shared note, follows a blocked review and watches two real commands. These captures use disposable profiles and paired local daemons. Phone layouts are emulated.
+
+Use the Playwright setup above. On macOS, build the app and run its tests to compile the AppKit capture helper. Other systems can omit the Mac commands and `WISP_MAC_GALLERY` to capture just the browser views.
 
 ```sh
-WISP_GALLERY=1 node web/tests/collaboration.cjs
-WISP_GALLERY=1 node web/tests/discussions.cjs
+export WISP_SHOTS="$(mktemp -d)"
+./desktop/macos/build.sh
+./desktop/macos/test.sh
+WISP_GALLERY=1 WISP_MAC_GALLERY=1 node web/tests/collaboration.cjs
+WISP_GALLERY=1 node web/tests/team.cjs
+WISP_GALLERY=1 node web/tests/discussions.cjs  # Review guide
+```
+
+Inspect both themes of `mac`, `lead-phone`, `memory`, `reviewers`, `followups` and `terminal`, including their phone variants. Copy only the chosen PNGs to `docs/img`. Then sync the page and test the gallery.
+
+```sh
 npm --prefix site run build
 node web/tests/site.cjs
 ```

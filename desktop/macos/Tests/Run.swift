@@ -34,10 +34,10 @@ private typealias JSON = [String: Any]
     let script: WorkspaceScripts
     var window: WorkspaceWindow { app.windows.last! }
 
-    init() throws {
-        home = temp.appendingPathComponent("home")
+    init(galleryPort: UInt16? = nil) throws {
+        home = temp.appendingPathComponent(galleryPort == nil ? "home" : "laptop")
         script = try WorkspaceScripts(resources: URL(fileURLWithPath: CommandLine.arguments[2]))
-        host = LocalHost(port: try ephemeralPort(), mayStart: true)
+        host = LocalHost(port: try galleryPort ?? ephemeralPort(), mayStart: galleryPort == nil)
         let launcher = temp.appendingPathComponent("start")
         connection = HostConnection(host: host, home: home, binary: launcher)
         let prefs = UserDefaults(suiteName: "WispTests-" + UUID().uuidString)!
@@ -153,6 +153,33 @@ private typealias JSON = [String: Any]
         }
         view.cacheDisplay(in: view.bounds, to: bitmap)
         try bitmap.representation(using: .png, properties: [:])!.write(to: dir.appendingPathComponent(name + ".png"))
+    }
+
+    // Optional gallery run against the two-host web/tests/collaboration.cjs
+    // fixture. Never start, modify or capture a user's running host.
+    func gallery() async throws {
+        let info = try await request("info")
+        try check(!host.mayStart && temp.lastPathComponent.hasPrefix("wisp-collaboration-") &&
+                  info["home_dir"] as? String == home.path && info["node_name"] as? String == "laptop",
+                  "Refusing to capture a non-fixture host")
+        app.buildMenus()
+        app.openWindow(on: connection)
+        window.window?.setFrame(NSRect(x: 0, y: 0, width: 1440, height: 912), display: true)
+        try await wait("document.querySelector('[aria-label=\"Expand Fix early renewal dates\"]')")
+        try await js("document.querySelector('[aria-label=\"Expand Fix early renewal dates\"]').click()")
+        try await js("document.querySelector('.task-link').click()")
+        try await wait("document.body.innerText.includes('ready for review')")
+        try command("changes")
+        try await wait("document.querySelector('[aria-label=\"Review renewal.cjs\"]')")
+        try await js("document.querySelector('[aria-label=\"Review renewal.cjs\"]').click()")
+        try await wait("document.querySelector('[aria-label=\"File diff\"]')?.innerText.includes('timeZone')")
+        for theme in ["light", "dark"] {
+            if try await js("document.documentElement.dataset.theme") as? String != theme {
+                try command("theme")
+            }
+            try await wait("document.documentElement.dataset.theme === '\(theme)'")
+            try await capture("mac-\(theme)")
+        }
     }
 
     func run() async throws {
@@ -397,9 +424,11 @@ private typealias JSON = [String: Any]
         application.setActivationPolicy(.accessory)
         Task { @MainActor in
             do {
-                let tests = try Tests()
+                let port = ProcessInfo.processInfo.environment["WISP_GALLERY_PORT"].flatMap(UInt16.init)
+                let tests = try Tests(galleryPort: port)
                 defer { tests.stop() }
-                try await tests.run()
+                if port != nil { try await tests.gallery() }
+                else { try await tests.run() }
             } catch {
                 fputs("FAIL  \(error.localizedDescription)\n", stderr)
                 exit(1)

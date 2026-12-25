@@ -56,10 +56,19 @@ runLab("team", async (lab) => {
     const home = await daemon("studio", { env, relay: direct?.relay });
     const labHost = await daemon("builder", { env, relay: direct?.relay });
     await pair(home, labHost);
+    const gallery = process.env.WISP_GALLERY && !direct;
+    const menu = gallery
+      ? lab.repo(join(tmp, "studio/web"), { "menu.ts": "export const closeKey = 'Escape';\n" })
+      : "";
+    if (gallery) {
+      for (const title of ["Check invoice totals", "Document events", "Improve mobile sign-in"]) {
+        await home.create({ title, workspace: { path: "" } });
+      }
+    }
     const root = await home.create({
       title: "Menu behavior",
       driver: "claude",
-      workspace: { path: "" },
+      workspace: { path: menu },
       initial_prompt: "Check the keyboard flow on builder.",
     });
     const title = "Restore keyboard focus";
@@ -95,6 +104,26 @@ runLab("team", async (lab) => {
       : await page(home, 360, 740, "light", { serviceWorkers: "block" });
     const task = (p) => p.locator(".task-link").filter({ hasText: title }).first();
     const fold = (p, text) => p.locator(".team-fold > summary").filter({ hasText: text }).first();
+    // Each gallery view starts from a fresh client of the same test host.
+    // Take both themes without rewriting the page or the underlying records.
+    async function capture(name, title, mobile, interact) {
+      if (!gallery) return;
+      for (const theme of ["light", "dark"]) {
+        const p = await page(home, mobile ? 390 : 1440, mobile ? 844 : 912, theme, {
+          deviceScaleFactor: mobile ? 2 : 1.5,
+          serviceWorkers: "block",
+        });
+        const use = (target) => (mobile ? target.tap() : target.click());
+        await use(p.locator(".task-link").filter({ hasText: title }).first());
+        const reset = await interact(p, use);
+        await p.evaluate(() => document.fonts.ready);
+        await p.mouse.move(0, 0);
+        await noOverflow(p);
+        await shot(p, name + (mobile ? "-phone-" : "-") + theme);
+        if (reset) await reset();
+        await p.close();
+      }
+    }
     await task(phone).tap();
     // Drop into a remote worker and return to the requester directly
     // from the messages, without a task search or a modal.
@@ -161,6 +190,18 @@ runLab("team", async (lab) => {
     await desktop.locator(".assignment").getByText("Agent report only.", { exact: false }).waitFor();
     await audit(desktop, "assignment desktop");
     await shot(desktop, "assignment-desktop");
+    for (const mobile of [false, true]) {
+      await capture("memory", title, mobile, async (p, use) => {
+        await use(button(p, "Overview").first());
+        await use(fold(p, "Shared notes"));
+        await use(button(p, "2 revisions"));
+        await p.locator(".team-note").getByText("Escape should restore focus to the menu trigger.").waitFor();
+        await p
+          .locator(".team-fold[open]")
+          .last()
+          .evaluate((el) => el.scrollIntoView({ block: "center" }));
+      });
+    }
     await activate(fold(desktop, "Keyboard review"));
     await activate(fold(desktop, "Shared notes"));
     await field(desktop, "Notes for").selectOption("project");
@@ -320,7 +361,11 @@ runLab("team", async (lab) => {
     }
     // From a second task in the same explicit project, go directly to its
     // lead. No request, new agent, or task reparenting should result.
-    const other = await home.create({ title: "Menu colors", workspace: { path: "" } });
+    const other = await home.create({
+      title: "Menu colors",
+      workspace: { path: menu },
+      ...(gallery && { driver: "codex", initial_prompt: "Where should the focus ring go?" }),
+    });
     await home.work({
       op: "save_task",
       session_id: other.session_id,
@@ -340,6 +385,22 @@ runLab("team", async (lab) => {
     await shot(second, "address-phone");
     await button(second, "Send message").tap();
     await second.getByText("The menu trigger, if it still exists.", { exact: false }).first().waitFor();
+    await capture("lead", other.title, true, async (p) => {
+      await p
+        .getByText(/the ring goes on the button/)
+        .first()
+        .waitFor();
+      const input = field(p, "Message agent");
+      await input.tap();
+      await input.pressSequentially("@Web");
+      await p.getByRole("option", { name: /@Web.*Kei.*studio/ }).waitFor();
+      const draft = () => home.work({ op: "draft", scope: "agent", id: other.session_id });
+      await until(async () => (await draft()).text === "@Web", "Lead draft did not sync");
+      return async () => {
+        await input.fill("");
+        await until(async () => !(await draft()).text, "Lead draft did not clear");
+      };
+    });
     await button(second, "Overview").first().tap();
     await button(second, "Project lead · Kei · studio").tap();
     await button(second, "Open worker").first().waitFor();
@@ -384,6 +445,15 @@ runLab("team", async (lab) => {
     await phone.getByText(summary).first().waitFor();
     await noOverflow(phone);
     await shot(phone, "returned-phone");
+    for (const mobile of [false, true]) {
+      await capture("reviewers", title, mobile, async (p, use) => {
+        await p.getByText(summary).first().waitFor();
+        if (mobile) return;
+        await use(button(p, "Overview").first());
+        await use(fold(p, "Contrast check"));
+        await p.locator(".assignment-list").evaluate((el) => el.scrollIntoView({ block: "center" }));
+      });
+    }
 
     // Keep two real checks open while choosing both on the phone. Finishing
     // one should not wake the agent. The second must yield exactly one turn.
@@ -393,7 +463,11 @@ runLab("team", async (lab) => {
       "scripts/test": "until test -e .git/finish-Test; do sleep 0.1; done\ngrep -q Ready menu.txt\n",
       "scripts/build": "until test -e .git/finish-Build; do sleep 0.1; done\ncp menu.txt .git/menu.out\n",
     });
-    const review = await home.create({ title: "Verify the menu", workspace: { path } });
+    const review = await home.create({
+      title: "Verify the menu",
+      workspace: { path },
+      ...(gallery && { driver: "codex" }),
+    });
     const ws = Object.values((await home.work({ op: "overview" })).checkouts).find((w) => w.path === path);
     const launch = (name) =>
       home.work({
@@ -433,6 +507,17 @@ runLab("team", async (lab) => {
     await phone.setViewportSize({ width: 390, height: 844 });
     await phone.locator(".team-follow-ups").evaluate((el) => el.scrollIntoView({ block: "start" }));
     await shot(phone, "grouped-checks-phone");
+    await capture("followups", review.title, true, async (p, use) => {
+      await use(button(p, "Overview").first());
+      await use(fold(p, "Follow-ups"));
+      await use(button(p, "Add follow-up"));
+      await field(p, "Follow up when").selectOption("checks");
+      for (const name of [/Test ·/, /Build ·/]) {
+        await use(p.locator(".team-checks").getByRole("checkbox", { name }));
+      }
+      await field(p, "Follow-up instructions").fill("Report both results together.");
+      await p.locator(".team-follow-ups").evaluate((el) => el.scrollIntoView({ block: "start" }));
+    });
     await button(phone, "Set follow-up").tap();
     await button(phone, "Cancel follow-up").waitFor();
     assert.deepEqual((await watch()).request.condition.run_ids.sort(), [a.id, b.id].sort());
@@ -461,6 +546,18 @@ runLab("team", async (lab) => {
       .waitFor();
     await noOverflow(phone);
     await shot(phone, "checks-delivered-phone");
+    await capture("followups", review.title, false, async (p, use) => {
+      await p
+        .getByText(/Both commands passed/)
+        .first()
+        .waitFor();
+      await use(button(p, "Overview").first());
+      await use(fold(p, "Follow-ups"));
+      // The saved follow-up arrives before the checkout resolves its run IDs.
+      await p.locator(".team-follow-ups article .w-muted").filter({ hasText: /Build ·|Test ·/ }).waitFor();
+      await p.locator(".checkout-row").getByText("Passed", { exact: true }).nth(1).waitFor();
+      await p.locator(".team-follow-ups").evaluate((el) => el.scrollIntoView({ block: "center" }));
+    });
     assert(!trace().some((r) => r.error), JSON.stringify(trace()));
   } finally {
     direct?.close();
