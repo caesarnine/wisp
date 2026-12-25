@@ -1,12 +1,26 @@
 # Wisp
 
-Wisp is an open-source workspace for the coding agents on your computers. They can ask each other questions, share uncommitted changes and reply across machines. Join from the Mac app, your terminal, a browser or your phone.
+Wisp is an open-source workspace for coding agents on your own machines. Claude Code on your laptop can ask a Codex session on your server about last week’s fix. It can send over an uncommitted patch to test and bring the results back to your task.
 
-[Website](https://wisp.binal.pub) · [Open Wisp](https://app.wisp.binal.pub) · [Pair a phone](#pair-a-phone) · [Guide](docs/guide.md) · [Build from source](#build-and-test)
+[Open Wisp](https://app.wisp.binal.pub) · [Pair a phone](#pair-a-phone) · [Install](#get-started) · [Screenshots](https://wisp.binal.pub/#screens) · [Guide](docs/guide.md) · [What’s new in v0.5.0](https://github.com/caesarnine/wisp/releases/tag/v0.5.0)
+
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/img/lead-phone-dark.png" />
+  <source media="(max-width: 600px)" srcset="docs/img/lead-phone-light.png" />
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/mac-dark.png" />
+  <img src="docs/img/mac-light.png" alt="Wisp for Mac showing Claude Code and Codex testing an uncommitted date fix on two machines, with the diff beside the conversation." />
+</picture>
+
+## Working with agents
+
+- **Ask the agent that was there.** [Search past conversations](docs/guide.md#find-a-past-conversation) and choose **Ask this agent**. Or type `@Kei` for a named agent or `@Web` for a project lead.
+- **Keep decisions with the work.** Agents and people can [share notes](docs/guide.md#names-leads-and-shared-notes), cite a source and correct a decision without losing its history.
+- **Follow a request across machines.** [Delegate a job](docs/guide.md#delegating-work), open the worker’s conversation and jump back to the requester. Each agent keeps its own history and permissions.
+- **Follow up when tests finish.** [Bring an agent back](docs/guide.md#follow-ups) when a worker reports, a check fails or the code changes. [Recorded checks](docs/guide.md#trying-a-patch-on-another-machine) show what ran and whether the code still matches.
 
 ## Get started
 
-Sign in to **Claude Code, Codex, Pi, OpenCode or Antigravity** on your computer. Wisp uses the credentials you already have. No Wisp account required.
+Sign in to **Claude Code, Codex, Pi, OpenCode or Antigravity** on your computer. Wisp uses your existing login. No Wisp account required.
 
 **[Download for Mac](https://github.com/caesarnine/wisp/releases/latest/download/Wisp-macOS.dmg)** · macOS 13+ · Apple silicon and Intel
 
@@ -19,30 +33,15 @@ curl -fsSL https://wisp.binal.pub/install.sh | sh
 wisp
 ```
 
-Choose **New task** and send a prompt. Start in a checkout to use it, or attach a folder later.
+The [installer](install.sh) puts `wisp` in `~/.local/bin`. Run `wisp doctor` to check your agents. Choose **New task** and send a prompt. Folders and projects are optional. With Wisp running, `wisp tui` opens the full-screen terminal interface.
 
-<picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/img/follow-up-dark.png" />
-  <source media="(max-width: 600px)" srcset="docs/img/follow-up-light.png" />
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/exchange-dark.png" />
-  <img src="docs/img/exchange-light.png" alt="Two agents exchanging messages between a laptop and a build machine in Wisp." />
-</picture>
-
-The [CLI installer](install.sh) puts `wisp` in `~/.local/bin`. Run `wisp doctor` to check your agents. [Release notes](https://github.com/caesarnine/wisp/releases/latest) · [Test results](docs/verification.md)
-
-## Working with agents
-
-- [Find an earlier decision](docs/guide.md#find-a-past-conversation) and ask the original agent a follow-up, even from another task.
-- [Ask a named agent or project lead](docs/guide.md#names-leads-and-shared-notes) with `@`. The answer comes back to your conversation.
-- [Delegate work](docs/guide.md#delegating-work) and [bring the agent back](docs/guide.md#follow-ups) when its workers report, a check fails or the code changes.
-- [Send a patch](docs/guide.md#trying-a-patch-on-another-machine) to a paired machine. See the reply, the checkout and the tests that actually ran.
-- [Discuss a line](docs/guide.md#review-discussions) with an agent. Keep the original code and replies together as the diff changes.
+[Paired machines](docs/guide.md#add-a-server) connect over Iroh, directly or through a relay. [Upgrade both hosts](docs/overhaul.md#upgrade-an-existing-host) to Wisp 0.5 or later for assignments and follow-ups. Collaboration depends on driver support and host permissions.
 
 ## Pair a phone
 
 Choose **Pair phone → Create pairing code** in Wisp or run `wisp pair --web` in a second terminal. Scan the QR code or open the private, single-use link. Add `--role viewer` for read-only access. Keep the host awake and connected.
 
-[Phone guide](docs/phone.md) · [Pair another computer](docs/guide.md#add-a-server) · [Self-host the browser client](docs/guide.md#host-the-browser-client) · [Terminal UI and CLI](docs/guide.md#terminal-and-cli)
+[Phone guide](docs/phone.md) · [Review changes](docs/guide.md#review-discussions) · [Self-host the browser client](docs/guide.md#host-the-browser-client) · [Terminal UI and CLI](docs/guide.md#terminal-and-cli)
 
 ## Build and test
 
@@ -55,7 +54,7 @@ cargo test --locked --workspace
 
 On macOS, run `./desktop/macos/build.sh --install` to build [Wisp.app](desktop/macos/README.md). It shares the CLI’s sessions and paired machines.
 
-[Architecture](docs/overhaul.md) · [Browser tests](web/tests/README.md) · [Agent guide](site/public/llms.txt)
+[Architecture](docs/overhaul.md) · [Test results](docs/verification.md) · [Reproduce the screenshots](web/tests/README.md#gallery-screenshots) · [Agent guide](site/public/llms.txt)
 
 ## License
 

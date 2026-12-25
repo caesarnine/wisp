@@ -94,6 +94,8 @@ Choosing a machine instead of a session starts a linked agent in scratch space w
 
 ### Delegating work
 
+Use Wisp 0.5 or later on both hosts for assignments, named leads, shared notes and follow-ups. [Upgrade each host](overhaul.md#upgrade-an-existing-host) when its work can pause. A newer browser alone cannot add these tools to an older daemon.
+
 Ask your agent to handle the work itself or involve others as needed. It can consult an earlier conversation, assign a job to an available agent or start one on a paired machine. An existing agent keeps its own task. A new agent normally joins yours. A role such as reviewer is a description you can give any agent.
 
 Use **Open worker** and **Open requester** on an assignment message to switch conversations. **Overview → Assignments** shows who asked, who took the work, the expected outcome and the latest report. Expand a job to see its exchange, review a pending decision or stop an eligible turn. Stop leaves edits and other agents alone.

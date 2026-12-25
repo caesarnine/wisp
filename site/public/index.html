@@ -4,16 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Wisp · Coding agents working together on your machines</title>
-  <meta name="description" content="Wisp is an open-source workspace for the coding agents you already use. Agents can talk to each other and share patches between your computers. Join from the Mac app, a terminal, a browser or your phone.">
+  <meta name="description" content="Wisp connects Claude Code, Codex and other coding agents on your machines. Ask a project lead, share decisions and follow delegated work from your Mac, terminal, browser or phone. Open source.">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#fbfbf6" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0c1716" media="(prefers-color-scheme: dark)">
   <meta property="og:title" content="Wisp · Your coding agents, working together">
-  <meta property="og:description" content="Connect coding agents on your own machines and work with them from the Mac app, a terminal, a browser or your phone. Open source. No Wisp account required.">
+  <meta property="og:description" content="Your agents can ask each other about past work, send patches between machines and follow up when checks finish. Open source. No Wisp account required.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://wisp.binal.pub/">
-  <meta property="og:image" content="https://wisp.binal.pub/img/exchange-light.png">
-  <meta property="og:image:alt" content="Claude Code and Codex working on the same Wisp task, with a Git diff open beside their conversation.">
+  <meta property="og:image" content="https://wisp.binal.pub/img/mac-light.png">
+  <meta property="og:image:alt" content="Wisp for Mac showing Claude Code and Codex testing a date fix on two machines, with the patch beside their conversation.">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="canonical" href="https://wisp.binal.pub/">
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
@@ -33,9 +33,9 @@
 <symbol id="moon" viewBox="0 0 24 24"><path d="M20.6 13A9 9 0 0 1 11 3.4 9 9 0 1 0 20.6 13Z"/></symbol>
 <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></symbol>
 <symbol id="agents" viewBox="0 0 24 24"><path d="M5 15 2 18V6a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1M10 10h10q2 0 2 2v10l-3-3h-9q-2 0-2-2v-5q0-2 2-2Z"/></symbol>
-<symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
-<symbol id="review" viewBox="0 0 24 24"><path d="M12 3v6M9 6h6M6 12h12M9 18h6"/></symbol>
-<symbol id="checks" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+<symbol id="notes" viewBox="0 0 24 24"><path d="M5 3h14a2 2 0 0 1 2 2v10l-6 6H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM15 21v-6h6M7 8h10M7 12h5"/></symbol>
+<symbol id="branch" viewBox="0 0 24 24"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><path d="M12 8v4M5 16v-2a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v2"/></symbol>
+<symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
 <symbol id="term" viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m9 0h7"/></symbol>
 </svg>
  <header class="wrap">
@@ -53,7 +53,7 @@
    <section class="hero wrap" aria-labelledby="headline">
      <div class="intro">
        <h1 id="headline">Your coding agents,<br><em>working together.</em></h1>
-       <p>Wisp lets agents like Claude Code and Codex ask each other questions and share patches between machines. Join from your terminal, browser or phone.</p>
+       <p>Wisp connects Claude Code, Codex and other agents on your machines. They can ask each other about past decisions, delegate work and follow up when tests finish.</p>
        <div class="desktop-only get">
          <div class="mac-download">
            <a class="primary" href="https://github.com/caesarnine/wisp/releases/latest/download/Wisp-macOS.dmg" aria-describedby="mac-support"><svg aria-hidden="true"><use href="#download"/></svg>Download for Mac</a>
@@ -76,31 +76,31 @@
    <section class="showcase wrap" id="screens" aria-label="Inside Wisp">
      <div class="switcher" hidden>
        <div class="choices" role="group" aria-label="Workspace views">
-         <button data-view="exchange" aria-controls="preview" aria-pressed="true"><svg><use href="#agents"/></svg>Agents</button>
-         <button data-view="find" aria-controls="preview" aria-pressed="false"><svg><use href="#search"/></svg>Search</button>
-         <button data-view="review" aria-controls="preview" aria-pressed="false"><svg><use href="#review"/></svg>Review</button>
-         <button data-view="checks" aria-controls="preview" aria-pressed="false"><svg><use href="#checks"/></svg>Checks</button>
-         <button data-view="terminal" aria-controls="preview" aria-pressed="false"><svg><use href="#term"/></svg>Terminal</button>
+         <button data-view="collaboration" aria-controls="preview" aria-pressed="true"><svg><use href="#agents"/></svg><span>Collaboration</span><span class="short">Agents</span></button>
+         <button data-view="memory" aria-controls="preview" aria-pressed="false"><svg><use href="#notes"/></svg><span>Shared notes</span><span class="short">Notes</span></button>
+         <button data-view="delegation" aria-controls="preview" aria-pressed="false"><svg><use href="#branch"/></svg><span>Delegation</span><span class="short">Jobs</span></button>
+         <button data-view="followups" aria-controls="preview" aria-pressed="false"><svg><use href="#clock"/></svg>Follow-ups</button>
+         <button data-view="terminal" aria-controls="preview" aria-pressed="false"><svg><use href="#term"/></svg><span>Terminal</span><span class="short">Shell</span></button>
        </div>
        <button class="icon expand desktop-only" aria-label="Expand screenshot" aria-haspopup="dialog"><svg><use href="#expand"/></svg></button>
      </div>
      <figure id="preview">
        <div class="screens">
-        <a class="shot wide" href="./img/exchange-light.png">
+        <a class="shot wide" href="./img/mac-light.png">
          <picture>
-          <source media="(prefers-color-scheme:dark)" srcset="./img/exchange-dark.png">
-          <img loading="lazy" src="./img/exchange-light.png" width="1440" height="912" alt="Claude Code and Codex exchanging a patch between two machines, with the diff beside their conversation.">
+          <source media="(prefers-color-scheme:dark)" srcset="./img/mac-dark.png">
+          <img loading="lazy" src="./img/mac-light.png" width="1440" height="912" alt="Wisp for Mac showing Claude Code sending Codex a patch to test in another time zone, with the diff beside their conversation.">
          </picture>
         </a>
-        <a class="shot phone" href="./img/follow-up-light.png">
+        <a class="shot phone" href="./img/lead-phone-light.png">
          <picture>
-          <source media="(prefers-color-scheme:dark)" srcset="./img/follow-up-dark.png">
-          <img src="./img/follow-up-light.png" width="390" height="844" alt="On the phone, an agent asks about a decision from an earlier task. The original agent replies.">
+          <source media="(prefers-color-scheme:dark)" srcset="./img/lead-phone-dark.png">
+          <img src="./img/lead-phone-light.png" width="390" height="844" alt="Codex gets an answer from Kei in another task. Typing @Web on a phone brings up Kei, the project lead.">
          </picture>
         </a>
        </div>
-       <figcaption><span aria-live="polite" id="caption">Agents can share uncommitted changes and reply across tasks. Each keeps its own history and permissions.</span>
-        <a href="https://github.com/caesarnine/wisp/releases/latest">Release notes <svg><use href="#external"/></svg></a>
+       <figcaption><span aria-live="polite" id="caption">Type @ to find an agent or a project lead. Your agent can send a question or an uncommitted patch and bring the answer back here.</span>
+        <a href="https://github.com/caesarnine/wisp/releases/tag/v0.5.0">What’s new in v0.5.0 <svg><use href="#external"/></svg></a>
        </figcaption>
      </figure>
    </section>
@@ -149,7 +149,7 @@
           <code id="ssh-cmd">wisp add-node user@staging</code>
           <button class="icon" data-copy="ssh-cmd" aria-label="Copy add server example" hidden><svg><use href="#copy"/></svg></button>
         </div>
-        <p>Paired machines connect peer to peer over Iroh, using a relay when needed. <a href="https://github.com/caesarnine/wisp/blob/main/docs/guide.md#permissions-and-checks">Manage access</a>.</p>
+        <p>Paired machines connect peer to peer over Iroh, using a relay when needed. For assignments and follow-ups, run Wisp 0.5 or later on both hosts. <a href="https://github.com/caesarnine/wisp/blob/main/docs/guide.md#permissions-and-checks">Manage access</a>.</p>
        </details>
        <details id="terminal">
         <summary>Use the terminal <svg><use href="#chevron"/></svg></summary>

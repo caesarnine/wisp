@@ -198,6 +198,7 @@ code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; fo
   color: var(--accent);
   font-weight: 660;
 }
+.choices .short { display: none }
 .screens {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, .293fr);
@@ -220,7 +221,7 @@ figcaption {
   font-size: .94rem;
   text-wrap: pretty;
 }
-figcaption a { color: inherit; font-size: .86rem; white-space: nowrap }
+figcaption a { color: inherit; font-size: .86rem; text-wrap: balance }
 .setup {
   display: grid;
   grid-template-columns: 40% minmax(0, 1fr);
@@ -332,7 +333,7 @@ dialog::backdrop { background: #050f10ee }
   :root { --gutter: 4vw }
   .hero { grid-template-columns: 53% 47% }
   .drawing { width: 104%; max-width: 104% }
-  .choices button { padding-inline: .55rem }
+  .choices button { padding-inline: .45rem; gap: .35rem; font-size: .9rem }
   .setup { grid-template-columns: 36% minmax(0, 1fr) }
   .desktop-only { display: none }
   .switcher .desktop-only { display: inline-grid }
@@ -357,13 +358,15 @@ dialog::backdrop { background: #050f10ee }
   .showcase { max-width: 28rem }
   .switcher { margin: 0 -.35rem 1rem }
   .choices { width: 100%; gap: 0 }
+  .choices span:not(.short) { display: none }
+  .choices .short { display: inline }
   .choices button {
     flex: 1 0 0;
     flex-direction: column;
     gap: .2rem;
     font-size: clamp(.76rem, 3.2vw, .88rem);
     padding: .5rem .1rem;
-    min-width: min-content;
+    min-width: max-content;
     min-height: 3.4rem;
   }
   .screens { display: block }

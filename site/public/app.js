@@ -40,42 +40,66 @@
   const phone = $(".shot.phone");
   const caption = $("#caption");
   const views = {
-    exchange: {
-      desktop: ["exchange", wide.querySelector("img").alt],
-      phone: ["follow-up", phone.querySelector("img").alt],
+    collaboration: {
+      desktop: ["mac", wide.querySelector("img").alt],
+      phone: ["lead-phone", phone.querySelector("img").alt],
       caption: caption.textContent,
     },
-    find: {
-      desktop: ["find", "Search results showing matching messages, the original agents and their machines."],
-      phone: ["ask", "Ask the original agent a question and choose whether to include the earlier message."],
-      caption: "Search conversations by what you remember. Open the exact message or ask that agent a follow-up.",
-    },
-    review: {
-      desktop: ["review", "A discussion attached to a range of changed lines, with the agent’s proposed fix."],
-      phone: ["review-phone", "A reply to a line comment in the phone’s full-screen diff."],
-      caption:
-        "Discuss a line with an agent. The code you commented on stays with the thread as the file changes.",
-    },
-    checks: {
-      desktop: ["desktop", "The task overview shows the agents, checkouts and test results for a billing change."],
-      phone: [
-        "billing-stale",
-        "The API test still passes. Two checks that used the changed pricing code need another run.",
+    memory: {
+      desktop: [
+        "memory",
+        "A keyboard reviewer’s observation and its correction beside the conversation that led to it.",
       ],
-      caption: "See what ran and where. When the code changes, Wisp marks the affected checks stale.",
+      phone: [
+        "memory-phone",
+        "Two revisions of a shared note with the original author, source and reason for the correction.",
+      ],
+      caption:
+        "Keep decisions with a task, project or agent. Correct a shared note without losing the original wording or its source.",
+    },
+    delegation: {
+      desktop: [
+        "reviewers",
+        "A project lead’s accessibility review and the nested contrast check that blocked it on another machine.",
+      ],
+      phone: [
+        "reviewers-phone",
+        "A blocked report comes back to the lead with a link to open the worker’s conversation.",
+      ],
+      caption:
+        "Follow a review from the lead to the agent doing the work. Open either conversation to see what’s blocked.",
+    },
+    followups: {
+      desktop: [
+        "followups",
+        "One follow-up delivered to Codex with the results of both Test and Build on studio.",
+      ],
+      phone: [
+        "followups-phone",
+        "Selecting two running checks and asking the agent to report the results together.",
+      ],
+      caption:
+        "Ask an agent to return when checks finish or a worker needs help. The host keeps watch after you close the browser.",
     },
     terminal: {
-      desktop: ["tui", "The full-screen terminal interface for managing Wisp agents."],
-      phone: ["shell", "A live shell on the paired computer, with extra keys for use on a phone."],
-      caption: "Work with agents in your terminal. On a phone, reconnect to a shell running on your own machine.",
+      desktop: [
+        "terminal",
+        "A desktop terminal reattached to the shell used on the phone, showing a Git diff and a passing test.",
+      ],
+      phone: [
+        "terminal-phone",
+        "The host shell on a phone with the renewal test result, arrow keys, Control and Escape.",
+      ],
+      caption:
+        "Start a shell on your phone and reopen it on your Mac. The process and scrollback stay on the host.",
     },
   };
-  let active = views.exchange;
+  let active = views.collaboration;
   const system = matchMedia("(prefers-color-scheme: dark)");
   const theme = $(".theme");
   const root = document.documentElement;
   function render(link, [name, alt], dark) {
-    const suffix = dark ? "-dark" : name.startsWith("billing-") ? "" : "-light";
+    const suffix = dark ? "-dark" : "-light";
     const src = "./img/" + name + suffix + ".png";
     const img = link.querySelector("img");
     link.href = src;

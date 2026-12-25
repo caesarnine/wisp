@@ -125,9 +125,11 @@ runLab("site", async ({ browser, shot }) => {
         await pic.evaluate((img) => img.decode());
       };
       const isDark = theme === "dark";
-      const billing = "billing-stale" + (isDark ? "-dark" : "");
-      await displayed(mobile, "follow-up-" + theme);
-      if (!single) await displayed(desktop, "exchange-" + theme);
+      const agents = single ? "Agents" : "Collaboration";
+      const jobs = single ? "Jobs" : "Delegation";
+      const terminal = single ? "Shell" : "Terminal";
+      await displayed(mobile, "lead-phone-" + theme);
+      if (!single) await displayed(desktop, "mac-" + theme);
       assert.equal(await desktop.isVisible(), !single);
       const fold = (await main.boundingBox()).y;
       const words = await p.evaluate(() => document.body.innerText.trim().split(/\s+/).length);
@@ -146,9 +148,27 @@ runLab("site", async ({ browser, shot }) => {
       assert.equal(await p.locator(".choices [aria-pressed=true]").count(), 1);
       const tabs = await p.locator("[data-view]").evaluateAll((items) => items.map((b) => b.offsetTop));
       assert.equal(new Set(tabs).size, 1, "View controls wrapped at " + width);
+      assert(
+        await p
+          .locator("[data-view]")
+          .evaluateAll((buttons) =>
+            buttons.every((b) => b.getBoundingClientRect().height >= 44 && b.scrollWidth <= b.clientWidth + 1)
+          ),
+        "Screenshot controls must fit at " + width
+      );
+      assert.equal(
+        await p.locator('meta[property="og:image"]').getAttribute("content"),
+        "https://wisp.binal.pub/img/mac-light.png"
+      );
+      assert.equal(
+        await p.locator("figcaption a").getAttribute("href"),
+        "https://github.com/caesarnine/wisp/releases/tag/v" + require("../package.json").version
+      );
       await noOverflow(p);
       await shot(p, "home-" + width);
       if (width === 1440 || width === 390) {
+        await p.locator("#screens").evaluate((el) => el.scrollIntoView());
+        await shot(p, "gallery-" + width);
         if (!phone) {
           await touch(mac.locator("summary"));
           await touch(p.locator('.get a[href="#mac"]'));
@@ -200,11 +220,11 @@ runLab("site", async ({ browser, shot }) => {
       await p.locator("#screens").evaluate((el) => el.scrollIntoView());
       const gallery = p.locator(".choices");
       for (const [name, desk, small] of [
-        ["Search", "find-" + theme, "ask-" + theme],
-        ["Review", "review-" + theme, "review-phone-" + theme],
-        ["Checks", "desktop-" + theme, billing],
-        ["Terminal", "tui-" + theme, "shell-" + theme],
-        ["Agents", "exchange-" + theme, "follow-up-" + theme],
+        [single ? "Notes" : "Shared notes", "memory-" + theme, "memory-phone-" + theme],
+        [jobs, "reviewers-" + theme, "reviewers-phone-" + theme],
+        ["Follow-ups", "followups-" + theme, "followups-phone-" + theme],
+        [terminal, "terminal-" + theme, "terminal-phone-" + theme],
+        [agents, "mac-" + theme, "lead-phone-" + theme],
       ]) {
         await touch(button(gallery, name));
         assert.equal(await gallery.locator('[aria-pressed="true"]').count(), 1);
@@ -212,15 +232,15 @@ runLab("site", async ({ browser, shot }) => {
         if (!single) await displayed(desktop, desk);
         await displayed(mobile, small);
         assert((await p.locator("#caption").textContent()).length > 15);
-        if ((width === 390 || width === 1440) && name !== "Agents") await shot(p, name + "-" + width);
+        if ((width === 390 || width === 1440) && name !== agents) await shot(p, name + "-" + width);
       }
-      await button(gallery, "Agents").press("End");
-      await displayed(mobile, "shell-" + theme);
-      await button(gallery, "Terminal").press("ArrowRight");
-      await displayed(mobile, "follow-up-" + theme);
+      await button(gallery, agents).press("End");
+      await displayed(mobile, "terminal-phone-" + theme);
+      await button(gallery, terminal).press("ArrowRight");
+      await displayed(mobile, "lead-phone-" + theme);
       const view = p.locator("#viewer[open]");
       await touch(mobile);
-      await displayed(view, "follow-up-" + theme);
+      await displayed(view, "lead-phone-" + theme);
       const zoom = button(p, "Zoom screenshot");
       await zoom.press("Enter");
       assert.equal(await zoom.getAttribute("aria-pressed"), "true");
@@ -228,7 +248,7 @@ runLab("site", async ({ browser, shot }) => {
       await p.locator("dialog").waitFor({ state: "hidden" });
       if (!single) {
         await touch(button(p, "Expand screenshot"));
-        await displayed(view, "exchange-" + theme);
+        await displayed(view, "mac-" + theme);
         assert.equal(await zoom.getAttribute("aria-pressed"), "false");
         await touch(button(p, "Close screenshot"));
       }
@@ -236,10 +256,10 @@ runLab("site", async ({ browser, shot }) => {
       const toggle = button(p, "Toggle dark mode");
       await touch(toggle);
       const opposite = isDark ? "light" : "dark";
-      await displayed(main, (single ? "follow-up-" : "exchange-") + opposite);
+      await displayed(main, (single ? "lead-phone-" : "mac-") + opposite);
       assert.equal(await p.evaluate(() => getComputedStyle(document.documentElement).colorScheme), opposite);
       await touch(toggle);
-      await displayed(main, (single ? "follow-up-" : "exchange-") + theme);
+      await displayed(main, (single ? "lead-phone-" : "mac-") + theme);
       assert.deepEqual(
         await p.evaluate(() =>
           Array.from(document.querySelectorAll('a[href^="#"]'))
@@ -258,7 +278,7 @@ runLab("site", async ({ browser, shot }) => {
       for (const scale of ["130%", "200%"]) {
         await p.evaluate((size) => (document.documentElement.style.fontSize = size), scale);
         await noOverflow(p);
-        await button(gallery, "Review").press("Enter");
+        await button(gallery, jobs).press("Enter");
         await noOverflow(p);
       }
       if (width === 1280) {
@@ -266,8 +286,8 @@ runLab("site", async ({ browser, shot }) => {
         await p.setViewportSize({ width: 390, height: 844 });
         await noOverflow(p);
         assert.equal(await desktop.isVisible(), false);
-        await displayed(mobile, "review-phone-" + theme);
-        assert.equal(await button(gallery, "Review").getAttribute("aria-pressed"), "true");
+        await displayed(mobile, "reviewers-phone-" + theme);
+        assert.equal(await button(gallery, "Jobs").getAttribute("aria-pressed"), "true");
       }
       await p.close();
     }
@@ -303,9 +323,9 @@ runLab("site", async ({ browser, shot }) => {
       const file = require("node:url").pathToFileURL(resolve(site, "index.html")).href;
       await filePage.goto(file + "#pair");
       assert(await filePage.locator("#pair[open] #pair-cmd").isVisible());
-      await filePage.locator("[data-view=review]").tap();
+      await filePage.locator("[data-view=delegation]").tap();
       await filePage.locator(".shot.phone img").evaluate((img) => img.decode());
-      assert.match(await filePage.locator(".shot.phone img").getAttribute("src"), /review-phone/);
+      assert.match(await filePage.locator(".shot.phone img").getAttribute("src"), /reviewers-phone/);
       await filePage.close();
     }
     assert.deepEqual(errors, []);

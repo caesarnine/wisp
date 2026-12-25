@@ -1,5 +1,23 @@
 # Wisp verification
 
+## v0.5.0 · Coordination and follow-ups
+
+The [gallery fixtures](../web/tests/README.md#gallery-screenshots) use two local Wisp hosts, real Git worktrees, shell commands and the agent drivers’ MCP bridges. Claude Code and Codex responses are scripted. The [Mac window](img/mac-light.png) is AppKit with WKWebView. Phone screenshots use browser emulation.
+
+| Exercise | Observed result |
+| --- | --- |
+| [Address a project lead](img/lead-phone-light.png) | `@Web` reached Kei in an earlier task. The answer returned to the sender. Both task IDs stayed distinct. |
+| [Correct a shared note](img/memory-phone-light.png) | Both revisions retained their authors and source. A second edit from a stale client kept its draft for review. |
+| [Delegate across hosts](img/reviewers-light.png) | The reviewer delegated a contrast check. A blocked report returned through the reviewer to the lead. Opening the worker and returning to the requester preserved the task. |
+| [Wait for two checks](img/followups-light.png) | Finishing the first command triggered no turn. The second completed one follow-up containing both results. |
+| [Reattach a shell](img/terminal-light.png) | The phone ran the date regression test. The desktop reattached to the same terminal and recovered its output. |
+
+The installed Pi 0.55.3 CLI also made three tool calls with a scripted loopback model. It wrote and tested a file while the browser was closed, resumed its native session after a host restart and ran the file again after a move. The draft followed the session. [Reproduce the Pi test](../web/tests/README.md#installed-agent)
+
+The Mac tests use isolated WebKit storage and a temporary host. A cold-start test discards the first search shortcut before it reaches the app and checks that Dock search still opens. The browser regression test delays the team controls until the phone’s inbox is open and verifies the permission controls stay inside the visible panel.
+
+## v0.4.0 · Original overhaul
+
 21–22 December 2026 · Local builds for Wisp v0.4.0 compared with Wisp v0.3.0 at `4a243ec`. Both were built from source. The two hosts and all delivery fixtures ran locally. The environment used macOS 26.5.1, Rust 1.100.1, Node 24.13.0 and Git 2.39.2.
 
 [How to reproduce the runs](../web/tests/README.md) · [Architecture and upgrades](overhaul.md) · [Phone walkthrough](phone.md) · [Measurement samples](evidence/benchmark.json) · [Initial run](evidence/results.json) · [Collaboration and website results](evidence/collaboration.json)
