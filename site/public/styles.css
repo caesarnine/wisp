@@ -222,6 +222,8 @@ figcaption {
   text-wrap: pretty;
 }
 figcaption a { color: inherit; font-size: .86rem; text-wrap: balance }
+.preview-links { display: flex; flex-wrap: wrap; gap: 0 1.25rem; align-items: center }
+.preview-links a:first-child { color: var(--accent); font-weight: 550 }
 .workflow {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

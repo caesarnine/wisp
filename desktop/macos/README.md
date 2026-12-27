@@ -33,7 +33,7 @@ Use macOS 13 or newer, Apple’s Command Line Tools and the Rust toolchain for W
 open "$HOME/Applications/Wisp.app"
 ```
 
-The script builds a local, ad-hoc signed app for this Mac. To reuse a Wisp executable built from this checkout, run `WISP_BIN="$(command -v wisp)" ./desktop/macos/build.sh --install`. Omit `--install` to leave the bundle in `desktop/macos/.build`. An older binary can share the version number while embedding an earlier client. Use matching sources for the host and the [Manager interface](../../docs/guide.md#create-your-first-manager).
+The script builds a local, ad-hoc signed app for this Mac. To reuse a Wisp executable built from this checkout, run `WISP_BIN="$(command -v wisp)" ./desktop/macos/build.sh --install`. Omit `--install` to leave the bundle in `desktop/macos/.build`. An older binary can share the version number while embedding an earlier client. Use matching sources for the host and the [Manager interface](../../docs/evidence/management/mac-manager.png).
 
 ## How it connects
 

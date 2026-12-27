@@ -12,6 +12,8 @@ This guide covers [Wisp’s Managers build](https://github.com/caesarnine/wisp/r
 4. Pick an installed agent and [choose the model](#choose-a-model-and-approval-mode). **Avatar, instructions & access** holds standing instructions and delegation limits. Choose **Create Manager**. An environment can run setup now, before any prompt.
 5. Send a first instruction, such as “Check the invoice calculation and show me how to reproduce the rounding discrepancy.” Use **Overview** to follow questions and assignments. Open **Direct work** to inspect another agent, ask a question or assign an objective.
 
+![A Manager’s conversation, the nested workers handling a release review and the original question](img/manager-overview.png)
+
 **Overview → New conversation** keeps the Manager’s name, instructions, knowledge and outstanding work. Leave the handoff selected to bring a short result, objective, decisions and next steps into the next conversation. The old turn, messages, draft and pending permissions stay in the original chat. For a different provider, choose a one-off workspace or an environment for that provider. A saved environment prepares its folders again. Review any revised environment before selecting it.
 
 ## Make a daily pass
@@ -176,7 +178,7 @@ Agents can talk to existing sessions on another machine or in a different task. 
 
 ### Pick the recipient yourself
 
-Type `@` at the start of a message and choose a session under the right machine. Send from **Me** for a personal prompt or from the current agent for a [reply to this conversation](img/follow-up-light.png). The unsent message and recipient follow the session between devices on current hosts. Sharing changes needs a separate confirmation.
+Type `@` at the start of a message and choose a session under the right machine. Send from **Me** for a personal prompt or from the current agent for a [reply to this conversation](img/lead-phone-light.png). The unsent message and recipient follow the session between devices on current hosts. Sharing changes needs a separate confirmation.
 
 Choosing a machine opens the settings for a new linked worker in scratch space. Confirm the machine, driver, model, effort and approvals before sending. If confirmation of the launch is lost, check the existing request before starting another worker. Use **Hand off work** to choose a checkout.
 

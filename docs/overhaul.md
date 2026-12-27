@@ -1,6 +1,6 @@
 # Wisp architecture and upgrades
 
-[Try the Manager workflow](guide.md#create-your-first-manager) · [Upgrade a host](#upgrade-an-existing-host) · [Verification and measurements](evidence/management/README.md)
+[Try the Manager workflow](guide.md#create-your-first-manager) · [Upgrade a host](#upgrade-an-existing-host) · [Verification and screenshots](evidence/management/README.md)
 
 ## Managers across machines
 

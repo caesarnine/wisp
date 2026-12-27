@@ -22,3 +22,22 @@ if (existsSync(docsImgDir)) {
   }
   console.log(`Synced ${pngs.length} screenshot(s) from ../docs/img -> public/img`);
 }
+
+// This directory also holds test records. Publish only the reviewed walkthrough images.
+const walkthrough = resolve(here, "../docs/evidence/management");
+if (existsSync(walkthrough)) {
+  const approved = [
+    "assignment-notes", "draft-pr", "environment-recipe", "first-manager",
+    "follow-up-restored", "google-live", "grant-review", "home-320", "mac-manager",
+    "manager-provider-switch", "nested-workspace", "partial-briefing", "phone-assignment-notes",
+    "phone-checks", "phone-nested-report", "phone-nested-tree", "phone-nested-worker",
+    "pi-away", "review-report",
+  ];
+  mkdirSync(publicImgDir, { recursive: true });
+  for (const name of approved) {
+    const file = name + ".png";
+    if (existsSync(resolve(docsImgDir, file))) throw new Error("Duplicate screenshot " + file);
+    copyFileSync(resolve(walkthrough, file), resolve(publicImgDir, file));
+  }
+  console.log(`Synced ${approved.length} walkthrough screenshots -> public/img`);
+}

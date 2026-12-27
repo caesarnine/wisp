@@ -41,8 +41,8 @@
   const caption = $("#caption");
   const views = {
     collaboration: {
-      desktop: ["mac", wide.querySelector("img").alt],
-      phone: ["lead-phone", phone.querySelector("img").alt],
+      desktop: ["home", wide.querySelector("img").alt],
+      phone: ["home-phone", phone.querySelector("img").alt],
       caption: caption.textContent,
     },
     memory: {
@@ -100,7 +100,10 @@
   const root = document.documentElement;
   function render(link, [name, alt], dark) {
     const suffix = dark ? "-dark" : "-light";
-    const src = "./img/" + name + suffix + ".png";
+    // Returning visitors may still have the preview gallery cached for a day.
+    // Home has new filenames, so keep its URLs identical to the HTML.
+    const version = active === views.collaboration ? "" : "?v=managers.1";
+    const src = "./img/" + name + suffix + ".png" + version;
     const img = link.querySelector("img");
     link.href = src;
     img.alt = alt;

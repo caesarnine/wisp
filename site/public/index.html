@@ -12,8 +12,8 @@
   <meta property="og:description" content="See what changed across projects, answer a blocked worker from your phone and pick up the same conversation on your Mac. Open source. No Wisp account required.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://wisp.binal.pub/">
-  <meta property="og:image" content="https://wisp.binal.pub/img/mac-light.png">
-  <meta property="og:image:alt" content="Wisp for Mac showing Claude Code and Codex testing a date fix on two machines, with the patch beside their conversation.">
+  <meta property="og:image" content="https://wisp.binal.pub/img/home-light.png">
+  <meta property="og:image:alt" content="Wisp Home showing project Managers, two decisions and two reviews across three machines.">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="canonical" href="https://wisp.binal.pub/">
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
@@ -76,7 +76,7 @@
    <section class="showcase wrap" id="screens" aria-label="Inside Wisp">
      <div class="switcher" hidden>
        <div class="choices" role="group" aria-label="Workspace views">
-         <button data-view="collaboration" aria-controls="preview" aria-pressed="true"><svg><use href="#agents"/></svg><span>Collaboration</span><span class="short">Agents</span></button>
+         <button data-view="collaboration" aria-controls="preview" aria-pressed="true"><svg><use href="#agents"/></svg><span>Home</span><span class="short">Home</span></button>
          <button data-view="memory" aria-controls="preview" aria-pressed="false"><svg><use href="#notes"/></svg><span>Shared notes</span><span class="short">Notes</span></button>
          <button data-view="delegation" aria-controls="preview" aria-pressed="false"><svg><use href="#branch"/></svg><span>Delegation</span><span class="short">Jobs</span></button>
          <button data-view="followups" aria-controls="preview" aria-pressed="false"><svg><use href="#clock"/></svg>Follow-ups</button>
@@ -86,21 +86,24 @@
      </div>
      <figure id="preview">
        <div class="screens">
-        <a class="shot wide" href="./img/mac-light.png">
+        <a class="shot wide" href="./img/home-light.png">
          <picture>
-          <source media="(prefers-color-scheme:dark)" srcset="./img/mac-dark.png">
-          <img loading="lazy" src="./img/mac-light.png" width="1440" height="912" alt="Wisp for Mac showing Claude Code sending Codex a patch to test in another time zone, with the diff beside their conversation.">
+          <source media="(prefers-color-scheme:dark)" srcset="./img/home-dark.png">
+          <img loading="lazy" src="./img/home-light.png" width="1440" height="900" alt="Home shows six Managers, two open decisions and two reviews across three connected machines.">
          </picture>
         </a>
-        <a class="shot phone" href="./img/lead-phone-light.png">
+        <a class="shot phone" href="./img/home-phone-light.png">
          <picture>
-          <source media="(prefers-color-scheme:dark)" srcset="./img/lead-phone-dark.png">
-          <img src="./img/lead-phone-light.png" width="390" height="844" alt="Codex gets an answer from Kei in another task. Typing @Web on a phone brings up Kei, the project lead.">
+          <source media="(prefers-color-scheme:dark)" srcset="./img/home-phone-dark.png">
+          <img src="./img/home-phone-light.png" width="390" height="844" alt="Home on a phone with two questions, suggested replies and a message box for Atlas.">
          </picture>
         </a>
        </div>
-       <figcaption><span><strong>From the v0.5.0 preview</strong> · <span aria-live="polite" id="caption">Type @ to find an agent or a project lead. Your agent can send a question or an uncommitted patch and bring the answer back here.</span></span>
-        <a href="https://github.com/caesarnine/wisp/releases/tag/v0.5.0+managers.1">What’s new in the Managers build <svg><use href="#external"/></svg></a>
+       <figcaption><span aria-live="polite" id="caption">On Home, ask your personal Manager for a briefing or answer a worker in one tap.</span>
+        <span class="preview-links">
+          <a href="./screenshots/">Browse all 63 screenshots</a>
+          <a href="https://github.com/caesarnine/wisp/releases/tag/v0.5.0+managers.1">Release notes <svg><use href="#external"/></svg></a>
+        </span>
        </figcaption>
      </figure>
    </section>

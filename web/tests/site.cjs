@@ -47,7 +47,7 @@ runLab("site", async ({ browser, shot }) => {
       else response.end(fixture);
       return;
     }
-    const file = resolve(site, "." + (path === "/" ? "/index.html" : path));
+    const file = resolve(site, "." + (path.endsWith("/") ? path + "index.html" : path));
     if (!file.startsWith(site + "/") || !fs.existsSync(file) || !fs.statSync(file).isFile())
       return response.writeHead(404).end();
     response.writeHead(200, { "Content-Type": mime[extname(file)] || "application/octet-stream" });
@@ -129,7 +129,7 @@ runLab("site", async ({ browser, shot }) => {
       const single = width <= 736;
       const main = single ? mobile : desktop;
       const displayed = async (target, name) => {
-        const src = url + "/img/" + name + ".png";
+        const src = url + "/img/" + name + ".png" + (name.startsWith("home-") ? "" : "?v=managers.1");
         const pic = target.locator("img");
         if (await target.evaluate((el) => el.tagName === "A")) {
           assert.equal(await target.evaluate((el) => el.href), src);
@@ -147,11 +147,11 @@ runLab("site", async ({ browser, shot }) => {
         await pic.evaluate((img) => img.decode());
       };
       const isDark = theme === "dark";
-      const agents = single ? "Agents" : "Collaboration";
+      const agents = "Home";
       const jobs = single ? "Jobs" : "Delegation";
       const terminal = single ? "Shell" : "Terminal";
-      await displayed(mobile, "lead-phone-" + theme);
-      if (!single) await displayed(desktop, "mac-" + theme);
+      await displayed(mobile, "home-phone-" + theme);
+      if (!single) await displayed(desktop, "home-" + theme);
       assert.equal(await desktop.isVisible(), !single);
       const fold = (await main.boundingBox()).y;
       const words = await p.evaluate(() => document.body.innerText.trim().split(/\s+/).length);
@@ -180,13 +180,14 @@ runLab("site", async ({ browser, shot }) => {
       );
       assert.equal(
         await p.locator('meta[property="og:image"]').getAttribute("content"),
-        "https://wisp.binal.pub/img/mac-light.png"
+        "https://wisp.binal.pub/img/home-light.png"
       );
-      assert.match(await p.locator("figcaption").innerText(), /From the v0\.5\.0 preview/);
       assert.equal(
-        await p.locator("figcaption a").getAttribute("href"),
+        await p.locator('figcaption a[href*="/releases/tag/"]').getAttribute("href"),
         "https://github.com/caesarnine/wisp/releases/tag/" + releaseTag
       );
+      const allScreens = p.getByRole("link", { name: "Browse all 63 screenshots" });
+      assert.equal(await allScreens.getAttribute("href"), "./screenshots/");
       await noOverflow(p);
       await shot(p, "home-" + width);
       if (width === 1440 || width === 390) {
@@ -249,7 +250,7 @@ runLab("site", async ({ browser, shot }) => {
         [jobs, "reviewers-" + theme, "reviewers-phone-" + theme],
         ["Follow-ups", "followups-" + theme, "followups-phone-" + theme],
         [terminal, "terminal-" + theme, "terminal-phone-" + theme],
-        [agents, "mac-" + theme, "lead-phone-" + theme],
+        [agents, "home-" + theme, "home-phone-" + theme],
       ]) {
         await touch(button(gallery, name));
         assert.equal(await gallery.locator('[aria-pressed="true"]').count(), 1);
@@ -262,10 +263,10 @@ runLab("site", async ({ browser, shot }) => {
       await button(gallery, agents).press("End");
       await displayed(mobile, "terminal-phone-" + theme);
       await button(gallery, terminal).press("ArrowRight");
-      await displayed(mobile, "lead-phone-" + theme);
+      await displayed(mobile, "home-phone-" + theme);
       const view = p.locator("#viewer[open]");
       await touch(mobile);
-      await displayed(view, "lead-phone-" + theme);
+      await displayed(view, "home-phone-" + theme);
       const zoom = button(p, "Zoom screenshot");
       await zoom.press("Enter");
       assert.equal(await zoom.getAttribute("aria-pressed"), "true");
@@ -273,7 +274,7 @@ runLab("site", async ({ browser, shot }) => {
       await p.locator("dialog").waitFor({ state: "hidden" });
       if (!single) {
         await touch(button(p, "Expand screenshot"));
-        await displayed(view, "mac-" + theme);
+        await displayed(view, "home-" + theme);
         assert.equal(await zoom.getAttribute("aria-pressed"), "false");
         await touch(button(p, "Close screenshot"));
       }
@@ -281,10 +282,10 @@ runLab("site", async ({ browser, shot }) => {
       const toggle = button(p, "Toggle dark mode");
       await touch(toggle);
       const opposite = isDark ? "light" : "dark";
-      await displayed(main, (single ? "lead-phone-" : "mac-") + opposite);
+      await displayed(main, (single ? "home-phone-" : "home-") + opposite);
       assert.equal(await p.evaluate(() => getComputedStyle(document.documentElement).colorScheme), opposite);
       await touch(toggle);
-      await displayed(main, (single ? "lead-phone-" : "mac-") + theme);
+      await displayed(main, (single ? "home-phone-" : "home-") + theme);
       assert.deepEqual(
         await p.evaluate(() =>
           Array.from(document.querySelectorAll('a[href^="#"]'))
@@ -314,6 +315,55 @@ runLab("site", async ({ browser, shot }) => {
         await displayed(mobile, "reviewers-phone-" + theme);
         assert.equal(await button(gallery, "Jobs").getAttribute("aria-pressed"), "true");
       }
+      if ([320, 390, 844, 1440].includes(width)) {
+        await p.evaluate(() => document.documentElement.style.removeProperty("font-size"));
+        await touch(allScreens);
+        await p.waitForURL(url + "/screenshots/");
+        await p.evaluate(() => document.fonts.ready);
+        const cards = p.locator(".grid a");
+        const originals = await cards.evaluateAll((links) =>
+          links.map((a) => {
+            const img = a.querySelector("img");
+            if (a.href !== img.src || !img.width || !img.height || !img.alt) throw Error(a.href);
+            return a.href;
+          })
+        );
+        assert.equal(originals.length, 63);
+        assert.equal(new Set(originals).size, 63);
+        if (width === 1440) {
+          for (const href of originals) {
+            const file = new URL(href).pathname.split("/").pop();
+            const product = resolve(__dirname, "../../docs/img", file);
+            const evidence = resolve(__dirname, "../../docs/evidence/management", file);
+            const source = fs.existsSync(product) ? product : evidence;
+            assert.deepEqual(fs.readFileSync(resolve(site, "img", file)), fs.readFileSync(source), file);
+          }
+        }
+        await noOverflow(p);
+        await shot(p, "screenshots-" + width, { audit: true });
+        const viewer = p.getByRole("dialog");
+        await touch(cards.first());
+        await viewer.locator("img").evaluate((img) => img.decode());
+        assert.equal(await viewer.locator("#original").getAttribute("href"), originals[0]);
+        await noOverflow(p);
+        await shot(p, "viewer-" + width, { audit: true });
+        await p.keyboard.press("ArrowLeft");
+        assert.equal(await viewer.locator("#original").getAttribute("href"), originals.at(-1));
+        await touch(button(viewer, "Next screenshot"));
+        assert.equal(await viewer.locator("#position").innerText(), "1 / 63");
+        await p.keyboard.press("Escape");
+        await viewer.waitFor({ state: "hidden" });
+        if (!phone) assert(await cards.first().evaluate((a) => document.activeElement === a));
+        await touch(p.locator('.jump a[href="#phone"]'));
+        await p.waitForURL(url + "/screenshots/#phone");
+        await touch(p.locator(".narrow-grid a").first());
+        await viewer.locator("img").evaluate((img) => img.decode());
+        assert.equal(await viewer.locator("#current").innerText(), "Home · Light");
+        await touch(button(viewer, "Close screenshot"));
+        await viewer.waitFor({ state: "hidden" });
+        await p.evaluate(() => (document.documentElement.style.fontSize = "200%"));
+        await noOverflow(p);
+      }
       await p.close();
     }
     {
@@ -339,6 +389,12 @@ runLab("site", async ({ browser, shot }) => {
       await page.locator("#pair summary").tap();
       await page.locator("#pair-cmd").waitFor({ state: "visible", timeout: 3000 });
       await noOverflow(page);
+      await page.locator('a[href="./screenshots/"]').tap();
+      await page.waitForURL(url + "/screenshots/");
+      assert.equal(await page.locator(".grid a[href] img").count(), 63);
+      const original = await page.locator(".grid a").first().evaluate((a) => a.href);
+      await page.locator(".grid a").first().tap();
+      await page.waitForURL(original);
       await page.close();
       const filePage = await browser.newPage({
         viewport: { width: 390, height: 844 },

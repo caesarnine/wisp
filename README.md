@@ -4,6 +4,15 @@ Wisp brings the coding agents on your machines into one workspace. Give each pro
 
 **[Download for Mac](https://github.com/caesarnine/wisp/releases/download/v0.5.0%2Bmanagers.1/Wisp-0.5.0-macOS.zip)** · [Install the CLI](#get-started) · [Open Wisp](https://app.wisp.binal.pub/) · [Guide](docs/guide.md) · [What’s new in the Managers build](https://github.com/caesarnine/wisp/releases/tag/v0.5.0+managers.1)
 
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/img/home-phone-dark.png" />
+  <source media="(max-width: 600px)" srcset="docs/img/home-phone-light.png" />
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/home-dark.png" />
+  <img src="docs/img/home-light.png" alt="Home with six Managers, two outstanding questions and two reviews across three connected machines." />
+</picture>
+
+[Browse all 63 screenshots](https://wisp.binal.pub/screenshots/) · [Manage a release from your phone](docs/evidence/management/README.md)
+
 ## Working with agents
 
 - **Start on Home.** Scan recent results, open decisions and work in progress. Ask your personal Manager “What changed overnight and what needs my attention?”
@@ -52,7 +61,7 @@ cargo test --locked --workspace
 
 For a first installation, use `cargo install --locked --path crates/wisp-cli` or build [Wisp.app](desktop/macos/README.md) on macOS. The app shares the CLI’s sessions and paired machines. For a disposable trial, follow the [local test instructions](web/tests/README.md#managers-and-execution).
 
-[Architecture](docs/overhaul.md) · [Test results](docs/verification.md) · [Run the walkthrough](web/tests/README.md#managers-and-execution) · [Agent guide](site/public/llms.txt)
+[Architecture](docs/overhaul.md) · [Test results](docs/verification.md) · [Reproduce the screenshots](web/tests/README.md#managers-and-execution) · [Agent guide](site/public/llms.txt)
 
 ## License
 

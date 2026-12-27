@@ -48,7 +48,7 @@ Both frontend builds reproduced byte for byte. After removing the compiler cache
 
 `git diff --check` passed. With Rust 1.100.1, `cargo fmt --all -- --check` reports differences in 40 files on this build and 38 on the original v0.5.0 tag. The two additional files are `wisp-daemon/src/supervisor/mod.rs` and `wisp-workspace/src/changes.rs`. `cargo clippy --locked --workspace --all-targets` completed with 193 distinct warnings, compared with 202 on v0.5.0. Two are new, a collapsible conditional in the Antigravity driver and a large enum variant in the terminal UI. The comparison groups warnings by rule, file, source text and message.
 
-The [earlier gallery](https://github.com/caesarnine/wisp/tree/v0.5.0/docs/img) shows the original v0.5.0 preview. To reproduce the Managers views in a disposable profile, run the [management and fleet tests](../web/tests/README.md#managers-and-execution).
+The [Managers gallery](https://wisp.binal.pub/screenshots/) includes 44 product screenshots and 19 walkthrough captures from disposable profiles. The [v0.5.0 screenshots](https://github.com/caesarnine/wisp/tree/v0.5.0/docs/img) remain with that release.
 
 The [measurements](evidence/management/README.md#measurements) cover automated interactions. A human five-minute management visit, physical phone behavior, live inference, OS push delivery and Wisp managing a real GitHub pull request remain unmeasured.
 

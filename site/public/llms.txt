@@ -3,6 +3,7 @@
 > Wisp is an open-source workspace for coding agents on your machines. The Managers build adds Home, persistent Managers, saved environments and an Inbox shared across devices. Each machine runs its own agent CLIs with local credentials. Use the Mac app, phone, browser, full-screen terminal UI or CLI to direct the same work.
 
 - [Wisp](https://wisp.binal.pub/)
+- [Managers screenshots and release walkthrough](https://wisp.binal.pub/screenshots/)
 - [Open the browser client](https://app.wisp.binal.pub/)
 - [Repository and setup](https://github.com/caesarnine/wisp)
 - [First Manager](https://github.com/caesarnine/wisp/blob/main/docs/guide.md#create-your-first-manager)

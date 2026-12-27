@@ -8,6 +8,11 @@ Open the [browser client](https://app.wisp.binal.pub/) on your phone and pair it
 
 Pair the phone with each machine for browser-direct use. With a daemon-backed client, pair the host with the other machines. [Connection details](guide.md#phone-connections)
 
+<p>
+  <img src="img/home-phone-dark.png" width="290" alt="Home on a phone with project shortcuts, a worker’s question and the Atlas composer" />
+  <img src="img/inbox-phone.png" width="290" alt="The Inbox shows a single decision that was forwarded through three agents" />
+</p>
+
 1. **Start on Home.** Check the online machine count and **Needs you**. On narrow screens, the first question appears before the activity summary. Swipe the project shortcuts to reach another Manager.
 2. **Answer the worker.** Tap a suggested response to send that text immediately. Choose **Reply** to write a different answer or **Details** to inspect the original assignment and its parents. A reply may start a paid provider turn. Permission prompts require their own approval.
 3. **Review a result.** Choose the report under **Ready for review**. Check the command exit and whether the input revision is still current. Use **Mark reviewed** or **Assign follow-up**. The original report stays available under **Inbox → Resolved & reviewed**.
@@ -18,7 +23,7 @@ When you switch devices, wait for a draft to reach the host. A device that goes 
 
 ## From a screenshot to two pull requests
 
-The images in this example show the v0.5.0 preview. This [billing walkthrough](../web/tests/billing.cjs) uses the same host features as the Manager view. It starts with a one-off task and ends with a review on a second device. If you’re upgrading, [back up each host](overhaul.md#upgrade-an-existing-host) before restarting it.
+This [billing walkthrough](../web/tests/billing.cjs) uses the same host features as the Manager view. It starts with a one-off task and ends with a review on a second device. If you’re upgrading, [back up each host](overhaul.md#upgrade-an-existing-host) before restarting it.
 
 This example uses two machines named `studio` and `staging`. Both have `payments-api` and `web-app` checked out and a ready agent. The hosts are paired with each other. A browser-direct phone has a client pairing with each host. For a daemon-backed phone, the first daemon talks to the second. Allow commands on the machine where tests will run.
 
@@ -85,11 +90,12 @@ In **Changes**, open `pricing.cjs`. Tap a line number, add a note and choose **P
 
 <p>
   <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/billing-checks-dark.png" />
     <img src="img/billing-checks.png" width="290" alt="The overview distinguishes one failing check and one passing check" />
   </picture>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="img/billing-comment-dark.png" />
-    <img src="img/billing-comment.png" width="290" alt="A draft line comment asks for a named constant for cents per dollar" />
+    <source media="(prefers-color-scheme: dark)" srcset="img/review-phone-dark.png" />
+    <img src="img/review-phone-light.png" width="290" alt="In a separate pricing review, the agent replies to a line comment about rounding a discount" />
   </picture>
 </p>
 
