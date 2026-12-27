@@ -434,33 +434,41 @@ async function journey(lab, direct) {
     [{ answer: "Round half cents to even.", session: leaf.worker.session_id }]
   );
   const reload = await page(studio, 390, 844, "light", { serviceWorkers: "block" });
-  // Let the first host snapshot finish before simulating a real reload.
-  // WebKit otherwise reports the interrupted startup requests as page errors.
-  await reload.locator(".home-page").waitFor();
+  // Home renders before the remote assignment requests have finished.
+  // Confirm the saved decision on this device, then reload the settled page.
+  const decisions = reload.locator(".home-page");
+  await activate(button(reload, "Inbox"));
+  await decisions.getByText(/Resolved & reviewed/).waitFor();
+  await decisions.getByText(/Checking machines and decisions/).waitFor({ state: "hidden" });
+  assert.equal(await decisions.locator('[data-kind="report"]').count(), 0);
+  await reload.waitForLoadState("networkidle");
   // The requester and the middle worker can supply all three assignment
   // rows. Delay the owner's decision on purpose. No stale question should
   // be presented for a second reply during this window.
-  let release;
+  let release, waitingForOwner = false;
   const ownerReady = new Promise((resolve) => {
     release = resolve;
   });
   await reload.route("**/api/work", async (route) => {
     const { node_id, action } = route.request().postDataJSON();
-    if (node_id === builder.info.node_id && action.op === "assignments") await ownerReady;
+    if (node_id === builder.info.node_id && action.op === "assignments") {
+      waitingForOwner = true;
+      await ownerReady;
+    }
     return route.continue();
   });
-  await reload.reload({ waitUntil: "domcontentloaded" });
-  await activate(button(reload,"Inbox"));
-  const decisions = reload.locator(".home-page");
   try {
+    await reload.reload({ waitUntil: "domcontentloaded" });
+    await activate(button(reload, "Inbox"));
+    await until(() => waitingForOwner, "Request the decision from its owner after reload");
     await decisions.getByText(/Checking machines and decisions/).waitFor();
-    assert.equal(await decisions.locator('[data-kind="report"]').count(),0);
+    assert.equal(await decisions.locator('[data-kind="report"]').count(), 0);
   } finally {
     release();
   }
   await decisions.getByText(/Resolved & reviewed/).waitFor();
   await reload.unroute("**/api/work");
-  assert.equal(await decisions.locator('[data-kind="report"]').count(),0);
+  assert.equal(await decisions.locator('[data-kind="report"]').count(), 0);
   await activate(button(reload, "Assignments"));
   await until(
     async () => (await reload.getByText("Decision resolved").count()) === 2,
