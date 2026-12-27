@@ -2,9 +2,12 @@ const { runLab, assert, fs, noOverflow, button, until } = require("./lab.cjs");
 const { createServer } = require("node:http");
 const { resolve, extname } = require("node:path");
 const site = resolve(__dirname, "../../site/public");
-const dmg = process.env.WISP_MAC_DMG;
+const zip = process.env.WISP_MAC_ZIP;
 const fixture = Buffer.from("Wisp download fixture");
-const macURL = "https://github.com/caesarnine/wisp/releases/latest/download/Wisp-macOS.dmg";
+const version = require("../package.json").version;
+const archive = "Wisp-" + version + "-macOS.zip";
+const releaseTag = "v" + version + "+managers.1";
+const macURL = "https://github.com/caesarnine/wisp/releases/download/" + encodeURIComponent(releaseTag) + "/" + archive;
 const mime = {
   ".woff2": "font/woff2",
   ".html": "text/html",
@@ -16,21 +19,31 @@ const mime = {
 };
 
 runLab("site", async ({ browser, shot }) => {
+  assert.equal(
+    fs.readFileSync(resolve(__dirname, "../../Cargo.toml"), "utf8").match(/^version = "(.+)"$/m)[1],
+    version
+  );
+  const installer = fs.readFileSync(resolve(__dirname, "../../install.sh"), "utf8");
+  assert.equal(fs.readFileSync(resolve(site, "install.sh"), "utf8"), installer);
+  assert(installer.includes(releaseTag), "The installer example should point to the Managers build");
   for (const path of ["../../README.md", "../../desktop/macos/README.md", "../../site/public/llms.txt"]) {
     const doc = fs.readFileSync(resolve(__dirname, path), "utf8");
     for (const target of [macURL, macURL + ".sha256"]) {
       assert(doc.includes("(" + target + ")"), path + " missing " + target);
     }
+    assert.match(doc, /signed with Developer ID/i);
+    assert.match(doc, /Apple notarized|notarized by Apple/i);
+    assert.doesNotMatch(doc.split("## Release builds")[0], /unnotarized|Mac preview|Wisp-macOS\.dmg/i);
   }
   const server = createServer((request, response) => {
     const path = new URL(request.url, "http://127.0.0.1").pathname;
-    if (path === "/Wisp-macOS.dmg") {
+    if (path === "/" + archive) {
       response.writeHead(200, {
-        "Content-Type": "application/octet-stream",
-        "Content-Disposition": "attachment; filename=Wisp-macOS.dmg",
-        "Content-Length": dmg ? fs.statSync(dmg).size : fixture.length,
+        "Content-Type": "application/zip",
+        "Content-Disposition": "attachment; filename=" + archive,
+        "Content-Length": zip ? fs.statSync(zip).size : fixture.length,
       });
-      if (dmg) fs.createReadStream(dmg).pipe(response);
+      if (zip) fs.createReadStream(zip).pipe(response);
       else response.end(fixture);
       return;
     }
@@ -95,11 +108,20 @@ runLab("site", async ({ browser, shot }) => {
       assert.equal(await download(mac).getAttribute("href"), macURL);
       assert.equal(await mac.getByRole("link", { name: "SHA-256" }).getAttribute("href"), macURL + ".sha256");
       assert.match(await mac.innerText(), /macOS 13\+.*Apple silicon.*Intel/);
+      assert.match(await mac.innerText(), /Open the ZIP.*Applications/);
+      assert.match(await mac.innerText(), /signed with Developer ID and notarized by Apple/);
+      assert.doesNotMatch(await p.locator("body").textContent(), /unnotarized|development preview|builds from source/i);
+      assert.deepEqual(await p.locator(".workflow h2").allTextContents(), [
+        "Project Managers",
+        "Saved environments",
+        "One Inbox",
+      ]);
       assert((await download(mac).boundingBox()).height >= 44);
       assert.equal(await download(p.locator(".get")).isVisible(), !phone);
       if (!phone) {
         const hero = download(p.locator(".get"));
         assert.equal(await hero.getAttribute("href"), macURL);
+        assert((await p.locator("#mac-support").innerText()).includes("Signed and notarized · ZIP"));
         assert((await hero.boundingBox()).height >= 44);
       }
       const desktop = p.locator(".shot.wide");
@@ -160,15 +182,18 @@ runLab("site", async ({ browser, shot }) => {
         await p.locator('meta[property="og:image"]').getAttribute("content"),
         "https://wisp.binal.pub/img/mac-light.png"
       );
+      assert.match(await p.locator("figcaption").innerText(), /From the v0\.5\.0 preview/);
       assert.equal(
         await p.locator("figcaption a").getAttribute("href"),
-        "https://github.com/caesarnine/wisp/releases/tag/v" + require("../package.json").version
+        "https://github.com/caesarnine/wisp/releases/tag/" + releaseTag
       );
       await noOverflow(p);
       await shot(p, "home-" + width);
       if (width === 1440 || width === 390) {
         await p.locator("#screens").evaluate((el) => el.scrollIntoView());
         await shot(p, "gallery-" + width);
+        await p.locator(".workflow").evaluate((el) => el.scrollIntoView());
+        await shot(p, "workflow-" + width);
         if (!phone) {
           await touch(mac.locator("summary"));
           await touch(p.locator('.get a[href="#mac"]'));
@@ -182,14 +207,14 @@ runLab("site", async ({ browser, shot }) => {
         // Both public URLs were checked above. Serve the download over loopback.
         // WebKit doesn't handle attachment headers on a Playwright-fulfilled route.
         const link = download(phone ? mac : p.locator(".get"));
-        await link.evaluate((a) => (a.href = "/Wisp-macOS.dmg"));
+        await link.evaluate((a, name) => (a.href = "/" + name), archive);
         const [file] = await Promise.all([p.waitForEvent("download"), touch(link)]);
-        assert.equal(file.suggestedFilename(), "Wisp-macOS.dmg");
+        assert.equal(file.suggestedFilename(), archive);
         assert.equal(await file.failure(), null);
         const received = fs.readFileSync(await file.path());
-        if (dmg) {
+        if (zip) {
           const digest = require("node:crypto").createHash("sha256").update(received).digest("hex");
-          assert.equal(digest, fs.readFileSync(dmg + ".sha256", "utf8").split(" ")[0]);
+          assert.equal(fs.readFileSync(zip + ".sha256", "utf8").trim(), digest + "  " + archive);
         } else assert(received.equals(fixture));
         await file.delete();
         await link.evaluate((a, href) => (a.href = href), macURL);

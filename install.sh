@@ -49,7 +49,7 @@ Options:
   --node-name <name>    Node name when starting the daemon (with --join or --service)
   --port <port>         Local HTTP/WS port when starting the daemon (default: 7420)
   --service             Install and start wisp as a background service (LaunchAgent / systemd)
-  --version <tag>       Specific release tag (e.g. v0.5.0), default: latest
+  --version <tag>       Specific release tag (e.g. v0.5.0+managers.1), default: latest
   --install-dir <dir>   Target binary directory (default: ~/.local/bin)
 EOF
       exit 0
@@ -63,10 +63,6 @@ done
 
 say() {
   printf '==> %s\n' "$*"
-}
-
-warn() {
-  printf 'warning: %s\n' "$*" >&2
 }
 
 err() {
@@ -101,8 +97,7 @@ verify_sha256() {
   elif command -v sha256sum >/dev/null 2>&1; then
     actual="$(sha256sum "$file" | awk '{print $1}')"
   else
-    warn "neither shasum nor sha256sum found; skipping checksum verification"
-    return 0
+    err "install shasum or sha256sum to verify the Wisp download"
   fi
   if [ "$actual" != "$expected" ]; then
     err "SHA256 mismatch for $file (expected $expected, got $actual)"
@@ -115,7 +110,8 @@ install_from_release() {
   if [ "$VERSION" = "latest" ]; then
     base_url="https://github.com/${REPO}/releases/latest/download"
   else
-    base_url="https://github.com/${REPO}/releases/download/${VERSION}"
+    release_tag="$(printf '%s' "$VERSION" | sed 's/+/%2B/g')"
+    base_url="https://github.com/${REPO}/releases/download/${release_tag}"
   fi
 
   tmp_dir="$(mktemp -d)"
@@ -128,23 +124,22 @@ install_from_release() {
     return 1
   fi
 
-  if curl -fsSL "${base_url}/${asset}.sha256" -o "${tmp_dir}/${asset}.sha256" 2>/dev/null; then
-    expected="$(awk '{print $1}' "${tmp_dir}/${asset}.sha256")"
-    if [ -n "$expected" ]; then
-      verify_sha256 "${tmp_dir}/${asset}" "$expected"
-      say "Verified SHA256 checksum."
-    fi
-  fi
+  curl -fsSL "${base_url}/${asset}.sha256" -o "${tmp_dir}/${asset}.sha256" ||
+    err "could not download the checksum for $asset"
+  expected="$(awk '{print $1}' "${tmp_dir}/${asset}.sha256")"
+  [ -n "$expected" ] || err "empty checksum for $asset"
+  verify_sha256 "${tmp_dir}/${asset}" "$expected"
+  say "Verified SHA256 checksum."
 
-  tar -xzf "${tmp_dir}/${asset}" -C "$tmp_dir"
-  mkdir -p "$INSTALL_DIR"
+  tar -xzf "${tmp_dir}/${asset}" -C "$tmp_dir" || err "could not unpack $asset"
+  mkdir -p "$INSTALL_DIR" || err "could not create $INSTALL_DIR"
   if [ -f "${tmp_dir}/wisp" ]; then
-    install -m 755 "${tmp_dir}/wisp" "${INSTALL_DIR}/wisp"
+    bin_found="${tmp_dir}/wisp"
   else
     bin_found="$(find "$tmp_dir" -maxdepth 2 -type f -name wisp | head -n 1 || true)"
     [ -n "$bin_found" ] || err "downloaded archive did not contain a wisp binary"
-    install -m 755 "$bin_found" "${INSTALL_DIR}/wisp"
   fi
+  install -m 755 "$bin_found" "${INSTALL_DIR}/wisp" || err "could not install wisp in $INSTALL_DIR"
 
   rm -rf "$tmp_dir"
   trap - EXIT INT TERM
@@ -184,6 +179,8 @@ main() {
 
   target="$(detect_target)"
   if ! install_from_release "$target"; then
+    # An arbitrary source checkout cannot satisfy a request for a specific tag.
+    [ "$VERSION" = latest ] || err "could not download Wisp $VERSION for $target"
     install_from_cargo
   fi
 

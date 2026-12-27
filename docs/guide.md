@@ -2,13 +2,101 @@
 
 [Install Wisp](../README.md#get-started) · [Pair a phone](../README.md#pair-a-phone) · [Try the phone walkthrough](phone.md)
 
+This guide covers [Wisp’s Managers build](https://github.com/caesarnine/wisp/releases/tag/v0.5.0+managers.1). For Managers, environments and Inbox, use the new client and [upgrade each participating host](overhaul.md#upgrade-an-existing-host) when its work can pause. Existing conversations remain available on older hosts.
+
+## Create your first Manager
+
+1. Start Wisp on the computer that holds the repository. On **Home**, choose **Check installed agents**. Sign in through the provider’s CLI if needed. Mock is a simulator.
+2. Choose **Create Manager**. Later, use **+** beside **Managers**. Enter a name such as Payments, choose the machine and leave **Project** at **New** or pick an existing project. The machine owns the project and the Manager’s default conversation.
+3. Open **Choose folder**, browse to the repository and select **Use worktree** for an isolated copy at the current commit. Choose direct access only when the agent should edit that actual folder. Leave it empty for scratch work or [select a saved environment](#save-an-environment).
+4. Pick an installed agent and [choose the model](#choose-a-model-and-approval-mode). **Avatar, instructions & access** holds standing instructions and delegation limits. Choose **Create Manager**. An environment can run setup now, before any prompt.
+5. Send a first instruction, such as “Check the invoice calculation and show me how to reproduce the rounding discrepancy.” Use **Overview** to follow questions and assignments. Open **Direct work** to inspect another agent, ask a question or assign an objective.
+
+**Overview → New conversation** keeps the Manager’s name, instructions, knowledge and outstanding work. Leave the handoff selected to bring a short result, objective, decisions and next steps into the next conversation. The old turn, messages, draft and pending permissions stay in the original chat. For a different provider, choose a one-off workspace or an environment for that provider. A saved environment prepares its folders again. Review any revised environment before selecting it.
+
+## Make a daily pass
+
+**Home** summarizes recent work by Manager. The visit marker belongs to this device and advances separately for connected hosts. Check the machine count for missing coverage. Select a Manager to open its conversation. On a phone, swipe through the shortcuts or open **Managers**.
+
+- Under **Needs you**, choose a suggested answer or **Reply**. An answer goes to the original worker, even if several Managers forwarded the question. A tool permission is a separate decision.
+- Under **Ready for review**, open the report. Distinguish the agent’s summary from command exits and current inputs. **Mark reviewed** records your decision without sending another prompt.
+- In **Inbox**, investigate a failure or acknowledge this occurrence. **Resolved & reviewed** retains the original receipts and lets you reopen decisions. A new failure appears again. Reading a conversation does not resolve its questions.
+- Check work in progress, direct another assignment or send a prompt from Home. Without a personal Manager, start a task or open an available project directly.
+
+On a phone the composer follows the current destination. Check its recipient before sending. A draft conflict offers a choice between edits. If the launch reply disappears, check the saved launch outcome before starting a separate request. Keep the original request when retrying an uncertain launch.
+
 ## Start a task
 
 If you already have a signed-in agent, choose **New task**, type a prompt and send it. Otherwise choose **Set up an agent** or run `wisp doctor` followed by `wisp setup`. The mock driver is a simulator.
 
 Running `wisp` inside a Git checkout preselects that folder. Select it to change the branch or remove it for research. Wisp gives a folderless agent its own scratch directory. Choose **Use worktree** to keep parallel edits separate. **Add workspace** lets you bring code into an existing conversation. Detaching the workspace leaves the files on disk.
 
+- **Attach only** adds files to the task for browsing. Existing agent access stays the same.
+- **Attach & review access** on supported Claude Code and Codex conversations lets you review the actual local checkout before granting shared edits. Check the folders and choose **Save workspaces**. Closing leaves the folder attached without changing permissions.
+- **Start agent** creates another worker. Once you enter a name or instructions, the attachment-only actions stay disabled so the text cannot be discarded by mistake.
+
 Rename a task, pin it or add it to a project whenever useful. **All tasks** includes unfiled work. Wisp only assigns a project when you choose one.
+
+## Set up a coordinator and project leads
+
+A **personal Manager** coordinates work across authorized projects. Use **New Manager → Personal Manager** and keep Atlas or choose another name. Start with **Inspect only across projects** for read access without Wisp messages, assignment, spawning or control. Change those grants separately in **Agent permissions**. Provider tools and host permissions remain independent.
+
+Try “What changed overnight in Payments and Mobile? Which decisions need me? Name any machines you couldn’t check.” With a driver supporting the Wisp tools, the Manager can retrieve a bounded briefing, inspect history and notes, ask the existing project Manager for an update or reserve worker slots. You can continue using the other Managers while Atlas is offline.
+
+- Pair machines that need to collaborate using [Machines](#add-a-server). A browser pairing does not pair the hosts with one another.
+- To promote an existing conversation, select an existing project or the personal role and choose **Use existing agent**. Select the named identity and default conversation. Existing project leads and coordinators retain their bindings. An identity serving multiple roles has one default conversation.
+- In **Overview → Instructions & identity**, set the purpose, standing instructions and related environments. **Delegation & resources** limits concurrent slots, depth, machines and environments. Each assignment uses one slot plus the slots reserved for its children. Depth one allows direct workers. Zero workers or zero depth disables new assignments. The maximum is four for each. These limits govern Wisp assignments. Provider-native subagents follow the harness’s own controls.
+- Use **Knowledge** to search and correct personal, project and Manager notes. An assignment’s **Assignment notes** stay tied to that objective. A correction records the author and previous revision. Agents can retrieve relevant notes without copying a full transcript.
+- Use **Automations** for event-based [follow-ups](#follow-ups). An eligible follow-up can start another provider turn even when the browser is closed.
+
+[Follow an assignment through three machines](evidence/management/README.md)
+
+## Save an environment
+
+Open **Environments → New environment**, then choose the execution machine. For example, use *Billing tests* on a machine with the API and shared library checked out.
+
+1. Add the API folder first, then the library. **Make primary** changes the working directory. Select worktrees for independent edits. Direct access uses the original files. Additional writable folders require a supported harness and an explicit grant.
+2. Choose a provider, model, effort and approvals. In **Tools, variables and instructions**, list required executable names such as `node, npm`. The host checks for them when launching.
+3. For a trusted Node project with a lockfile and a test script, enter `npm ci` under **Setup commands** and `npm test` under **Verification commands**. Each line runs in its own shell in the primary directory. Commands can use `"$WISP_INPUT_2"` for the second checkout. [Allow commands on that host](#permissions-and-checks) first.
+4. Save and choose **Use** to start work. The environment is also available when creating a Manager or assigning a new worker on that machine. To let an agent select it, opt into **Allow authorized agents to choose this environment**. This can start real commands. Agent-selected repositories require isolation and cannot use Full access.
+
+Use ordinary variables for non-sensitive settings such as `REGION=west`. Commands receive `REGION` and the harness receives `WISP_VAR_REGION`. For a secret, store a private file on the execution host in its Wisp data directory under `secrets/`, normally `~/.wisp/secrets/`. On Unix, use a regular file owned by the daemon account, mode `0600`, up to 8 KiB. A custom database uses a sibling `<database-stem>_data` directory. Enter a reference such as `API_TOKEN=billing_token` in **Secret references**. Keep the value out of the form, commands and prompts.
+
+The host supplies referenced values to setup and verification processes and withholds their output. Their exit codes remain available. Only grant this access to trusted commands and repositories. A command can still write a secret into a file or send it elsewhere. A Git worktree shares the host account’s privileges.
+
+A launch pins the saved revision. Editing or removing it keeps past records. The composer keeps your draft and disables sending when the revision changes. Start a new conversation with the reviewed settings to continue. Acknowledge an outdated result in Inbox to clear it without claiming the new configuration passed. Scratch environments can carry model and instruction defaults. Commands require a folder.
+
+Use **Overview → Agent workspaces** to revoke extra folders. For a saved environment, Wisp checks the authorized folders against its pinned configuration. Removing one pauses new turns. Restore access to the approved folder or select another environment for a new conversation. Adding an unrelated checkout to the task does not give the worker permission to use it.
+
+## Verify and deliver work
+
+The execution strip opens the command history, exit codes and recorded inputs. Setup runs before the first prompt. If setup fails, inspect the receipt, fix the dependency and choose **Retry setup**. That repeats the setup sequence. Your original instruction stays in the composer until you send it.
+
+- Verification runs after an eligible finished turn. A worker’s completion claim waits for required checks. Exit zero does not establish a prose acceptance criterion. If the worker made no completion claim for a criterion, inspect the returned work. A changed checkout or missing revision prevents verified completion.
+- **Automatic repairs and delivery** defaults to asking on failure. Choose up to three additional agent turns shared between local failures and CI. These can use provider credits. They require isolated checkouts and verification commands. Changing settings, permissions or inputs can pause recovery.
+- **Push verified commits and open a draft pull request** is a separate opt-in. It requires one isolated Git repository, one matching fetch and push destination at `origin`, the fetched base at the starting commit and a signed-in GitHub CLI on the host. Ask the agent to commit its change locally. Wisp’s publisher only pushes verified, existing commits on its clean, dedicated branch. It never stages, commits, force-pushes or merges.
+- The host watches the linked commit’s CI and review status for up to 24 hours. A failed check can trigger a bounded repair. A changed head, closed pull request or change request requires inspection. An assigned worker stays reserved until positive CI, explicit approval with no reported checks, a matching merge, or a stop or failure. A skipped check alone cannot prove success.
+- **Archive idle workers after merge** keeps history, files and branches. Named agents, outstanding messages, drafts and other pending work prevent automatic archive. Use **Archive** to find the conversation.
+
+When the daemon restarts it can resume a monitor with a read. It leaves interrupted commands and uncertain writes for inspection. Check the recorded state before retrying. A manual verification runs commands again and can publish if that environment authorizes it. It does not replenish spent repairs.
+
+## Choose a model and approval mode
+
+Open **Agent settings** on a new task. Choose the machine first, then **Agent**, **Model**, **Effort** where available, and **Approvals**. In a conversation, use the controls beside the message box. On a phone, open **Agent settings**. Select **Refresh** after changing accounts, CLI versions or host settings.
+
+| Agent | Where choices come from |
+| --- | --- |
+| Claude Code · Anthropic | Claude Code’s model menu and the host’s allowed models. Family names such as Opus and Sonnet follow the installed CLI’s aliases. |
+| Codex · OpenAI | The host’s Codex app server. Wisp checks for newer working copies in the shell, the local bin directory and supported Mac app bundles. Set `WISP_CODEX_BIN` on the host to pin a particular executable. |
+| Antigravity · Google | The host’s `agy models` list. A model such as Gemini 4 Carbon appears once with the effort choices reported for that model. |
+
+**Live CLI** means the program on the selected machine returned the menu. A **Cached list** or **Fallback list** can help you choose when that fails. Availability still depends on the account, CLI version and settings. A desktop app can expose different options. **Automatic** follows the host default. **Last reported** shows what the agent returned, and **Last accepted** records an acknowledged choice. A selected ID by itself does not confirm execution.
+
+From the model menu, choose **Change provider…** to continue with another installed provider. A Manager keeps its identity in a new conversation. Other sessions fork with a handoff. The source conversation remains available. If a restricted model disappears during drafting, select a replacement before sending. An unmarked list leaves Automatic up to the provider.
+
+Switching models clears an incompatible effort. The next turn uses the new settings. A turn already underway keeps its existing permissions. Check the selected model before retrying a rejected request. Forking to another provider starts with that provider’s choices.
+
+New conversations default to **Auto** on supported drivers unless the host or operator has chosen another mode. Claude uses its automatic review rules, Codex uses automatic review with a writable workspace, and Antigravity uses its Auto mode. A provider can still pause or deny a request. **Full access** is a separate explicit choice that can disable provider permission checks. Pi manages its own tools. Wisp does not offer Pi a read-only Plan mode. Host permissions for terminals, commands, pairing and managing other agents are independent.
 
 ## Find and direct work
 
@@ -25,9 +113,9 @@ Search by task, project, checkout, agent or machine. Expand a task to see its ag
 | Open the first matching attention item | `!` |
 | Show keyboard shortcuts | `?` |
 
-Use single-key shortcuts outside fields and terminals. **Needs attention** separates decisions, failures and results. Filters apply to the count and to `!`. Use **Show all** to restore the full list. Inspect the command or proposed edit before approving it.
+Use single-key shortcuts outside fields and terminals. **Inbox** separates decisions, failures and results. Filters apply to the count and to `!`. Use **Show all** to restore the full list. Inspect the command or proposed edit before approving it.
 
-**Overview** shows the brief, agents, workspaces, artifacts, checks and pull requests. Edit the task to set next steps or choose a project. Moving it leaves the agents, files and permissions intact. Project instructions and folders are suggestions.
+For ordinary tasks, **Overview** shows the brief, agents, workspaces, artifacts, checks and pull requests. From a Manager’s Overview, choose **Task details**. Edit the task to set next steps or choose a project. Moving it leaves the agents, files and permissions intact. Project instructions and folders are suggestions.
 
 Attach files, refer to code or queue a follow-up. Some agents let you steer a turn while it runs. Each conversation keeps its own draft. If two devices edit a draft at once, compare the versions before choosing which one to keep.
 
@@ -90,17 +178,35 @@ Agents can talk to existing sessions on another machine or in a different task. 
 
 Type `@` at the start of a message and choose a session under the right machine. Send from **Me** for a personal prompt or from the current agent for a [reply to this conversation](img/follow-up-light.png). The unsent message and recipient follow the session between devices on current hosts. Sharing changes needs a separate confirmation.
 
-Choosing a machine instead of a session starts a linked agent in scratch space when you send. Use **Hand off work** to choose its checkout and driver.
+Choosing a machine opens the settings for a new linked worker in scratch space. Confirm the machine, driver, model, effort and approvals before sending. If confirmation of the launch is lost, check the existing request before starting another worker. Use **Hand off work** to choose a checkout.
 
 ### Delegating work
 
-Use Wisp 0.5 or later on both hosts for assignments, named leads, shared notes and follow-ups. [Upgrade each host](overhaul.md#upgrade-an-existing-host) when its work can pause. A newer browser alone cannot add these tools to an older daemon.
+Open **Direct work** in the requesting conversation. On a phone use **More options → Direct work**. Pick a project lead or another conversation on the right machine.
+
+| Choose | Outcome |
+| --- | --- |
+| **Inspect** | Open authorized history without waking the agent. |
+| **Ask** | Compose a question. Choose **Me** for an answer in the recipient’s conversation or the current agent to bring the answer back here. You review the draft before sending. |
+| **Assign** | Give the recipient a tracked objective and an expected result. Select **Start a new worker** for a separate agent and pick its machine, workspace, model and approvals. |
+
+Use **Additional workers** to allow another level of delegation. A requester with four slots can give one job to Mira and reserve two more for her branch. She can give a second agent one of those slots and pass along the last one. This leaves the original requester one free slot. Wisp tracks jobs given to existing agents too.
 
 Ask your agent to handle the work itself or involve others as needed. It can consult an earlier conversation, assign a job to an available agent or start one on a paired machine. An existing agent keeps its own task. A new agent normally joins yours. A role such as reviewer is a description you can give any agent.
 
 Use **Open worker** and **Open requester** on an assignment message to switch conversations. **Overview → Assignments** shows who asked, who took the work, the expected outcome and the latest report. Expand a job to see its exchange, review a pending decision or stop an eligible turn. Stop leaves edits and other agents alone.
 
 **Reported done** is the agent's account. **Turn ended** means the driver finished without an explicit report. A command receipt records the actual exit status. Use **Checks** to verify the inputs still match. For an unknown outcome, inspect the conversation and receipts before starting more work.
+
+### Answer a blocked worker
+
+Open **Inbox** from any connected device, or select a question under **Needs you** on Home or in the Manager’s Overview. **Assignments** collects work across tasks. The report shows who asked, who owns the work and which assignments led to it. A question explicitly forwarded from a child appears once. Independent reports and tool approval requests stay separate.
+
+**Reply & resolve** sends your answer as a follow-up to the reporting worker. It starts a turn and can use provider credits. **Mark resolved** records a decision without sending a prompt. **Reopen** returns it to the inbox. Opening a conversation does not resolve anything. If a second device acted first or delivery is uncertain, refresh the report and inspect the worker’s conversation before resending. Resolving a question leaves the original report and any outstanding approvals intact.
+
+Choose **Report & checks** in the exchange to open the recorded checks. The exit status and inputs identify what ran. Reading the log requires workspace and command access on the machine that ran it. **Back to assignment report** returns to the original conversation.
+
+Subagents that Claude or Codex runs internally appear inside the parent’s activity when the provider reports them. You can inspect their reported output and draft a message to the parent. Only Wisp assignments use the shared worker slots.
 
 ### Names, leads and shared notes
 
@@ -114,13 +220,13 @@ When an identity has several linked conversations, you can mark one **Default co
 
 In **Shared notes**, choose the task, its project, a named agent or personal work on the host. A post or reply leaves a record without waking anyone. A decision, convention, observation or question can include a source. **Correct** saves a new revision with your reason. Retire outdated entries and use the revision count to read older wording. Unsent notes stay in the current browser tab.
 
-Personal notes apply across this host. Agents with spawn permission on the host can read them. Paired operators and viewers with workspace access can read shared notes, including personal notes. Keep secrets out of notes. Viewers cannot edit notes, change identities, see standing instructions in the directory or stop assignments.
+Personal notes apply across this host. Agents with both the underlying host spawn permission and cross-project reading enabled can read them. Paired operators and viewers with workspace access can read shared notes, including personal notes. Keep secrets out of notes. Viewers cannot edit notes, change identities, see standing instructions in the directory or stop assignments.
 
 Moving a session copies its profile, identity notes and past assignments. Task notes travel with the task's original session. Personal and project notes and lead selections stay on their host. Later edits to a copied profile or note remain local. Wisp stops a move if the histories conflict.
 
 ### Follow-ups
 
-Open **Overview → Follow-ups → Add follow-up** on a phone or desktop. Choose when the agent should return and what to do then. For example, choose **If a check fails**, select the checkout and enter “Find the smallest failing case and tell me what changed.” The check has to run separately. A follow-up starts a normal agent turn, which can use provider credits.
+Open **Overview → Follow-ups → Add follow-up** on a phone or desktop. On a long overview, use **Follow-ups** above the roster to jump to the form. The current device retains an unfinished form when you leave Overview. Choose when the agent should return and what to do then. For example, choose **If a check fails**, select the checkout and enter “Find the smallest failing case and tell me what changed.” The check has to run separately. A follow-up starts a normal agent turn, which can use provider credits.
 
 - **Worker reports** collects the selected assignments in a single turn. A blocker or failure brings the requester back early. Remaining reports arrive normally. A coordinator can do the same with its own workers within the slots it was given.
 - **Checks** follows Wisp's recorded results for the selected checkout. A prior failure will not trigger a new watch. If Test and Build are running, choose **When a check finishes** and select both. Wisp returns once when both finish or sooner if one fails or stops. It checks the earlier result against the latest code again. The exit status and whether the code still matches are separate. Hosted CI and an agent saying it ran tests do not trigger this watch.
@@ -159,9 +265,9 @@ Each session gets its own identity for the [MCP bridge](../crates/wisp-mcp/src/l
 | `wisp_resolve` | Looks up an exact identity or project lead without waking anyone. Use `target` with `agent:Kei`, `project:Payments`, `lead:personal`, `lead:project` or `lead:task`. Set `node` for a particular host. |
 | `wisp_watch` | Sets a follow-up with a unique `request_id`, a `purpose`, a `condition` and `timeout_seconds`. For two reports use `{"event":"assignments","assignment_ids":["asn_…","asn_…"]}`. For up to four checks on one checkout, use `{"event":"checks","checkout_id":"…","run_ids":["…","…"]}` with IDs from `wisp_checks`. Reuse the same request and ID to check an uncertain submission. |
 | `wisp_watches`, `wisp_unwatch` | List recent and pending requests or cancel one by ID. An agent cannot cancel an operator's request. |
-| `wisp_agents`, `wisp_search`, `wisp_history` | Find a session, search visible messages or read excerpts without waking anyone. Check `partial` for unavailable hosts. Sessions without spawn permission can only search and read conversation content in their own task. |
+| `wisp_agents`, `wisp_search`, `wisp_history` | Find a session, search visible messages or read excerpts without waking anyone. Check `partial` for unavailable hosts. Without **Read across projects**, an agent can only search and read conversation content in its own task. |
 | `wisp_delegate` | Assigns an objective to `target_session` or starts a worker in scratch. Choose a task `checkout_id` for an isolated Git worktree or `attach_workspace` to send a copy of the working changes. Use `new_task` for a separate objective. |
-| `wisp_report`, `wisp_status` | Record quiet progress or return a completed, blocked or failed report to the requester. Inspect an assignment or message by ID. A host acknowledgment and delivery to a driver are separate receipts. |
+| `wisp_report`, `wisp_status` | Record quiet progress or return a completed, blocked or failed report to the requester. Use `forwarded_from` with the ID of a direct blocked child when escalating that question. When `check_decision` is true, inspect by `assignment_id` to see whether the decision is open, resolved, unconfirmed or unavailable. Forwarded questions follow the verified chain. This lookup returns the state without the operator’s answer. A host acknowledgment and delivery to a driver are separate receipts. |
 | `wisp_steer`, `wisp_stop` | Let the requester redirect a supported live turn or stop its own assignment. Neither action grants approval or cascades to other workers. |
 | `wisp_checks` | Reads recorded checks on a task checkout and compares each recorded input with the current revision. |
 | `wisp_identify` | Registers a new name and purpose for an eligible unlinked session. Operators control lead choices, existing links and standing instructions. |

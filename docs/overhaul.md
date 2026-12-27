@@ -1,6 +1,48 @@
-# One task across machines
+# Wisp architecture and upgrades
 
-## Starting point
+[Try the Manager workflow](guide.md#create-your-first-manager) · [Upgrade a host](#upgrade-an-existing-host) · [Verification and measurements](evidence/management/README.md)
+
+## Managers across machines
+
+In the original v0.5.0 release a project's owner was hard to find among short-lived workers, and one report could look like several decisions after passing through multiple agents. The [three-host walkthrough](evidence/management/README.md) shows how the Managers build separates a Manager's identity from conversations, assignments and the evidence needed for review.
+
+| Object | Authoritative state | Recovery rule |
+| --- | --- | --- |
+| Manager | The owning machine’s directory binds a stable identity to conversations and selects a default. The personal role and project roles reuse existing lead records. | [Start a new conversation](../crates/wisp-daemon/src/supervisor/managers.rs) with the same identity. A transaction updates directory, project catalog and task brief together. Old messages, drafts, tool requests and assignments keep their original owners. |
+| Worker | A normal Wisp session can accept work. A new isolated worker gets its own launch receipt. | Reconcile the original request ID before trying again. A native subagent or trace reported by a harness has no Wisp launch authority. |
+| Environment | The [catalog on the execution machine](../crates/wisp-daemon/src/supervisor/environments.rs) holds versioned folder choices, model, permissions, instructions and commands. | An execution captures the approved revision. Starting another turn rechecks the revision, actor, workspace and grants. Secret values stay out of the catalog and command output is withheld when references are present. |
+| Assignment | The relationship includes requester, worker, parent, objective, acceptance criteria, budget and versioned reports. | Follow parent IDs and participant generations, including workers with an existing conversation. Keep original reports and reconcile peer copies against the owner. |
+| Machine | Paired identity determines the host. Labels and groups help users find it. | Retain known work while disconnected. Fetch an authoritative overview and pending decisions on reconnect. Do not infer project identity from a checkout name or Git URL. |
+
+### Protocol and migration
+
+The work overview advertises version 14 and separate environment, delegation and lifecycle capabilities. The old launch operation remains available. The configured launch uses its own operation so a host that does not understand the request cannot ignore initialization or grants. Existing explicit model and approval settings survive startup. New supported conversations default to Auto unless the operator chose another default. A change to the next turn and the configuration already sent for a running turn can differ.
+
+The [driver registry](../crates/wisp-drivers/src/lib.rs) probes installed tools on the selected host. The UI distinguishes a live response, an older cache, a configured default and fallback suggestions. A valid empty response supersedes older suggestions. An unmarked list leaves Automatic to the harness. A model-specific effort list takes precedence, including an explicitly empty list. A private model ID inherits no aggregate effort list. See the [catalog tests](../web/tests/README.md#projects-and-models).
+
+### Routing and authority
+
+[Home](../web/src/work/Home.tsx) groups recent results deterministically and maintains a separate visit marker per machine on each device. The sidebar lists stable Managers before one-off tasks. The Manager overview inspects an assignment without switching the central conversation. Full workspace opens the underlying session with a trail back to the requester. The phone shares the same session, recipient and draft logic.
+
+[Decision receipts](../crates/wisp-daemon/src/supervisor/decisions.rs) bind the operator’s action to the original report version. Forwarding links to the source. Identical wording alone never suppresses a decision. Tool approvals keep their own IDs. A failure acknowledgment covers a specific occurrence. A later check, turn or execution revision can request attention again. Host changes invalidate the relevant overview. Tabs with storage coordinate local notification delivery. An OS alert is a link, and only the host can confirm an answer.
+
+[Briefings](../crates/wisp-daemon/src/supervisor/briefing.rs) read bounded local slices over the existing agent protocol. Hosts that cannot answer are reported separately. The operator grants cross-project reading separately from messaging, assigning, creating workers and control. New delegations check the inherited capacity, remaining depth and machine and environment allowlists. Discovery alone grants no command, publication or credential access. The Manager can read relevant notes and a bounded handoff through `wisp_context` without replaying complete histories into each prompt.
+
+### Background work
+
+The [execution record](../crates/wisp-daemon/src/supervisor/lifecycle.rs) connects setup, accepted prompts, verification, recovery attempts, operator review and [delivery](../crates/wisp-daemon/src/supervisor/publication.rs). The daemon holds a completion claim until required checks finish. It checks the recorded inputs again before publishing. A green command alone cannot establish an unreported acceptance criterion. A repair turn consumes the shared local and CI budget. A restart can resume a read-only monitor. Inspect interrupted commands and unconfirmed writes before retrying.
+
+Publication requires an explicit opt-in, verified committed work and a matching origin, base and isolated branch. Wisp checks the remote head and review state again before a repair push. It never merges automatically. Optional archive after merge preserves history and files and skips workers with pending work. See [delivery controls and limits](guide.md#verify-and-deliver-work).
+
+### Product references
+
+The [Replicas demo](https://replicas.dev/), [Managers](https://docs.replicas.dev/features/workspaces/managers), [workspaces](https://docs.replicas.dev/features/workspaces/overview) and [mobile screens](https://apps.apple.com/us/app/replicas/id6795788812) informed the stable conversation, separate workbench and short phone path. Wisp keeps the daemon and its paired machines in charge of execution. The [Capy Captain workflow](https://docs.capy.ai/captains) and [crew view](https://docs.capy.ai/images/ui/captains-crew-light.webp) informed inline questions and explicit delegation. The [Orca documentation](https://orca.dev/docs) and [Needs you screen](https://orca.dev/docs/bots/needs-you.webp) informed the attention list and contextual developer tools. [Linear](https://linear.app/) informed spacing and hierarchy. Wisp retains its own green accent, existing controls and host-owned data model.
+
+For provider behavior, compare the host’s CLI with the vendor’s current documentation. Claude aliases and restrictions are described in [Claude Code model configuration](https://code.claude.com/docs/en/model-config). CLI availability and version requirements vary across [Codex models](https://developers.openai.com/codex/models/). Google documents model-specific thinking options in [Antigravity model selection](https://antigravity.google/docs/models/). These references inform the labels and controls. They do not establish access on a particular account.
+
+## Earlier task and workspace overhaul
+
+### Starting point
 
 Wisp 0.3.0 at `4a243ec` already kept spawned and moved agents on one thread. The overhaul retains the versioned brief on the root machine, approval previews, streaming tools, Git worktrees and bounded command runner. The original desktop and phone shells rebuilt different lists and launch forms. A blank folder used the daemon directory. Eight decisions occupied 408 desktop pixels and 468 phone pixels even when only one task matched. Closing the terminal view ended its shell.
 
@@ -66,7 +108,7 @@ Run the [coordination tests](../crates/wisp-daemon/tests/coordination.rs) for th
 ### Upgrade an existing host
 
 1. Let running operations finish before stopping the daemon. Save terminal work. A host process cannot survive a daemon restart. Back up the existing database, host identity, data directory and any external worktrees using a consistent snapshot.
-2. Run the new binary with the same data directory and database. Use a matching web client. The embedded UI ships in `web/dist`. A browser-direct installation also needs its static app rebuilt.
+2. Install [Wisp’s Managers build](../README.md#get-started) and start the new host with the same data directory and database. The app and CLI embed the new UI. Reload the [hosted browser client](https://app.wisp.binal.pub/) or [rebuild a self-hosted client](guide.md#host-the-browser-client).
 3. Startup preserves the sessions, events and existing work records. The one-time `migration:fork-parents-v1` transaction recovers a missing parent only from a first `session_created` event with an explicit `forked_from` inside the same thread. Existing parents win. Workspace links remain independent of projects.
 4. Check one old conversation, fork, brief and project. Legacy assignments by name remain visible. When several projects have the same name, the UI distinguishes their owners and an ambiguous old assignment stays separate as **Name only**. Assign it explicitly to resolve ambiguity.
 5. Upgrade peers as needed. The work overview advertises `work_version` and access. A legacy peer can still contribute its existing sessions. The UI restricts operations that depend on a newer host. Retrieve a fresh snapshot after upgrading.

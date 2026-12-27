@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Wisp · Coding agents working together on your machines</title>
-  <meta name="description" content="Wisp connects Claude Code, Codex and other coding agents on your machines. Ask a project lead, share decisions and follow delegated work from your Mac, terminal, browser or phone. Open source.">
+  <meta name="description" content="Give each project a Manager. Run Claude Code, Codex and other coding agents on your machines, then answer questions and review work from your Mac, browser or phone.">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#fbfbf6" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0c1716" media="(prefers-color-scheme: dark)">
   <meta property="og:title" content="Wisp · Your coding agents, working together">
-  <meta property="og:description" content="Your agents can ask each other about past work, send patches between machines and follow up when checks finish. Open source. No Wisp account required.">
+  <meta property="og:description" content="See what changed across projects, answer a blocked worker from your phone and pick up the same conversation on your Mac. Open source. No Wisp account required.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://wisp.binal.pub/">
   <meta property="og:image" content="https://wisp.binal.pub/img/mac-light.png">
@@ -53,11 +53,11 @@
    <section class="hero wrap" aria-labelledby="headline">
      <div class="intro">
        <h1 id="headline">Your coding agents,<br><em>working together.</em></h1>
-       <p>Wisp connects Claude Code, Codex and other agents on your machines. They can ask each other about past decisions, delegate work and follow up when tests finish.</p>
+       <p>Give each project a Manager. Run Claude Code, Codex and other agents on your machines, then answer questions and review work from your phone.</p>
        <div class="desktop-only get">
          <div class="mac-download">
-           <a class="primary" href="https://github.com/caesarnine/wisp/releases/latest/download/Wisp-macOS.dmg" aria-describedby="mac-support"><svg aria-hidden="true"><use href="#download"/></svg>Download for Mac</a>
-           <small id="mac-support">macOS 13+ · Apple silicon &amp; Intel<br><a href="#mac">Unnotarized preview</a></small>
+           <a class="primary" href="https://github.com/caesarnine/wisp/releases/download/v0.5.0%2Bmanagers.1/Wisp-0.5.0-macOS.zip" aria-describedby="mac-support"><svg aria-hidden="true"><use href="#download"/></svg>Download for Mac</a>
+           <small id="mac-support">macOS 13+ · Apple silicon &amp; Intel<br><a href="#mac">Signed and notarized · ZIP</a></small>
          </div>
          <p class="cli-choice">Or <a href="#local">install the CLI</a> on macOS or Linux</p>
          <div class="command">
@@ -99,10 +99,28 @@
          </picture>
         </a>
        </div>
-       <figcaption><span aria-live="polite" id="caption">Type @ to find an agent or a project lead. Your agent can send a question or an uncommitted patch and bring the answer back here.</span>
-        <a href="https://github.com/caesarnine/wisp/releases/tag/v0.5.0">What’s new in v0.5.0 <svg><use href="#external"/></svg></a>
+       <figcaption><span><strong>From the v0.5.0 preview</strong> · <span aria-live="polite" id="caption">Type @ to find an agent or a project lead. Your agent can send a question or an uncommitted patch and bring the answer back here.</span></span>
+        <a href="https://github.com/caesarnine/wisp/releases/tag/v0.5.0+managers.1">What’s new in the Managers build <svg><use href="#external"/></svg></a>
        </figcaption>
      </figure>
+   </section>
+
+   <section class="workflow wrap" aria-label="Working with Wisp">
+     <div>
+       <h2>Project <em>Managers</em></h2>
+       <p>Start a fresh conversation with the same Manager. It keeps the project’s instructions, decisions and assignments while the previous chat stays searchable.</p>
+       <a class="more" href="https://github.com/caesarnine/wisp/blob/main/docs/guide.md#create-your-first-manager">Create a Manager <svg><use href="#external"/></svg></a>
+     </div>
+     <div>
+       <h2>Saved <em>environments</em></h2>
+       <p>Choose the machine, folders, model and permissions once. Save the setup steps and checks so the next worker can start in a fresh checkout.</p>
+       <a class="more" href="https://github.com/caesarnine/wisp/blob/main/docs/guide.md#save-an-environment">Set up an environment <svg><use href="#external"/></svg></a>
+     </div>
+     <div>
+       <h2>One <em>Inbox</em></h2>
+       <p>When a question travels through several Managers, you see it once. Reply from your phone and the answer goes back to the worker who asked.</p>
+       <a class="more" href="https://github.com/caesarnine/wisp/blob/main/docs/phone.md">Follow a phone walkthrough <svg><use href="#external"/></svg></a>
+     </div>
    </section>
 
    <section class="setup wrap" id="install" aria-labelledby="setup">
@@ -114,9 +132,9 @@
      <div class="options">
        <details id="mac" open>
         <summary>Wisp for Mac <svg><use href="#chevron"/></svg></summary>
-        <p class="disk-image"><a href="https://github.com/caesarnine/wisp/releases/latest/download/Wisp-macOS.dmg">Download for Mac <svg aria-hidden="true"><use href="#download"/></svg></a> <span>macOS 13+ · Apple silicon &amp; Intel</span></p>
-        <p>Drag Wisp to Applications. The app includes the host and opens your existing tasks and paired machines.</p>
-        <p>Apple hasn’t notarized this preview. macOS may block first launch. <a href="https://github.com/caesarnine/wisp/blob/main/desktop/macos/README.md#install-a-release">Install help</a> · <a href="https://github.com/caesarnine/wisp/releases/latest/download/Wisp-macOS.dmg.sha256">SHA-256</a></p>
+        <p class="mac-archive"><a href="https://github.com/caesarnine/wisp/releases/download/v0.5.0%2Bmanagers.1/Wisp-0.5.0-macOS.zip">Download for Mac <svg aria-hidden="true"><use href="#download"/></svg></a> <span>macOS 13+ · Apple silicon &amp; Intel</span></p>
+        <p>Open the ZIP, drag <strong>Wisp</strong> to <strong>Applications</strong> and open it there. The app includes the host and uses your existing tasks and paired machines.</p>
+        <p>Wisp is signed with Developer ID and notarized by Apple. <a href="https://github.com/caesarnine/wisp/blob/main/desktop/macos/README.md#install-a-release">Install help</a> · <a href="https://github.com/caesarnine/wisp/releases/download/v0.5.0%2Bmanagers.1/Wisp-0.5.0-macOS.zip.sha256">SHA-256</a></p>
        </details>
        <details id="local" open>
         <summary>CLI for macOS and Linux <svg><use href="#chevron"/></svg></summary>
@@ -149,7 +167,7 @@
           <code id="ssh-cmd">wisp add-node user@staging</code>
           <button class="icon" data-copy="ssh-cmd" aria-label="Copy add server example" hidden><svg><use href="#copy"/></svg></button>
         </div>
-        <p>Paired machines connect peer to peer over Iroh, using a relay when needed. For assignments and follow-ups, run Wisp 0.5 or later on both hosts. <a href="https://github.com/caesarnine/wisp/blob/main/docs/guide.md#permissions-and-checks">Manage access</a>.</p>
+        <p>Paired machines connect peer to peer over Iroh, using a relay when needed. For Managers, environments and Inbox, install the Managers build on each host when its work can pause. <a href="https://github.com/caesarnine/wisp/blob/main/docs/guide.md#permissions-and-checks">Manage access</a>.</p>
        </details>
        <details id="terminal">
         <summary>Use the terminal <svg><use href="#chevron"/></svg></summary>

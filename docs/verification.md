@@ -1,5 +1,54 @@
 # Wisp verification
 
+## Managers build for Mac
+
+27 December 2026 UTC · [Local ZIP workflow](../desktop/macos/README.md#sign-and-notarize-a-zip-on-your-mac) · Wisp 0.5.0 · macOS 26.5.1
+
+Apple notarized the universal app. Both the app and its bundled host have timestamped Developer ID Application signatures with the hardened runtime. A fresh extraction marked as downloaded passed ticket validation, uncached Gatekeeper assessment and `syspolicy_check distribution`. The installed bundle matched the extracted files. The signed [Managers build](https://github.com/caesarnine/wisp/releases/tag/v0.5.0+managers.1) has the same version number as the earlier v0.5.0 preview, which retains its original disk image and source.
+
+SHA-256 for `Wisp-0.5.0-macOS.zip` is `a1d35acd7a9818ee99448a9ca00af3f9dcc62d5d861290a6f83087833ea7dbb2`.
+
+All 11 native checks passed on Apple silicon and again with the Intel test runner and host under Rosetta. The suite now checks that Back from Inbox returns to the original task, including after Forward. The initial build skipped that task in two runs. The corrected menu and toolbar navigate to adjacent WebKit history entries.
+
+### Release checks
+
+- The [GitHub Actions test build](https://github.com/caesarnine/wisp/actions/runs/52076250860) compiled and ran the CLI on macOS and Linux, each on ARM64 and x86-64. Apple silicon and Intel runners installed and tested the same universal preview disk image. The public Mac download uses the separately notarized ZIP.
+- The final 0.5.0 workspace passed 142 Rust tests. The optional catalog comparison passed separately for Claude Code, a restricted Claude configuration and Codex. With the host from the signed app, all 86 browser scenarios passed, including the earlier v0.5.0 peer. An additional run with Pi 0.55.3 completed three tool calls, a restart and a transfer with a synchronized draft. Its model endpoint was scripted.
+- The host extracted from the signed ZIP served all 38 files in `web/dist` byte for byte. Both upgrade orders passed a browser pairing test over a local relay, using the original v0.5.0 host with the new browser and the new host with the earlier browser. The test interrupted a key save and recovered the initial device identity.
+- The [three-host walkthrough](../web/tests/project-journey.cjs) now waits until the phone has read the saved decision before reloading. WebKit had reported interrupted requests when the test reloaded during startup. Six repeat runs passed, including three browser-direct WebKit runs. The test holds the decision owner’s response and checks that no second reply is offered.
+- All 25 client unit tests and three [installer tests](../web/tests/installer.test.mjs) passed. The installer checks the archive against its SHA-256 file and stops if a requested tag is unavailable. The [product page test](../web/tests/site.cjs) downloaded the actual release ZIP from a local server in Chromium and WebKit and verified its checksum.
+- Chromium and WebKit loaded [the hosted browser app](https://app.wisp.binal.pub/) at 390 and 1280 pixels, started WebAssembly and rejected a malformed pairing link. Chromium also recovered after an offline reload. The pairing page uses `no-transform` so the hosting proxy leaves the HTML unchanged. These checks used fresh profiles and never paired a real machine.
+
+## Managers, environments and Inbox
+
+[Follow the phone and desktop walkthrough](evidence/management/README.md) · [Full run list and timings](evidence/management/results.json) · [Run the tests](../web/tests/README.md) · [Upgrade notes](overhaul.md#upgrade-an-existing-host)
+
+26 December 2026 UTC · Pre-release testing for the Managers build based on `9af8298`. All tests used disposable profiles.
+
+| Coverage | Outcome |
+| --- | --- |
+| Rust workspace | 142 passed, 1 ignored in the default run. The optional installed-catalog comparison passed separately. |
+| Web client | Typecheck, embedded and browser-direct builds passed. 25 client unit tests passed. |
+| Chromium | 59 scenarios, including the v0.5.0 peer and installed Pi CLI, plus 10 browser-direct scenarios over a loopback relay. |
+| WebKit | 12 daemon-backed scenarios and 6 browser-direct runs with temporary identities. Desktop actions used the keyboard and phones used touch. |
+| Native Mac app | 11 AppKit and WebKit checks passed in a temporary bundle, including host restart, command routing, task recovery, attention counts and terminal reattachment. |
+| Layout and accessibility | The layout suite exercised 119 views. It reported zero page overflows, offscreen primary controls or axe violations. Additional scans checked 70 captured views, including the six-Manager walkthrough. |
+
+The three-host test found one decision after two forwards. A phone reply reached the original worker once. A fresh Atlas conversation retained its assignment tree, notes and policy. The delivery fixture used a local bare Git remote and a scripted GitHub CLI for CI, feedback and merge status. It exercised an interrupted monitor and a repair without publishing externally.
+
+Both frontend builds reproduced byte for byte. After removing the compiler cache, a fresh local daemon with an empty session list served all 38 files in `web/dist` unchanged. The [isolated trial instructions](../web/tests/README.md#managers-and-execution) use a temporary home and no inherited provider credentials.
+
+`git diff --check` passed. With Rust 1.100.1, `cargo fmt --all -- --check` reports differences in 40 files on this build and 38 on the original v0.5.0 tag. The two additional files are `wisp-daemon/src/supervisor/mod.rs` and `wisp-workspace/src/changes.rs`. `cargo clippy --locked --workspace --all-targets` completed with 193 distinct warnings, compared with 202 on v0.5.0. Two are new, a collapsible conditional in the Antigravity driver and a large enum variant in the terminal UI. The comparison groups warnings by rule, file, source text and message.
+
+The [earlier gallery](https://github.com/caesarnine/wisp/tree/v0.5.0/docs/img) shows the original v0.5.0 preview. To reproduce the Managers views in a disposable profile, run the [management and fleet tests](../web/tests/README.md#managers-and-execution).
+
+The [measurements](evidence/management/README.md#measurements) cover automated interactions. A human five-minute management visit, physical phone behavior, live inference, OS push delivery and Wisp managing a real GitHub pull request remain unmeasured.
+
+
+## Project leads and cross-machine decisions
+
+[Run the project and provider checks](../web/tests/README.md#projects-and-models). The [three-host scenario](../web/tests/project-journey.cjs) includes a real command in a temporary checkout, a phone reply to a nested worker, a rejected second reply and a coordinator checking the outcome across three hosts. The agents are scripted.
+
 ## v0.5.0 · Coordination and follow-ups
 
 The [gallery fixtures](../web/tests/README.md#gallery-screenshots) use two local Wisp hosts, real Git worktrees, shell commands and the agent drivers’ MCP bridges. Claude Code and Codex responses are scripted. The [Mac window](img/mac-light.png) is AppKit with WKWebView. Phone screenshots use browser emulation.

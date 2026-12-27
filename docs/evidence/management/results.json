@@ -1,0 +1,358 @@
+{
+  "dateUtc": "2026-12-26",
+  "protocol": 14,
+  "build": "Local development checkout based on 9af8298",
+  "conditions": {
+    "os": "macOS 26.5.1",
+    "rust": "1.100.1",
+    "node": "24.13.0",
+    "git": "2.39.2",
+    "playwright": "1.66.1",
+    "chromiumVersion": "159.0.8154.113",
+    "axeCore": "4.14.1",
+    "chromium": "Embedded client, including v0.5.0 peer and installed Pi with a scripted provider",
+    "direct": "Chromium over local Iroh relay",
+    "webkit": "WebKit with keyboard and touch, daemon-backed",
+    "mobile": "WebKit over local Iroh relay with temporary identities",
+    "agents": "Scripted responses, isolated Wisp profiles and local Git remotes. No live provider inference or external PRs."
+  },
+  "passed": {
+    "workspace": 142,
+    "clientUnit": 25,
+    "macOS": 11,
+    "installedCatalogParity": 1,
+    "browserRuns": 87
+  },
+  "ignoredByWorkspace": 1,
+  "browserPassed": {
+    "chromium": [
+      "navigation",
+      "cli",
+      "decisions",
+      "ownership",
+      "checkout",
+      "objective",
+      "launch",
+      "projects",
+      "leads",
+      "providers",
+      "catalogs",
+      "direct-work",
+      "worker-receipts",
+      "workflows",
+      "files",
+      "locations",
+      "folders",
+      "storage",
+      "continuity",
+      "terminal",
+      "preview",
+      "reading",
+      "follow",
+      "suggestions",
+      "collaboration",
+      "team",
+      "messages",
+      "discussions",
+      "delegation",
+      "native",
+      "project-journey",
+      "transfer",
+      "moved-draft",
+      "git",
+      "merge",
+      "branches",
+      "checks",
+      "reruns",
+      "receipts",
+      "billing",
+      "back",
+      "setup",
+      "install",
+      "large",
+      "scale",
+      "archive",
+      "accessibility",
+      "site",
+      "benchmark",
+      "capture",
+      "management",
+      "environments",
+      "workspace-access",
+      "inbox",
+      "notifications",
+      "lifecycle",
+      "fleet",
+      "legacy",
+      "real-pi"
+    ],
+    "direct": [
+      "direct",
+      "pairing",
+      "reconnect",
+      "management",
+      "capture",
+      "merge",
+      "billing",
+      "collaboration",
+      "team",
+      "project-journey"
+    ],
+    "webkit": [
+      "providers",
+      "catalogs",
+      "fleet",
+      "environments",
+      "workspace-access",
+      "inbox",
+      "notifications",
+      "lifecycle",
+      "messages",
+      "discussions",
+      "delegation",
+      "site"
+    ],
+    "mobile": [
+      "management",
+      "direct",
+      "billing",
+      "collaboration",
+      "team",
+      "project-journey"
+    ]
+  },
+  "expandedAxeViewsPassed": {
+    "workspace-access": 4,
+    "checkout": 2,
+    "folders": 4,
+    "launch": 4,
+    "management": 17,
+    "environments": 6,
+    "lifecycle": 3,
+    "providers": 7,
+    "catalogs": 2,
+    "inbox": 1,
+    "notifications": 1,
+    "fleet": 19
+  },
+  "additionalChecks": {
+    "offlineBriefing": [
+      "Chromium",
+      "WebKit"
+    ],
+    "gallery": [
+      "team",
+      "collaboration",
+      "discussions",
+      "billing-light",
+      "billing-dark"
+    ],
+    "updatedSite": [
+      "Chromium",
+      "WebKit"
+    ]
+  },
+  "fleet": {
+    "managers": 6,
+    "hosts": 3,
+    "conversations": 21,
+    "measurements": {
+      "chromium": {
+        "home": [
+          {
+            "widthCssPx": 1440,
+            "appearance": "light",
+            "loadedMs": 224
+          },
+          {
+            "widthCssPx": 1440,
+            "appearance": "dark",
+            "loadedMs": 219
+          },
+          {
+            "widthCssPx": 1280,
+            "appearance": "dark",
+            "loadedMs": 235
+          },
+          {
+            "widthCssPx": 1600,
+            "appearance": "dark",
+            "loadedMs": 234
+          },
+          {
+            "widthCssPx": 320,
+            "appearance": "dark",
+            "loadedMs": 207
+          },
+          {
+            "widthCssPx": 390,
+            "appearance": "light",
+            "loadedMs": 205
+          },
+          {
+            "widthCssPx": 320,
+            "appearance": "light",
+            "loadedMs": 206
+          },
+          {
+            "widthCssPx": 390,
+            "appearance": "dark",
+            "loadedMs": 179
+          }
+        ],
+        "phone": [
+          {
+            "widthCssPx": 320,
+            "workflowMs": 1315,
+            "answerSyncMs": 95
+          },
+          {
+            "widthCssPx": 390,
+            "workflowMs": 1300,
+            "answerSyncMs": 89
+          }
+        ]
+      },
+      "webkit": {
+        "home": [
+          {
+            "widthCssPx": 1440,
+            "appearance": "light",
+            "loadedMs": 308
+          },
+          {
+            "widthCssPx": 1440,
+            "appearance": "dark",
+            "loadedMs": 290
+          },
+          {
+            "widthCssPx": 1280,
+            "appearance": "dark",
+            "loadedMs": 298
+          },
+          {
+            "widthCssPx": 1600,
+            "appearance": "dark",
+            "loadedMs": 298
+          },
+          {
+            "widthCssPx": 320,
+            "appearance": "dark",
+            "loadedMs": 282
+          },
+          {
+            "widthCssPx": 390,
+            "appearance": "light",
+            "loadedMs": 286
+          },
+          {
+            "widthCssPx": 320,
+            "appearance": "light",
+            "loadedMs": 289
+          },
+          {
+            "widthCssPx": 390,
+            "appearance": "dark",
+            "loadedMs": 281
+          }
+        ],
+        "phone": [
+          {
+            "widthCssPx": 320,
+            "workflowMs": 1040,
+            "answerSyncMs": 82
+          },
+          {
+            "widthCssPx": 390,
+            "workflowMs": 1028,
+            "answerSyncMs": 73
+          }
+        ]
+      }
+    }
+  },
+  "nestedReviewAckMs": {
+    "chromium": 208,
+    "direct": 193,
+    "mobile": 186
+  },
+  "approvalBenchmark": [
+    {
+      "widthCssPx": 1440,
+      "samples": 7,
+      "allEightDecisionsMs": 72.2,
+      "correctDecisions": 7
+    },
+    {
+      "widthCssPx": 390,
+      "samples": 7,
+      "allEightDecisionsMs": 74.1,
+      "correctDecisions": 7
+    }
+  ],
+  "largerFixtures": {
+    "agentSwitching": {
+      "agents": 24,
+      "workspaces": 5,
+      "keyboardSwitchMs": [
+        9,
+        12,
+        10,
+        9,
+        12,
+        7,
+        12,
+        7,
+        9
+      ]
+    },
+    "search": {
+      "sessions": 24,
+      "turns": 6144,
+      "seededEvents": 110658,
+      "coldMs": 1575,
+      "warmMs": [
+        2.4,
+        2,
+        2,
+        2,
+        2,
+        2,
+        1.9
+      ],
+      "twoPagesMs": 47
+    },
+    "diff": [
+      {
+        "width": 320,
+        "openMs": 487,
+        "jumpMs": 321,
+        "sections": 7,
+        "sourceBytes": 977788,
+        "maxRows": 359,
+        "usedHeapMiB": 20,
+        "delayMs": 100
+      },
+      {
+        "width": 390,
+        "openMs": 489,
+        "jumpMs": 320,
+        "sections": 7,
+        "sourceBytes": 977788,
+        "maxRows": 359,
+        "usedHeapMiB": 20,
+        "delayMs": 100
+      },
+      {
+        "width": 1380,
+        "openMs": 488,
+        "jumpMs": 320,
+        "sections": 7,
+        "sourceBytes": 977788,
+        "maxRows": 359,
+        "usedHeapMiB": 20,
+        "delayMs": 100
+      }
+    ]
+  }
+}

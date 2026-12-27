@@ -1,8 +1,24 @@
-# From a screenshot to two pull requests
+# Manage projects from your phone
 
 [Open Wisp](https://app.wisp.binal.pub) · [Get a pairing link](../README.md#pair-a-phone) · [Reproduce this walkthrough locally](../web/tests/README.md)
 
-Use Wisp 0.4.0 or later on both machines for the full walkthrough. If you’re upgrading, [back up each host](overhaul.md#upgrade-an-existing-host) before restarting it.
+Open the [browser client](https://app.wisp.binal.pub/) on your phone and pair it with a [host running the Managers build](../README.md#get-started). If a machine still runs an older version, [upgrade it](overhaul.md#upgrade-an-existing-host) when its work can pause.
+
+## A short daily visit
+
+Pair the phone with each machine for browser-direct use. With a daemon-backed client, pair the host with the other machines. [Connection details](guide.md#phone-connections)
+
+1. **Start on Home.** Check the online machine count and **Needs you**. On narrow screens, the first question appears before the activity summary. Swipe the project shortcuts to reach another Manager.
+2. **Answer the worker.** Tap a suggested response to send that text immediately. Choose **Reply** to write a different answer or **Details** to inspect the original assignment and its parents. A reply may start a paid provider turn. Permission prompts require their own approval.
+3. **Review a result.** Choose the report under **Ready for review**. Check the command exit and whether the input revision is still current. Use **Mark reviewed** or **Assign follow-up**. The original report stays available under **Inbox → Resolved & reviewed**.
+4. **Check one project.** Open its Manager, then **Overview**. Select a nested worker for its report and **Open full workspace** for the conversation, files and changes. Use the assignment path to return to the requester.
+5. **Give the next instruction.** Message the project Manager, or return to Home and ask your personal Manager to coordinate the next check. Use **Managers** for the full list, **Inbox** for decisions and **More** for tools and settings.
+
+When you switch devices, wait for a draft to reach the host. A device that goes offline keeps its local edits. Compare both versions if another device changed the draft. Reopening the app refreshes the Inbox. Browser notifications require permission and a browser that can run in the background. An operating system may suspend a tab. Tabs in one browser profile coordinate alerts by request ID when browser storage is available. Each device can alert independently. Wisp uses the host’s records to catch up when you return.
+
+## From a screenshot to two pull requests
+
+The images in this example show the v0.5.0 preview. This [billing walkthrough](../web/tests/billing.cjs) uses the same host features as the Manager view. It starts with a one-off task and ends with a review on a second device. If you’re upgrading, [back up each host](overhaul.md#upgrade-an-existing-host) before restarting it.
 
 This example uses two machines named `studio` and `staging`. Both have `payments-api` and `web-app` checked out and a ready agent. The hosts are paired with each other. A browser-direct phone has a client pairing with each host. For a daemon-backed phone, the first daemon talks to the second. Allow commands on the machine where tests will run.
 
@@ -12,7 +28,7 @@ On each host, choose **Pair phone**, select **Control** and choose **Create pair
 
 ## 1. Start with the idea
 
-Choose **New task**, add the screenshot and send a prompt.
+Tap **Managers**, then **+** beside **Workspaces** to create a task. Add the screenshot and send a prompt.
 
 > Add subscription billing
 >
@@ -20,7 +36,10 @@ Choose **New task**, add the screenshot and send a prompt.
 
 Leave the folder and project empty. The planning agent starts in a private scratch directory. The first line becomes the title. Use **Overview** to adjust the shared brief or save decisions.
 
-<img src="img/billing-prompt.png" width="300" alt="The screenshot and two-line objective in the phone composer" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/billing-prompt-dark.png" />
+  <img src="img/billing-prompt.png" width="300" alt="The screenshot and two-line objective in the phone composer" />
+</picture>
 
 ## 2. Give the backend agent a checkout
 
@@ -32,17 +51,23 @@ In **Files**, open `plan.json`. Set the monthly price to 1900 cents, review the 
 
 Add `web-app` to the same task and start *Frontend implementation*. Ask for a pricing page. If the driver supports it, choose **Steer** to clarify the current turn. A queued follow-up waits for a later turn.
 
-When the frontend agent asks which button to show, open **Needs attention**, pick **Subscribe** and submit. **Switch agent** takes you back to the backend draft. Use the task overview to see both agents and the original plan.
+When the frontend agent asks which button to show, tap the bell for **Needs attention**, pick **Subscribe** and tap **Submit answers**. **Switch agent** takes you back to the backend draft. Use the task overview to see both agents and the original plan.
 
-<img src="img/billing-question.png" width="300" alt="The frontend agent asks which text to use on the pricing button" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/billing-question-dark.png" />
+  <img src="img/billing-question.png" width="300" alt="The frontend agent asks which text to use on the pricing button" />
+</picture>
 
 ## 4. Send only the intended files
 
-From the backend, choose **Hand off work → Send current changes**. Pick `staging`, select the API checkout and inspect the file list. Keep local notes, secrets and the frontend out of this transfer. Review the source revision, destination, staging and exclusions. Name the receiving agent *API review* and ask it to wait for tests.
+From the backend, choose **Hand off work → Send current changes**. Pick `staging`, select the API checkout and inspect the file list. Keep local notes, secrets and the frontend out of this transfer. Review the source revision, destination, staging and exclusions. Name the receiving agent *API checks* and ask it to wait for tests.
 
 Open the new agent, check its files, then repeat for the frontend. The two original worktrees remain available. The overview now has one objective, five agents and four checkouts. If a transfer is interrupted, check its receipt. Retry only unresolved work after confirming the host outcome.
 
-<img src="img/billing-transfer.png" width="300" alt="A handoff includes billing.py and plan.json and leaves out one file" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/billing-transfer-dark.png" />
+  <img src="img/billing-transfer.png" width="300" alt="A handoff includes billing.py and plan.json and leaves out one file" />
+</picture>
 
 To consult a previous session, open **More options → Search all messages**. [Ask this agent](guide.md#find-a-past-conversation) lets you quote an earlier answer without disturbing your current draft. For a patch sent by an agent, open **Patch & checks** to see the receiving checkout.
 
@@ -59,8 +84,13 @@ Run `node test.cjs` in the frontend checkout. The example shows the API passing 
 In **Changes**, open `pricing.cjs`. Tap a line number, add a note and choose **Prepare feedback** from the notes list. A range or several notes can go in one message. For an inline reply, choose **Discuss with** and the intended agent. Return to [Discussions](guide.md#review-discussions) to follow up or resolve the thread. Review the next diff and rerun the test. If a file changes after you mark it **Viewed**, its updated content needs review again.
 
 <p>
-  <img src="img/billing-checks.png" width="290" alt="The overview distinguishes one failing check and one passing check" />
-  <img src="img/billing-comment.png" width="290" alt="A draft line comment asks for a named constant for cents per dollar" />
+  <picture>
+    <img src="img/billing-checks.png" width="290" alt="The overview distinguishes one failing check and one passing check" />
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/billing-comment-dark.png" />
+    <img src="img/billing-comment.png" width="290" alt="A draft line comment asks for a named constant for cents per dollar" />
+  </picture>
 </p>
 
 ## 7. Verify both inputs
@@ -75,7 +105,10 @@ response=$(python3 test.py) && node "$WISP_INPUT_2/test.cjs" "$response"
 
 Change just the frontend. Its own check and the integration result become **Stale**. The API-only result stays current. Choose **Rerun affected checks** in Overview. Review the commands and inputs, deselect any that should wait, then start the selected checks. They run in parallel. For commands that need to run in order, open one check at a time and choose **Rerun**. Review unverified inputs separately.
 
-<img src="img/billing-stale.png" width="300" alt="The API result still applies. The frontend and integration results need a rerun." />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/billing-stale-dark.png" />
+  <img src="img/billing-stale.png" width="300" alt="The API result still applies. The frontend and integration results need a rerun." />
+</picture>
 
 ## 8. Deliver each checkout
 
@@ -85,7 +118,10 @@ Use the checkout picker to return to each repository. If the isolated checkout h
 
 A commit changes the recorded revision. Recheck affected inputs before relying on the final results. **Overview** shows both PRs on the original task. Open that task on desktop for the same conversations, files and evidence. A follow-up drafted there can be finished on the phone.
 
-<img src="img/billing-pulls.png" width="300" alt="The two test pull requests in the same task overview" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/billing-pulls-dark.png" />
+  <img src="img/billing-pulls.png" width="300" alt="The two test pull requests in the same task overview" />
+</picture>
 
 ## When something is unavailable
 

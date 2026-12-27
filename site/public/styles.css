@@ -170,9 +170,9 @@ code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; fo
 .mac-download .primary { min-height: 3rem; font-size: 1rem }
 .mac-download small { font-size: .85rem; color: var(--quiet) }
 .cli-choice { font-size: .875rem; color: var(--quiet); margin-bottom: .45rem }
-.disk-image { display: flex; flex-wrap: wrap; gap: 0 1rem; align-items: center; margin-top: -.5rem }
-.disk-image a { display: inline-flex; align-items: center; gap: .3em; min-height: 2.75rem; font-weight: 620 }
-.disk-image span { color: var(--quiet); font-size: .92em }
+.mac-archive { display: flex; flex-wrap: wrap; gap: 0 1rem; align-items: center; margin-top: -.5rem }
+.mac-archive a { display: inline-flex; align-items: center; gap: .3em; min-height: 2.75rem; font-weight: 620 }
+.mac-archive span { color: var(--quiet); font-size: .92em }
 .switcher, .choices, figcaption, .methods {
   display: flex;
   align-items: center;
@@ -222,6 +222,19 @@ figcaption {
   text-wrap: pretty;
 }
 figcaption a { color: inherit; font-size: .86rem; text-wrap: balance }
+.workflow {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(1.5rem, 4vw, 4rem);
+  border-block: 1px solid var(--line);
+  margin-top: clamp(2.4rem, 5vw, 4.5rem);
+  padding-block: clamp(2rem, 4vw, 3.4rem);
+  overflow-wrap: anywhere;
+}
+.workflow > div { display: flex; flex-direction: column; align-items: start }
+.workflow h2 { font-size: clamp(1.65rem, 2.45vw, 2.2rem); letter-spacing: -.035em }
+.workflow p { margin-block: .85rem .55rem; text-wrap: pretty }
+.workflow .more { margin-top: auto; font-size: .94rem }
 .setup {
   display: grid;
   grid-template-columns: 40% minmax(0, 1fr);
@@ -355,7 +368,10 @@ dialog::backdrop { background: #050f10ee }
   h1 { font-size: clamp(2rem, 10.35vw, 3.25rem); line-height: 1.04 }
   .intro > p { margin-block: .9rem 1.2rem; font-size: 1rem; max-width: 100% }
   .drawing { margin-top: 1.35rem; width: 100%; max-width: 26rem }
-  .showcase { max-width: 28rem }
+  .showcase, .workflow { max-width: 28rem }
+  .workflow { grid-template-columns: minmax(0, 1fr); gap: 1.5rem }
+  .workflow h2 { font-size: 2rem }
+  .workflow p { margin-block: .55rem .1rem }
   .switcher { margin: 0 -.35rem 1rem }
   .choices { width: 100%; gap: 0 }
   .choices span:not(.short) { display: none }

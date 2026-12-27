@@ -67,7 +67,7 @@
         "A blocked report comes back to the lead with a link to open the worker’s conversation.",
       ],
       caption:
-        "Follow a review from the lead to the agent doing the work. Open either conversation to see what’s blocked.",
+        "Follow a review from the project Manager to the worker doing the check. Open either conversation to see what’s blocked.",
     },
     followups: {
       desktop: [
