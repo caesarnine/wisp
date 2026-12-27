@@ -20,6 +20,13 @@ struct CheckOptions {
     artifact: Option<String>,
 }
 
+pub(super) fn run_id(id: &str, request_id: &str) -> String {
+    format!(
+        "run_{}",
+        blake3::hash(format!("{id}:{request_id}").as_bytes()).to_hex()
+    )
+}
+
 fn validate_artifact(artifact: Option<String>) -> Result<Option<String>> {
     let artifact = artifact.filter(|path| !path.trim().is_empty());
     if let Some(path) = artifact.as_deref()
@@ -109,7 +116,7 @@ impl Supervisor {
         };
         let mut seen = std::collections::HashSet::new();
         for run in &history.items {
-            if !run["preview"].is_null() {
+            if !run["preview"].is_null() || !run["execution"].is_null() {
                 continue;
             }
             // WISP_INPUT_n is positional. An integration with two secondary
@@ -192,6 +199,16 @@ impl Supervisor {
         actor: &str,
         id: &str,
         command: CheckOp,
+    ) -> Result<Value> {
+        self.configured_check(actor, id, command, None).await
+    }
+
+    pub(super) async fn configured_check(
+        self: &Arc<Self>,
+        actor: &str,
+        id: &str,
+        command: CheckOp,
+        execution: Option<&super::environments::Execution>,
     ) -> Result<Value> {
         if !self.access(actor)?.commands || !self.access(actor)?.workspace {
             bail!("This machine requires both command and workspace access for checks.");
@@ -299,18 +316,21 @@ impl Supervisor {
                         _ => unreachable!(),
                     };
                 if !is_safe_id(&request_id)
+                    || (execution.is_none() && request_id.starts_with("flow_"))
                     || (preview.is_none() && command.trim().is_empty())
                     || inputs.len() > 16
                 {
                     bail!("Enter a command and choose at most 16 related checkouts.");
                 }
                 let artifact = validate_artifact(artifact)?;
-                let run_id = format!(
-                    "run_{}",
-                    blake3::hash(format!("{id}:{request_id}").as_bytes()).to_hex()
-                );
+                let run_id = run_id(id, &request_id);
                 let history = self.store.work_value::<History>(&key)?.unwrap_or_default();
                 if let Some(existing) = history.items.into_iter().find(|r| r["id"] == run_id) {
+                    if execution.is_some() {
+                        bail!(
+                            "This environment step already has a receipt. Inspect it before continuing."
+                        );
+                    }
                     return Ok(existing);
                 }
                 let roots = self.check_inputs(&ws, &inputs)?;
@@ -331,7 +351,8 @@ impl Supervisor {
                     );
                 }
                 let session = self.list_local_sessions()?.into_iter().find(|s| {
-                    s.thread_id == ws.thread_id
+                    execution.is_none_or(|r| r.session == s.session_id)
+                        && s.thread_id == ws.thread_id
                         && s.workspace_path == ws.path
                         && !matches!(s.state, SessionState::Moved | SessionState::Migrating)
                 });
@@ -346,6 +367,25 @@ impl Supervisor {
                 for root in &roots {
                     self.checkout(&root.id)?;
                 }
+                let mut private = false;
+                if let Some(run) = execution {
+                    if sid.as_deref() != Some(&run.session)
+                        || actor != run.actor
+                        || run.checkouts.first().map(String::as_str) != Some(id)
+                        || !self.execution(&run.session)?.is_some_and(|r| {
+                            r.revision == run.revision && r.environment == run.environment
+                        })
+                        || !self.access(actor)?.commands
+                        || !self.access(actor)?.workspace
+                    {
+                        bail!("Environment or command access changed.");
+                    }
+                    self.check_execution(run)?;
+                    private = !run.environment.secrets.is_empty();
+                    if private && !self.access(actor)?.manage {
+                        bail!("Secret access revoked.");
+                    }
+                }
                 let snapshot = if let Some((port, desktop)) = preview {
                     Some(super::preview::Snapshot::new(port, desktop).await?)
                 } else {
@@ -357,6 +397,15 @@ impl Supervisor {
                 } else {
                     let mut cmd = tokio::process::Command::new("/bin/sh");
                     cmd.args(["-c", &command]).current_dir(&ws.path);
+                    if let Some(run) = execution {
+                        cmd.envs(&run.environment.variables);
+                        for (name, secret) in &run.environment.secrets {
+                            cmd.env(
+                                name,
+                                super::environments::read_secret(&self.data_dir, secret)?,
+                            );
+                        }
+                    }
                     cmd
                 };
                 cmd.stdin(Stdio::null())
@@ -380,6 +429,7 @@ impl Supervisor {
                     bail!("This machine is already running eight commands.");
                 }
                 let record = json!({"id":run_id,"request_id":request_id,"name":name,"command":command,"inputs":stamps,
+                    "execution":execution.map(|r|&r.session),"private_output":private,
                     "preview":preview.map(|(port,desktop)|json!({"port":port,"desktop":desktop})),
                     "artifact_path":artifact,"status":"running","started_at_ms":now_ms(),"actor":actor,
                     "node":self.node_id,"host":self.node_name,"checkout_id":ws.id,"session_id":sid});
@@ -422,9 +472,15 @@ impl Supervisor {
                 let sup = self.clone();
                 tokio::spawn(async move {
                     let mut stop = sup.subscribe_shutdown();
-                    let output = execute(&mut cmd, rx, &mut stop, Some(log), timeout)
-                        .await
-                        .unwrap_or_else(|e| json!({"error":e.to_string()}));
+                    let mut output =
+                        execute(&mut cmd, rx, &mut stop, (!private).then_some(log), timeout)
+                            .await
+                            .unwrap_or_else(|e| json!({"error":e.to_string()}));
+                    if private {
+                        output["stdout"] =
+                            json!("[Output withheld because this command uses secret references.]");
+                        output["stderr"] = json!("");
+                    }
                     let mut attachment = None;
                     let mut artifact_error = None;
                     let capture = snapshot

@@ -935,8 +935,40 @@ fn web_link(value: &str) -> Result<&str> {
     Ok(value)
 }
 
+/// Resolve the single publishing destination without contacting it. An
+/// environment pins the redacted origin and requires a known tracking
+/// branch so new work cannot accidentally publish unrelated local history.
+pub fn publication_target(root:&Path,base:&str)->Result<(String,String)> {
+    ensure_root(root)?;
+    if base.is_empty() || base.starts_with('-') || base.len()>200
+        || git(root,&["check-ref-format",&format!("refs/heads/{base}")]).is_err() {
+        bail!("Choose a valid base branch.");
+    }
+    let all=remotes(&git(root,&["remote","-v"])?);
+    let origin=all.iter().find(|r| r.name=="origin" && !r.push.is_empty() && r.push==r.fetch)
+        .context("Publishing needs one matching origin for fetch and push.")?;
+    provider_repo(&all,Some("origin/branch"),"branch")?;
+    let tip=git(root,&["rev-parse","--verify",&format!("refs/remotes/origin/{base}^{{commit}}")])
+        .context("Fetch the base branch from origin before enabling publishing.")?;
+    Ok((origin.push.clone(),tip))
+}
+
+/// Automatic publication only accepts a straight line of new commits
+/// descended from the branch created for this execution.
+pub fn publication_commits(root:&Path,start:&str,head:&str)->Result<()> {
+    if start==head || ![start,head].iter().all(|s|matches!(s.len(),40|64) && s.bytes().all(|b|b.is_ascii_hexdigit())) {
+        bail!("Commit the intended changes on the isolated branch first.");
+    }
+    let range=format!("{start}..{head}");
+    if !run(root,&["merge-base","--is-ancestor",start,head])?.status.success()
+        || !git(root,&["rev-list","--merges","--max-count=1",&range])?.is_empty(){
+        bail!("The branch history changed. Review outgoing commits in Changes.");
+    }
+    Ok(())
+}
+
 // Hosted checks are reports about a specific pushed commit, never a local
-// command exit status. Keep the receipt even if the provider goes offline.
+// command exit status. An omitted or truncated list is not a positive result.
 fn pr_report(root: &Path, s: &Summary, branch: &str) -> Result<Value> {
     let repo = provider_repo(&s.remotes, s.upstream.as_deref(), branch)?;
     let out = provider(
@@ -947,7 +979,7 @@ fn pr_report(root: &Path, s: &Summary, branch: &str) -> Result<Value> {
             "view",
             branch,
             "--json",
-            "url,title,state,number,isDraft,headRefName,headRefOid,baseRefName,statusCheckRollup",
+            "url,title,state,number,isDraft,headRefName,headRefOid,baseRefName,statusCheckRollup,reviewDecision",
         ],
     )?;
     let data: Value = serde_json::from_str(&out)?;
@@ -955,6 +987,7 @@ fn pr_report(root: &Path, s: &Summary, branch: &str) -> Result<Value> {
     if data["headRefName"].as_str() != Some(branch) {
         bail!("Provider returned a different branch. Check the remote in a terminal.");
     }
+    let checks_complete=data["statusCheckRollup"].as_array().is_some_and(|rows|rows.len()<=300);
     let checks = data["statusCheckRollup"]
         .as_array()
         .into_iter()
@@ -980,7 +1013,7 @@ fn pr_report(root: &Path, s: &Summary, branch: &str) -> Result<Value> {
         .collect::<Vec<_>>();
     Ok(
         json!({"message":"Updated pull request","pr":{"url":url,"title":data["title"],"state":data["state"],"number":data["number"],
-        "draft":data["isDraft"],"branch":branch,"head":data["headRefOid"],"base":data["baseRefName"],"checks":checks,"at_ms":wisp_proto::now_ms()}}),
+        "draft":data["isDraft"],"review":data["reviewDecision"],"branch":branch,"head":data["headRefOid"],"base":data["baseRefName"],"checks":checks,"checks_complete":checks_complete,"at_ms":wisp_proto::now_ms()}}),
     )
 }
 

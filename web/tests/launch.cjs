@@ -1,10 +1,11 @@
 // Fail either side of delivery. Reloading or inspecting receipts must
 // not create another agent, checkout or prompt.
-const { runLab, assert, button, field, join, fs, until, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, assert, button, field, join, fs, until, noOverflow } = require("./lab.cjs");
 runLab("launch", async ({ daemon, repo, page, shot }) => {
   const host = await daemon("studio");
   const dir = repo(join(host.home, "service"));
   const p = await page(host, 320, 720, "dark", { serviceWorkers: "block" });
+  await showTasks(p);
   const tap = (name) => button(p, name).first().tap();
   const sessions = () => host.call("sessions");
   const prompts = async (s) =>

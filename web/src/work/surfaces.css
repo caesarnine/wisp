@@ -600,9 +600,12 @@ summary:focus-visible {
   display: grid;
   gap: 8px;
 }
+.w-work-dialog:has(.dialog-actions) {
+  scroll-padding-block: 58px 72px;
+}
 .dialog-actions {
   position: sticky;
-  bottom: -16px;
+  bottom: 0;
   padding-block: 12px;
   margin-bottom: -10px;
   background: var(--w-bg-panel);
@@ -1498,7 +1501,7 @@ summary:focus-visible {
   }
 }
 .new-center:has(.launch-notice) > :is(.objective, .new-controls) {
-  opacity: 0.65;
+  opacity: 0.9;
   pointer-events: none;
 }
 
@@ -2298,3 +2301,33 @@ summary:focus-visible {
     padding-inline: 11px;
   }
 }
+
+/* Agent choices share one source of truth across the composer, forks and launch sheets. */
+.agent-options > label { min-width: 0; display: grid; gap: 4px; font-size: 12px; }
+.agent-options select { width: 100%; min-width: 0; }
+.agent-options .full-field { grid-column: 1 / -1; min-width: 0; }
+.model-source, .model-detail, .model-warning { font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.model-source { padding: 7px 0; }
+.model-host { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.model-host > span { font-weight: 600; }
+.model-detail { color: var(--w-muted); }
+.model-warning { color: var(--w-red); padding-block: 4px; }
+.model-menu { display: grid; grid-template-columns: minmax(0,1fr); gap: 3px; }
+.model-menu h4 { color: var(--w-muted); font-size: 12px; font-weight: 500; padding: 6px 7px; }
+.model-menu .model-source { padding: 2px 7px 9px; border-bottom: 1px solid var(--w-border); }
+.model-list { max-height: min(275px, 32dvh); overflow: auto; }
+.model-row {
+  display: flex; gap: 6px; align-items: center; justify-content: space-between; border-radius: 6px;
+  width: 100%; padding: 7px 9px; font-size: 13px; line-height: 1.35; text-align: left;
+  overflow-wrap: anywhere; font-weight: 500;
+}
+.model-row svg { flex-shrink: 0; color: var(--w-accent); }
+.model-row small { display: block; color: var(--w-muted); font-size: 11px; font-weight: normal; margin-top: 2px; }
+.model-row:hover { background: var(--w-bg-hover); }
+.model-row[aria-pressed="true"] { background: var(--w-bg-active); }
+.new-controls button.agent-settings-toggle { max-width: 100%; flex-wrap: wrap; justify-content: flex-start; }
+[data-compact] .model-row { min-height: 44px; font-size: 14px; }
+[data-compact] .model-row small { font-size: 12px; }
+[data-compact] .effort-choices { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+[data-compact] .model-menu .model-list { max-height: 27dvh; }
+.model-menu .model-list[data-short] { max-height: none; overflow: visible; }

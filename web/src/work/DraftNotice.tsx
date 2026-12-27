@@ -3,9 +3,10 @@ import { useWork } from "./context";
 import { draftFor, type DraftBuffer, type Draft } from "./drafts";
 import type { InlineDiffComment } from "../types";
 
-export function preview(d: Draft) {
+export function preview(d: Draft, route = "") {
   return (
     [
+      route,
       d.title,
       d.text,
       ...d.attachments.map((a) => a.name),
@@ -18,6 +19,28 @@ export function preview(d: Draft) {
 }
 export function DraftNotice({ buffer }: { buffer: DraftBuffer }) {
   const { value, conflict, error, outbox, sending, failure } = buffer.snapshot();
+  const { sessions, peers } = useStore();
+  function describe({ address: a }: Draft) {
+    if (!a) return value.address || conflict?.address ? "To this conversation" : "";
+    const host = peers.get(a.node)?.label || a.node.slice(0, 9);
+    if (a.type === "spawn")
+      return [
+        "New worker on " + host,
+        a.worker?.driver,
+        a.worker?.model || "Automatic",
+        a.worker?.effort,
+        a.worker?.mode,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    const target = sessions.get(a.session);
+    return [
+      a.from_agent ? "From this agent" : "From me",
+      "to " + (a.address?.name || target?.title || "agent") + " on " + host,
+      a.session.slice(-8),
+      a.patch ? "Includes changes" : "Text only",
+    ].join(" · ");
+  }
   if (outbox && !sending)
     return (
       <div role="alert" className="draft-alert">
@@ -38,9 +61,9 @@ export function DraftNotice({ buffer }: { buffer: DraftBuffer }) {
         <details>
           <summary>Compare drafts</summary>
           <span>This device</span>
-          <pre>{preview(value)}</pre>
+          <pre>{preview(value, describe(value))}</pre>
           <span>Other device</span>
-          <pre>{preview(conflict)}</pre>
+          <pre>{preview(conflict, describe(conflict))}</pre>
         </details>
         <button type="button" className="w-btn" onClick={() => buffer.choose(true)}>
           Keep mine

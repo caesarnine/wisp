@@ -217,7 +217,9 @@ export function Checks({
           className={origin ? "w-btn w-btn-ghost return-exchange" : "nav-icon"}
           aria-label={
             origin
-              ? "Back to agent exchange"
+              ? origin.panel.kind === "report"
+                ? "Back to assignment report"
+                : "Back to agent exchange"
               : run
                 ? "Back to checks"
                 : fromDiscussion
@@ -227,7 +229,7 @@ export function Checks({
           onClick={goBack}
         >
           <ArrowLeft size={16} />
-          {origin && "Exchange"}
+          {origin && (origin.panel.kind === "report" ? "Report" : "Exchange")}
         </button>
         <strong className="flex-1 truncate">{run ? checkName(run) : "Checks"}</strong>
         {summary.is_git && (
@@ -441,7 +443,7 @@ function CheckReport({
   rerun: () => void;
 }) {
   const { states } = useDelivery();
-  const { current, errors, refresh: refreshHost } = useWork();
+  const { current, errors, refresh: refreshHost, open } = useWork();
   const { openWorkbench } = useStore();
   const { output, error, fail, refresh, transcript } = useRunLog(ws, run, locked);
   const [stopping, stop] = useState(false);
@@ -531,6 +533,15 @@ function CheckReport({
           </button>
         </div>
       )}
+      {locked && (
+        <div className="git-notice" role="status">
+          Viewing the log requires command and workspace access on {run.host}. You can still review the
+          recorded exit and inputs.
+          <button className="w-btn" onClick={() => void refreshHost(ws.node)}>
+            Refresh access
+          </button>
+        </div>
+      )}
       {!locked && (
         <pre
           className="run-output w-mono"
@@ -579,10 +590,16 @@ function CheckReport({
               <p role="alert">The host lost the result. Check for side effects before running again.</p>
             )}
             {!known && <p role="alert">An input is no longer attached. Restore it before running again.</p>}
-            <button className="w-btn" disabled={busy || !known} onClick={rerun}>
-              <RefreshCw size={15} />
-              Rerun on {ws.host}
-            </button>
+            {run.execution ? (
+              <button className="w-btn" onClick={() => open({ kind: "execution", id: run.execution! })}>
+                Execution details
+              </button>
+            ) : (
+              <button className="w-btn" disabled={busy || !known} onClick={rerun}>
+                <RefreshCw size={15} />
+                Rerun on {ws.host}
+              </button>
+            )}
             {!!output && (
               <AgentFeedback
                 ws={ws}

@@ -1,7 +1,7 @@
 // Keep one daemon at the old version for the entire exercise. Unlike the
 // upgrade fixture, this checks live traffic in a mixed-version mesh.
-const { runLab, assert, until, button, field, noOverflow, join } = require("./lab.cjs");
-if (!process.env.WISP_PREVIOUS_BIN) throw new Error("Set WISP_PREVIOUS_BIN to a v0.3.0 binary.");
+const { showTasks, runLab, assert, until, button, field, noOverflow, join } = require("./lab.cjs");
+if (!process.env.WISP_PREVIOUS_BIN) throw new Error("Set WISP_PREVIOUS_BIN to the v0.3.0 or v0.5.0 release.");
 runLab("legacy", async ({ daemon, pair, page, repo, git, shot }) => {
   const host = await daemon("studio"),
     old = await daemon("garden", { binary: process.env.WISP_PREVIOUS_BIN });
@@ -14,8 +14,43 @@ runLab("legacy", async ({ daemon, pair, page, repo, git, shot }) => {
   });
   await pair(host, old);
   await until(async () => (await host.call("sessions")).some((s) => s.session_id === root.session_id));
-  assert.equal((await host.work({ op: "overview" }, old.info.node_id)).work_version, undefined);
+  const peer = await host.work({ op: "overview" }, old.info.node_id);
+  if (peer.work_version === 12) {
+    // v0.5.0 supports shared drafts and agent messages. It cannot accept
+    // a tracked direction from the new client or adjudicate a report.
+    assert((await old.work({ op: "overview" }, host.info.node_id)).work_version >= 13);
+    assert.equal(peer.tasks[root.thread_id].decisions, "Collect in cents");
+    const desktop = await page(host, 1350, 821);
+    await desktop.locator(".task-link").filter({ hasText: root.title }).first().click();
+    const box = field(desktop, "Message agent");
+    const message = "Confirm the saved decision";
+    await box.fill(message);
+    const draft = () => old.work({ op: "draft", scope: "agent", id: root.session_id });
+    await until(async () => (await draft()).text === message);
+    assert.equal(await button(desktop, "Direct work").count(), 0);
+    await desktop.reload();
+    await until(async () => (await box.inputValue()) === message);
+    await shot(desktop, "previous-shared-draft");
+    await button(desktop, "Send message").click();
+    const accepted = async () =>
+      (await old.call("sessions/" + root.session_id + "/events?after_seq=0")).filter(
+        (e) => e.kind.type === "prompt_accepted"
+      );
+    await until(async () => (await accepted()).length === 1);
+    const phone = await page(host, 390, 812);
+    await showTasks(phone);
+    await phone.locator(".task-link").filter({ hasText: root.title }).first().tap();
+    await field(phone, "Message agent").waitFor();
+    await button(phone, "Overview").first().tap();
+    await phone.getByText("Collect in cents", { exact: true }).waitFor();
+    await noOverflow(phone);
+    await shot(phone, "previous-on-phone");
+    assert.equal((await accepted()).length, 1);
+    return;
+  }
+  assert.equal(peer.work_version, undefined, "Use the v0.3.0 or v0.5.0 release for mixed-version checks.");
   const p = await page(host, 360, 720);
+  await showTasks(p);
   const tap = (name) => button(p, name).first().tap();
   const dialog = p.getByRole("dialog");
   await p.locator(".task-link").filter({ hasText: root.title }).first().tap();

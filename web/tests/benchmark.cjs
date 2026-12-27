@@ -176,25 +176,33 @@ async function start() {
     for (let i = 0; i < samples; i++) {
       const t = performance.now();
       await page.goto(laptop.url, { waitUntil: "domcontentloaded" });
-      const search = page.getByPlaceholder(/Search (sessions|tasks)/i).first();
-      await search.waitFor();
-      await page.locator(".w-decisions button, [data-attention]").first().waitFor();
-      await page
-        .getByText(/Rotate sample data|Retry declined cards|Add subscription billing/i)
-        .first()
-        .waitFor({ state: "attached" });
+      const summary = page
+        .locator('.home-block[aria-label="Needs you"] h2, .w-decisions, [data-attention]')
+        .first();
+      await summary.waitFor();
+      const home = !!(await page.locator(".home-page").count());
+      if (home) await page.locator('[data-kind="approval"] .action-detail').first().waitFor();
+      else
+        await page
+          .getByText(/Rotate sample data|Retry declined cards|Add subscription billing/i)
+          .first()
+          .waitFor({ state: "attached" });
       const ready = performance.now() - t;
-      const current = !!(await page.locator("[data-attention]").count());
-      await page.locator(".w-decisions, [data-attention]").first().filter({ hasText: /8/ }).waitFor();
+      const current = home || !!(await page.locator("[data-attention]").count());
+      await summary.filter({ hasText: /8/ }).waitFor();
       const allDecisions = performance.now() - t;
       await delay(500);
       if (!i) await shot(page, "busy-" + width);
       await cdps.send("HeapProfiler.collectGarbage");
-      const mem = (await cdps.send("Performance.getMetrics")).metrics.find((m) => m.name === "JSHeapUsedSize");
-      const height = await page
-        .locator(".w-decisions, [data-attention]")
-        .first()
-        .evaluate((e) => e.getBoundingClientRect().height);
+      const mem = (await cdps.send("Performance.getMetrics")).metrics.find(
+        (m) => m.name === "JSHeapUsedSize"
+      );
+      const height = await summary.evaluate((e) => e.getBoundingClientRect().height);
+      if (home && width < 768) await page.locator(".tab-bar").getByRole("button", { name: "Managers" }).tap();
+      const search = page
+        .locator('[aria-label="Search tasks"]')
+        .or(page.getByPlaceholder(/Search (sessions|tasks)/i))
+        .first();
       await search.focus();
       const latency = await search.evaluate(async (el) => {
         const t = performance.now();

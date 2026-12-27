@@ -19,12 +19,22 @@ import type { WorkbenchTab } from "../types";
 import { useWork } from "../work/context";
 import { workspaceName } from "../work/model";
 import { AttentionButton } from "../work/Navigation";
-import { TaskPanel } from "../work/TaskPanel";
-import { FilesPanel } from "../work/FilesPanel";
-import { DiffPanel } from "./DiffPanel";
-import { InspectPanel } from "./InspectPanel";
-import { PreviewPanel } from "./PreviewPanel";
 import { deferred, TerminalPanel } from "./Setup";
+
+// Home and conversations can open without loading file or review tools.
+// A failed chunk download should leave the workbench close button available.
+function ToolLoading({ error }: { error: boolean }) {
+  return (
+    <p role="status" className="nav-empty">
+      {error ? "Couldn’t load this tool. Check the connection and refresh Wisp." : "Loading…"}
+    </p>
+  );
+}
+const TaskPanel = deferred(() => import("../work/TaskPanel").then((m) => m.TaskPanel), ToolLoading);
+const FilesPanel = deferred(() => import("../work/FilesPanel").then((m) => m.FilesPanel), ToolLoading);
+const InspectPanel = deferred(() => import("./InspectPanel").then((m) => m.InspectPanel), ToolLoading);
+const PreviewPanel = deferred(() => import("./PreviewPanel").then((m) => m.PreviewPanel), ToolLoading);
+const DiffPanel = deferred(() => import("./DiffPanel").then((m) => m.DiffPanel), ToolLoading);
 
 // Load Git, review threads and check controls together when a checkout is opened.
 const Changes = deferred(

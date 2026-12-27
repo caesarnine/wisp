@@ -1,4 +1,4 @@
-const { runLab, assert, button, field, join, until, noOverflow, delay } = require("./lab.cjs");
+const { showTasks, runLab, assert, button, field, join, until, noOverflow, delay } = require("./lab.cjs");
 runLab("back", async ({ daemon, repo, write, page, shot }) => {
   const host = await daemon("studio");
   const dir = repo(join(host.home, "payments-api"), { "price.ts": "export const price = 18;\n" });
@@ -17,6 +17,7 @@ runLab("back", async ({ daemon, repo, write, page, shot }) => {
   });
   await until(async () => (await host.call("sessions")).some((s) => s.pending_approvals));
   const p = await page(host, 375, 760);
+  await showTasks(p);
   const tap = (name) => button(p, name).first().tap();
   const back = async () => {
     await delay(110);

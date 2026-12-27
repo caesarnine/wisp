@@ -1897,11 +1897,8 @@ pub fn build_effort_options(
         };
         if let Some(m) = matched {
             def_effort = m.default_effort.clone();
-            if !m.effort_levels.is_empty() {
-                levels = m.effort_levels.clone();
-            }
-        }
-        if levels.is_empty() {
+            levels = m.effort_levels.clone();
+        } else if model_id.is_none() {
             levels = d.effort_levels.clone();
         }
     }
@@ -1931,6 +1928,13 @@ pub fn build_mode_options(
     desc: Option<&DriverDescriptor>,
     current: Option<&str>,
 ) -> Vec<(Option<String>, String, String)> {
+    if desc.is_some_and(|d| d.name == "pi") {
+        return vec![(
+            None,
+            "Pi controls tools".into(),
+            "Wisp cannot restrict Pi writes or commands.".into(),
+        )];
+    }
     let mut out = vec![(
         None,
         "Default".into(),
@@ -1968,6 +1972,9 @@ pub fn build_simple_model_options(desc: Option<&DriverDescriptor>) -> Vec<(Optio
 }
 
 pub fn build_simple_mode_options(desc: Option<&DriverDescriptor>) -> Vec<(Option<String>, String)> {
+    if desc.is_some_and(|d| d.name == "pi") {
+        return vec![(None, "Pi controls tools".into())];
+    }
     let mut out = vec![(None, "Default".into())];
     if let Some(d) = desc {
         for m in &d.permission_modes {

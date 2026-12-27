@@ -1,7 +1,10 @@
 import { useState, useRef, useEffect } from "react";
 import { ArrowRight, ChevronRight, Inbox, Send, X } from "lucide-react";
 import { useStore } from "../store";
-import { formatBytes, pickDefaultDriver } from "../api";
+import { formatBytes } from "../api";
+import { useLaunch } from "./Launch";
+import { AgentOptions, emptyChoice, resolveChoice, useChoice } from "./WorkspacePicker";
+import { approvalLabel, modelLabel } from "./ModelFields";
 import type { SessionSummary } from "../types";
 import { validAddress } from "./model";
 import { useWork } from "./context";
@@ -124,17 +127,16 @@ type Preview = {
   revision: string;
 };
 
-export function useAddress(buffer: DraftBuffer) {
-  const {
-    activeSession: source,
-    sessions,
-    peers,
-    transport,
-    showToast,
-    selectSession,
-    spawnSession,
-    getPeerDrivers,
-  } = useStore();
+function cryptoNonce() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join(
+    ""
+  );
+}
+
+export function useAddress(buffer: DraftBuffer, recipient?: SessionSummary) {
+  const { activeSession, sessions, peers, transport, showToast, selectSession, settings, getPeerDrivers } =
+    useStore();
+  const source = recipient || activeSession;
   const { machines, readOnly, errors } = useWork();
   const sid = source?.session_id || "";
   const key = "wisp.route." + buffer.node + "." + sid;
@@ -152,6 +154,11 @@ export function useAddress(buffer: DraftBuffer) {
   const address = pending?.address || value.address || fallback;
   const agent = address?.type === "session" ? sessions.get(address.session) : undefined;
   const to = address && machines.get(address.node);
+  const worker = address?.type === "spawn" ? address.worker : undefined;
+  const selected = useChoice(address?.node || "", worker || emptyChoice);
+  const launch = useLaunch("worker." + buffer.node + "." + sid, (_, revision) => {
+    if (revision != null) clear(revision);
+  });
   const restricted = !!agent && to?.restricted_inboxes?.includes(agent.session_id);
   const fromAgent = !!(address?.type === "session" && address.from_agent);
   const include = fromAgent && address?.type === "session" && address.patch;
@@ -163,21 +170,48 @@ export function useAddress(buffer: DraftBuffer) {
       to.access?.prompt === false ||
       (address.type === "session" &&
         (!agent || agent.owner_node !== address.node || agent.generation !== address.generation)));
-  const renamed = address?.type === "session" && address.address &&
+  const renamed =
+    address?.type === "session" &&
+    address.address &&
     (!host?.addresses || !validAddress(address.session, address.address, to));
-  const warning = renamed ? "This name or lead changed. Clear the route and select the recipient again." : unavailable
-    ? "Destination changed or unavailable. Check the agent and machine."
-    : restricted && fromAgent
-      ? "This agent only accepts replies. You can ask as yourself."
-      : include &&
-          (!modern ||
-            (to?.work_version || 0) < 12 ||
-            host?.access?.workspace === false ||
-            to?.access?.workspace === false)
-        ? "Sharing requires updated hosts with workspace access."
-        : undefined;
+  const warning = renamed
+    ? "This name or lead changed. Clear the route and select the recipient again."
+    : unavailable
+      ? "Destination changed or unavailable. Check the agent and machine."
+      : address?.type === "spawn" && ((host?.work_version || 0) < 13 || (to?.work_version || 0) < 13)
+        ? "Update both machines to start a worker with a shared receipt."
+        : address?.type === "spawn" &&
+            (!worker || !selected.agent || to?.access?.spawn === false || selected.mode !== worker.mode)
+          ? "Choose an available agent and approval mode on this machine. Starting a worker requires spawn access."
+          : restricted && fromAgent
+            ? "This agent only accepts replies. You can ask as yourself."
+            : include &&
+                (!modern ||
+                  (to?.work_version || 0) < 12 ||
+                  host?.access?.workspace === false ||
+                  to?.access?.workspace === false)
+              ? "Sharing requires updated hosts with workspace access."
+              : undefined;
   function edit(next?: DraftAddress) {
-    if (pending || sending) return;
+    if (pending || sending || launch.pending) return;
+    if (next?.type === "spawn" && (host?.work_version || 0) >= 13) {
+      const choice = next.worker || emptyChoice;
+      const { agent, mode } = resolveChoice(
+        next.node,
+        choice,
+        getPeerDrivers(next.node),
+        machines.get(next.node)?.default_permission_mode || settings.default_permission_mode
+      );
+      next = {
+        ...next,
+        worker: {
+          ...choice,
+          driver: agent?.name || choice.driver,
+          mode,
+          nonce: next.worker?.nonce || cryptoNonce(),
+        },
+      };
+    }
     review("");
     fail("");
     if (modern) buffer.edit({ address: next });
@@ -266,19 +300,23 @@ export function useAddress(buffer: DraftBuffer) {
         throw Error("Draft changed. Check the latest version before sending.");
       const version = buffer.snapshot().value.version;
       if (address.type === "spawn") {
-        if (!to?.work_version) throw Error("Update this host to delegate in scratch space.");
-        await spawnSession({
-          node_id: address.node,
-          title: text.slice(0, 42),
-          driver: pickDefaultDriver(getPeerDrivers(address.node)),
-          workspace: { path: "" },
-          isolate_worktree: false,
-          thread_id: source.thread_id,
-          parent_session_id: sid,
-          initial_prompt: text,
-        });
-        showToast("Started linked agent on " + (to?.name || "the selected host"));
-        clear(version);
+        if (!worker || !selected.agent || !version)
+          throw Error("Confirm a worker and sync this draft before sending.");
+        await launch.launch(
+          address.node,
+          {
+            title: text.slice(0, 64),
+            driver: selected.agent.name,
+            model: worker.model || null,
+            effort: worker.effort || null,
+            permission_mode: selected.mode,
+            folders: [],
+            thread_id: source.thread_id,
+            parent_session_id: sid,
+            prompt: text,
+          },
+          { id: worker.nonce + "_" + version, version }
+        );
       } else if (agent) {
         const request = {
           id: modern ? "address_" + sid + "_" + source.generation + "_" + version : uniqueId(),
@@ -332,8 +370,11 @@ export function useAddress(buffer: DraftBuffer) {
     inspect,
     sending,
     pending,
+    selected,
+    launch,
     failure,
     warning,
+    transferable: !value.attachments.length && !value.comments.length && !include,
     preview,
     review,
     name: address && peers.get(address.node)?.label,
@@ -348,8 +389,11 @@ type Route = ReturnType<typeof useAddress>;
 
 export function AddressBar({ route: r }: { route: Route }) {
   const { address: a, source, agent, edit } = r;
+  const { open } = useWork();
+  if (r.launch.pending) return <div className="address-bar">{r.launch.notice}</div>;
   if (!a || !source) return null;
   const locked = !!r.pending || r.sending;
+  const sender = r.host?.agent_names?.[source.session_id] || source.title;
   return (
     <div className="address-bar">
       <div className="address-line">
@@ -368,6 +412,22 @@ export function AddressBar({ route: r }: { route: Route }) {
           <X size={15} />
         </button>
       </div>
+      {a.type === "spawn" && a.worker && (
+        <details className="worker-preview">
+          <summary>
+            Scratch · {r.selected.agent?.name || "Choose agent"} ·{" "}
+            {modelLabel(r.selected.agent, a.worker.model)} · {approvalLabel(a.worker.driver, r.selected.mode)}
+          </summary>
+          <p>Starts a new worker under {source.title}. It gets your message and its own scratch folder.</p>
+          <fieldset disabled={locked}>
+            <AgentOptions
+              node={a.node}
+              value={a.worker}
+              onChange={(choice) => edit({ ...a, worker: { ...choice, nonce: a.worker!.nonce } })}
+            />
+          </fieldset>
+        </details>
+      )}
       {a.type === "session" && (
         <>
           <div className="address-from">
@@ -383,12 +443,12 @@ export function AddressBar({ route: r }: { route: Route }) {
             </button>
             <button
               type="button"
-              aria-label={"Send as " + source.title}
+              aria-label={"Send as " + sender}
               disabled={locked}
               aria-pressed={a.from_agent}
               onClick={() => edit({ ...a, from_agent: true })}
             >
-              <span className="truncate">{source.title}</span>
+              <span className="truncate">{sender}</span>
             </button>
             {a.from_agent && r.modern && (
               <label className="w-work-check">
@@ -402,6 +462,28 @@ export function AddressBar({ route: r }: { route: Route }) {
               </label>
             )}
           </div>
+          {agent && (r.host?.work_version || 0) >= 13 && !locked && !r.warning && (
+            <button
+              type="button"
+              className="w-btn w-btn-xs"
+              disabled={!r.transferable}
+              title={
+                r.transferable
+                  ? "Turn this message into a tracked assignment"
+                  : "Assignments accept text only. Remove attachments, changes and comments first."
+              }
+              onClick={() =>
+                open({
+                  kind: "direct",
+                  id: source.session_id,
+                  target: agent.session_id,
+                  scope: a.address?.scope,
+                })
+              }
+            >
+              Assign work…
+            </button>
+          )}
           <span className="w-muted">
             {a.from_agent
               ? a.patch

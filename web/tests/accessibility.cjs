@@ -1,6 +1,6 @@
 // Optional axe checks use a locally installed development-only script.
 // No CDN or provider request is required to audit the running interface.
-const { runLab, assert, button, field, join, until, fs, delay } = require("./lab.cjs");
+const { showTasks, runLab, assert, button, field, join, until, fs, delay } = require("./lab.cjs");
 const { setupAgent } = require("./agent.cjs");
 runLab("accessibility", async (lab) => {
   const { daemon, repo, write, shot, page } = lab;
@@ -90,7 +90,7 @@ runLab("accessibility", async (lab) => {
       const width = (el) => el && el.getBoundingClientRect().width;
       const controls = nodes.filter((n) =>
         n.matches(
-          "[aria-label='Send objective'],[aria-label='Send message'],.bench-close,.phone-title,.header-title"
+          "[aria-label^='Send objective'],[aria-label='Send message'],.bench-close,.phone-title,.header-title"
         )
       );
       return {
@@ -135,16 +135,35 @@ runLab("accessibility", async (lab) => {
       hasTouch: !!mobile,
       reducedMotion: "reduce",
     });
+    await showTasks(p);
     const ax = width === 320 || width === 390 || width === 1280 || width === 1600;
     const label = width + "-" + (dark ? "dark" : "light");
     const task = p.locator(".task-link").filter({ hasText: prices }).first();
     await task.waitFor();
     await scan(p, label + "-tasks", ax);
+    if (ax) {
+      await button(p, "Coordinator settings").click();
+      const setup = p.getByRole("dialog", { name: "Coordinator" });
+      await field(setup, "Agent name").waitFor();
+      await scan(p, label + "-coordinator", true);
+      await button(setup, "Close").click();
+    }
     await task.click();
     await field(p, "Message agent").waitFor();
     await scan(p, label + "-chat", ax);
     const isPhone = !!(await p.locator(".phone-title").count());
     if (ax) {
+      if (isPhone) await button(p, "More options").click();
+      await button(p, "Direct work").click();
+      const direct = p.getByRole("dialog", { name: "Direct work" });
+      await field(direct, "Recipient").selectOption("worker");
+      await field(direct, "Approvals").waitFor();
+      await scan(p, label + "-assign", true);
+      await button(direct, "Agent permissions").click();
+      const policy = p.getByRole("dialog", { name: "Agent permissions" });
+      await button(policy, "Inspect only across projects").waitFor();
+      await scan(p, label + "-agent-permissions", true);
+      await button(policy, "Close").click();
       await p.keyboard.press("Control+Shift+f");
       await field(p, "Message text").fill("recurring pricing");
       const hit = p.locator(".message-hit").filter({ hasText: "Plan changes" }).first();
@@ -268,11 +287,10 @@ runLab("accessibility", async (lab) => {
     await button(p, isPhone ? "Back to conversation" : "Close panel").click();
     if (isPhone) await button(p, "Back to tasks").click();
     if (ax) {
-      await p.locator("[data-attention]").first().click();
-      await field(p, "Search attention").waitFor();
-      await scan(p, label + "-attention", true);
-      await p.keyboard.press("Escape");
-      await p.locator("dialog").waitFor({ state: "hidden" });
+      await button(p, "Inbox").click();
+      await field(p, "Search inbox").waitFor();
+      await scan(p, label + "-inbox", true);
+      if (isPhone) await button(p, "Managers").click();
       if (!isPhone) {
         await p.keyboard.press("Control+k");
         await button(p, "Close palette").waitFor();

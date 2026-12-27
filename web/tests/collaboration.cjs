@@ -1,6 +1,18 @@
 // Two paired Wisp daemons. One prompt starts the entire patch exchange.
 // The two fixture CLIs talk over their injected stdio MCP connections.
-const { runLab, activate, fs, join, assert, until, button, field, noOverflow, delay } = require("./lab.cjs");
+const {
+  showTasks,
+  runLab,
+  activate,
+  fs,
+  join,
+  assert,
+  until,
+  button,
+  field,
+  noOverflow,
+  delay,
+} = require("./lab.cjs");
 const { startDirect, pairPhone } = require("./direct-server.cjs");
 runLab("collaboration", async (lab) => {
   const direct = process.env.WISP_DIRECT && (await startDirect(lab));
@@ -116,6 +128,7 @@ module.exports = renewal;
   builder.cli("access", laptop.info.node_id, "--allow", "commands");
   const phone = direct ? await pairPhone(lab, laptop, builder, direct.url) : await page(laptop, 375, 812);
   phone.setDefaultTimeout(12000);
+  await showTasks(phone);
   await phone.locator(".task-link").filter({ hasText: title }).first().tap();
   await button(phone, "Patch & checks").first().tap();
   const box = phone.getByRole("dialog", { name: "Agent exchange" });
@@ -215,6 +228,7 @@ module.exports = renewal;
       const p = await page(laptop, mobile ? 390 : 1440, mobile ? 844 : 912, theme, {
         deviceScaleFactor: mobile ? 2 : 1.5,
       });
+      await showTasks(p);
       const choose = (locator) => (mobile ? locator.tap() : activate(locator));
       await choose(p.locator(".task-row .task-link").filter({ hasText: title }).first());
       await p
@@ -293,6 +307,7 @@ module.exports = renewal;
       await shot(wide, "find-" + theme);
       await wide.close();
       const p = await page(laptop, 390, 844, theme, { deviceScaleFactor: 2 });
+      await showTasks(p);
       await p.locator(".task-link").filter({ hasText: "Support question" }).first().tap();
       await button(p, "More options").tap();
       await button(p, "Search all messages").tap();
@@ -306,6 +321,7 @@ module.exports = renewal;
       await p.close();
 
       const term = await page(laptop, 390, 844, theme, { deviceScaleFactor: 2 });
+      await showTasks(term);
       await term.locator(".task-link").filter({ hasText: title }).first().tap();
       await button(term, "Overview").first().tap();
       await button(term.locator("[aria-label=Workbench]"), "Terminal").tap();
@@ -360,6 +376,7 @@ module.exports = renewal;
   // A developer can also address that same agent from the phone composer.
   for (const theme of ["dark", "light"]) {
     const p = await page(builder, 390, 844, theme, { deviceScaleFactor: 2 });
+    await showTasks(p);
     await p.locator(".task-row .task-link").filter({ hasText: "Support question" }).first().tap();
     await p
       .getByText(/Confirmed the change was display only/)

@@ -1,5 +1,6 @@
 pub mod assignments;
 pub mod collaboration;
+pub mod environments;
 pub mod team;
 pub mod watches;
 pub mod work;
@@ -353,8 +354,24 @@ pub struct OpeningMessage {
     pub body: String,
 }
 
+/// Wisp-to-Wisp capabilities, separate from the provider's tool sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Coordination {
+    pub read_projects: bool,
+    pub message: bool,
+    pub assign: bool,
+    pub spawn: bool,
+    pub control: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionPolicy {
+    /// Resolves exclusively through an immutable local execution snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<environments::EnvironmentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<Coordination>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_message: Option<OpeningMessage>,
     /// Require a matching, unused reply to a question sent by this session.
@@ -386,9 +403,26 @@ fn default_idle_hibernate_secs() -> u64 {
     300
 }
 
+impl SessionPolicy {
+    pub fn coordination(&self) -> Coordination {
+        self.coordination.unwrap_or(Coordination {
+            read_projects: self.can_spawn,
+            message: true,
+            assign: true,
+            spawn: true,
+            control: true,
+        })
+    }
+    pub fn may_start_workers(&self) -> bool {
+        self.can_spawn && self.coordination().spawn
+    }
+}
+
 impl Default for SessionPolicy {
     fn default() -> Self {
         Self {
+            environment: None,
+            coordination: None,
             opening_message: None,
             replies_only: false,
             auto_approve_safe_tools: false,
@@ -879,6 +913,11 @@ pub struct DriverDescriptor {
     pub upgrade_command: Option<String>,
     #[serde(default)]
     pub login_command: Option<String>,
+    /// How this host obtained the current model menu. Older hosts omit the source.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_checked_at_ms: Option<i64>,
     #[serde(default)]
     pub models: Vec<ModelOption>,
     #[serde(default)]
@@ -1776,6 +1815,10 @@ pub enum WsServerMessage {
     },
     SessionUpdated {
         session: SessionSummary,
+        /// Invalidate the authenticated work view, including decisions made
+        /// without a turn. Never send report content through the public hint.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        work_changed: bool,
     },
     SessionDeleted {
         session_id: SessionId,

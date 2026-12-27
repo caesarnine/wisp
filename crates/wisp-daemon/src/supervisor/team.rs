@@ -4,12 +4,12 @@ use super::collaboration::compact;
 use super::*;
 use wisp_proto::assignments::Participant;
 use wisp_proto::collaboration::AgentOp;
-use wisp_proto::team::{Directory, Kind, Profile, Read, RecordOp, Scope, TeamOp};
+use wisp_proto::team::{Directory, Kind, LeadSelection, Profile, Read, RecordOp, Scope, TeamOp};
 use wisp_proto::work::Task;
 
 pub(super) const DIRECTORY: &str = "agent_directory";
 
-fn profile(dir: &mut Directory, id: Option<String>, mut p: Profile) -> Result<String> {
+pub(super) fn profile(dir: &mut Directory, id: Option<String>, mut p: Profile) -> Result<String> {
     p.name = p.name.trim().into();
     p.purpose = p.purpose.trim().into();
     p.instructions = p.instructions.trim().into();
@@ -59,6 +59,18 @@ impl Supervisor {
                     "\n[Operator's standing instructions]\n{}",
                     p.instructions
                 ));
+            }
+            if let Some(id) = d.bindings.get(sid)
+                && d.leads.values().any(|lead| lead == id)
+            {
+                text.push_str("\n[Wisp Manager] Read wisp_context for the brief, prior handoff, relevant notes and outstanding work. Use wisp_resolve to reuse an existing Manager. Delegate tracked objectives with wisp_delegate, reserve only the necessary slots and use wisp_watch for follow-ups. Escalate a child's question with its forwarded_from ID. Distinguish reports from recorded checks. Report unavailable machines explicitly.");
+                if self
+                    .store
+                    .get_session(sid)?
+                    .is_some_and(|row| row.policy.coordination().read_projects)
+                {
+                    text.push_str(" Use wisp_briefing for project Managers, unresolved work, recent outcomes, project knowledge and missing coverage across hosts.");
+                }
             }
         }
         if let Some(a) = self.store.active_assignment(sid)?
@@ -160,6 +172,29 @@ impl Supervisor {
                 bail!("The agent directory changed. Refresh before saving.")
             }
             match cmd {
+                TeamOp::ManagerSettings {
+                    identity_id,
+                    preferences,
+                    ..
+                } => {
+                    if d.bindings.get(&s.session_id) != Some(&identity_id)
+                        || !d.leads.values().any(|id| id == &identity_id)
+                        || d.inboxes
+                            .get(&identity_id)
+                            .is_some_and(|sid| sid != &s.session_id)
+                    {
+                        bail!("Open the current Manager to edit these settings.");
+                    }
+                    super::managers::validate_preferences(
+                        &preferences,
+                        &self.node_id,
+                        &identity_id,
+                    )?;
+                    d.managers.insert(identity_id, preferences);
+                    if serde_json::to_vec(&d.managers)?.len() > 512 * 1024 {
+                        bail!("The Manager directory is full.");
+                    }
+                }
                 TeamOp::Bind {
                     identity_id,
                     profile: form,
@@ -225,6 +260,86 @@ impl Supervisor {
         Ok(())
     }
 
+    // Publish all three links together. A new default conversation must
+    // never be visible as an extra, ambiguous recipient during a rotation.
+    pub(super) fn appoint(
+        &self,
+        s: &SessionSummary,
+        project: Option<&str>,
+        lead: LeadSelection,
+        file_task_revision: Option<u64>,
+    ) -> Result<()> {
+        if s.archived_at_ms.is_some()
+            || matches!(s.state, SessionState::Moved | SessionState::Migrating)
+            || self
+                .store
+                .work_value::<Task>(&format!("task:{}", s.thread_id))?
+                .is_some_and(|t| t.archived)
+        {
+            bail!("Choose an active conversation on this machine.");
+        }
+        let scope = if let Some(id) = project {
+            self.project_key(id)?
+        } else {
+            "personal".to_string()
+        };
+        let update = |d: &mut Directory| {
+            if d.revision != lead.expected {
+                bail!("This directory changed. Review the current lead before saving.");
+            }
+            let id = match (lead.identity_id, lead.profile) {
+                (Some(id), None) if d.people.contains_key(&id) => id,
+                (None, Some(p)) => profile(d, None, p)?,
+                _ => bail!("Choose one existing identity or name the new agent."),
+            };
+            if d.bindings
+                .get(&s.session_id)
+                .is_some_and(|bound| *bound != id)
+            {
+                bail!(
+                    "This session already has an identity. Choose it or unlink it from the agent first."
+                );
+            }
+            d.bindings.insert(s.session_id.clone(), id.clone());
+            d.inboxes.insert(id.clone(), s.session_id.clone());
+            d.leads.insert(scope, id);
+            d.revision += 1;
+            Ok(())
+        };
+        if let Some(expected) = file_task_revision {
+            let project = project.context("Choose a project when filing a task.")?;
+            let catalog = self
+                .projects()?
+                .items
+                .into_iter()
+                .find(|p| p.id == project)
+                .context("Project no longer available.")?;
+            self.store
+                .edit_work_with_task(DIRECTORY, &s.thread_id, |directory, task| {
+                    if s.parent_session_id.is_some()
+                        || (!task.anchor.is_empty() && task.anchor != s.session_id)
+                        || task.revision != expected
+                        || task.archived
+                        || !task.project.is_empty()
+                        || task.project_id.is_some()
+                    {
+                        bail!("The task changed. Choose an active unfiled task on this machine.");
+                    }
+                    task.anchor = s.session_id.clone();
+                    task.project = catalog.name;
+                    task.project_id = Some(catalog.id);
+                    task.project_node = Some(self.node_id.clone());
+                    task.updated_at_ms = now_ms();
+                    task.revision += 1;
+                    update(directory)
+                })?;
+        } else {
+            self.store.edit_work(DIRECTORY, update)?;
+        }
+        self.notify_watches();
+        Ok(())
+    }
+
     pub(super) fn task_home(&self, s: &SessionSummary) -> Result<String> {
         if let Some(task) = self
             .store
@@ -278,19 +393,151 @@ impl Supervisor {
         Ok(())
     }
 
+    pub(super) fn project_key(&self, id: &str) -> Result<String> {
+        if !is_safe_id(id) || !self.projects()?.items.iter().any(|p| p.id == id) {
+            bail!("Project is no longer available. Check the catalog on its owning machine.")
+        }
+        Ok(format!("project:{id}"))
+    }
+
+    /// Locate the exact catalog that filed this task. Names are never routes.
+    pub(super) async fn project_reference(
+        self: &Arc<Self>,
+        s: &SessionSummary,
+        home: &str,
+    ) -> Result<(String, String)> {
+        let task = if home == self.node_id {
+            self.store
+                .work_value::<Task>(&format!("task:{}", s.thread_id))?
+        } else {
+            let brief = self
+                .agent_on(
+                    home,
+                    AgentOp::Brief {
+                        origin: Participant::from(s),
+                    },
+                )
+                .await?;
+            serde_json::from_value(brief["task"].clone())?
+        }
+        .context("This task has no project. Choose one in Organize task.")?;
+        let id = task
+            .project_id
+            .context("File this task under a specific project first.")?;
+        let owner = task.project_node.unwrap_or_else(|| home.to_string());
+        if !is_safe_id(&id) || !is_safe_id(&owner) {
+            bail!("Re-select this project in Organize task.");
+        }
+        Ok((owner, id))
+    }
+
+    pub(super) fn confirm_project(
+        &self,
+        actor: &str,
+        origin: &Participant,
+        project_id: &str,
+    ) -> Result<Value> {
+        self.check_origin(&origin.node, origin)?;
+        let task = self
+            .store
+            .work_value::<Task>(&format!("task:{}", origin.thread_id))?
+            .context("Unknown project task.")?;
+        if task.project_id.as_deref() != Some(project_id)
+            || task.project_node.as_deref() != Some(actor)
+        {
+            bail!("This project binding changed. Refresh the task.")
+        }
+        Ok(json!({"member":true}))
+    }
+
+    pub(super) async fn project_records(
+        self: &Arc<Self>,
+        actor: &str,
+        origin: Participant,
+        id: &str,
+        home: &str,
+        seq: u64,
+        operation: Option<RecordOp>,
+    ) -> Result<Value> {
+        let key = self.project_key(id)?;
+        let author = self.check_origin(actor, &origin)?;
+        let row = self
+            .list_sessions()?
+            .into_iter()
+            .find(|s| s.session_id == origin.session_id)
+            .context("Reconnect the participant’s machine.")?;
+        // The directory row may be a remote root. task_home's local fallback
+        // is appropriate for locally owned sessions only.
+        let root = if row.parent_session_id.is_none() {
+            row.owner_node.clone()
+        } else {
+            self.task_home(&row)?
+        };
+        if home == self.node_id
+            || root != home
+            || !self
+                .store
+                .get_peer_role(home)?
+                .is_some_and(|role| role.hosts_sessions())
+        {
+            bail!("The task owner could not be confirmed. Check pairing on the project host.");
+        }
+        let action = AgentOp::ProjectMember {
+            origin,
+            project_id: id.to_string(),
+        };
+        let value = self
+            .call_remote(
+                home,
+                RpcRequest::Agent {
+                    action: Box::new(action),
+                },
+            )
+            .await?;
+        if !matches!(value,RpcResponse::Work{result} if result["member"]==true) {
+            bail!("The task owner could not confirm the project.");
+        }
+        if let Some(op) = operation {
+            self.record_on_board(key, Scope::Project, op, author, Some(seq))
+        } else {
+            self.catch_up(&author, &key)
+        }
+    }
+
+    pub(super) fn operator_project_notes(
+        &self,
+        actor: &str,
+        id: &str,
+        op: RecordOp,
+    ) -> Result<Value> {
+        let access = self.access(actor)?;
+        if !access.workspace || (op.mutates() && !access.prompt) {
+            bail!("Project notes require workspace access and prompt access to publish.");
+        }
+        let author = ActorRef {
+            node: actor.to_owned(),
+            session_id: None,
+            label: "Operator".into(),
+        };
+        self.record_on_board(self.project_key(id)?, Scope::Project, op, author, None)
+    }
+
     pub(super) fn board_key(&self, thread: &str, sid: &str, scope: Scope) -> Result<String> {
         Ok(match scope {
             Scope::Task => format!("task:{thread}"),
             Scope::Project => {
-                let id = self
+                let task = self
                     .store
                     .work_value::<Task>(&format!("task:{thread}"))?
-                    .and_then(|t| t.project_id)
                     .context("This task is not filed under a project on this host.")?;
-                if !self.projects()?.items.iter().any(|p| p.id == id) {
-                    bail!("Project is no longer available.")
+                if task
+                    .project_node
+                    .as_deref()
+                    .is_some_and(|node| node != self.node_id)
+                {
+                    bail!("Use the project’s owning machine.");
                 }
-                format!("project:{id}")
+                self.project_key(&task.project_id.context("Choose a project first.")?)?
             }
             Scope::Personal => "personal".into(),
             Scope::Agent => format!(
@@ -332,7 +579,9 @@ impl Supervisor {
         }
         let watches = self.task_watch_list(&s.thread_id)?;
         Ok(
-            json!({"watches":watches,"directory":dir,"assignments":assignments,"scopes":scopes,"node":self.node_id}),
+            json!({"watches":watches,"directory":dir,"assignments":assignments,"scopes":scopes,"node":self.node_id,
+                "coordination":self.store.get_session(&s.session_id)?.map(|row|row.policy.coordination()),
+                "delegation":self.store.delegation_budget(&self.node_id,&s.session_id)?}),
         )
     }
 
@@ -351,11 +600,41 @@ impl Supervisor {
         if generation != s.generation {
             bail!("This agent moved. Open its current host.")
         }
+        let changed = cmd.mutates();
         match cmd {
             TeamOp::Snapshot => {}
+            TeamOp::Appoint {
+                lead,
+                project_id,
+                file_task_revision,
+            } => self.appoint(&s, project_id.as_deref(), lead, file_task_revision)?,
+            TeamOp::Permissions { expected, value } => {
+                self.store
+                    .coordination_policy(sid, generation, expected, value)?;
+            }
+            TeamOp::DirectReceipt { request } => return self.direct_receipt(sid, &request),
+            TeamOp::Direct { request } => {
+                let caller = self.store.get_session(sid)?.context("Unknown requester")?;
+                drop(guard);
+                return Box::pin(self.direct(&caller, *request)).await;
+            }
             TeamOp::Bind { expected, .. }
+            | TeamOp::ManagerSettings { expected, .. }
             | TeamOp::Inbox { expected, .. }
             | TeamOp::Lead { expected, .. } => self.edit_directory(&s, expected, cmd)?,
+            TeamOp::AssignmentRecords {
+                assignment_id,
+                operation,
+            } => {
+                return self.assignment_notes(
+                    actor,
+                    None,
+                    Some(sid),
+                    &assignment_id,
+                    0,
+                    Some(operation),
+                );
+            }
             TeamOp::Records { scope, operation } => {
                 let author = ActorRef {
                     node: actor.into(),
@@ -382,7 +661,67 @@ impl Supervisor {
                     .await;
             }
         }
+        if changed {
+            self.invalidate_work(sid);
+        }
         self.snapshot(actor, &s)
+    }
+
+    /// The requester owns this board even when the worker belongs to a
+    /// different project. Pin membership to the exact reservation.
+    pub(super) fn assignment_notes(
+        &self,
+        actor: &str,
+        origin: Option<Participant>,
+        operator_session: Option<&str>,
+        id: &str,
+        seq: u64,
+        operation: Option<RecordOp>,
+    ) -> Result<Value> {
+        let job = self
+            .store
+            .assignment(id)?
+            .filter(|a| a.requester.node == self.node_id)
+            .context("Open the assignment on its requesting host.")?;
+        let key = format!("assignment:{id}");
+        let author = if let Some(origin) = &origin {
+            if !std::iter::once(&job.requester)
+                .chain(job.worker.as_ref())
+                .any(|p| {
+                    origin.node == p.node
+                        && origin.session_id == p.session_id
+                        && origin.thread_id == p.thread_id
+                        && origin.generation == p.generation
+                })
+            {
+                bail!("Only this assignment’s requester or worker can access its notes.");
+            }
+            self.check_origin(actor, origin)?
+        } else {
+            if operator_session != Some(&job.requester.session_id) {
+                bail!("Review the requesting conversation.");
+            }
+            ActorRef {
+                node: actor.into(),
+                session_id: None,
+                label: "Operator".into(),
+            }
+        };
+        let Some(op) = operation else {
+            return self.catch_up(&author, &key);
+        };
+        if let RecordOp::Write { change } = &op
+            && change.expected_scope.as_ref() != Some(&key)
+        {
+            bail!("Read this assignment's notes and use its exact scope before writing.");
+        }
+        self.record_on_board(
+            key,
+            Scope::Task,
+            op,
+            author,
+            origin.is_some().then_some(seq),
+        )
     }
 
     fn record_op(
@@ -395,6 +734,17 @@ impl Supervisor {
         seq: Option<u64>,
     ) -> Result<Value> {
         let key = self.board_key(thread, sid, scope)?;
+        self.record_on_board(key, scope, operation, author, seq)
+    }
+
+    fn record_on_board(
+        &self,
+        key: String,
+        scope: Scope,
+        operation: RecordOp,
+        author: ActorRef,
+        seq: Option<u64>,
+    ) -> Result<Value> {
         let mut result = match operation {
             RecordOp::Read { filter } => self.store.read_entries(&key, &filter)?,
             RecordOp::Write { change } => {
@@ -492,11 +842,31 @@ impl Supervisor {
         mut args: Value,
     ) -> Result<Value> {
         let s = self.tag_local(caller.summary.clone());
+        let assignment = if args["scope"] == "assignment" {
+            let id = super::collaboration::identifier(&args, "assignment_id")?;
+            let job = self
+                .store
+                .assignment(id)?
+                .filter(|a| {
+                    a.requester.session_id == s.session_id
+                        || a.worker
+                            .as_ref()
+                            .is_some_and(|p| p.session_id == s.session_id)
+                })
+                .context("Not a participant in this assignment.")?;
+            args.as_object_mut().unwrap().remove("assignment_id");
+            args["scope"] = json!("task");
+            Some(job)
+        } else {
+            None
+        };
         let scope = match args.get("scope") {
             Some(v) => serde_json::from_value(v.clone())?,
             None => Scope::Task,
         };
-        if scope == Scope::Personal && !caller.policy.can_spawn {
+        if scope == Scope::Personal
+            && (!caller.policy.can_spawn || !caller.policy.coordination().read_projects)
+        {
             bail!("This worker is limited to task, project and its own identity notes.")
         }
         args.as_object_mut()
@@ -524,11 +894,41 @@ impl Supervisor {
             }
             _ => bail!("Unknown record action"),
         };
+        if let Some(a) = assignment {
+            return self
+                .agent_on(
+                    &a.requester.node,
+                    AgentOp::AssignmentBoard {
+                        origin: Participant::from(&s),
+                        assignment_id: a.id,
+                        source_seq: s.last_seq,
+                        operation: Some(Box::new(operation)),
+                    },
+                )
+                .await;
+        }
         let home = if matches!(scope, Scope::Task | Scope::Project) {
             self.task_home(&s)?
         } else {
             self.node_id.clone()
         };
+        if scope == Scope::Project {
+            let (owner, project_id) = self.project_reference(&s, &home).await?;
+            if owner != home {
+                return self
+                    .agent_on(
+                        &owner,
+                        AgentOp::ProjectBoard {
+                            origin: Participant::from(&s),
+                            home,
+                            project_id,
+                            source_seq: s.last_seq,
+                            operation: Some(Box::new(operation)),
+                        },
+                    )
+                    .await;
+            }
+        }
         self.agent_on(
             &home,
             AgentOp::Records {
@@ -565,7 +965,7 @@ impl Supervisor {
         let author = self.check_origin(actor, &origin)?;
         let thread = &origin.thread_id;
         let task = self.store.work_value::<Task>(&format!("task:{thread}"))?;
-        let brief=task.map(|t|json!({"title":compact(&t.title,120),"project":t.project,"project_id":t.project_id,
+        let brief=task.map(|t|json!({"title":compact(&t.title,120),"project":t.project,"project_id":t.project_id,"project_node":t.project_node,
             "objective":compact(&t.objective,950),"decisions":compact(&t.decisions,800),"summary":compact(&t.summary,500),
             "next":compact(&t.next,500),"revision":t.revision}));
         let task_notes = self.catch_up(&author, &format!("task:{thread}"))?;
@@ -593,7 +993,13 @@ impl Supervisor {
         };
         let shared = async {
             let home = self.task_home(&s)?;
-            self.agent_on(&home, AgentOp::Brief { origin }).await
+            self.agent_on(
+                &home,
+                AgentOp::Brief {
+                    origin: origin.clone(),
+                },
+            )
+            .await
         };
         match tokio::time::timeout(Duration::from_secs(3), shared).await {
             Ok(Ok(brief)) => {
@@ -601,11 +1007,57 @@ impl Supervisor {
                 result["task_home"] = brief["node"].clone();
                 result["task_notes"] = brief["task_notes"].clone();
                 result["project_notes"] = brief["project_notes"].clone();
+                if let (Some(owner), Some(id), Some(home)) = (
+                    brief["task"]["project_node"].as_str(),
+                    brief["task"]["project_id"].as_str(),
+                    brief["node"].as_str(),
+                ) && owner != home
+                {
+                    let query = self.agent_on(
+                        owner,
+                        AgentOp::ProjectBoard {
+                            origin: origin.clone(),
+                            project_id: id.to_string(),
+                            home: home.to_string(),
+                            source_seq: s.last_seq,
+                            operation: None,
+                        },
+                    );
+                    match tokio::time::timeout(Duration::from_secs(4), query).await {
+                        Ok(Ok(notes)) => result["project_notes"] = notes,
+                        Ok(Err(err)) => {
+                            result["project_unavailable"] = json!(compact(&err.to_string(), 240))
+                        }
+                        Err(_) => {
+                            result["project_unavailable"] = json!("Project host did not respond.")
+                        }
+                    }
+                }
             }
             Ok(Err(e)) => result["brief_unavailable"] = json!(compact(&e.to_string(), 240)),
             Err(_) => result["brief_unavailable"] = json!("Original host did not respond."),
         }
-        if caller.policy.can_spawn {
+        if let Some(job) = self.store.active_assignment(&s.session_id)? {
+            let req = self.agent_on(
+                &job.requester.node,
+                AgentOp::AssignmentBoard {
+                    origin: origin.clone(),
+                    assignment_id: job.id,
+                    source_seq: s.last_seq,
+                    operation: None,
+                },
+            );
+            match tokio::time::timeout(Duration::from_secs(3), req).await {
+                Ok(Ok(notes)) => result["assignment_notes"] = notes,
+                Ok(Err(err)) => {
+                    result["assignment_notes_unavailable"] = json!(compact(&err.to_string(), 160))
+                }
+                Err(_) => {
+                    result["assignment_notes_unavailable"] = json!("Requester did not respond.")
+                }
+            }
+        }
+        if caller.policy.can_spawn && caller.policy.coordination().read_projects {
             result["personal"] = self.catch_up(&author, "personal")?;
         }
         let dir = self.directory()?;
@@ -613,6 +1065,34 @@ impl Supervisor {
             let mut card = identity_card(id, &dir).context("Unknown agent identity")?;
             card["instructions"] = json!(dir.people[id].instructions);
             card["notes"] = self.catch_up(&author, &format!("agent:{id}"))?;
+            card["preferences"] = json!(dir.managers.get(id));
+            let mut history = vec![];
+            for (old, binding) in &dir.bindings {
+                if old == &s.session_id || binding != id {
+                    continue;
+                }
+                for job in self.store.session_assignments(old)? {
+                    if history.len() >= 12 {
+                        break;
+                    }
+                    if !job.report.phase.active()
+                        && !matches!(
+                            job.report.phase,
+                            wisp_proto::assignments::Phase::Blocked
+                                | wisp_proto::assignments::Phase::Failed
+                                | wisp_proto::assignments::Phase::Unknown
+                        )
+                    {
+                        continue;
+                    }
+                    history.push(json!({"id":job.id,"conversation":old,"role":job.role,"phase":job.report.phase,
+                        "summary":compact(&job.report.summary,180),"reported_at_ms":job.report.updated_at_ms}));
+                }
+                if history.len() >= 12 {
+                    break;
+                }
+            }
+            card["earlier_assignments"] = json!(history);
             result["identity"] = card;
         }
         let workspaces=self.checkouts(&self.list_local_sessions()?)?.into_values()
@@ -621,7 +1101,7 @@ impl Supervisor {
             .take(24).collect::<Vec<_>>();
         result["workspaces"] = json!(workspaces);
         result["can_run_commands"] =
-            json!(caller.policy.can_spawn && self.access(&self.node_id)?.commands);
+            json!(caller.policy.may_start_workers() && self.access(&self.node_id)?.commands);
         Ok(())
     }
 }

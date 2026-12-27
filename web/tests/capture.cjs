@@ -1,5 +1,5 @@
 const { createServer } = require("node:http");
-const { runLab, assert, until, button, field, noOverflow, join, delay } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow, join, delay } = require("./lab.cjs");
 const { startDirect } = require("./direct-server.cjs");
 
 runLab("capture", async (lab) => {
@@ -52,6 +52,7 @@ runLab("capture", async (lab) => {
       await p.reload();
     } else p = await lab.page(host, 360, 800, "light");
     p.setDefaultTimeout(13000);
+    await showTasks(p);
     await p.locator(".task-link").first().tap();
     await button(p, "Overview").first().tap();
     const tab = (name) => button(p.locator("[aria-label=Workbench]"), name);

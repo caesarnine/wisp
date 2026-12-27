@@ -1,5 +1,5 @@
 // Reconcile an actual three-way merge through the phone UI. This is all local.
-const { runLab, assert, button, field, join, until, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, assert, button, field, join, until, noOverflow } = require("./lab.cjs");
 const { startDirect } = require("./direct-server.cjs");
 
 runLab("merge", async (lab) => {
@@ -26,6 +26,7 @@ runLab("merge", async (lab) => {
     const tap = (name) => button(p, name).first().tap();
     const changes = p.getByRole("region", { name: "Changes", exact: true });
     if (direct) await tap("Connect to @studio");
+    await showTasks(p);
     await p.locator(".task-link").filter({ hasText: title }).first().tap();
     await tap("Changes");
     await button(changes, "Resolve price.txt").waitFor();

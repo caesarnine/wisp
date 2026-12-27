@@ -1,6 +1,6 @@
 // Pair two real, isolated hosts. Account for subscriptions and read RPCs,
 // without ever recording tickets, client keys, terminal data or prompt text.
-const { runLab, assert, until, button, field, noOverflow, delay } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow, delay } = require("./lab.cjs");
 const { startDirect } = require("./direct-server.cjs");
 
 runLab("reconnect", async (lab) => {
@@ -36,6 +36,7 @@ runLab("reconnect", async (lab) => {
       await p.locator(".task-link").filter({ hasText: session.title }).first().tap();
       await chat.waitFor();
     };
+    await showTasks(p);
     await enter(s);
     await chat.fill("Preserve the amount in cents.");
     const draft = (h, session) => h.work({ op: "draft", scope: "agent", id: session.session_id });

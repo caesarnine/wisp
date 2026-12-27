@@ -42,7 +42,9 @@ impl Supervisor {
             if !action.allowed(&self.access(node)?) {
                 bail!("This host does not allow that agent operation.")
             }
-            return self.agent_local(node, action).await;
+            // Local lookups can nest inside a briefing, a decision or a
+            // provider turn. Keep the full dispatch future off their stacks.
+            return Box::pin(self.agent_local(node, action)).await;
         }
         if !self
             .store
@@ -99,7 +101,54 @@ impl Supervisor {
                 )
                 .await
             }
+            AgentOp::Briefing {
+                origin,
+                since_ms,
+                limit,
+                query,
+                project_id,
+            } => self.host_briefing(
+                actor,
+                origin,
+                since_ms,
+                limit,
+                &query,
+                project_id.as_deref(),
+            ),
             AgentOp::Brief { origin } => self.shared_brief(actor, origin),
+            AgentOp::ProjectMember { origin, project_id } => {
+                self.confirm_project(actor, &origin, &project_id)
+            }
+            AgentOp::ProjectBoard {
+                origin,
+                project_id,
+                home,
+                source_seq,
+                operation,
+            } => {
+                self.project_records(
+                    actor,
+                    origin,
+                    &project_id,
+                    &home,
+                    source_seq,
+                    operation.map(|op| *op),
+                )
+                .await
+            }
+            AgentOp::AssignmentBoard {
+                origin,
+                assignment_id,
+                source_seq,
+                operation,
+            } => self.assignment_notes(
+                actor,
+                Some(origin),
+                None,
+                &assignment_id,
+                source_seq,
+                operation.map(|o| *o),
+            ),
             AgentOp::Records {
                 origin,
                 source_seq,
@@ -107,10 +156,23 @@ impl Supervisor {
                 operation,
             } => self.agent_records_local(actor, origin, source_seq, scope, *operation),
             AgentOp::Prepare { assignment, spec } => {
-                self.prepare_assignment(actor, *assignment, *spec).await
+                Box::pin(self.prepare_assignment(actor, *assignment, *spec)).await
             }
             AgentOp::Inspect { requester, id } => {
                 Ok(json!(self.inspect_worker(actor, &requester, &id)?))
+            }
+            AgentOp::DecisionStatus {
+                id,
+                requester,
+                version,
+                remaining,
+            } => {
+                let job = self.inspect_worker(actor, &requester, &id)?;
+                if job.report.version != version {
+                    bail!("This report changed.");
+                }
+                let state = self.decision_status(job, remaining).await?;
+                Ok(json!(state))
             }
             AgentOp::Progress { id, worker, report } => {
                 self.accept_progress(actor, &worker, &id, report)
@@ -194,7 +256,7 @@ impl Supervisor {
                         let available = open && !archived && job.is_none() && s.pending_approvals == 0
                             && (s.state == SessionState::Idle || s.state == SessionState::Cold && ready);
                         let accepts_slots = available && may_delegate
-                            && store.get_session(&s.session_id)?.is_some_and(|row| row.policy.can_spawn);
+                            && store.get_session(&s.session_id)?.is_some_and(|row| row.policy.may_start_workers());
                         let current = job.map(|j| json!({
                             "id":j.id, "role":j.role, "phase":j.report.phase, "turn":j.report.turn,
                             "requester":j.requester.session_id, "node":j.requester.node
@@ -270,7 +332,7 @@ impl Supervisor {
     ) -> Result<Value> {
         let sid = &caller.summary.session_id;
         let limit = args["limit"].as_u64().unwrap_or(8).clamp(1, 20) as usize;
-        let restricted = !caller.policy.can_spawn;
+        let restricted = !caller.policy.coordination().read_projects;
         let thread = match args["scope"].as_str() {
             Some("task") => Some(caller.summary.thread_id.clone()),
             None if restricted && tool != "wisp_agents" => Some(caller.summary.thread_id.clone()),
@@ -307,7 +369,22 @@ impl Supervisor {
             args["query"].as_str().unwrap_or("").trim()
         }
         .to_owned();
-        let action = if tool == "wisp_agents" {
+        let action = if tool == "wisp_briefing" {
+            if restricted {
+                bail!("The operator must allow reading across projects for a fleet briefing.");
+            }
+            let since_ms = serde_json::from_value::<Option<i64>>(args["since_ms"].clone())?
+                .unwrap_or_else(|| now_ms().saturating_sub(86_400_000));
+            AgentOp::Briefing {
+                origin: wisp_proto::assignments::Participant::from(
+                    &self.tag_local(caller.summary.clone()),
+                ),
+                since_ms,
+                limit: limit as u32,
+                query,
+                project_id: serde_json::from_value(args["project_id"].clone())?,
+            }
+        } else if tool == "wisp_agents" {
             AgentOp::Directory {
                 query,
                 driver: serde_json::from_value(args["driver"].clone())?,
@@ -370,7 +447,7 @@ impl Supervisor {
         )
         .await;
         Ok(
-            json!({"caller":sid,"hosts":hosts,"partial":hosts.iter().any(|p|p.get("unavailable").is_some())}),
+            json!({"caller":sid,"hosts":hosts,"partial":hosts.iter().any(|p|p.get("unavailable").is_some() || p["truncated"]==true)}),
         )
     }
 
@@ -459,7 +536,8 @@ impl Supervisor {
             "pending_decisions":s.pending_approvals,
             "delegation":self.store.delegation_budget(&self.node_id,&s.session_id)?,
             "assignments":self.assignments_for(&s.session_id)?["assignments"],
-            "can_spawn":caller.policy.can_spawn && self.store.active_assignment(&s.session_id)?.is_none(),"replies_only":caller.policy.replies_only,
+            "coordination":caller.policy.coordination(),
+            "can_spawn":caller.policy.may_start_workers() && self.store.active_assignment(&s.session_id)?.is_none(),"replies_only":caller.policy.replies_only,
             "max_hops":caller.policy.max_hops,"turns_used":self.store.count_thread_envelopes(&s.thread_id)?,
             "turn_limit":caller.policy.max_thread_turns});
         let watches = self.watch_list(&s.session_id, true)?;

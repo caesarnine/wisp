@@ -62,6 +62,12 @@ pub struct Report {
     #[serde(default)]
     pub turn: u64,
     pub phase: Phase,
+    /// The immediate child whose blocker the requester is passing upstream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_from: Option<String>,
+    /// Short suggestions for the operator, never approvals or executable actions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
     pub summary: String,
     pub evidence: Vec<Evidence>,
     pub updated_at_ms: i64,
@@ -90,6 +96,11 @@ impl From<&crate::SessionSummary> for Participant {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Assignment {
+    /// The remaining inherited policy is checked by every delegation hop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<crate::team::DelegationLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<crate::environments::EnvironmentRef>,
     pub id: String,
     pub fingerprint: String,
     pub requester: Participant,
@@ -128,6 +139,8 @@ impl Assignment {
         self.report.version = self.report.version.saturating_add(1);
         self.report.updated_at_ms = crate::now_ms();
         self.report.phase = phase;
+        self.report.forwarded_from = None;
+        self.report.choices.clear();
         self.report.summary = summary;
     }
 }
@@ -135,6 +148,15 @@ impl Assignment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum WorkerSpec {
+    /// Separate variant so legacy hosts cannot accidentally run in scratch.
+    Environment {
+        environment: crate::environments::EnvironmentRef,
+        operator: bool,
+        coordination: Option<crate::Coordination>,
+        replies_only: bool,
+        max_hops: u32,
+        max_thread_turns: u32,
+    },
     Existing {
         session: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -144,6 +166,12 @@ pub enum WorkerSpec {
     Start {
         driver: String,
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        coordination: Option<crate::Coordination>,
         checkout_id: Option<String>,
         changes: Option<crate::WorkspaceDeltaRef>,
         new_task: bool,

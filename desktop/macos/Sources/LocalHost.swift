@@ -35,9 +35,12 @@ struct LocalHost: Hashable {
     /// into window restoration, the clipboard or the external browser.
     func taskURL(_ candidate: URL?) -> URL? {
         guard owns(candidate), let candidate, candidate.path == "/",
-              let fragment = candidate.fragment, fragment.utf8.count <= 320,
-              fragment.range(of: #"^(task=[a-zA-Z0-9_-]{1,128}(&agent=[a-zA-Z0-9_-]{1,128})?|agent=[a-zA-Z0-9_-]{1,128})(&tool=(task|files|diff|terminal|preview))?$"#,
-                             options: .regularExpression) != nil else { return nil }
+              let fragment = candidate.fragment, fragment.utf8.count <= 512 else { return nil }
+        let id = "[a-zA-Z0-9_-]{1,128}"
+        let task = "(task=\(id)(&agent=\(id))?|agent=\(id))(&tool=(task|files|diff|terminal|preview))?"
+        let item = "(assignment|approval|decision)=\(id)(&\(task))?"
+        let allowed = "^(new|inbox|managers|more|\(task)|\(item))$"
+        guard fragment.range(of: allowed, options: .regularExpression) != nil else { return nil }
         return URL(string: url.absoluteString + "#" + fragment)
     }
 

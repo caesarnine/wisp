@@ -1,4 +1,16 @@
-const { runLab, assert, until, button, field, noOverflow, delay, fs, join, freePort } = require("./lab.cjs");
+const {
+  showTasks,
+  runLab,
+  assert,
+  until,
+  button,
+  field,
+  noOverflow,
+  delay,
+  fs,
+  join,
+  freePort,
+} = require("./lab.cjs");
 
 runLab("checks", async ({ daemon, tmp, repo, write, page, shot }) => {
   const files = (v) => ({ plan: v + "\n", ".gitignore": "report.log\nruns\n" });
@@ -16,6 +28,7 @@ runLab("checks", async ({ daemon, tmp, repo, write, page, shot }) => {
   const ids = Object.values((await host.work({ op: "overview" })).checkouts);
   const id = (dir) => ids.find((w) => w.path === dir).id;
   const phone = await page(host, 375, 740, "dark");
+  await showTasks(phone);
   const region = phone.getByRole("region", { name: "Changes", exact: true });
   const tap = (name) => button(region, name).first().tap();
   const pick = (dir) => field(phone, "Working checkout").selectOption(id(dir));

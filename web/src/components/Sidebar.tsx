@@ -1,3 +1,4 @@
+import { LeadRow, useLead } from "../work/Leads";
 import { deviceState } from "../utils/storage";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -10,9 +11,15 @@ import {
   CircleCheck,
   Clock3,
   Folder,
+  FolderPlus,
+  House,
+  Settings2,
+  Boxes,
+  Timer,
   Inbox,
   ListFilter,
   ListTodo,
+  GitFork,
   MessagesSquare,
   LoaderCircle,
   Monitor,
@@ -125,7 +132,9 @@ function TaskRow({
           <button
             className="nav-icon disclosure"
             aria-expanded={expanded}
-            aria-label={(expanded ? "Collapse " : "Expand ") + title}
+            aria-label={
+              (expanded ? "Collapse " : "Expand ") + title + (mobile ? "" : " · " + pool.length + " agents")
+            }
             onClick={toggle}
           >
             {!mobile && <span className="row-count">{pool.length}</span>}
@@ -175,9 +184,9 @@ function useDisclosure() {
       return {};
     }
   });
-  const toggle = (key: string) =>
+  const toggle = (key: string, initial = false) =>
     set((old) => {
-      const next = { ...old, [key]: !old[key] };
+      const next = { ...old, [key]: !(old[key] ?? initial) };
       try {
         deviceState.setItem("wisp.disclosure", JSON.stringify(next));
       } catch {
@@ -277,12 +286,27 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
     filterRepo,
     setFilterRepo,
   } = useStore();
-  const { projects, groups, open, scope, setScope, start, launchHosts, visible, readOnly, visits, attention } =
-    useWork();
+  const {
+    projects,
+    page,
+    navigate,
+    assignments,
+    groups,
+    machines,
+    open,
+    scope,
+    setScope,
+    start,
+    launchHosts,
+    visible,
+    readOnly,
+    visits,
+    attention,
+  } = useWork();
   const { state, toggle } = useDisclosure();
   const [filters, showFilters] = useState(false);
   const search = useRef<HTMLInputElement>(null);
-  const { activeSessionId } = useStore();
+  const { activeSessionId, mobileNewSheetOpen } = useStore();
   const filter =
     filterQuery || filterMachine || filterRepo ? JSON.stringify([filterQuery, filterMachine, filterRepo]) : "";
   const list = useTaskList(mobile, scope, filter, sessionsLoaded, activeSessionId);
@@ -295,14 +319,28 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
     for (const a of attention) if (a.source) counts.set(a.group.id, (counts.get(a.group.id) || 0) + 1);
     return counts;
   }, [attention]);
-  const pinned = all.filter((g) => g.task.pinned);
+  const coordinator = useLead();
+  const preferred = coordinator.session?.thread_id;
+  const free = useMemo(() => {
+    const workers = new Set(assignments.flatMap((a) => (a.worker ? [a.worker.session_id] : [])));
+    return all.filter((g) => {
+      if (g.id === preferred) return false;
+      const dir = machines.get(g.root.owner_node)?.addresses;
+      const identity = dir?.bindings?.[g.root.session_id];
+      if (identity && dir && Object.values(dir.leads).includes(identity)) return false;
+      return (
+        g.task.pinned || (!workers.has(g.root.session_id) && !projects.some((p) => inCollection(g.task, p)))
+      );
+    });
+  }, [all, projects, preferred, machines, assignments]);
+  const pinned = free.filter((g) => g.task.pinned);
   const recent = useMemo(() => {
     const rank = new Map(visits.map((id, i) => [id, i]));
-    return all
+    return free
       .filter((g) => !g.task.pinned)
       .sort((a, b) => (rank.get(a.id) ?? visits.length) - (rank.get(b.id) ?? visits.length))
       .slice(0, 8);
-  }, [all, visits]);
+  }, [free, visits]);
   const activeCount = [...groups.values()].filter((g) => g.active.length).length;
   const filtered = !!(filterQuery || filterMachine || filterRepo);
   const online = hostPeers.filter((p) => p.online || p.is_local);
@@ -374,16 +412,16 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
     : online.length
       ? "No machine allows starting agents"
       : "Connect a machine to start";
+  const atPage = !activeSessionId && !mobileNewSheetOpen;
   const newTask = (
     <button
-      className="new-task w-btn w-btn-primary"
+      className="nav-icon"
       aria-label="New task"
       onClick={() => start()}
       disabled={!launchHosts.length}
-      title={!launchHosts.length ? disabledReason : undefined}
+      title={!launchHosts.length ? disabledReason : "New task (N)"}
     >
-      <SquarePen size={16} />
-      New task{!mobile && <kbd aria-hidden>N</kbd>}
+      <Plus size={16} />
     </button>
   );
   function listKeys(e: React.KeyboardEvent) {
@@ -423,7 +461,13 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
     <nav aria-label="Tasks" className={"task-nav" + (mobile ? " mobile-home" : "")} onKeyDown={listKeys}>
       <header className="brand-row">
         <WispLogo size={mobile ? 29 : 25} />
-        <strong>Wisp</strong>
+        {mobile ? (
+          <h1>
+            <strong>Managers</strong>
+          </h1>
+        ) : (
+          <strong>Wisp</strong>
+        )}
         {locked && <span className="task-sub">Read only</span>}
         <span className="flex-1" />
         {mobile && (
@@ -446,12 +490,11 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
           </button>
         )}
       </header>
-      {!mobile && newTask}
       <div className="task-search">
         <Search size={16} aria-hidden />
         <input
           ref={search}
-          placeholder="Search tasks"
+          placeholder="Search"
           type="search"
           aria-label="Search tasks"
           value={filterQuery}
@@ -463,7 +506,11 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
           </button>
         ) : (
           !mobile && (
-            <button onClick={() => setPaletteOpen(true)} title="Command palette" aria-label="Command palette">
+            <button
+              onClick={() => setPaletteOpen(true)}
+              title="Command palette"
+              aria-label={"Command palette · " + shortcut("K")}
+            >
               <kbd>{shortcut("K")}</kbd>
             </button>
           )
@@ -519,7 +566,31 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
           </select>
         </div>
       )}
-      <AttentionButton />
+      {filtered && <AttentionButton />}
+      {!mobile && (
+        <div className="primary-nav">
+          <button
+            className="nav-link"
+            aria-current={atPage && page === "home" ? "page" : undefined}
+            onClick={() => navigate("home")}
+          >
+            <House size={17} /> Home
+          </button>
+          <LeadRow />
+          <button
+            className="nav-link"
+            aria-current={atPage && page === "inbox" ? "page" : undefined}
+            onClick={() => navigate("inbox")}
+          >
+            <Inbox size={17} /> Inbox
+            {attention.some((a) => a.kind !== "result") && (
+              <span className="row-count attention-count">
+                {attention.filter((a) => a.kind !== "result").length}
+              </span>
+            )}
+          </button>
+        </div>
+      )}
       <div className="task-scroll" ref={list} onClickCapture={mobile ? rememberLink : undefined}>
         {scope !== "home" && (
           <button
@@ -533,12 +604,7 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
             Back to tasks
           </button>
         )}
-        {scope === "home" && !filtered && (
-          <button className="nav-link" onClick={() => setScope("all")}>
-            <ListTodo size={16} />
-            All tasks <span className="row-count">{activeCount}</span>
-          </button>
-        )}
+        {mobile && scope === "home" && !filtered && <LeadRow />}
         {!sessionsLoaded ? (
           <div className="nav-empty" role="status">
             Connecting to your machines…
@@ -553,15 +619,6 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
           </section>
         ) : (
           <>
-            {section("Pinned", pinned, <Pin size={13} />)}
-            {section("Recent", recent, <Clock3 size={13} />)}
-            {!all.length && (
-              <div className="nav-empty">
-                <Inbox size={22} />
-                <strong>No tasks yet</strong>
-                <p>Start with a question or describe a change. You can add code later.</p>
-              </div>
-            )}
             <section>
               <div className="section-line">
                 <button
@@ -569,62 +626,86 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
                   aria-expanded={!state.projects}
                   onClick={() => toggle("projects")}
                 >
-                  Projects <ChevronRight size={12} />
+                  Managers <ChevronRight size={12} />
                 </button>
                 <button
                   className="nav-icon"
-                  title="New project"
+                  title="New project without a Manager"
                   aria-label="New project"
                   disabled={locked}
                   onClick={() => open({ kind: "project" })}
+                >
+                  <FolderPlus size={15} />
+                </button>
+                <button
+                  className="nav-icon"
+                  title="New Manager"
+                  aria-label="New Manager"
+                  disabled={locked}
+                  onClick={() => open({ kind: "manager" })}
                 >
                   <Plus size={16} />
                 </button>
               </div>
               {!state.projects &&
                 projects.map((p) => {
-                  const members = all.filter((g) => inCollection(g.task, p));
+                  const members = all.filter((g) => {
+                    const dir = machines.get(p.owner)?.addresses;
+                    const lead = dir?.leads["project:" + p.id];
+                    return (
+                      inCollection(g.task, p) &&
+                      !g.task.pinned &&
+                      g.id !== preferred &&
+                      !(lead && g.root.owner_node === p.owner && dir?.inboxes[lead] === g.root.session_id)
+                    );
+                  });
                   const label = p.label || p.name;
-                  const closed = state["proj:" + p.id];
+                  const hasLead = !!machines.get(p.owner)?.addresses?.leads["project:" + p.id];
+                  const closed = state["proj:" + (p.key || p.id)] ?? hasLead;
                   return (
-                    <div className="collection" key={p.id}>
-                      <div className="project-line">
-                        <button className="nav-link" aria-expanded={!closed} onClick={() => toggle("proj:" + p.id)}>
-                          <ChevronRight size={13} />
-                          <Folder size={15} />
-                          <span className="truncate" title={label}>
-                            {label}
-                          </span>
-                          <span className="row-count">{members.length}</span>
-                        </button>
-                        <button
-                          className="nav-icon"
-                          title="Edit project"
-                          aria-label={"Edit project " + label}
-                          onClick={() => open({ kind: "project", id: p.id })}
-                        >
-                          <MoreHorizontal size={16} />
-                        </button>
-                        <button
-                          className="nav-icon"
-                          disabled={!launchHosts.length}
-                          title="Start in project"
-                          aria-label={"New task in " + label}
-                          onClick={() => start(p.id)}
-                        >
-                          <Plus size={15} />
-                        </button>
-                      </div>
-                      {!closed && rows(members, label)}
+                    <div className="collection" key={p.key || p.id}>
+                      <LeadRow
+                        project={p}
+                        count={members.length}
+                        expanded={!closed}
+                        toggle={() => toggle("proj:" + (p.key || p.id), hasLead)}
+                        disabled={!launchHosts.length}
+                      />
+                      {!closed && members.length > 0 && rows(members, label)}
                     </div>
                   );
                 })}
               {!state.projects && !projects.length && (
-                <button className="project-add" onClick={() => open({ kind: "project" })} disabled={locked}>
-                  Create a project
+                <button className="project-add" onClick={() => open({ kind: "manager" })} disabled={locked}>
+                  Create a Manager
                 </button>
               )}
             </section>
+            <section>
+              <div className="section-line">
+                <button
+                  className="section-label"
+                  aria-expanded={!state.workspaces}
+                  onClick={() => toggle("workspaces")}
+                >
+                  Workspaces <ChevronRight size={12} />
+                </button>
+                {newTask}
+              </div>
+              {!state.workspaces && (
+                <>
+                  {pinned.length > 0 && rows(pinned, "Pinned")}
+                  {recent.length > 0 && rows(recent, "Recent")}
+                  <button className="nav-link" onClick={() => open({ kind: "work" })}>
+                    <GitFork size={16} /> Assignments
+                  </button>
+                </>
+              )}
+            </section>
+            <button className="nav-link history-link" onClick={() => setScope("all")}>
+              <ListTodo size={16} />
+              All tasks <span className="row-count">{activeCount}</span>
+            </button>
           </>
         )}
         {scope !== "archive" && (
@@ -634,23 +715,25 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
           </button>
         )}
       </div>
-      <footer className="nav-tools">
-        <button
-          className="nav-link"
-          title="Machines"
-          aria-label="Machines"
-          onClick={() => open({ kind: "machines" })}
-        >
-          <Monitor size={16} />
-          <span className="truncate">
-            {online.length || "No"} {online.length === 1 ? "machine" : "machines"}
-          </span>
-          <i className={online.length ? "online" : ""} />
-        </button>
-        {mobile ? (
-          newTask
-        ) : (
-          <>
+      {!mobile && (
+        <footer className="management-tools">
+          <button className="nav-link" onClick={() => open({ kind: "machines" })}>
+            <Monitor size={16} />
+            Machines <span className="row-count">{online.length} online</span>
+          </button>
+          <button className="nav-link" onClick={() => open({ kind: "environments" })}>
+            <Boxes size={16} />
+            Environments
+          </button>
+          <button className="nav-link" onClick={() => open({ kind: "automations" })}>
+            <Timer size={16} />
+            Automations
+          </button>
+          <div className="flex items-center">
+            <button className="nav-link" onClick={() => open({ kind: "settings" })}>
+              <Settings2 size={16} />
+              Settings
+            </button>
             <button
               className="nav-icon"
               aria-label="Pair phone"
@@ -662,9 +745,9 @@ export function Sidebar({ mobile = false }: { mobile?: boolean }) {
             <button className="nav-icon" aria-label="Toggle theme" onClick={toggleTheme} title="Toggle theme">
               {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
             </button>
-          </>
-        )}
-      </footer>
+          </div>
+        </footer>
+      )}
     </nav>
   );
 }

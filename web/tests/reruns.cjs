@@ -1,6 +1,6 @@
 // Wisp host, disposable Git inputs and real shell checks. The response loss
 // is injected only after the two reviewed submissions reach the daemon.
-const { runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
 runLab("reruns", async ({ tmp, daemon, page, repo, write, shot }) => {
   const host = await daemon("studio");
   host.cli("access", "local", "--allow", "commands");
@@ -25,6 +25,7 @@ runLab("reruns", async ({ tmp, daemon, page, repo, write, shot }) => {
     await button(p, "Run check").first().click();
   };
   const p = await page(host, 320, 676, "light", { serviceWorkers: "block" });
+  await showTasks(p);
   await enter(p);
   await field(p, "Check command").fill(command);
   const include = p.getByRole("checkbox", { name: /app/ });

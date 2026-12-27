@@ -183,16 +183,28 @@ export function formatPermissionLabel(mode: string | null | undefined): string {
   }
 }
 
-export function formatPermissionDesc(mode: string): string {
+export function formatPermissionDesc(mode: string, driver?: string): string {
+  if (driver === "pi") return "Pi manages its own tools. Wisp cannot limit writes or commands.";
+  if (driver === "codex") {
+    if (mode === "auto") return "Codex automatically reviews requests outside the writable workspace.";
+    if (mode === "ask") return "Codex can edit the workspace. You review requests for broader access.";
+    if (mode === "plan") return "Use the read-only sandbox for planning.";
+    if (mode === "bypass") return "Disable the Codex sandbox and approvals.";
+  }
+  if (driver === "claude") {
+    if (mode === "auto") return "Claude reviews actions automatically under its Auto mode rules.";
+    if (mode === "ask") return "Review Claude’s permission requests. Existing allow rules still apply.";
+    if (mode === "bypass") return "Skip Claude’s permission checks.";
+  }
   switch (mode.trim().toLowerCase()) {
     case "auto":
-      return "Run autonomously with auto-approve";
+      return "Use the agent’s automatic approval policy. Some requests may still pause.";
     case "accept_edits":
       return "Auto-approve file edits, ask before shell commands";
     case "ask":
-      return "Pause and ask before edits or commands";
+      return "Review actions when the agent requests permission.";
     case "plan":
-      return "Read-only planning mode, no file changes";
+      return "Use the agent’s planning mode.";
     case "bypass":
       return "Skip all permission checks (unrestricted)";
     default:
@@ -203,7 +215,7 @@ export function formatPermissionDesc(mode: string): string {
 export function formatEffortLabel(level: string | null | undefined): string {
   if (!level) return "Default";
   const clean = level.trim().toLowerCase();
-  if (clean === "xhigh") return "Extra";
+  if (clean === "xhigh") return "Extra high";
   if (clean === "max") return "Max";
   return clean.charAt(0).toUpperCase() + clean.slice(1);
 }
@@ -225,7 +237,7 @@ export function humanizeModelId(rawId: string | null | undefined): string {
     .replace(/-latest$/i, "");
 
   // Claude 4+ format: claude-opus-4-6, claude-sonnet-4-5, claude-haiku-4-5
-  const claudeNew = s.match(/^claude-(opus|sonnet|haiku)-(\d+)(?:[-.](\d+))?(?:-(.+))?$/i);
+  const claudeNew = s.match(/^claude-(opus|sonnet|haiku|fable)-(\d+)(?:[-.](\d+))?(?:-(.+))?$/i);
   if (claudeNew) {
     const tier = claudeNew[1].charAt(0).toUpperCase() + claudeNew[1].slice(1).toLowerCase();
     const ver = claudeNew[3] ? `${claudeNew[2]}.${claudeNew[3]}` : claudeNew[2];
@@ -234,7 +246,7 @@ export function humanizeModelId(rawId: string | null | undefined): string {
   }
 
   // Claude 3.x format: claude-3-7-sonnet, claude-3-5-haiku
-  const claudeLegacy = s.match(/^claude-(\d+)(?:[-.](\d+))?-(opus|sonnet|haiku)(?:-(.+))?$/i);
+  const claudeLegacy = s.match(/^claude-(\d+)(?:[-.](\d+))?-(opus|sonnet|haiku|fable)(?:-(.+))?$/i);
   if (claudeLegacy) {
     const ver = claudeLegacy[2] ? `${claudeLegacy[1]}.${claudeLegacy[2]}` : claudeLegacy[1];
     const tier = claudeLegacy[3].charAt(0).toUpperCase() + claudeLegacy[3].slice(1).toLowerCase();
@@ -357,20 +369,25 @@ export function getEffortOptionsFor(
   const models = desc?.models || [];
   const chosen = (modelId || "").trim();
   const hit = chosen ? models.find((m) => m.id === chosen) : models.find((m) => m.is_default);
-  if (hit && hit.effort_levels && hit.effort_levels.length > 0) {
-    return { levels: hit.effort_levels, defaultEffort: hit.default_effort || null };
+  if (hit) {
+    // An empty per-model list is omitted from the wire format.
+    const levels = hit.effort_levels ?? [];
+    return {
+      levels,
+      defaultEffort: hit.default_effort && levels.includes(hit.default_effort) ? hit.default_effort : null,
+    };
   }
-  if (desc?.effort_levels && desc.effort_levels.length > 0) {
+  // Only Claude's live "default" row describes Automatic directly. Other
+  // providers may report a union across models, including unsupported levels.
+  if (!chosen && desc?.name === "claude" && desc.model_source === "cli" && desc.effort_levels?.length) {
     return { levels: desc.effort_levels, defaultEffort: null };
   }
   return { levels: [], defaultEffort: null };
 }
 
 export function getPermissionModesFor(desc: DriverDescriptor | null | undefined): string[] {
-  if (desc?.permission_modes && desc.permission_modes.length > 0) {
-    return desc.permission_modes;
-  }
-  return ["auto", "accept_edits", "ask", "plan", "bypass"];
+  if (!desc || desc.name === "pi") return [];
+  return desc.permission_modes ?? (desc.approvals ? ["auto", "ask"] : []);
 }
 
 export function driverShortTag(driver: string): string {
@@ -446,10 +463,10 @@ export function sortPeers(peers: Iterable<PeerInfo>): PeerInfo[] {
 
 export function pickDefaultDriver(drivers: DriverDescriptor[]): string {
   for (const pref of ["claude", "codex", "antigravity", "pi", "acp"]) {
-    const hit = drivers.find((d) => d.name === pref && (d.health === "ready" || d.available));
+    const hit = drivers.find((d) => d.name === pref && (d.health ? d.health === "ready" : d.available));
     if (hit) return hit.name;
   }
-  const ready = drivers.find((d) => d.name !== "mock" && (d.health === "ready" || d.available));
+  const ready = drivers.find((d) => d.name !== "mock" && (d.health ? d.health === "ready" : d.available));
   if (ready) return ready.name;
   const real = drivers.find((d) => d.name !== "mock");
   return real ? real.name : drivers[0]?.name || "claude";

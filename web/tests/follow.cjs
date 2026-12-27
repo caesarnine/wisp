@@ -1,7 +1,7 @@
 // A growing composer can shorten the transcript by 100+ pixels. Follow
 // the live edge through the inverse resize at send time, without pulling a
 // reader away from older messages.
-const { runLab, assert, until, button, field, delay, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, delay, noOverflow } = require("./lab.cjs");
 const { setupAgent } = require("./agent.cjs");
 runLab("follow", async (lab) => {
   const { page, daemon, shot } = lab;
@@ -19,6 +19,7 @@ runLab("follow", async (lab) => {
       workspace: { path: "" },
     });
     const p = await page(host, width, height);
+    await showTasks(p);
     await p.locator(".task-link").filter({ hasText: root.title }).first().click();
     const chat = p.getByRole("region", { name: "Conversation" });
     const draft = field(p, "Message agent");

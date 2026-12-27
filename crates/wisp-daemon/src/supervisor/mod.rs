@@ -1,24 +1,31 @@
 mod addresses;
 mod assignments;
 mod attachments;
+mod briefing;
 mod changes;
 mod checkouts;
 mod checks;
 mod collaboration;
+mod decisions;
 mod discussions;
 mod drafts;
 mod envelopes;
+mod environments;
 mod exchange;
 mod files;
 mod handoff;
 mod lan;
 mod launch;
+mod lifecycle;
+mod publication;
+mod managers;
 mod mcp;
 mod mesh;
 mod migration;
 mod preview;
 mod remote_access;
 mod rpc;
+mod selection;
 mod sessions;
 mod team;
 mod terminals;
@@ -106,6 +113,9 @@ pub struct Supervisor {
     blobs: Arc<BlobStore>,
     data_dir: PathBuf,
     actors: RwLock<HashMap<SessionId, Arc<Box<dyn DriverHandle>>>>,
+    // Running actors keep their startup configuration until their current
+    // turn finishes. The next dispatch must use a fresh actor.
+    restart_after_turn: Mutex<HashMap<SessionId, selection::Selection>>,
     wake_locks: Mutex<HashMap<SessionId, Arc<Mutex<()>>>>,
     /// Ephemeral per-session tokens authenticating local MCP bridges to this daemon.
     mcp_tokens: Mutex<HashMap<SessionId, String>>,
@@ -199,6 +209,7 @@ impl Supervisor {
             blobs,
             data_dir,
             actors: RwLock::new(HashMap::new()),
+            restart_after_turn: Mutex::new(HashMap::new()),
             wake_locks: Mutex::new(HashMap::new()),
             mcp_tokens: Mutex::new(HashMap::new()),
             local_http_url: OnceLock::new(),
@@ -378,7 +389,10 @@ impl Supervisor {
         let _ = self
             .local_origin_bus
             .send(WsServerMessage::Event { event: remote });
-        let sum_msg = WsServerMessage::SessionUpdated { session: tagged };
+        let sum_msg = WsServerMessage::SessionUpdated {
+            session: tagged,
+            work_changed: false,
+        };
         let _ = self.bus.send(sum_msg.clone());
         if !streaming {
             let _ = self.local_origin_bus.send(sum_msg);
@@ -402,9 +416,25 @@ impl Supervisor {
         let _ = self.local_origin_bus.send(msg);
     }
 
+    fn invalidate_work(&self, sid: &str) {
+        // Clients still reconcile on reconnect and visibility changes.
+        let Ok(session) = self.local_work_session(sid) else {
+            return;
+        };
+        let msg = WsServerMessage::SessionUpdated {
+            session: self.tag_local(session),
+            work_changed: true,
+        };
+        let _ = self.bus.send(msg.clone());
+        let _ = self.local_origin_bus.send(msg);
+    }
+
     fn emit_summary_only(&self, summary: SessionSummary, from_local: bool) {
         let _ = self.store.upsert_directory_summary(&summary);
-        let msg = WsServerMessage::SessionUpdated { session: summary };
+        let msg = WsServerMessage::SessionUpdated {
+            session: summary,
+            work_changed: false,
+        };
         let _ = self.bus.send(msg.clone());
         if from_local {
             let _ = self.local_origin_bus.send(msg);

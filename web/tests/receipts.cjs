@@ -1,6 +1,6 @@
 // Simulate lost replies after the host has acted. Playwright routes must
 // see the requests, so block the service worker in this fixture only.
-const { runLab, assert, until, button, field, fs, join, delay, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, fs, join, delay, noOverflow } = require("./lab.cjs");
 runLab("receipts", async (lab) => {
   const host = await lab.daemon("studio");
   host.cli("access", "local", "--allow", "commands");
@@ -17,6 +17,7 @@ runLab("receipts", async (lab) => {
   const events = () => host.call("sessions/" + other.session_id + "/events?after_seq=0");
   const resolved = async () => (await events()).filter((e) => e.kind.type === "approval_resolved").length;
   const p = await lab.page(host, 360, 778, "light", { serviceWorkers: "block" });
+  await showTasks(p);
   const route = "/api/sessions/" + other.session_id + "/approvals/";
   let sends = 0;
   await p.route("**" + route + "*", async (r) => {

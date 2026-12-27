@@ -719,6 +719,7 @@ impl Supervisor {
             let _ = self.local_origin_bus.send(msg);
         }
         let sum_msg = WsServerMessage::SessionUpdated {
+            work_changed: false,
             session: summary.clone(),
         };
         let _ = self.bus.send(sum_msg.clone());

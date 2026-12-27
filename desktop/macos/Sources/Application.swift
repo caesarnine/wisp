@@ -166,7 +166,7 @@ import WebKit
         guard let name = item.representedObject as? String else { return true }
         switch name {
         case "window", "guide", "releases", "show": return true
-        case "new", "messages", "attention": return active?.ready ?? true
+        case "new", "manager", "home", "messages", "attention": return active?.ready ?? true
         case "restore":
             return recent(active?.connection.host ?? host).contains { entry in
                 !windows.contains(where: { $0.id == entry.id })
@@ -189,8 +189,8 @@ import WebKit
         case "show": reveal()
         case "guide": NSWorkspace.shared.open(URL(string: "https://github.com/caesarnine/wisp/blob/main/docs/guide.md")!)
         case "releases": NSWorkspace.shared.open(URL(string: "https://github.com/caesarnine/wisp/releases/latest")!)
-        case "back": active?.web.view.goBack()
-        case "forward": active?.web.view.goForward()
+        case "back": active?.web.stepHistory(by: -1)
+        case "forward": active?.web.stepHistory(by: 1)
         case "reload": active?.load()
         case "browser": if let url = active?.destination { NSWorkspace.shared.open(url) }
         case "copy":
@@ -205,7 +205,7 @@ import WebKit
         default:
             if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
             guard active != nil else {
-                openWindow(restore: name != "new", command: name == "new" ? nil : name)
+                openWindow(restore: !["new", "home", "manager", "attention"].contains(name), command: name)
                 return
             }
             reveal()
@@ -215,7 +215,7 @@ import WebKit
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         let menu = NSMenu()
-        for (title, name) in [("New Task", "new"), ("Search Conversations…", "messages"), ("Needs Attention", "attention")] {
+        for (title, name) in [("Home", "home"), ("Inbox", "attention"), ("New Manager…", "manager"), ("New Task", "new"), ("Search Conversations…", "messages")] {
             addCommand(menu, title, name)
         }
         return menu
@@ -257,10 +257,11 @@ import WebKit
         app.addItem(withTitle: "Quit Wisp", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q")
         let file = section("File")
         addCommand(file, "New Task", "new", "n")
+        addCommand(file, "New Manager…", "manager", "n", [.command, .option])
         addCommand(file, "New Window", "window", "n", [.command, .shift])
         addCommand(file, "Reopen Closed Window", "restore", "t", [.command, .shift])
         file.addItem(.separator())
-        addCommand(file, "Copy Local Task Link", "copy", "c", [.command, .shift])
+        addCommand(file, "Copy Local Link", "copy", "c", [.command, .shift])
         addCommand(file, "Open in Browser", "browser", "b", [.command, .shift])
         file.addItem(.separator())
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
@@ -276,7 +277,8 @@ import WebKit
         addCommand(edit, "Search Conversations…", "messages", "f", [.command, .shift])
         let view = section("View")
         addCommand(view, "Command Palette…", "palette", "k")
-        addCommand(view, "Needs Attention", "attention", "1")
+        addCommand(view, "Home", "home", "h", [.command, .shift])
+        addCommand(view, "Inbox", "attention", "1")
         addCommand(view, "Open File…", "files", "p")
         addCommand(view, "Toggle Changes", "changes", "d", [.command, .shift])
         addCommand(view, "Toggle Sidebar", "sidebar", "\\")

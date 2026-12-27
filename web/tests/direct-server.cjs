@@ -66,10 +66,10 @@ async function startDirect({ tmp, env, children, write }) {
 
 // Connect the phone separately to both hosts. Only the second one grants
 // permission to run commands. Neither exposes a daemon route to the browser.
-async function pairPhone(lab, first, second, url) {
+async function pairPhone(lab, first, second, url, ...others) {
   const temporary = !!process.env.WISP_TEMPORARY;
   let phone;
-  for (const host of [first, second]) {
+  for (const host of [first, second, ...others]) {
     const ticket = await host.call("pair/web", { role: "client", web_app_url: url });
     if (!phone) phone = await lab.page({ url: ticket.pair_url }, 390, 844);
     else await phone.goto(ticket.pair_url);

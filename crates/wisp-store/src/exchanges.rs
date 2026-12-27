@@ -138,6 +138,37 @@ impl Store {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
+    pub fn coordination_policy(
+        &self,
+        sid: &str,
+        generation: u64,
+        expected: wisp_proto::Coordination,
+        value: wisp_proto::Coordination,
+    ) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = fetch_session_row(&tx, sid)?.context("Unknown session")?;
+        if row.summary.generation != generation
+            || matches!(
+                row.summary.state,
+                SessionState::Migrating | SessionState::Moved
+            )
+        {
+            bail!("Conversation moved. Choose the current host.");
+        }
+        if row.policy.coordination() != expected {
+            bail!("Agent permissions changed on another device. Refresh before editing.");
+        }
+        let mut policy = row.policy;
+        policy.coordination = Some(value);
+        tx.execute(
+            "UPDATE sessions SET policy_json=?1 WHERE session_id=?2",
+            params![serde_json::to_string(&policy)?, sid],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn inbox_policy(
         &self,
         sid: &str,
@@ -179,6 +210,28 @@ impl Store {
         let target = recipient(env).context("Destination required")?;
         if env.from.session_id.as_deref() != Some(sid) {
             bail!("Invalid sender")
+        }
+        // The operator's "send as agent" and the driver's message path
+        // obey the same rule as MCP. Reserved assignment and result
+        // envelopes have independent authorization and must still finish.
+        if env.assignment.is_none() {
+            let source = fetch_session_row(&tx, sid)?.context("Unknown sender")?;
+            let policy = source.policy.coordination();
+            if !policy.message || (env.priority == DeliveryPriority::Interrupt && !policy.control) {
+                // The initial objective travels as an ordinary envelope. It
+                // may only use a reservation made for this exact worker.
+                let reserved = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM assignments
+                    WHERE id=?1 AND requester=?2 AND worker=?3 AND active=1)",
+                    params![env.msg_id, sid, target],
+                    |r| r.get::<_, bool>(0),
+                )?;
+                if !reserved {
+                    bail!(
+                        "This conversation's Wisp permissions do not allow sending that message."
+                    );
+                }
+            }
         }
         // A steer is tied to the *current* turn. It must never be retried
         // in the background against a different one, even after a lost ACK.

@@ -355,6 +355,7 @@ impl Supervisor {
             bail!("unknown driver '{driver_name}'");
         }
 
+        let selected = self.initial_selection(&driver_name, model, effort, permission_mode)?;
         let mut materialized_note: Option<String> = None;
         let resolved_ws = if let Some(ref delta) = workspace_delta {
             let hint_path = resolve_workspace_path(&workspace.path);
@@ -425,9 +426,9 @@ impl Supervisor {
             title,
             thread_id,
             driver_name,
-            model,
-            effort,
-            permission_mode,
+            selected.model,
+            selected.effort,
+            selected.permission,
             ws,
             policy,
             None,
@@ -517,9 +518,21 @@ impl Supervisor {
             .ok_or_else(|| anyhow!("driver '{}' not registered", row.summary.driver))?;
 
         let additional = self.additional_paths(&row.summary)?;
+        let variables = self
+            .configured_session(session_id)?
+            .map(|execution| {
+                execution
+                    .environment
+                    .variables
+                    .into_iter()
+                    .map(|(key, value)| (format!("WISP_VAR_{key}"), value))
+                    .collect()
+            })
+            .unwrap_or_default();
         let mcp = self.prepare_mcp_injection(session_id).await;
 
         let ctx = DriverStartContext {
+            variables,
             session_id: session_id.to_string(),
             workspace_path: PathBuf::from(&row.summary.workspace_path),
             native_session_id: row.summary.native_session_id.clone(),
@@ -568,7 +581,21 @@ impl Supervisor {
         tokio::spawn(async move {
             let mut turn_assistant_buf = String::new();
             while let Some(ev) = rx.recv().await {
+                if !sup
+                    .actors
+                    .read()
+                    .await
+                    .get(&session_id)
+                    .is_some_and(|handle| actor.ptr_eq(&Arc::downgrade(handle)))
+                {
+                    break;
+                }
                 match ev {
+                    DriverEvent::ProviderCatalog(catalog) => {
+                        if sup.drivers.set_provider_catalog(&driver_name, catalog) {
+                            sup.publish_catalogs(sup.drivers.descriptors()).await;
+                        }
+                    }
                     DriverEvent::NativeSessionBound { native_id } => {
                         if let Ok((rec, sum)) = sup.store.bind_native_session(
                             &session_id,
@@ -841,7 +868,23 @@ impl Supervisor {
                                 turn_assistant_buf.trim(),
                             )
                         };
-                        sup.turn_ended(&session_id, None, phase, excerpt);
+                        match sup.end_execution_turn(&session_id, phase, excerpt) {
+                            Ok(true) => {}
+                            Ok(false) => sup.turn_ended(&session_id, None, phase, excerpt),
+                            Err(error) => {
+                                warn!(?error, "could not start verification");
+                                sup.execution_error(
+                                    &session_id,
+                                    "Check setup failed. Review the workspace.",
+                                );
+                                sup.turn_ended(
+                                    &session_id,
+                                    None,
+                                    wisp_proto::assignments::Phase::Unknown,
+                                    "Could not confirm verification.",
+                                );
+                            }
+                        }
                         turn_assistant_buf.clear();
                         if let Ok((rec, sum)) = sup.store.append_event(
                             &session_id,
@@ -854,8 +897,19 @@ impl Supervisor {
                         ) {
                             sup.emit_local(rec, sum);
                         }
+                        let restart = sup
+                            .restart_after_turn
+                            .lock()
+                            .await
+                            .remove(&session_id)
+                            .is_some();
+                        if restart {
+                            sup.recycle_for_settings(&session_id).await;
+                        }
                         let next = if failed {
                             SessionState::Failed
+                        } else if restart {
+                            SessionState::Cold
                         } else {
                             SessionState::Idle
                         };
@@ -928,6 +982,7 @@ impl Supervisor {
                                 row.summary.state,
                                 SessionState::Running | SessionState::WaitingApproval
                             ) {
+                                sup.execution_error(&session_id, "Driver exited during this turn.");
                                 sup.turn_ended(
                                     &session_id,
                                     None,
@@ -1083,12 +1138,32 @@ impl Supervisor {
         source_label: String,
         attachments: Vec<BlobAttachment>,
     ) -> Result<EventRecord> {
+        self.send_as_locked(
+            session_id,
+            text,
+            mode,
+            &self.node_id,
+            source_label,
+            attachments,
+        )
+        .await
+    }
+
+    pub(super) async fn send_as_locked(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: String,
+        mode: PromptMode,
+        actor: &str,
+        source_label: String,
+        attachments: Vec<BlobAttachment>,
+    ) -> Result<EventRecord> {
         self.send_from_locked(
             session_id,
             text,
             mode,
             ActorRef {
-                node: self.node_id.clone(),
+                node: actor.into(),
                 session_id: None,
                 label: source_label,
             },
@@ -1106,6 +1181,34 @@ impl Supervisor {
         attachments: Vec<BlobAttachment>,
     ) -> Result<EventRecord> {
         let session = self.local_work_session(session_id)?;
+        if self
+            .restart_after_turn
+            .lock()
+            .await
+            .contains_key(session_id)
+        {
+            if matches!(
+                session.state,
+                SessionState::Running | SessionState::WaitingApproval
+            ) {
+                bail!(
+                    "Settings are changing. Wait for the current turn to finish before sending another message."
+                )
+            }
+            self.recycle_for_settings(session_id).await;
+        }
+        if session.driver == "pi"
+            && matches!(session.permission_mode.as_deref(), Some(mode) if mode != "auto")
+        {
+            bail!(
+                "Pi cannot enforce the saved permission mode. Choose Pi defaults before continuing."
+            )
+        }
+        let configured = self.configured_session(session_id)?;
+        let actor = source.node.clone();
+        if let Some(run) = &configured {
+            self.check_turn(run, &actor, mode)?;
+        }
         let additional = self.additional_paths(&session)?;
         let was_cold = !self.actors.read().await.contains_key(session_id);
 
@@ -1142,6 +1245,33 @@ impl Supervisor {
         effective_prompt.push_str(&file_context);
         if mode != PromptMode::Steer {
             effective_prompt.push_str(&self.team_instructions(session_id)?);
+            if let Some(run) = &configured {
+                let env = &run.environment;
+                effective_prompt.push_str(&format!(
+                    "\n\n[Environment guidance from {} on {}. Does not change permissions.]\n{}",
+                    env.name, self.node_name, env.instructions
+                ));
+                if !env.checks.is_empty() {
+                    effective_prompt.push_str("\nWisp will run the configured checks after this turn. Completed reports wait for their results.");
+                }
+                if env.publish {
+                    effective_prompt.push_str("\nPrepare and commit only the intended work on this isolated branch. Do not push or open a pull request. Wisp handles delivery after verification.");
+                }
+                if !env.tools.is_empty() {
+                    effective_prompt
+                        .push_str(&format!("\nAvailable tools: {}", env.tools.join(", ")));
+                }
+                if !env.variables.is_empty() {
+                    effective_prompt.push_str(&format!(
+                        "\nProject variables: {}",
+                        env.variables
+                            .keys()
+                            .map(|k| format!("WISP_VAR_{k}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            }
         }
         let (prompt_ev, sum) = self.store.append_event(
             session_id,
@@ -1154,6 +1284,11 @@ impl Supervisor {
             None,
         )?;
         self.emit_local(prompt_ev.clone(), sum);
+        if mode != PromptMode::Steer
+            && let Some(run) = configured
+        {
+            self.begin_execution_turn(run, prompt_ev.seq, &actor)?;
+        }
 
         // Keep the original prompt (including attachments) available for a manual
         // retry even when starting the subprocess or initializing the thread fails.
@@ -1167,13 +1302,20 @@ impl Supervisor {
             self.emit_local(st_ev, st_sum);
         }
 
-        let handle = self.ensure_warm_locked(session_id).await?;
+        let handle = self
+            .ensure_warm_locked(session_id)
+            .await
+            .inspect_err(|_| self.execution_error(session_id, "Could not start this agent."))?;
         if let Err(err) = handle
             .send_turn(&effective_prompt, mode, &attachment_paths)
             .await
         {
             error!(session_id, ?err, "driver send_turn failed");
             if mode != PromptMode::Steer {
+                self.execution_error(
+                    session_id,
+                    "Agent rejected the turn. Check the conversation before retrying.",
+                );
                 self.record_failure(session_id, format!("Driver rejected turn: {err}"))?;
             }
             return Err(err);
@@ -1490,55 +1632,86 @@ impl Supervisor {
         let lock = self.session_wake_lock(session_id).await;
         let _wake_guard = lock.lock().await;
 
-        self.local_work_session(session_id)?;
-        let (ev, sum) =
-            self.store
-                .update_session_config(session_id, model, effort, permission_mode)?;
-        let tagged = self.tag_local(sum);
-        self.emit_local(ev, tagged.clone());
+        let previous = self.local_work_session(session_id)?;
+        let inherit_effort = effort.is_none() && model.is_some();
+        let selected = self.selection(
+            &previous.driver,
+            model.unwrap_or_else(|| previous.model.clone()),
+            effort.unwrap_or_else(|| previous.effort.clone()),
+            permission_mode.unwrap_or_else(|| previous.permission_mode.clone()),
+            inherit_effort,
+        )?;
+        if selected == selection::Selection::current(&previous) {
+            return Ok(previous);
+        }
 
-        let warm_handle = self.actors.read().await.get(session_id).cloned();
-        if let Some(handle) = warm_handle {
-            let applied_live = match handle
-                .update_config(
-                    tagged.model.as_deref(),
-                    tagged.effort.as_deref(),
-                    tagged.permission_mode.as_deref(),
-                )
-                .await
-            {
-                Ok(v) => v,
-                Err(err) => {
-                    warn!(
-                        session_id,
-                        ?err,
-                        "live driver update_config failed; will recycle if idle"
-                    );
-                    false
-                }
-            };
-            // If the driver requires fresh startup flags (e.g. Claude `--effort` / `--permission-mode`)
-            // and is idle, recycle the subprocess cleanly so the next prompt resumes with the updated config.
-            if !applied_live && matches!(tagged.state, SessionState::Idle | SessionState::Failed) {
-                if let Some(removed) = self.actors.write().await.remove(session_id) {
-                    let _ = removed.shutdown().await;
-                }
-                self.cleanup_mcp_session(session_id).await;
-                if tagged.state == SessionState::Failed {
-                    return Ok(tagged);
-                }
-                if let Ok((st_ev, st_sum)) = self.store.set_state(
-                    session_id,
-                    SessionState::Cold,
-                    Some("config_updated".into()),
-                ) {
-                    let st_tagged = self.tag_local(st_sum);
-                    self.emit_local(st_ev, st_tagged.clone());
-                    return Ok(st_tagged);
+        let busy = matches!(
+            previous.state,
+            SessionState::Running | SessionState::WaitingApproval
+        );
+        let actor = self.actors.read().await.get(session_id).cloned();
+        let mut restart = false;
+        if let Some(handle) = &actor {
+            if busy || previous.driver == "pi" {
+                restart = true;
+            } else {
+                match handle
+                    .update_config(
+                        selected.model.as_deref(),
+                        selected.effort.as_deref(),
+                        selected.permission.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(applied) => restart = !applied,
+                    Err(error) => {
+                        // A failed/uncertain multi-setting change can have taken
+                        // partial effect. Resume with the last committed settings.
+                        self.recycle_for_settings(session_id).await;
+                        return Err(error);
+                    }
                 }
             }
         }
 
+        let result = self.store.update_session_config(
+            session_id,
+            Some(selected.model),
+            Some(selected.effort),
+            Some(selected.permission),
+        );
+        let (ev, sum) = match result {
+            Ok(pair) => pair,
+            Err(error) => {
+                if actor.is_some() && !busy {
+                    self.recycle_for_settings(session_id).await;
+                }
+                return Err(error);
+            }
+        };
+        let tagged = self.tag_local(sum);
+        self.emit_local(ev, tagged.clone());
+        if restart {
+            if busy {
+                self.restart_after_turn
+                    .lock()
+                    .await
+                    .entry(session_id.to_owned())
+                    .or_insert_with(|| selection::Selection::current(&previous));
+            } else {
+                self.recycle_for_settings(session_id).await;
+                if tagged.state == SessionState::Idle {
+                    let (event, summary) = self.store.set_state(
+                        session_id,
+                        SessionState::Cold,
+                        Some("config_updated".into()),
+                    )?;
+                    let summary = self.tag_local(summary);
+                    self.emit_local(event, summary.clone());
+                    return Ok(summary);
+                }
+            }
+        }
         Ok(tagged)
     }
 
@@ -1711,14 +1884,35 @@ impl Supervisor {
                 bail!("unknown driver '{d}'");
             }
         }
+        let source = self.local_work_session(source_session_id)?;
+        let driver = override_driver.as_deref().unwrap_or(&source.driver);
+        let same = driver == source.driver;
+        let inherit_effort = effort.is_none();
+        let selected = self.selection(
+            driver,
+            model.or_else(|| same.then(|| source.model.clone()).flatten()),
+            effort.or_else(|| same.then(|| source.effort.clone()).flatten()),
+            permission_mode.or_else(|| {
+                if same {
+                    source.permission_mode.clone()
+                } else if driver != "pi" {
+                    Some(self.settings().default_permission_mode)
+                } else {
+                    None
+                }
+            }),
+            inherit_effort,
+        )?;
+        // The store distinguishes an omitted override (inherit) from a reset.
+        let explicit = |value: Option<String>| Some(value.unwrap_or_else(|| "default".into()));
         let (summary, events) = self.store.fork_session_with_config(
             source_session_id,
             at_seq,
             override_driver,
             title,
-            model,
-            effort,
-            permission_mode,
+            explicit(selected.model),
+            explicit(selected.effort),
+            explicit(selected.permission),
         )?;
         let tagged = self.tag_local(summary);
         let _ = self.store.upsert_directory_summary(&tagged);
@@ -1728,6 +1922,7 @@ impl Supervisor {
             let _ = self.local_origin_bus.send(msg);
         }
         let sum_msg = WsServerMessage::SessionUpdated {
+            work_changed: false,
             session: tagged.clone(),
         };
         let _ = self.bus.send(sum_msg.clone());

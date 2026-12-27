@@ -1,10 +1,11 @@
 // A user can deny a browser access to all local storage. In that case the
 // current tab must remain usable and Wisp must not promise recovery on reload.
-const { runLab, assert, button, field, until, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, assert, button, field, until, noOverflow } = require("./lab.cjs");
 
 runLab("storage", async ({ daemon, page, shot }) => {
   const host = await daemon("studio");
   const phone = await page(host, 320, 712, "dark", { serviceWorkers: "block" });
+  await showTasks(phone);
   await phone.addInitScript(() => {
     for (const k of ["sessionStorage", "localStorage", "indexedDB"]) {
       Object.defineProperty(window, k, {

@@ -1,6 +1,6 @@
 // Synthetic driver event shapes and two real Git checkouts with identical
 // basenames. The last tool selection deliberately differs from the agent.
-const { runLab, assert, button, field, join, until, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, assert, button, field, join, until, noOverflow } = require("./lab.cjs");
 runLab("locations", async ({ daemon, tmp, repo, write, page, shot }) => {
   const relative = "src/price.ts";
   const dirs = ["api", "client"].map((name) => {
@@ -58,6 +58,7 @@ runLab("locations", async ({ daemon, tmp, repo, write, page, shot }) => {
   for (const width of [375, 1280]) {
     const touch = width === 375;
     const p = await page(host, width, 800, touch ? "dark" : "light", { serviceWorkers: "block" });
+    await showTasks(p);
     await p.route("**/api/sessions/" + lead.session_id + "/events?*", (r) => {
       const after = +new URL(r.request().url()).searchParams.get("after_seq");
       return r.fulfill({ json: history.slice(after) });
@@ -126,10 +127,10 @@ runLab("locations", async ({ daemon, tmp, repo, write, page, shot }) => {
     const active = p.locator(".palette [role=option][aria-selected=true]");
     await p.getByRole("option", { name: /client\/service.*price.ts.*501/ }).waitFor();
     assert.equal(await options.count(), 1);
-    assert.match(await active.getAttribute("aria-label"), /client\/service/);
+    assert.match(await active.ariaSnapshot(), /client\/service/);
     release();
     await until(async () => (await options.count()) === 2);
-    assert.match(await active.getAttribute("aria-label"), /client\/service/);
+    assert.match(await active.ariaSnapshot(), /client\/service/);
     await shot(p, "picker-" + width);
     if (touch) await active.tap();
     else await p.keyboard.press("Enter");
@@ -143,7 +144,7 @@ runLab("locations", async ({ daemon, tmp, repo, write, page, shot }) => {
       await input.fill("src/price.ts:123");
       await p.getByRole("option", { name: /api\/service.*price.ts.*123/ }).waitFor();
       await until(async () => (await options.count()) === 2);
-      if (!/api\/service/.test(await active.getAttribute("aria-label"))) await p.keyboard.press("ArrowUp");
+      if (!/api\/service/.test(await active.ariaSnapshot())) await p.keyboard.press("ArrowUp");
       await p.keyboard.press("Enter");
       await at(123);
     }

@@ -51,7 +51,7 @@ export function TaskPanel() {
   return (
     <Overview key={current.id} id={current.id}>
       <Brief key={current.id} group={current} />
-      <JumpLinks group={current} />
+      <JumpLinks group={current} session={s} />
       {!!blockers.length && (
         <section>
           <h3 className="w-work-heading">Needs attention · {blockers.length}</h3>
@@ -60,7 +60,8 @@ export function TaskPanel() {
               className="w-work-row"
               key={item.id}
               onClick={() => {
-                if (item.approval) open({ kind: "decision", id: item.id });
+                if (item.report) open({ kind: "report", id: item.id });
+                else if (item.approval) open({ kind: "decision", id: item.id });
                 else {
                   closeWorkbench();
                   void selectSession(item.session.session_id);
@@ -122,7 +123,8 @@ export function TaskPanel() {
         <InboxSettings key={s.session_id} session={s} />
         {canShareFolders(host, s.driver) &&
           (host?.agent_workspaces?.[s.session_id]?.checkout_ids.length ||
-            current.workspaces.some((w) => w.node === s.owner_node && w.path !== s.workspace_path)) && (
+            ((!host?.executions?.[s.session_id] || host.executions[s.session_id].share_writes) &&
+              current.workspaces.some((w) => w.node === s.owner_node && w.path !== s.workspace_path))) && (
             <button className="w-btn" onClick={() => open({ kind: "agent-folders", id: s.session_id })}>
               <FolderPlus size={15} />
               Agent workspaces
@@ -189,12 +191,32 @@ function Overview({ id, children }: { id: string; children: React.ReactNode }) {
   );
 }
 
-function JumpLinks({ group }: { group: Group }) {
+function JumpLinks({ group, session }: { group: Group; session: SessionSummary }) {
   const { states } = useDelivery();
+  const { machines, open } = useWork();
+  const host = machines.get(session.owner_node);
   if (group.active.length <= 2 && group.workspaces.length <= 2) return null;
   const pulls = group.workspaces.reduce((sum, w) => sum + (states.get(w.id)?.data?.pulls?.length || 0), 0);
   return (
     <nav className="task-jumps" aria-label="Jump within overview">
+      {host?.automations && (
+        <button
+          type="button"
+          onClick={(e) => {
+            const panel = e.currentTarget.closest(".w-task-panel");
+            const follow = panel?.querySelector<HTMLDetailsElement>(".team-follow-ups");
+            if (!follow) {
+              open({ kind: "automations", owner: session.session_id });
+              return;
+            }
+            follow.open = true;
+            follow.querySelector("summary")?.focus({ preventScroll: true });
+            follow.scrollIntoView({ block: "start" });
+          }}
+        >
+          Follow-ups
+        </button>
+      )}
       {(
         [
           ["agents", "agents", group.active.length],
@@ -449,7 +471,6 @@ function Workspaces({ group }: { group: Group }) {
               <button
                 className="checkout-name"
                 title={w.path}
-                aria-label={"Open files in " + label + " on " + w.host}
                 onClick={() => {
                   setWorkspace(w);
                   openWorkbench("files");
@@ -457,9 +478,10 @@ function Workspaces({ group }: { group: Group }) {
               >
                 {w.isolated ? <GitBranch size={16} /> : <Folder size={16} />}
                 <span>
+                  <span className="sr-only">Open files in </span>
                   <strong>{label}</strong>
                   <small>
-                    {w.host} · {w.isolated ? "Isolated" : "Shared folder"}
+                    on {w.host} · {w.isolated ? "Isolated" : "Shared folder"}
                   </small>
                 </span>
               </button>
@@ -494,7 +516,7 @@ function Workspaces({ group }: { group: Group }) {
               <button
                 type="button"
                 className="checkout-diff"
-                aria-label={"Changes in " + label + " on " + w.host}
+                aria-label={"Changes in " + label + " on " + w.host + " · " + changes}
                 onClick={() => {
                   dismissCheck();
                   setWorkspace(w);

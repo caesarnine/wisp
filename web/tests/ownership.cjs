@@ -1,6 +1,6 @@
 // The child host can remain reachable after the phone loses the task owner.
 // It must not claim the brief, fork a second identity or assign a project.
-const { runLab, assert, until, button, field } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field } = require("./lab.cjs");
 runLab("ownership", async ({ daemon, pair, page, shot }) => {
   const before = await daemon("studio", { binary: process.env.WISP_PREVIOUS_BIN });
   const root = await before.create({ title: "Review billing" });
@@ -34,6 +34,7 @@ runLab("ownership", async ({ daemon, pair, page, shot }) => {
     /original task owner/
   );
   const p = await page(childHost, 375, 740);
+  await showTasks(p);
   await p.locator(".task-link").filter({ hasText: child.title }).first().tap();
   const text = field(p, "Message agent");
   await text.fill("Can we use integer cents?");

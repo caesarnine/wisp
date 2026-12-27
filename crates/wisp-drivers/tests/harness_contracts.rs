@@ -31,6 +31,155 @@ impl Drop for TempGuard {
     }
 }
 
+// Opt in to compare the actual Wisp adapters with the independent audit
+// probe. Run in a subprocess with a clean environment so neither side gets
+// an agent's profile, project configuration, subscriptions or API keys.
+#[test]
+#[ignore = "requires Node and WISP_TEST_CLAUDE or WISP_TEST_CODEX"]
+fn installed_catalog_parity() -> Result<()> {
+    use std::process::Command;
+    let mode = std::env::var("WISP_PROBE_MODE").ok();
+    let Some(mode) = mode else {
+        let mut ran = 0;
+        for (key, mode) in [
+            ("WISP_TEST_CLAUDE", "claude"),
+            ("WISP_TEST_CLAUDE", "claude-limited"),
+            ("WISP_TEST_CODEX", "codex"),
+            ("WISP_TEST_EXTRA_CODEX", "codex"),
+        ] {
+            let Some(binary) = std::env::var_os(key) else {
+                continue;
+            };
+            let home = TempGuard::new("inventory")?;
+            let status = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "installed_catalog_parity",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("WISP_PROBE_MODE", mode)
+                .env("WISP_PROBE_BINARY", binary)
+                .env("TERM", "dumb")
+                .current_dir(home.path())
+                .status()?;
+            assert!(status.success(), "{key} {mode} discovery");
+            ran += 1;
+        }
+        assert!(ran > 0, "Provide at least one absolute CLI path");
+        return Ok(());
+    };
+
+    let binary = std::env::var("WISP_PROBE_BINARY")?;
+    assert!(Path::new(&binary).is_absolute());
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let baseline = Command::new("node")
+        .arg(root.join("../../docs/evidence/agent-workflows/probe-models.cjs"))
+        .args([&mode, &binary])
+        .output()?;
+    assert!(baseline.status.success(), "The independent probe failed");
+    let reference: serde_json::Value = serde_json::from_slice(&baseline.stdout)?;
+    let home = TempGuard::new("config")?;
+    let config_dir = Some(home.path().to_owned());
+    let driver: Box<dyn AgentDriver> = if mode == "codex" {
+        Box::new(CodexDriver { binary, config_dir })
+    } else {
+        if mode == "claude-limited" {
+            std::fs::write(
+                home.path().join("settings.json"),
+                r#"{"availableModels":["sonnet","haiku"]}"#,
+            )?;
+        }
+        Box::new(ClaudeCodeDriver { binary, config_dir })
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let catalog = runtime
+        .block_on(driver.discover_catalog())
+        .expect("No live list");
+    let rows = reference["models"].as_array().unwrap();
+    let mut expected = rows
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .filter(|id| mode == "codex" || *id != "default")
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    expected.dedup();
+    let mut actual = catalog
+        .models
+        .iter()
+        .map(|m| m.id.as_str())
+        .collect::<Vec<_>>();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+    for model in &catalog.models {
+        let raw = rows.iter().find(|r| r["id"] == model.id).unwrap();
+        if mode == "codex" {
+            assert_eq!(
+                model.is_default,
+                raw["default"].as_bool().unwrap_or_default()
+            );
+        }
+        // Claude can declare supportsEffort=false even with an enum on the row.
+        if mode == "codex" || !model.effort_levels.is_empty() {
+            let declared = raw["effort"].as_array().cloned().unwrap_or_default();
+            assert_eq!(
+                serde_json::json!(model.effort_levels),
+                serde_json::json!(declared),
+                "{}",
+                model.id
+            );
+        }
+    }
+    println!(
+        "{} ({mode}): {} IDs, default {:?}",
+        reference["version"],
+        actual.len(),
+        catalog.models.iter().find(|m| m.is_default).map(|m| &m.id)
+    );
+    Ok(())
+}
+
+#[test]
+fn codex_suggestions_are_only_for_an_unconfigured_openai_host() -> Result<()> {
+    let tmp = TempGuard::new("codex_catalog")?;
+    let driver = CodexDriver {
+        config_dir: Some(tmp.path().to_owned()),
+        binary: tmp.path().join("codex").display().to_string(),
+    };
+    assert!(driver.refresh_catalog().unwrap().models.is_empty());
+    write_executable_script(tmp.path(), "codex", "#!/bin/sh\nexit 1\n")?;
+    let fresh = driver.refresh_catalog().unwrap();
+    assert_eq!(fresh.source, "fallback");
+    assert!(fresh.models.iter().any(|m| m.id == "gpt-6.3-astra"));
+    assert!(
+        fresh
+            .models
+            .iter()
+            .all(|m| !m.is_default && m.effort_levels.is_empty())
+    );
+    std::fs::write(
+        tmp.path().join("models_cache.json"),
+        r#"{"models":[{"slug":"internal","hidden":true}]}"#,
+    )?;
+    let restricted = driver.refresh_catalog().unwrap();
+    assert_eq!(restricted.source, "cached");
+    assert!(restricted.models.is_empty());
+    std::fs::write(
+        tmp.path().join("config.toml"),
+        "model_provider = 'company'\nmodel = 'internal-default'\n",
+    )?;
+    let custom = driver.refresh_catalog().unwrap();
+    assert_eq!(custom.source, "configured");
+    assert_eq!(custom.models.len(), 1);
+    assert_eq!(custom.models[0].id, "internal-default");
+    Ok(())
+}
+
 fn write_executable_script(dir: &Path, name: &str, body: &str) -> Result<PathBuf> {
     let p = dir.join(name);
     std::fs::write(&p, body)?;
@@ -66,6 +215,7 @@ async fn real_pi_binary_rpc_get_state_binds_native_session() -> Result<()> {
     };
     let (handle, mut rx) = isolated_pi
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_real_pi".into(),
             workspace_path: tmp.path().to_path_buf(),
             native_session_id: None,
@@ -110,6 +260,7 @@ async fn real_codex_binary_app_server_starts_thread_with_mcp_injection() -> Resu
     };
     let (handle, mut rx) = isolated_codex
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_real_codex".into(),
             workspace_path: tmp.path().to_path_buf(),
             native_session_id: None,
@@ -283,6 +434,7 @@ rl.on("line", (line) => {
     };
     let (h_a, mut rx_a) = claude_a
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_c1".into(),
             workspace_path: ws_a.clone(),
             native_session_id: None,
@@ -362,6 +514,7 @@ rl.on("line", (line) => {
     // Verify remapped JSONL on node B contains ws_b and NOT ws_a, and resumes cleanly!
     let (h_b, mut rx_b) = claude_b
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_c1".into(),
             workspace_path: ws_b.clone(),
             native_session_id: Some(restored_id),
@@ -528,6 +681,7 @@ rl.on('line', (line) => {
 
     let (handle, mut rx) = driver
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_acp_1".into(),
             workspace_path: ws.clone(),
             native_session_id: None,
@@ -732,6 +886,7 @@ rl.on("line", (line) => {
     };
     let (handle, mut rx) = driver
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_codex_strict".into(),
             workspace_path: ws.clone(),
             native_session_id: None,
@@ -830,6 +985,7 @@ rl.on("line", (line) => {
     };
     let err = match broken_driver
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_broken".into(),
             workspace_path: ws.clone(),
             native_session_id: None,
@@ -912,6 +1068,7 @@ async fn pi_reports_unexpected_exit_but_not_requested_shutdown() -> Result<()> {
         };
         let (handle, mut rx) = driver
             .start(DriverStartContext {
+                variables: Default::default(),
                 session_id: "ses_pi_exit".into(),
                 workspace_path: tmp.path().to_owned(),
                 native_session_id: None,
@@ -980,6 +1137,7 @@ for line in sys.stdin:
     };
     let (handle, mut rx) = driver
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_pi_stderr".into(),
             workspace_path: ws,
             native_session_id: None,
@@ -1043,6 +1201,9 @@ for line in sys.stdin:
     with open(log_path, "a") as f:
         f.write("STDIN:" + line + "\n")
     msg = json.loads(line)
+    if msg.get("type") == "control_request":
+        ok = msg["request"]["model"] != "rejected"
+        print(json.dumps({{"type":"control_response","response":{{"request_id":msg["request_id"],"subtype":"success" if ok else "error","error":"model disabled"}}}}), flush=True)
     if msg.get("type") == "user":
         print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "ok"}}]}}}}, flush=True))
         print(json.dumps({{"type": "result", "stop_reason": "end_turn"}}), flush=True)
@@ -1059,6 +1220,7 @@ for line in sys.stdin:
     let (h_c, mut rx_c) = claude
         .start_with_workspaces(
             DriverStartContext {
+                variables: Default::default(),
                 session_id: "ses_cm".into(),
                 workspace_path: ws.clone(),
                 native_session_id: None,
@@ -1078,6 +1240,11 @@ for line in sys.stdin:
         h_c.update_config(Some("sonnet"), Some("high"), Some("bypass"))
             .await?
     );
+    let rejected = h_c
+        .update_config(Some("rejected"), Some("high"), Some("bypass"))
+        .await
+        .unwrap_err();
+    assert!(rejected.to_string().contains("model disabled"));
     // Changing effort should return Ok(false) so supervisor recycles idle process
     assert!(
         !h_c.update_config(Some("sonnet"), Some("max"), Some("bypass"))
@@ -1185,6 +1352,7 @@ for line in sys.stdin:
     let (h_x, _rx_x) = codex
         .start_with_workspaces(
             DriverStartContext {
+                variables: Default::default(),
                 session_id: "ses_xm".into(),
                 workspace_path: ws.clone(),
                 native_session_id: None,
@@ -1273,6 +1441,7 @@ for line in sys.stdin:
     };
     let (h_p, _rx_p) = pi
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_pm".into(),
             workspace_path: ws,
             native_session_id: None,
@@ -1425,6 +1594,7 @@ rl.on("line", (line) => {
     };
     let (handle, mut rx) = driver
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_elicit".into(),
             workspace_path: ws,
             native_session_id: None,
@@ -1581,6 +1751,10 @@ rl.on("line", (line) => {
     } else {
       send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid } });
     }
+  } else if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [
+      { id: msg.params.configId, currentValue: msg.params.value }
+    ] } });
   } else if (msg.method === "session/set_mode") {
     activeMode = msg.params?.modeId || "default";
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
@@ -1662,6 +1836,7 @@ rl.on("line", (line) => {
 
     let (handle, mut rx) = driver
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_agy_1".into(),
             workspace_path: ws.clone(),
             native_session_id: None,
@@ -1681,6 +1856,7 @@ rl.on("line", (line) => {
 
     handle.send_turn("test antigravity", PromptMode::FollowUp, &[]).await?;
 
+    let mut reported_model = None;
     let mut bound_id = None;
     let mut saw_plan = false;
     let mut saw_ctx_usage = false;
@@ -1691,6 +1867,9 @@ rl.on("line", (line) => {
     while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await? {
         match ev {
             DriverEvent::NativeSessionBound { native_id } => bound_id = Some(native_id),
+            DriverEvent::SystemNotice { category, body, .. } if category == "model" => {
+                reported_model = Some(body)
+            }
             DriverEvent::PlanUpdated { items, .. } => {
                 assert_eq!(items.len(), 2);
                 saw_plan = true;
@@ -1721,6 +1900,7 @@ rl.on("line", (line) => {
     }
 
     assert_eq!(bound_id.as_deref(), Some("agy_ses_live_1"));
+    assert_eq!(reported_model.as_deref(), Some("gemini-4-neon"));
     assert!(saw_plan, "should receive ACP plan update");
     assert!(saw_ctx_usage, "should receive ACP usage_update");
     assert!(saw_compaction, "should receive ACP compaction_update");
@@ -1737,6 +1917,7 @@ rl.on("line", (line) => {
     // Verify stale native_session_id triggers -32002 fallback to session/new cleanly!
     let (h2, mut rx2) = driver
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_agy_stale".into(),
             workspace_path: ws,
             native_session_id: Some("stale_missing_id".into()),
@@ -1840,6 +2021,7 @@ rl.on("line", (line) => {
     };
     let (hc, mut rxc) = claude
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_cp".into(),
             workspace_path: ws.clone(),
             native_session_id: None,
@@ -1858,7 +2040,10 @@ rl.on("line", (line) => {
     let mut saw_questions = false;
     let mut c_text = String::new();
     let mut c_ctx_win = None;
-    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rxc.recv()).await? {
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rxc.recv())
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out waiting for the Claude fixture"))?
+    {
         match ev {
             DriverEvent::CommandsUpdated { commands } if commands.len() == 2 => saw_cmds = true,
             DriverEvent::PlanUpdated { items, .. } if items.len() == 2 => saw_plan = true,
@@ -1917,6 +2102,7 @@ rl.on("line", (line) => {
   const msg = JSON.parse(line);
   if (msg.method === "initialize") return send({ id: msg.id, result: {} });
   if (msg.method === "initialized") return;
+  if (msg.method === "model/list") return send({ id: msg.id, error: { code: -32601, message: "not supported" } });
   if (msg.method === "thread/start") return send({ id: msg.id, result: { thread: { id: "thr_p1" } } });
   if (msg.method === "turn/start") {
     send({ id: msg.id, result: { turn: { id: "trn_p1" } } });
@@ -1950,6 +2136,7 @@ rl.on("line", (line) => {
     };
     let (hx, mut rxx) = codex
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_xp".into(),
             workspace_path: ws.clone(),
             native_session_id: None,
@@ -1967,13 +2154,26 @@ rl.on("line", (line) => {
     let mut x_compact = false;
     let mut x_ctx = false;
     let mut x_text = String::new();
-    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rxx.recv()).await? {
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rxx.recv())
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out waiting for the Codex fixture"))?
+    {
         match ev {
             DriverEvent::PlanUpdated { items, .. } if items.len() == 1 => x_plan = true,
-            DriverEvent::ToolCallStarted { tool_kind: Some(ref k), .. } if k == "subagent" => x_subagent = true,
-            DriverEvent::ToolCallDelta { chunk, .. } if chunk.contains("compiling") => x_delta = true,
-            DriverEvent::CompactionEvent { phase: wisp_proto::CompactionPhase::Completed, .. } => x_compact = true,
-            DriverEvent::ContextUsageUpdated { usage } if usage.context_window == Some(258_000) => x_ctx = true,
+            DriverEvent::ToolCallStarted {
+                tool_kind: Some(ref k),
+                ..
+            } if k == "subagent" => x_subagent = true,
+            DriverEvent::ToolCallDelta { chunk, .. } if chunk.contains("compiling") => {
+                x_delta = true
+            }
+            DriverEvent::CompactionEvent {
+                phase: wisp_proto::CompactionPhase::Completed,
+                ..
+            } => x_compact = true,
+            DriverEvent::ContextUsageUpdated { usage } if usage.context_window == Some(258_000) => {
+                x_ctx = true
+            }
             DriverEvent::ApprovalRequested {
                 vendor_request_id,
                 prompt_kind: Some(wisp_proto::InteractivePromptKind::Questions { .. }),
@@ -2031,6 +2231,7 @@ rl.on("line", (line) => {
     };
     let (hp, mut rxp) = pi
         .start(DriverStartContext {
+            variables: Default::default(),
             session_id: "ses_pp".into(),
             workspace_path: ws,
             native_session_id: None,
@@ -2047,10 +2248,21 @@ rl.on("line", (line) => {
     let mut p_text = String::new();
     let mut p_turns = 0u32;
     let mut p_usage = None;
-    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rxp.recv()).await? {
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rxp.recv())
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out waiting for the Pi fixture"))?
+    {
         match ev {
-            DriverEvent::ToolCallDelta { chunk, replace: true, .. } if chunk == "partial output" => p_delta = true,
-            DriverEvent::CompactionEvent { phase: wisp_proto::CompactionPhase::Completed, tokens_before: Some(50_000), .. } => p_compact = true,
+            DriverEvent::ToolCallDelta {
+                chunk,
+                replace: true,
+                ..
+            } if chunk == "partial output" => p_delta = true,
+            DriverEvent::CompactionEvent {
+                phase: wisp_proto::CompactionPhase::Completed,
+                tokens_before: Some(50_000),
+                ..
+            } => p_compact = true,
             DriverEvent::ApprovalRequested {
                 vendor_request_id,
                 prompt_kind: Some(wisp_proto::InteractivePromptKind::Questions { .. }),

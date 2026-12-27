@@ -1,3 +1,8 @@
+import { workerAssignment } from "../work/assignments";
+import { managerRole, Portrait } from "../work/Manager";
+import { driverLabel, modelLabel } from "../work/ModelFields";
+import { OverviewToggle } from "../work/Overview";
+import { ShieldCheck } from "lucide-react";
 import { Files } from "lucide-react";
 import { useSaveTask } from "../work/Projects";
 import { taskProject, agentWorkspaces } from "../work/model";
@@ -80,7 +85,7 @@ export function SessionHeader() {
     return () => document.removeEventListener("mousedown", onDown);
   }, []);
 
-  const { current, workspace, open, readOnly, machines, projects } = useWork();
+  const { current, workspace, open, readOnly, machines, projects, assignments } = useWork();
   const saveTask = useSaveTask();
   const { states } = useDelivery();
   if (!activeSession) return null;
@@ -88,6 +93,15 @@ export function SessionHeader() {
   const locked = readOnly(activeSession.owner_node);
   const taskName = current?.task.title || current?.root.title || activeSession.title;
 
+  const owner = machines.get(activeSession.owner_node);
+  const name = owner?.agent_names?.[activeSession.session_id];
+  const manager = managerRole(owner, activeSession);
+  const displayName =
+    manager?.name ||
+    workerAssignment(assignments, activeSession)?.role ||
+    (name && name !== taskName ? name + " · " + taskName : taskName);
+  const coordinating = !!manager;
+  const compactTools = coordinating;
   const isLocal = Boolean(!locked && info && activeSession.owner_node === info.node_id);
   const isRunning = activeSession.state === "running";
   const isArchived = !!(current && (current.task.archived || !current.active.length));
@@ -115,7 +129,13 @@ export function SessionHeader() {
       inspectTarget.parentSessionId,
       eventsBySession.get(inspectTarget.parentSessionId) || []
     );
-    return subs.find((s) => s.callId === inspectTarget.callId)?.title || "Subagent";
+    return (
+      subs.find((s) =>
+        inspectTarget.threadId
+          ? s.threadId === inspectTarget.threadId
+          : s.callIds.includes(inspectTarget.callId)
+      )?.title || "Subagent"
+    );
   }, [inspectTarget, sessions, eventsBySession]);
 
   const statusTone =
@@ -191,15 +211,16 @@ export function SessionHeader() {
           </button>
         )}
 
+        {manager && <Portrait index={manager.settings?.avatar} size={32} />}
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 min-w-0">
             <h1 className="min-w-0 truncate">
               <button
                 className="header-title truncate max-w-full"
-                title={taskName + " · Organize task"}
+                title={displayName + " · Organize task"}
                 onClick={() => open({ kind: "organize", id: activeSession.thread_id })}
               >
-                {taskName}
+                {displayName}
               </button>
             </h1>
 
@@ -221,23 +242,38 @@ export function SessionHeader() {
           </div>
 
           <div className="context-line">
-            <span className="truncate" title={activeSession.workspace_path}>
-              {activeWorkspace
-                ? workspaceName(activeWorkspace, current?.workspaces)
-                : machines.get(activeSession.owner_node)?.scratch?.includes(activeSession.session_id)
-                  ? "Scratch"
-                  : "Detached"}
-            </span>
-            <span className="truncate context-host">{activeSession.owner_name}</span>
-            <span className="context-detail">{driverShortTag(activeSession.driver)}</span>
-            {current?.task.project && (
-              <span className="truncate context-detail">{taskProject(current.task, projects)}</span>
-            )}
-            {branch && (
-              <span className="context-branch items-center gap-1" title={branch}>
-                <GitBranch size={11} className="shrink-0" />
-                <span className="truncate">{branch}</span>
-              </span>
+            {manager ? (
+              <>
+                <span className="truncate">{owner?.name || activeSession.owner_name}</span>
+                <button
+                  className="truncate"
+                  title="Agent settings"
+                  onClick={() => open({ kind: "provider", id: activeSession.session_id })}
+                >
+                  · {driverLabel(activeSession.driver)} · {modelLabel(driverDesc, activeSession.model)}
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="truncate" title={activeSession.workspace_path}>
+                  {activeWorkspace
+                    ? workspaceName(activeWorkspace, current?.workspaces)
+                    : machines.get(activeSession.owner_node)?.scratch?.includes(activeSession.session_id)
+                      ? "Scratch"
+                      : "Detached"}
+                </span>
+                <span className="truncate context-host">{activeSession.owner_name}</span>
+                <span className="context-detail">{driverShortTag(activeSession.driver)}</span>
+                {current?.task.project && (
+                  <span className="truncate context-detail">{taskProject(current.task, projects)}</span>
+                )}
+                {branch && (
+                  <span className="context-branch items-center gap-1" title={branch}>
+                    <GitBranch size={11} className="shrink-0" />
+                    <span className="truncate">{branch}</span>
+                  </span>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -381,33 +417,52 @@ export function SessionHeader() {
           </div>
         )}
 
-        <div className="task-tools">
-          {(
-            [
-              ["files", "Files", Files],
-              ["diff", "Changes", FileDiff],
-              ["terminal", "Terminal", Terminal],
-              ["preview", "Preview", Globe],
-            ] as const
-          ).map(([tab, label, Icon]) => (
-            <button
-              key={tab}
-              type="button"
-              className="w-btn w-btn-ghost w-btn-sm"
-              title={label + (tab === "diff" ? " (⌘⇧D)" : "")}
-              aria-label={label}
-              aria-pressed={workbenchOpen && workbenchTab === tab}
-              onClick={() => toggleWorkbenchTab(tab)}
-            >
-              <Icon size={15} />
-              <span>{label}</span>
-              {tab === "diff" && fileCount > 0 && <small className="row-count">{fileCount}</small>}
-              {tab === "preview" && ports.length > 0 && (
-                <i className="w-1.5 h-1.5 rounded-full" style={{ background: "var(--w-green)" }} />
-              )}
-            </button>
-          ))}
-        </div>
+        {!locked && (machines.get(activeSession.owner_node)?.work_version || 0) >= 13 && !isArchived && (
+          <button
+            type="button"
+            className={"w-btn w-btn-sm direct-entry " + (coordinating ? "w-btn-primary" : "w-btn-ghost")}
+            aria-label="Direct work"
+            title="Inspect, ask or assign to an agent"
+            onClick={() => open({ kind: "direct", id: activeSession.session_id })}
+          >
+            <GitFork size={15} />
+            <span>Direct work</span>
+          </button>
+        )}
+        {!compactTools && (
+          <div className="task-tools">
+            {(
+              [
+                ["files", "Files", Files],
+                ["diff", "Changes", FileDiff],
+                ["terminal", "Terminal", Terminal],
+                ["preview", "Preview", Globe],
+              ] as const
+            ).map(([tab, label, Icon]) => (
+              <button
+                key={tab}
+                type="button"
+                className="w-btn w-btn-ghost w-btn-sm"
+                title={label + (tab === "diff" ? " (⌘⇧D)" : "")}
+                aria-pressed={workbenchOpen && workbenchTab === tab}
+                onClick={() => toggleWorkbenchTab(tab)}
+              >
+                <Icon size={15} />
+                <span>{label}</span>
+                {tab === "diff" && fileCount > 0 && (
+                  <small className="row-count">
+                    <span className="sr-only"> · </span>
+                    {fileCount}
+                    <span className="sr-only">{fileCount === 1 ? " file" : " files"}</span>
+                  </small>
+                )}
+                {tab === "preview" && ports.length > 0 && (
+                  <i className="w-1.5 h-1.5 rounded-full" style={{ background: "var(--w-green)" }} />
+                )}
+              </button>
+            ))}
+          </div>
+        )}
 
         {inspectTarget && inspectLabel && (
           <button
@@ -439,7 +494,8 @@ export function SessionHeader() {
           </button>
         )}
 
-        {isLocal && (
+        {manager && <OverviewToggle />}
+        {isLocal && !manager && (
           <button
             type="button"
             onClick={() => openInEditor(activeSession.session_id)}
@@ -477,6 +533,41 @@ export function SessionHeader() {
                     boxShadow: "var(--w-shadow)",
                   }}
                 >
+                  {compactTools &&
+                    (
+                      [
+                        ["files", "Files", Files],
+                        ["diff", "Changes", FileDiff],
+                        ["terminal", "Terminal", Terminal],
+                        ["preview", "Preview", Globe],
+                      ] as const
+                    ).map(([tab, label, Icon]) => (
+                      <button
+                        type="button"
+                        className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
+                        key={tab}
+                        onClick={() => {
+                          setMenuOpen(false);
+                          toggleWorkbenchTab(tab);
+                        }}
+                      >
+                        <Icon size={14} />
+                        {label}
+                      </button>
+                    ))}
+                  {(machines.get(activeSession.owner_node)?.work_version || 0) >= 13 && (
+                    <button
+                      type="button"
+                      className="flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        open({ kind: "coordination", id: activeSession.session_id });
+                      }}
+                    >
+                      <ShieldCheck size={14} />
+                      Agent permissions
+                    </button>
+                  )}
                   {current && !readOnly(current.root.owner_node) && (
                     <button
                       type="button"
@@ -591,7 +682,10 @@ export function SessionHeader() {
                         setMenuOpen(false);
                         openInEditor(activeSession.session_id);
                       }}
-                      className="flex xl:hidden items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left"
+                      className={
+                        "flex items-center gap-2 w-full px-3 py-1.5 w-row-hover text-left" +
+                        (manager ? "" : " xl:hidden")
+                      }
                     >
                       <Code2 size={13} className="w-muted" />
                       <span>Open in editor</span>

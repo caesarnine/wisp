@@ -83,7 +83,7 @@ runLab("setup", async ({ daemon, page, shot, pair }) => {
       }
     };
     if (mobile) {
-      await button(p, "Machines").click();
+      await button(p, "More").click();
       await button(p, "Pair phone & alerts").click();
     } else await button(p, "Pair phone").click();
     await button(dialog, "View only").waitFor();

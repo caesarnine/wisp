@@ -145,10 +145,11 @@ impl Supervisor {
         queue.record(&id, "sending", None, None);
         self.persist_queue(sid, queue)?;
         let result = self
-            .send_prompt_locked(
+            .send_as_locked(
                 sid,
                 item.text,
                 item.mode,
+                &item.actor,
                 "operator".into(),
                 item.attachments,
             )
@@ -163,7 +164,11 @@ impl Supervisor {
     pub(super) async fn start_next_prompt(self: &Arc<Self>, sid: &str) -> Result<()> {
         let lock = self.session_wake_lock(sid).await;
         let _guard = lock.lock().await;
-        if self.local_work_session(sid)?.state != SessionState::Idle {
+        if !matches!(
+            self.local_work_session(sid)?.state,
+            SessionState::Idle | SessionState::Cold
+        ) || self.execution_busy(sid)?
+        {
             return Ok(());
         }
         let mut queue = self.queue(sid)?;
@@ -210,10 +215,11 @@ impl Supervisor {
         let lock = self.session_wake_lock(sid).await;
         let _guard = lock.lock().await;
         let session = self.local_work_session(sid)?;
-        let busy = matches!(
-            session.state,
-            SessionState::Running | SessionState::WaitingApproval
-        );
+        let busy = self.execution_busy(sid)?
+            || matches!(
+                session.state,
+                SessionState::Running | SessionState::WaitingApproval
+            );
         let mut queue = self.queue(sid)?;
         let can_steer = || -> Result<()> {
             if session.state != SessionState::Running

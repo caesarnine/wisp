@@ -358,9 +358,36 @@ async fn session_model_and_effort_config_end_to_end() -> Result<()> {
         .error_for_status()?;
     tokio::time::sleep(std::time::Duration::from_millis(600)).await;
 
-    // 4. Live-update model only (effort stays "high", permission_mode stays "auto")
+    // Switching to another compatible model keeps the explicit level.
+    let compatible: SessionSummary = http
+        .patch(format!(
+            "{base_url}/api/sessions/{}/config",
+            created.session_id
+        ))
+        .json(&json!({ "model": "mock-balanced" }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(compatible.effort.as_deref(), Some("high"));
+
+    // 4. An explicitly impossible combination fails atomically. A model-only
+    // change clears an incompatible inherited effort ("fast" has low/medium).
+    let invalid = http
+        .patch(format!(
+            "{base_url}/api/sessions/{}/config",
+            created.session_id
+        ))
+        .json(&json!({ "model": "mock-fast", "effort": "high" }))
+        .send()
+        .await?;
+    assert!(!invalid.status().is_success());
     let updated: SessionSummary = http
-        .patch(format!("{base_url}/api/sessions/{}/config", created.session_id))
+        .patch(format!(
+            "{base_url}/api/sessions/{}/config",
+            created.session_id
+        ))
         .json(&json!({ "model": "mock-fast" }))
         .send()
         .await?
@@ -368,7 +395,7 @@ async fn session_model_and_effort_config_end_to_end() -> Result<()> {
         .json()
         .await?;
     assert_eq!(updated.model.as_deref(), Some("mock-fast"));
-    assert_eq!(updated.effort.as_deref(), Some("high"));
+    assert_eq!(updated.effort, None);
     assert_eq!(updated.permission_mode.as_deref(), Some("auto"));
 
     // 5. Clear effort back to default (null) & switch permission_mode to "bypass" while keeping model

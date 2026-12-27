@@ -1,4 +1,4 @@
-const { runLab, assert, until, button, field, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow } = require("./lab.cjs");
 
 runLab("moved-draft", async ({ daemon, pair, page, shot }) => {
   const studio = await daemon("studio"),
@@ -10,7 +10,9 @@ runLab("moved-draft", async ({ daemon, pair, page, shot }) => {
   const original = () => studio.work(draft);
   const moved = () => staging.work(draft);
   const offline = await page(studio, 320, 710, "light", { serviceWorkers: "block" });
+  await showTasks(offline);
   const control = await page(studio, 390, 844, "dark");
+  await showTasks(control);
   const input = (p) => field(p, "Message agent");
   for (const p of [offline, control]) {
     await p.locator(".task-link").filter({ hasText: session.title }).first().tap();

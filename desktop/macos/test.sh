@@ -45,5 +45,6 @@ EOF
 chmod +x "$temp/start"
 # Never inherit a real agent key, relay or personal remote URL.
 env -i HOME="$temp/home" CFFIXED_USER_HOME="$temp/home" SHELL=/bin/sh PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+    WISP_CODEX_BIN="$temp/home/.local/bin/codex" WISP_CLAUDE_BIN="$temp/home/.local/bin/claude" \
     TEST_HOST="$app/Helpers/wisp" WISP_SHOTS="${WISP_SHOTS:-}" \
     .build/WispTests "$temp" "$app/Resources"

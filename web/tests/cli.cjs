@@ -1,6 +1,6 @@
 const { execFileSync } = require("node:child_process");
 const { resolve } = require("node:path");
-const { runLab, assert, until, join, button, field } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, join, button, field } = require("./lab.cjs");
 
 runLab("cli", async ({ daemon, repo, env, page, shot }) => {
   const host = await daemon("studio");
@@ -21,6 +21,7 @@ runLab("cli", async ({ daemon, repo, env, page, shot }) => {
   execFileSync("python3", [join(__dirname, "tui.py"), bin, host.url], opts);
   await until(async () => (await accepted()).length === 2, "TUI prompt not received");
   const p = await page(host, 375, 800, "light");
+  await showTasks(p);
   await p.locator(".task-link").filter({ hasText: title }).first().tap();
   for (const message of ["Hello from the CLI", "Hello from the terminal"])
     await p.getByText(message, { exact: true }).first().waitFor();

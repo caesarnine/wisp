@@ -67,7 +67,10 @@ private typealias JSON = [String: Any]
     func policy() throws {
         let local = host.url.absoluteString
         try check(host.taskURL(URL(string: local + "#task=t&agent=s&tool=diff")) != nil, "Valid link")
-        for bad in [local + "#join=private", local + "#task=a&op=run", local + "#task=../work",
+        for route in ["#new", "#inbox", "#assignment=asn_123", "#approval=req1&task=t&agent=s&tool=task"] {
+            try check(host.taskURL(URL(string: local + route))?.absoluteString == local + route, "Restore \(route)")
+        }
+        for bad in [local + "#assignment=asn_123&action=accept", local + "#inbox&join=secret", local + "#join=private", local + "#task=a&op=run", local + "#task=../work",
                     local + "api/blobs/name#task=a", "https://example.com/#task=a"] {
             try check(host.taskURL(URL(string: bad)) == nil, "Rejected unsafe link")
         }
@@ -128,7 +131,7 @@ private typealias JSON = [String: Any]
             if window.ready, (try? await js("Boolean(" + expression + ")") as? Bool) == true { return }
             try await Task.sleep(nanoseconds: 80_000_000)
         }
-        let state = try? await js("document.body.innerText.slice(0,220)")
+        let state = try? await js("JSON.stringify([location.hash, document.querySelector('[data-objective]')?.value.length, document.body.innerText.slice(-280)])")
         throw ConnectionIssue("Timed out checking \(expression). Ready \(window.ready). \(state ?? "")")
     }
 
@@ -216,10 +219,20 @@ private typealias JSON = [String: Any]
         app.buildMenus()
         let render = Date()
         app.openWindow(on: connection)
-        try await wait("document.querySelector('.task-link') && document.querySelector('[data-objective]')")
+        try await wait("document.querySelector('.task-link') && document.querySelector('.page-head h1')?.innerText === 'Home'")
         print("PASS  Native WebKit loaded (\(Int(-render.timeIntervalSinceNow * 1000)) ms)")
-        try await wait("!document.querySelector('.new-task').disabled")
+        try await wait("document.querySelector('[aria-label=\"New task\"]')?.disabled === false")
         try await capture("start")
+        try command("manager")
+        try await wait("document.querySelector('dialog .manager-form')")
+        try await capture("manager")
+        try command("back")
+        try await wait("!document.querySelector('dialog .manager-form')")
+        try command("machines")
+        try await wait("document.querySelector('dialog')?.innerText.includes('Machines')")
+        try command("back")
+        try await wait("!document.querySelector('dialog[open]')")
+        print("PASS  Home, New Manager and Machines from native menus")
         try await js("document.querySelector('.task-link').click()")
         try await wait("document.querySelector('textarea[aria-label=\"Message agent\"]') && location.hash.startsWith('#task=')")
         try await capture("task")
@@ -255,7 +268,7 @@ private typealias JSON = [String: Any]
         try command("zoomReset")
         try check(window.web.view.pageZoom == 1, "Reset zoom")
         print("PASS  Task selection, conversation search, back, palette, theme and zoom")
-        try await wait("Number(document.querySelector('[data-attention] .row-count')?.innerText) > 0")
+        try await wait("Number(document.querySelector('[data-wisp-inbox-count]')?.dataset.wispInboxCount) > 0")
         let count = window.attention
         try check(count > 0 && NSApp.dockTile.badgeLabel == String(count), "Dock badge")
         try await js("""
@@ -265,10 +278,22 @@ private typealias JSON = [String: Any]
         """)
         try await wait("document.querySelector('[data-attention] .row-count')?.innerText.includes('0 of ')")
         try check(window.attention == count && NSApp.dockTile.badgeLabel == String(count), "Filtered badge")
+        try command("sidebar")
+        try await wait("!document.querySelector('.task-nav')")
+        try check(window.attention == count, "Hiding the sidebar lost the global count")
         try command("attention")
-        try await wait("document.querySelector('.attention-list')")
+        try await wait("location.hash === '#inbox' && document.querySelector('.action-row')")
+        try await capture("inbox")
         try command("back")
-        try await wait("!document.querySelector('.attention-list')")
+        try await wait("location.hash.startsWith('#task=')")
+        try check(window.destination == link, "Back from Inbox skipped the original task")
+        try command("forward")
+        try await wait("location.hash === '#inbox' && document.querySelector('.action-row')")
+        try command("back")
+        try await wait("location.hash.startsWith('#task=')")
+        try check(window.destination == link, "Back after Forward lost the original task")
+        try command("sidebar")
+        try await wait("document.querySelector('.task-nav')")
         let old = window
         try command("window")
         try await wait("document.querySelector('.task-link')")
@@ -300,6 +325,8 @@ private typealias JSON = [String: Any]
         }
         try check(app.windows.isEmpty, "Closing a draft window")
         app.openWindow(on: connection)
+        try await wait("document.querySelector('.home-page')")
+        try command("new")
         try await wait("document.querySelector('[data-objective]')?.value === ''")
         try command("restore")
         try await wait("document.querySelector('[data-objective]')?.value === 'An unsent objective'")
@@ -329,6 +356,16 @@ private typealias JSON = [String: Any]
     }
 
     func interruptAndRecover(node: String) async throws {
+        // Both installed test CLIs failed their health checks. Make sure a
+        // restored objective cannot go to the simulator without a choice.
+        try await wait("document.querySelector('.new-controls') && document.querySelector('.start-task')?.disabled")
+        try await js("document.querySelector('.agent-settings-toggle').click()")
+        try await wait("document.querySelector('.agent-options option[value=mock]')")
+        try await js("""
+        (()=>{const agent=document.querySelector('.agent-options select');
+        agent.value='mock';
+        agent.dispatchEvent(new Event('change',{bubbles:true}));})()
+        """)
         try await wait("document.querySelector('.new-controls')?.innerText.includes('Mock') && !document.querySelector('.start-task').disabled")
         try await js("document.querySelector('.start-task').click()")
         try await wait("document.querySelector('textarea[aria-label=\"Message agent\"]') && document.body.innerText.includes('Simulator')")
@@ -410,7 +447,11 @@ private typealias JSON = [String: Any]
         """)
         try await wait("!document.getElementById('wisp-auth-token').form.querySelector('button').disabled")
         try await js("document.getElementById('wisp-auth-token').form.requestSubmit()")
-        try await wait("!document.getElementById('wisp-auth-token') && document.querySelector('.new-task:not(:disabled)')")
+        try await wait("!document.getElementById('wisp-auth-token') && document.querySelector('[aria-label=\"New task\"]:not(:disabled)')")
+        try command("new")
+        try await wait("document.querySelector('[data-objective]')")
+        try command("home")
+        try await wait("!location.hash && document.querySelector('.first-steps')")
         try check(await address.probe() == .locked, "Native probe inherited the browser's sign-in cookie")
         window.close()
         print("PASS  Protected host sign-in, no duplicate process or native credential sharing")

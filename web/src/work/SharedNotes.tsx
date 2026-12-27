@@ -1,3 +1,4 @@
+import "./team.css";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChevronRight, History, MessagesSquare, Plus, RefreshCw, Search } from "lucide-react";
 import { useStore } from "../store";
@@ -50,6 +51,7 @@ interface Edit {
 }
 
 export function SharedNotes({
+  focused,
   session,
   group,
   scopes,
@@ -58,13 +60,14 @@ export function SharedNotes({
 }: {
   session: SessionSummary;
   group: Group;
+  focused?: boolean;
   scopes: Scopes;
   home?: Scopes;
   request: Request;
 }) {
   const { machines } = useWork();
-  const [open, setOpen] = useState(false);
-  const [scope, choose] = useState<Scope>("task");
+  const [open, setOpen] = useState(!!focused);
+  const [scope, choose] = useState<Scope>(focused ? "agent" : "task");
   const labels: Record<Scope, string> = {
     task: "Task",
     project: "Project · " + group.task.project,
@@ -72,12 +75,32 @@ export function SharedNotes({
     agent:
       "Agent · " + (machines.get(session.owner_node)?.agent_names?.[session.session_id] || session.title),
   };
-  const keys = { task: home?.task, project: home?.project, personal: scopes.personal, agent: scopes.agent };
+  const { transport } = useStore();
+  const owner = group.task.project_node;
+  const id = group.task.project_id;
+  const remote = !!(owner && id && owner !== group.root.owner_node);
+  const keys = {
+    task: home?.task,
+    project: remote ? "project:" + id : home?.project,
+    personal: scopes.personal,
+    agent: scopes.agent,
+  };
   const selected = keys[scope] ? scope : "task";
-  const target = selected === "task" || selected === "project" ? group.root : session;
+  const crossHost = remote && selected === "project" && owner;
+  const target = crossHost
+    ? { ...group.root, owner_node: crossHost, owner_name: machines.get(crossHost)?.name || "Project host" }
+    : selected === "task" || selected === "project"
+      ? group.root
+      : session;
+  const requestProject = React.useCallback<Request>(
+    (_, command) =>
+      transport.work(owner!, { op: "project_notes", project_id: id, operation: command.operation }),
+    [transport, owner, id]
+  );
   const key = keys[selected];
   return (
     <details
+      open={focused || undefined}
       className="team-fold"
       onToggle={(e) => {
         const el = e.currentTarget;
@@ -114,7 +137,7 @@ export function SharedNotes({
               home={target}
               scope={selected}
               board={key}
-              request={request}
+              request={crossHost ? requestProject : request}
             />
           ) : (
             <p className="w-muted">Reconnect the task’s original host to open its notes.</p>
@@ -567,5 +590,25 @@ function Board({
         </button>
       )}
     </>
+  );
+}
+
+export function AssignmentNotes({ session, id }: { session: SessionSummary; id: string }) {
+  const { transport } = useStore();
+  const request = React.useCallback<Request>(
+    (s, command) =>
+      transport.work(s.owner_node, {
+        op: "team",
+        session_id: s.session_id,
+        generation: s.generation,
+        command: { action: "assignment_records", assignment_id: id, operation: command.operation },
+      }),
+    [id, transport]
+  );
+  return (
+    <div className="team-stack">
+      <p className="w-muted">Shared with this assignment’s requester and worker.</p>
+      <Board home={session} scope="task" board={"assignment:" + id} request={request} />
+    </div>
   );
 }

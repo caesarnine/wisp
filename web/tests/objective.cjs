@@ -1,10 +1,11 @@
-const { runLab, field, button, assert, join, until, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, field, button, assert, join, until, noOverflow } = require("./lab.cjs");
 runLab("objective", async ({ daemon, page, repo, pair, shot, git }) => {
   const main = await daemon("studio");
   const worker = await daemon("builder");
   await pair(main, worker);
   const code = repo(join(worker.home, "invoices"));
   const phone = await page(main, 375, 770, "light");
+  await showTasks(phone);
   const tap = (name) => button(phone, name).first().tap();
   const input = (name) => field(phone, name);
   const objective = "Improve the overdue invoice message";

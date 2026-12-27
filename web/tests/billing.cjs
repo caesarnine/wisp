@@ -1,6 +1,6 @@
 // Only provisioning and read-only assertions use system/host APIs. Every
 // action from the first prompt through both test PRs uses the phone UI.
-const { runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
 const { provision } = require("./billing-fixture.cjs");
 
 const temporary = !!(process.env.WISP_DIRECT && process.env.WISP_TEMPORARY);
@@ -121,9 +121,10 @@ async function walk({ page, shot, git, tmp }, { studio, staging, repos, screensh
     assert.deepEqual(git(w.path, "diff", "--name-only").split("\n"), w.stage);
   };
   begin("1 · Plan with image");
+  await showTasks(p);
   await tap("New task");
   const settings = button(p, "Agent settings");
-  await settings.filter({ hasText: /claude/ }).waitFor();
+  await settings.filter({ hasText: /claude/i }).waitFor();
   if (!(await settings.innerText()).includes("studio")) {
     await tap("Agent settings");
     count();

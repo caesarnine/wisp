@@ -794,6 +794,15 @@ async fn withdraw_just_one_pending_question_and_route_the_other_reply() -> Resul
     .await?;
     wait_state(&lab, &target, SessionState::WaitingApproval).await?;
     let pending = lab.list_approvals_routed(&target).await?;
+    // Pairing establishes transport first. Wait for the directory to include
+    // the remote conversation before addressing a message by session ID.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !home.list_sessions()?.iter().any(|s| s.session_id == target) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
     let ask = |body: &str| json!({"target_session":target, "message":body});
     let first = tool(&home, &sender, "wisp_send", ask("Obsolete question")).await?;
     let second = tool(&home, &sender, "wisp_send", ask("Check mobile behavior")).await?;
@@ -950,6 +959,39 @@ async fn assignment_round_trip_and_remote_access_revocation() -> Result<()> {
     )
     .await?;
     assert_eq!(result["report"], updated["report"]);
+    assert_eq!(updated["decision"], "open");
+    let status = || {
+        tool(
+            &a,
+            &lead.session_id,
+            "wisp_status",
+            json!({"assignment_id": row["id"]}),
+        )
+    };
+    let unrelated = spawn(&a, "Different task").await?;
+    assert!(
+        tool(
+            &a,
+            &unrelated.session_id,
+            "wisp_status",
+            json!({"assignment_id":row["id"]})
+        )
+        .await
+        .is_err()
+    );
+    b.work_on(
+        &b.node_id,
+        wisp_proto::work::WorkOp::Decision {
+            assignment_id: row["id"].as_str().unwrap().into(),
+            version: updated["report"]["version"].as_u64().unwrap(),
+            expected: 0,
+            action: wisp_proto::work::DecisionAction::Resolve,
+        },
+    )
+    .await?;
+    let resolved = status().await?;
+    assert_eq!(resolved["decision"], "resolved");
+    assert_eq!(resolved["report"], updated["report"]);
     let search = tool(
         &a,
         &lead.session_id,
@@ -978,6 +1020,7 @@ async fn assignment_round_trip_and_remote_access_revocation() -> Result<()> {
     )
     .await?;
     assert_eq!(after["partial"], true);
+    assert_eq!(status().await?["decision"], "unavailable");
     let blocked = tool(
         &a,
         &lead.session_id,
@@ -998,6 +1041,204 @@ async fn team(s: &Arc<Supervisor>, session: &SessionSummary, cmd: Value) -> Resu
         json!({"op":"team","session_id":session.session_id,"generation":session.generation,"command":cmd}),
     )?;
     s.work_on(&s.node_id, action).await
+}
+
+#[tokio::test]
+async fn appointing_a_lead_files_only_the_expected_task_and_keeps_both_revisions_atomic()
+-> Result<()> {
+    let db = Arc::new(Store::open_in_memory()?);
+    let host = local(db.clone())?;
+    let agent = spawn(&host, "Unfiled").await?;
+    host.work_on("home",serde_json::from_value(json!({
+        "op":"save_projects",
+        "projects":{"revision":0,"items":[{"id":"p","name":"Payments"},{"id":"c","name":"Core"}]}
+    }))?).await?;
+    let key = format!("task:{}", agent.thread_id);
+    let cmd = |project: &str, directory: u64, task: u64| {
+        json!({"action":"appoint","project_id":project,
+        "file_task_revision":task,"lead":{"expected":directory,"profile":{"name":"Mira"}}})
+    };
+    assert!(team(&host, &agent, cmd("p", 1, 0)).await.is_err());
+    assert!(db.work_value::<Value>(&key)?.is_none());
+    assert!(team(&host, &agent, cmd("p", 0, 1)).await.is_err());
+    let directory = team(&host, &agent, json!({"action":"snapshot"})).await?["directory"].clone();
+    assert_eq!(directory["revision"], 0);
+    let saved = team(&host, &agent, cmd("p", 0, 0)).await?;
+    assert_eq!(saved["directory"]["revision"], 1);
+    let task = db.work_value::<Value>(&key)?.unwrap();
+    assert_eq!(task["revision"], 1);
+    assert_eq!(task["project_node"], host.node_id);
+    assert_eq!(task["project_id"], "p");
+    assert!(team(&host, &agent, cmd("c", 1, 1)).await.is_err());
+    assert_eq!(task, db.work_value::<Value>(&key)?.unwrap());
+    let result = tool(
+        &host,
+        &agent.session_id,
+        "wisp_resolve",
+        json!({"target":"lead:project"}),
+    )
+    .await?;
+    assert_eq!(result["status"], "self");
+    assert_eq!(result["choices"][0]["session_id"], agent.session_id);
+    let notes = tool(
+        &host,
+        &agent.session_id,
+        "wisp_read",
+        json!({"scope":"project"}),
+    )
+    .await?;
+    assert_eq!(notes["scope"], "project:p");
+    assert_eq!(
+        db.get_session(&agent.session_id)?.unwrap().summary.state,
+        SessionState::Cold
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn coordination_permissions_bound_both_tools_and_the_operator_route() -> Result<()> {
+    let db = Arc::new(Store::open_in_memory()?);
+    let host = local(db.clone())?;
+    let requester = spawn(&host, "Coordinator").await?;
+    let sid = &requester.session_id;
+    let lead = spawn(&host, "Lead").await?;
+    let current =
+        team(&host, &requester, json!({"action":"snapshot"})).await?["coordination"].clone();
+    let read =
+        json!({"read_projects":true,"message":false,"assign":false,"spawn":false,"control":false});
+    let restrict = json!({"action":"permissions","expected":current,"value":read});
+    team(&host, &requester, restrict.clone()).await?;
+    assert!(
+        team(&host, &requester, restrict).await.is_err(),
+        "reject a stale permission form"
+    );
+    let ctx = tool(&host, sid, "wisp_context", json!({})).await?;
+    assert_eq!(ctx["delegation"]["available"], 0);
+    assert_eq!(ctx["can_spawn"], false);
+    let all = json!({"scope":"all","session_id":lead.session_id});
+    tool(&host, sid, "wisp_history", all.clone()).await?;
+    assert_eq!(
+        db.get_session(&lead.session_id)?.unwrap().summary.state,
+        SessionState::Cold
+    );
+    for (name, args) in [
+        (
+            "wisp_send",
+            json!({"target_session":lead.session_id,"message":"Check"}),
+        ),
+        ("wisp_run", json!({})),
+        ("wisp_spawn", json!({})),
+        ("wisp_stop", json!({})),
+        ("wisp_delegate", json!({"target_session":lead.session_id})),
+        ("wisp_delegate", json!({"driver":"mock"})),
+        ("wisp_review", json!({})),
+        ("wisp_remember", json!({})),
+        ("wisp_post", json!({})),
+    ] {
+        let message = tool(&host, sid, name, args).await.unwrap_err().to_string();
+        assert!(message.contains("Wisp permissions"), "{name}: {message}");
+    }
+    assert!(
+        host.send_inter_agent_message(sid, &lead.session_id, "Question".into())
+            .await
+            .is_err()
+    );
+    let request = json!({"action":"direct","request":{"request_id":"check","session":lead.session_id,
+        "generation":lead.generation,"role":"Reviewer","objective":"Check one case","node":host.node_id}});
+    assert!(team(&host, &requester, request.clone()).await.is_err());
+    assert!(db.session_assignments(sid)?.is_empty());
+
+    // Existing conversations can be assigned without the separate ability
+    // to message, create workers or grant additional slots.
+    let mut assign_only = read.clone();
+    assign_only["read_projects"] = json!(false);
+    assign_only["assign"] = json!(true);
+    team(
+        &host,
+        &requester,
+        json!({"action":"permissions","expected":read,"value":assign_only}),
+    )
+    .await?;
+    assert!(tool(&host, sid, "wisp_history", all).await.is_err());
+    let mut nested = request.clone();
+    nested["request"]["slots"] = json!(1);
+    assert!(team(&host, &requester, nested).await.is_err());
+    let mut stale = request.clone();
+    stale["request"]["generation"] = json!(lead.generation + 1);
+    assert!(team(&host, &requester, stale).await.is_err());
+    let job = team(&host, &requester, request.clone()).await?;
+    assert_eq!(job["worker"]["session_id"], lead.session_id);
+    assert_ne!(job["report"]["phase"], "failed", "{job}");
+    let receipt = team(
+        &host,
+        &requester,
+        json!({"action":"direct_receipt","request":request["request"]}),
+    )
+    .await?;
+    assert_eq!(receipt["id"], job["id"]);
+    assert_eq!(
+        team(&host, &requester, request.clone()).await?["id"],
+        job["id"]
+    );
+    let mut changed = request;
+    changed["request"]["objective"] = json!("Other work");
+    assert!(
+        team(
+            &host,
+            &requester,
+            json!({"action":"direct_receipt","request":changed["request"]})
+        )
+        .await
+        .is_err()
+    );
+    assert!(team(&host, &requester, changed).await.is_err());
+    assert_eq!(db.session_assignments(sid)?.len(), 1);
+    assert_eq!(host.list_local_sessions()?.len(), 2);
+    result_received(&host, sid, job["id"].as_str().unwrap()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delegated_children_inherit_limits_and_cannot_read_outside_their_task() -> Result<()> {
+    let db = Arc::new(Store::open_in_memory()?);
+    let host = local(db.clone())?;
+    let root = spawn(&host, "Lead").await?;
+    let grants = team(&host, &root, json!({"action":"snapshot"})).await?["coordination"].clone();
+    let mut value = grants.clone();
+    value["message"] = json!(false);
+    value["assign"] = json!(false);
+    team(
+        &host,
+        &root,
+        json!({"action":"permissions","expected":grants,"value":value}),
+    )
+    .await?;
+    let a = tool(
+        &host,
+        &root.session_id,
+        "wisp_delegate",
+        json!({"request_id":"child","objective":"Review","driver":"mock","slots":1}),
+    )
+    .await?;
+    let worker = a["worker"]["session_id"]
+        .as_str()
+        .context("worker missing")?;
+    let policy = db.get_session(worker)?.unwrap().policy;
+    assert!(!policy.can_spawn);
+    let granted = policy.coordination();
+    assert!(!granted.read_projects && !granted.message && !granted.assign && granted.spawn);
+    assert!(
+        tool(
+            &host,
+            worker,
+            "wisp_send",
+            json!({"target_session":root.session_id,"message":"Check"})
+        )
+        .await
+        .is_err()
+    );
+    result_received(&host, &root.session_id, a["id"].as_str().unwrap()).await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -2036,16 +2277,9 @@ async fn three_hosts_a_project_lead_and_an_isolated_checker() -> Result<()> {
         },
     )
     .await?;
-    let pending = studio.list_approvals_routed(worker).await?;
-    assert_eq!(pending.len(), 1);
-    studio
-        .resolve_approval_routed(
-            worker,
-            &pending[0].approval_id,
-            ApprovalDecision::AllowOnce,
-            studio.node_id.clone(),
-        )
-        .await?;
+    // Keep the mock worker on its question until the recorded check has
+    // finished. Resolving first races a remote round trip against the end
+    // of its short simulated turn.
     let run_id = tool(&studio, sid, "wisp_run", run).await?["run_id"].clone();
     for _ in 0..100 {
         let state = tool(
@@ -2060,6 +2294,16 @@ async fn three_hosts_a_project_lead_and_an_isolated_checker() -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let pending = studio.list_approvals_routed(worker).await?;
+    assert_eq!(pending.len(), 1);
+    studio
+        .resolve_approval_routed(
+            worker,
+            &pending[0].approval_id,
+            ApprovalDecision::AllowOnce,
+            studio.node_id.clone(),
+        )
+        .await?;
     let proof = tool(
         &lab,
         worker,

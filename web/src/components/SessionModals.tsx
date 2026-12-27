@@ -1,3 +1,4 @@
+import { AgentOptions, useChoice, emptyChoice } from "../work/WorkspacePicker";
 import { shortcut } from "../utils/shortcuts";
 import { Overlay } from "./Overlay";
 import React, { useEffect, useMemo, useState } from "react";
@@ -32,7 +33,7 @@ function ModalFrame({
             <X size={14} />
           </button>
         </div>
-        <div className="p-4">{children}</div>
+        <div className="p-4 max-h-[75dvh] overflow-y-auto">{children}</div>
       </div>
     </Overlay>
   );
@@ -57,6 +58,7 @@ export function SessionModals() {
   const [val1, setVal1] = useState("");
   const [val2, setVal2] = useState("");
   const [val3, setVal3] = useState("");
+  const [fork, setFork] = useState(emptyChoice);
   const [flag, setFlag] = useState(false);
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState("");
@@ -68,6 +70,7 @@ export function SessionModals() {
     return null;
   }, [activeModal, sessions]);
 
+  const forkSelection = useChoice(session?.owner_node || "", fork);
   useEffect(() => {
     setBusy(false);
     setFlag(false);
@@ -83,8 +86,12 @@ export function SessionModals() {
       setVal2("");
     } else if (activeModal.kind === "fork" && session) {
       setVal1(`${session.title} (fork)`);
-      setVal2(session.driver);
-      setVal3(session.model || "");
+      setFork({
+        driver: session.driver,
+        model: session.model || "",
+        effort: session.effort || "",
+        mode: session.permission_mode || "",
+      });
     } else if (activeModal.kind === "share") {
       setVal1("");
     } else if (activeModal.kind === "pr" && session) {
@@ -258,8 +265,10 @@ export function SessionModals() {
             try {
               const forked = await transport.forkSession(session.session_id, {
                 title: val1.trim() || null,
-                override_driver: val2 || null,
-                model: val3.trim() || null,
+                override_driver: fork.driver,
+                model: fork.model.trim() || "default",
+                effort: fork.effort || "default",
+                permission_mode: forkSelection.mode || "default",
               });
               await reloadControlPlane();
               await selectSession(forked.session_id);
@@ -277,31 +286,22 @@ export function SessionModals() {
             <label className="text-xs w-muted block">Title</label>
             <input type="text" value={val1} onChange={(e) => setVal1(e.target.value)} className="w-input" />
           </div>
-          <div className="space-y-1">
-            <label className="text-xs w-muted block">Agent harness</label>
-            <select value={val2} onChange={(e) => setVal2(e.target.value)} className="w-input">
-              {drivers.map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="space-y-1">
-            <label className="text-xs w-muted block">Model override (optional)</label>
-            <input
-              type="text"
-              value={val3}
-              onChange={(e) => setVal3(e.target.value)}
-              placeholder="Keep default"
-              className="w-input w-mono"
-            />
-          </div>
+          {fork.driver && fork.driver !== session.driver && (
+            <p className="w-muted">
+              A different provider starts a separate conversation with a handoff. The original stays in
+              history.
+            </p>
+          )}
+          <AgentOptions node={session.owner_node} value={fork} onChange={setFork} />
           <div className="flex justify-end gap-2">
             <button type="button" onClick={close} className="w-btn w-btn-ghost">
               Cancel
             </button>
-            <button type="submit" disabled={busy} className="w-btn w-btn-primary">
+            <button
+              type="submit"
+              disabled={busy || !forkSelection.agent || !fork.driver}
+              className="w-btn w-btn-primary"
+            >
               {busy ? "Forking…" : "Fork"}
             </button>
           </div>

@@ -1,3 +1,4 @@
+import type { Choice } from "./WorkspacePicker";
 import type { NamedAddress } from "./model";
 import { tabState } from "../utils/storage";
 import { useEffect, useSyncExternalStore } from "react";
@@ -6,8 +7,16 @@ import type { WispTransport } from "../transport";
 
 export type Scope = "agent" | "working" | "staged" | "branch" | "commit" | "pull_request";
 export type DraftAddress =
-  | { type: "session"; node: string; session: string; generation: number; from_agent: boolean; patch: boolean; address?: NamedAddress }
-  | { type: "spawn"; node: string };
+  | {
+      type: "session";
+      node: string;
+      session: string;
+      generation: number;
+      from_agent: boolean;
+      patch: boolean;
+      address?: NamedAddress;
+    }
+  | { type: "spawn"; node: string; worker?: Choice & { nonce: string } };
 export interface Draft {
   address?: DraftAddress;
   version: number;
@@ -62,6 +71,13 @@ export function sameContent(a: Draft, b: Draft) {
     a.title === b.title &&
     a.address?.type === b.address?.type &&
     a.address?.node === b.address?.node &&
+    (a.address?.type !== "spawn" ||
+      (b.address?.type === "spawn" &&
+        a.address.worker?.nonce === b.address.worker?.nonce &&
+        a.address.worker?.driver === b.address.worker?.driver &&
+        a.address.worker?.model === b.address.worker?.model &&
+        a.address.worker?.effort === b.address.worker?.effort &&
+        a.address.worker?.mode === b.address.worker?.mode)) &&
     (a.address?.type !== "session" ||
       (b.address?.type === "session" &&
         a.address.session === b.address.session &&

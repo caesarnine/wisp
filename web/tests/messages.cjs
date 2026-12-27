@@ -1,5 +1,5 @@
 // Real host stores and transports, deterministic simulator conversations.
-const { runLab, activate, assert, until, button, field, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, activate, assert, until, button, field, noOverflow } = require("./lab.cjs");
 runLab("messages", async ({ daemon, pair, page, shot }) => {
   const studio = await daemon("studio"),
     builder = await daemon("builder");
@@ -87,6 +87,7 @@ runLab("messages", async ({ daemon, pair, page, shot }) => {
   assert(!msg.body.includes("Do not send"));
   await activate(button(p, "View conversation"));
   const phone = await page(studio, 360, 780, "light", { serviceWorkers: "block" });
+  await showTasks(phone);
   await task(phone, active.title).tap();
   await button(phone, "More options").tap();
   await button(phone, "Search all messages").tap();
@@ -161,6 +162,7 @@ runLab("messages", async ({ daemon, pair, page, shot }) => {
     replies_only: true,
   });
   const restricted = await page(studio, 320, 670, "dark");
+  await showTasks(restricted);
   await task(restricted, active.title).tap();
   await button(restricted, "More options").tap();
   await button(restricted, "Search all messages").tap();
@@ -177,6 +179,7 @@ runLab("messages", async ({ daemon, pair, page, shot }) => {
   // A failed overview removes the machine from the query. Retry must
   // actually contact it, even before the next periodic host refresh.
   const recovery = await page(studio, 320, 668, "dark", { serviceWorkers: "block" });
+  await showTasks(recovery);
   let broken = true;
   let blockedOverview = false;
   await recovery.route("**/api/work", (route) => {

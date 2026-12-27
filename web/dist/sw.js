@@ -45,12 +45,13 @@ self.addEventListener("push", (event) => {
     /* Generic notification */
   }
   const sid = safe(payload.session_id);
+  const assignment=safe(payload.assignment_id),approval=safe(payload.approval_id);
   event.waitUntil(
     self.registration.showNotification(payload.title || "Wisp", {
       body: payload.body || "Open Wisp to review the update.",
       icon: "/assets/wisp-192.png",
-      tag: sid ? "wisp-" + sid : "wisp-alert",
-      data: { session_id: sid, thread_id: safe(payload.thread_id) },
+      tag: approval?"appr:"+approval:assignment?"report:"+assignment:sid ? "wisp-" + sid : "wisp-alert",
+      data: { session_id: sid, thread_id: safe(payload.thread_id), assignment_id:assignment,approval_id:approval },
     })
   );
 });
@@ -60,6 +61,7 @@ self.addEventListener("notificationclick", (event) => {
   const data = event.notification.data || {};
   const sid = safe(data.session_id || data.sessionId);
   const thread = safe(data.thread_id);
+  const assignment=safe(data.assignment_id),approval=safe(data.approval_id);
   event.waitUntil(
     (async () => {
       const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
@@ -67,12 +69,16 @@ self.addEventListener("notificationclick", (event) => {
         const url = new URL(client.url);
         if (url.origin !== self.location.origin || url.pathname !== "/" || url.hash.includes("join=")) continue;
         await client.focus();
-        if (sid) client.postMessage({ type: "focus_session", session_id: sid, thread_id: thread });
+        if (sid || assignment) client.postMessage({ type: "focus_session", session_id: sid, thread_id: thread,assignment_id:assignment, approval_id:approval });
         return;
       }
       const query = new URLSearchParams();
-      if (thread) query.set("task", thread);
-      if (sid) query.set("agent", sid);
+      if(assignment)query.set("assignment",assignment);
+      else {
+        if(approval)query.set("approval",approval);
+        if (thread) query.set("task", thread);
+        if (sid) query.set("agent", sid);
+      }
       if (self.clients.openWindow) await self.clients.openWindow("/" + (query.size ? "#" + query : ""));
     })()
   );

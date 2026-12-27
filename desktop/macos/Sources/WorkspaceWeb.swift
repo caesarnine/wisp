@@ -116,9 +116,23 @@ final class WorkspaceWeb: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
             """, arguments: ["action": name], in: nil, in: .defaultClient, completionHandler: nil)
     }
 
+    // AppKit actions can create history entries without a web gesture.
+    // Use the adjacent entry so Back from Inbox doesn't skip the task.
+    func stepHistory(by offset: Int) {
+        guard let item = view.backForwardList.item(at: offset), host.owns(item.url),
+              item.url.path == "/", item.url.query == nil else { return }
+        view.go(to: item)
+    }
+
     func command(_ name: String) {
         guard host.owns(view.url) else { return }
         view.window?.makeFirstResponder(view)
+        // The shell can already be visible while the new window is still
+        // loading its first host inventory. Wait for a handled shortcut.
+        if ["new", "manager", "home", "attention", "machines"].contains(name) {
+            whenReady(name)
+            return
+        }
         view.callAsyncJavaScript("window.wispCommand?.(action)", arguments: ["action": name],
                                  in: nil, in: .defaultClient, completionHandler: nil)
     }

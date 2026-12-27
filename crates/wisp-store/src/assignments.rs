@@ -5,6 +5,7 @@ use super::*;
 use wisp_proto::assignments::{
     Assignment, AssignmentSignal, MAX_ACTIVE, Participant, Phase, Report,
 };
+use wisp_proto::team::{DelegationLimits, Directory};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS assignments(
@@ -15,6 +16,16 @@ CREATE TABLE IF NOT EXISTS assignments(
     local_worker INTEGER NOT NULL DEFAULT 0,
     announce INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS assignment_feed (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+INSERT OR IGNORE INTO assignment_feed(id,revision) VALUES (1,1);
+CREATE TRIGGER IF NOT EXISTS assignment_added AFTER INSERT ON assignments
+    BEGIN UPDATE assignment_feed SET revision=revision+1 WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS assignment_changed AFTER UPDATE ON assignments
+    BEGIN UPDATE assignment_feed SET revision=revision+1 WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS assignment_removed AFTER DELETE ON assignments
+    BEGIN UPDATE assignment_feed SET revision=revision+1 WHERE id=1; END;
+CREATE TRIGGER IF NOT EXISTS decision_changed AFTER INSERT ON kv_settings WHEN NEW.key LIKE 'decision:%'
+    BEGIN UPDATE assignment_feed SET revision=revision+1 WHERE id=1; END;
 CREATE INDEX IF NOT EXISTS assignments_sender ON assignments(requester,active,updated);
 CREATE INDEX IF NOT EXISTS assignments_thread ON assignments(thread,active,updated);
 CREATE INDEX IF NOT EXISTS assignments_parent ON assignments(parent,active);
@@ -105,8 +116,74 @@ pub(super) fn waiting_for_result(conn: &Connection, id: &str) -> Result<bool> {
     )?)
 }
 
-/// Discovery and the transactional reservation use the same count.
+fn policy_limits(
+    conn: &Connection,
+    sid: &str,
+    parent: Option<&Assignment>,
+) -> Result<(DelegationLimits, Option<String>)> {
+    let dir: Directory = conn
+        .query_row(
+            "SELECT value_json FROM kv_settings WHERE key='agent_directory'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|s| serde_json::from_str(&s))
+        .transpose()?
+        .unwrap_or_default();
+    let identity = dir
+        .bindings
+        .get(sid)
+        .filter(|id| dir.managers.contains_key(*id));
+    let mut limits = identity
+        .and_then(|id| dir.managers.get(id))
+        .map(|p| p.limits.clone())
+        .unwrap_or_default();
+    if let Some(inherited) = parent.and_then(|job| job.limits.as_ref()) {
+        limits = limits.intersect(inherited);
+    }
+    if !limits.valid() {
+        bail!("Invalid delegation limits. Ask the operator to review them.");
+    }
+    Ok((limits, identity.cloned()))
+}
+
+/// Share the same allowance across every conversation of a Manager. The
+/// existing per-thread and reserved parent slot limits still apply.
 fn budget(
+    conn: &Connection,
+    owner: &str,
+    sid: &str,
+    thread: &str,
+    parent: Option<&Assignment>,
+    can_spawn: bool,
+) -> Result<(u32, u8, DelegationLimits)> {
+    let (used, base) = base_budget(conn, owner, thread, parent, can_spawn)?;
+    let (limits, identity) = policy_limits(conn, sid, parent)?;
+    let limit = if limits.depth == 0 {
+        0
+    } else {
+        base.min(limits.workers)
+    };
+    let identity_used = if let Some(id) = identity {
+        conn.query_row(
+            "SELECT coalesce(sum(1+slots),0) FROM assignments
+          WHERE active=1 AND json_extract(data,'$.requester.node')=?1 AND requester IN (
+            SELECT b.key FROM kv_settings k, json_each(k.value_json,'$.bindings') b
+            WHERE k.key='agent_directory' AND b.value=?2)",
+            params![owner, id],
+            |r| r.get::<_, u32>(0),
+        )?
+    } else {
+        0
+    };
+    let available = u32::from(limit)
+        .saturating_sub(used)
+        .min(u32::from(limits.workers).saturating_sub(identity_used));
+    Ok((u32::from(limit) - available, limit, limits))
+}
+
+fn base_budget(
     conn: &Connection,
     owner: &str,
     thread: &str,
@@ -302,21 +379,77 @@ impl Store {
         active_for(&self.lock_conn(), sid)
     }
 
+    pub fn delegation_limits(&self, sid: &str) -> Result<DelegationLimits> {
+        let conn = self.lock_conn();
+        let parent = active_for(&conn, sid)?;
+        Ok(policy_limits(&conn, sid, parent.as_ref())?.0)
+    }
+
     pub fn delegation_budget(&self, owner: &str, sid: &str) -> Result<serde_json::Value> {
         let conn = self.lock_conn();
         let row = fetch_session_row(&conn, sid)?.context("Unknown session")?;
         let parent = active_for(&conn, sid)?;
-        let (used, limit) = budget(
+        let (used, limit, limits) = budget(
             &conn,
             owner,
+            sid,
             &row.summary.thread_id,
             parent.as_ref(),
             row.policy.can_spawn,
         )?;
+        let access = row.policy.coordination();
+        let available = if access.assign || access.spawn {
+            u32::from(limit).saturating_sub(used)
+        } else {
+            0
+        };
         Ok(
             serde_json::json!({"assignment_id":parent.as_ref().map(|p|&p.id),"limit":limit,
-            "available":u32::from(limit).saturating_sub(used),"may_reserve_slots":u32::from(limit).saturating_sub(used)>1}),
+            "available":available,"may_reserve_slots":access.spawn && available>1 && limits.depth>1, "limits":limits}),
         )
+    }
+
+    pub fn assignment_revision(&self) -> Result<i64> {
+        Ok(self.lock_conn().query_row(
+            "SELECT revision FROM assignment_feed WHERE id=1",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Cursor by immutable ID. In-flight reports can change while paging.
+    pub fn assignment_page(&self, after: &str, limit: u32) -> Result<Vec<Assignment>> {
+        let conn = self.lock_conn();
+        let mut stmt =
+            conn.prepare_cached("SELECT data FROM assignments WHERE id > ?1 ORDER BY id LIMIT ?2")?;
+        let mut rows = stmt.query(params![after, limit.min(100)])?;
+        let mut results = Vec::new();
+        while let Some(row) = rows.next()? {
+            results.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        }
+        Ok(results)
+    }
+
+    /// The worker owns its report. A reservation with no confirmed worker
+    /// belongs to its requester. Prefer unresolved work to routine history.
+    pub fn briefing_assignments(
+        &self,
+        owner: &str,
+        since: i64,
+        limit: u32,
+    ) -> Result<Vec<Assignment>> {
+        let conn = self.lock_conn();
+        let mut stmt=conn.prepare_cached(
+            "SELECT a.data FROM assignments a LEFT JOIN kv_settings d ON d.key='decision:'||a.id
+             WHERE coalesce(json_extract(a.data,'$.worker.node'),json_extract(a.data,'$.requester.node'))=?1
+             AND (a.active=1 OR a.updated>=?2 OR (json_extract(a.data,'$.report.phase') IN ('blocked','failed','unknown','completed')
+             AND NOT (coalesce(json_extract(d.value_json,'$.resolved'),0)=1 AND json_extract(d.value_json,'$.version')=json_extract(a.data,'$.report.version'))))
+             ORDER BY (json_extract(a.data,'$.report.phase') IN ('blocked','failed','unknown') AND coalesce(json_extract(d.value_json,'$.resolved'),0)=0) DESC,
+                a.active DESC,a.updated DESC,a.id LIMIT ?3")?;
+        let rows = stmt.query_map(params![owner, since, limit.clamp(1, 201)], |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
     pub fn session_assignments(&self, sid: &str) -> Result<Vec<Assignment>> {
@@ -369,13 +502,20 @@ impl Store {
         {
             bail!("The delegation chain changed.")
         }
-        let (used, limit) = budget(
+        let (used, limit, limits) = budget(
             &tx,
             &a.requester.node,
+            sid,
             &a.requester.thread_id,
             parent.as_ref(),
             row.policy.can_spawn,
         )?;
+        if a.limits != limits.child() || !limits.permits(&a.destination) {
+            bail!("Delegation limits changed. Review the allowed machines and environments.")
+        }
+        if a.slots > 0 && limits.depth < 2 {
+            bail!("No further delegation depth for this assignment.");
+        }
         if limit == 0 {
             bail!("No further delegation slots for this session.")
         }
@@ -612,6 +752,32 @@ impl Store {
             {
                 continue;
             }
+            // A pull request monitor needs only an idempotent read after
+            // restart. Keep its reservation until CI, review, stop or expiry.
+            // Never resume an interrupted agent turn, check or publication.
+            if a.report.phase == Phase::Running
+                && let Some(worker) = &a.worker
+                && worker.node == node
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions s JOIN kv_settings k
+                      ON k.key='execution:'||s.session_id
+                      WHERE s.session_id=?1 AND s.generation=?2 AND s.thread_id=?3
+                      AND json_extract(k.value_json,'$.session')=s.session_id
+                      AND json_extract(k.value_json,'$.generation')=s.generation
+                      AND json_extract(k.value_json,'$.state')='monitoring'
+                      AND json_extract(k.value_json,'$.assignment')=?4
+                      AND json_type(k.value_json,'$.pr')='object')",
+                    params![
+                        worker.session_id,
+                        i64::try_from(worker.generation).ok(),
+                        worker.thread_id,
+                        a.id
+                    ],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                continue;
+            }
             if waiting_for_result(&tx, &a.id)? {
                 a.update(
                     Phase::Waiting,
@@ -661,6 +827,8 @@ mod tests {
         let sid = &session.session_id;
         let bind = |id: &str| {
             let a = Assignment {
+                limits: None,
+                environment: None,
                 id: id.into(),
                 fingerprint: id.into(),
                 requester: Participant {
@@ -684,6 +852,8 @@ mod tests {
                     version: 0,
                     turn: 0,
                     phase: Phase::Preparing,
+                    forwarded_from: None,
+                    choices: vec![],
                     updated_at_ms: now_ms(),
                     summary: String::new(),
                     evidence: vec![],

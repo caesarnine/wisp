@@ -152,6 +152,20 @@ impl Supervisor {
         ))
     }
 
+    pub(super) fn automation_index(&self) -> Result<Value> {
+        Ok(Value::Array(
+            self.store
+                .recent_watches()?
+                .iter()
+                .map(|w| {
+                    json!({"id":w.id, "owner":w.owner.session_id, "state": w.state,
+              "purpose":compact(&w.request.purpose, 150), "wakes":w.wakes,
+              "created":w.created_at_ms, "expires":w.expires_at_ms})
+                })
+                .collect(),
+        ))
+    }
+
     pub(super) fn task_watch_list(&self, thread: &str) -> Result<Value> {
         Ok(Value::Array(
             self.store

@@ -1,6 +1,6 @@
 // Exercise paged Git review over a delayed daemon request. No file
 // contents or patch bodies are fabricated in the browser.
-const { runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
 runLab("large", async ({ tmp, repo, daemon, git, page, shot, write }) => {
   const source =
     Array.from(
@@ -36,6 +36,7 @@ runLab("large", async ({ tmp, repo, daemon, git, page, shot, write }) => {
     [1380, 840],
   ]) {
     const p = await page(host, width, height, width === 390 ? "dark" : "light", { serviceWorkers: "block" });
+    await showTasks(p);
     const calls = [];
     await p.route("**/api/work", async (route) => {
       const { action } = route.request().postDataJSON();

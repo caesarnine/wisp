@@ -57,7 +57,6 @@ function RelatedChanges() {
           <div key={w.id} className="change-group">
             <button
               className="w-work-row"
-              aria-label={"Changes in " + label + " on " + w.host}
               onClick={() => {
                 dismissCheck();
                 setWorkspace(w);
@@ -67,7 +66,9 @@ function RelatedChanges() {
               <span className="flex items-center gap-2">
                 <FileDiff size={15} />
                 <strong className="truncate">
-                  {label} · {w.host}
+                  <span className="sr-only">Changes in </span>
+                  {label} on {w.host}
+                  <span className="sr-only"> · </span>
                 </strong>
                 <ChevronRight size={14} />
               </span>
@@ -424,7 +425,6 @@ export function Changes({ ws }: { ws: Workspace }) {
                         <button
                           type="button"
                           className="change-open"
-                          aria-label={"Review " + file.path}
                           onClick={() => select(file.path)}
                         >
                           {file.conflict ? (
@@ -435,8 +435,10 @@ export function Changes({ ws }: { ws: Workspace }) {
                             <FileDiff size={16} />
                           )}
                           <span>
+                            <span className="sr-only">Review </span>
                             <strong>{file.path}</strong>
                             <small>
+                              <span className="sr-only"> · </span>
                               {value.viewed[file.path] && !viewed && (
                                 <span className="git-warning">Changed since review · </span>
                               )}

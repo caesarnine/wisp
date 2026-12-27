@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -41,45 +41,96 @@ impl Default for CodexDriver {
     }
 }
 
-fn resolve_default_codex_binary() -> String {
-    if let Ok(explicit) = std::env::var("WISP_CODEX_BIN") {
-        if !explicit.trim().is_empty() {
-            return explicit;
-        }
-    }
-    if binary_in_path("codex") && probe_binary_runs("codex") {
-        return "codex".into();
-    }
-    // Check official native standalone installer location (~/.local/bin/codex)
-    let local_bin = home_dir().join(".local/bin/codex");
-    if local_bin.is_file() && probe_binary_runs(&local_bin.display().to_string()) {
-        return local_bin.display().to_string();
-    }
-    // Fall back to macOS bundled Codex CLI binaries if `codex` on PATH is missing or broken
-    // (for example, an npm `@openai/codex` wrapper whose native vendor binary is absent).
-    let bundle_candidates = [
-        "/Applications/Codex.app/Contents/Resources/codex",
-        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
-        "/Applications/ChatGPT.app/Contents/Resources/codex",
-    ];
-    for cand in bundle_candidates {
-        if Path::new(cand).is_file() && probe_binary_runs(cand) {
-            if binary_in_path("codex") {
-                tracing::warn!(
-                    fallback = cand,
-                    "`codex` on PATH failed `--version` check; falling back to bundled Codex CLI"
-                );
-            }
-            return cand.into();
-        }
-    }
-    "codex".into()
+struct CodexBinaries {
+    candidates: Vec<(PathBuf, Option<SystemTime>, u64)>,
+    selected: String,
+    checked: Instant,
 }
 
-fn probe_binary_runs(bin: &str) -> bool {
-    crate::run_probe_cmd(bin, &["--version"], 2500)
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+fn codex_override() -> Option<String> {
+    std::env::var("WISP_CODEX_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn codex_candidates() -> [String; 5] {
+    [
+        "codex".into(),
+        home_dir().join(".local/bin/codex").display().to_string(),
+        "/Applications/Codex.app/Contents/Resources/codex".into(),
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+            .into(),
+        "/Applications/ChatGPT.app/Contents/Resources/codex".into(),
+    ]
+}
+
+fn resolve_default_codex_binary() -> String {
+    if let Some(explicit) = codex_override() {
+        return explicit;
+    }
+    // A desktop installation and a shell installation often share CODEX_HOME.
+    // Pick the newest working CLI for both discovery and execution. An explicit
+    // override above always wins, including a pinned toolchain.
+    let names = codex_candidates();
+    let candidates = names.each_ref().map(String::as_str);
+    // The daemon resolves the CLI for health checks, discovery and every
+    // session start. Avoid spawning all installations again for each call.
+    static CACHE: OnceLock<std::sync::Mutex<Option<CodexBinaries>>> = OnceLock::new();
+    let mut binaries = Vec::new();
+    for path in candidates {
+        let Some(binary) = resolve_binary_path(path) else {
+            continue;
+        };
+        let Ok(meta) = binary.metadata() else {
+            continue;
+        };
+        let signature = (binary, meta.modified().ok(), meta.len());
+        if !binaries.contains(&signature) {
+            binaries.push(signature);
+        }
+    }
+    if binaries.len() < 2 {
+        return candidates
+            .into_iter()
+            .find(|p| binary_in_path(p))
+            .unwrap_or("codex")
+            .to_owned();
+    }
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(guard) = cache.lock()
+        && let Some(found) = guard.as_ref()
+        && found.candidates == binaries
+        && found.checked.elapsed() < Duration::from_secs(60)
+    {
+        return found.selected.clone();
+    }
+    let mut best: Option<(&str, String)> = None;
+    for path in candidates {
+        if !binary_in_path(path) {
+            continue;
+        }
+        let Some(out) = run_probe_cmd(path, &["--version"], 2500).filter(|o| o.status.success())
+        else {
+            continue;
+        };
+        let version = crate::extract_probe_version(&out).unwrap_or_default();
+        if best.as_ref().is_none_or(|(_, current)| {
+            current.is_empty() || crate::is_newer_version(current, &version)
+        }) {
+            best = Some((path, version));
+        }
+    }
+    let selected = best
+        .map(|(p, _)| p.to_owned())
+        .unwrap_or_else(|| "codex".into());
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CodexBinaries {
+            candidates: binaries,
+            selected: selected.clone(),
+            checked: Instant::now(),
+        });
+    }
+    selected
 }
 
 impl CodexDriver {
@@ -115,7 +166,19 @@ impl CodexDriver {
         ) {
             return cat;
         }
-        default_codex_catalog(cfg_model.as_deref(), cfg_effort.as_deref())
+        if cfg_model.is_some() {
+            return default_codex_catalog(cfg_model.as_deref(), cfg_effort.as_deref());
+        }
+        if !self.is_available() {
+            // An unpublished catalog and a missing CLI are different cases.
+            // A cold fork can still retain an explicit model for later.
+            return DriverModelCatalog {
+                permission_modes: codex_permission_modes(),
+                supports_custom_model: true,
+                ..Default::default()
+            };
+        }
+        fallback_openai_catalog()
     }
 }
 
@@ -185,8 +248,7 @@ fn parse_codex_models(
     for (idx, item) in arr.iter().enumerate() {
         let hidden = item.get("hidden").and_then(Value::as_bool).unwrap_or(false)
             || item.get("visibility").and_then(Value::as_str) == Some("hide")
-            || item.get("supported_in_api").and_then(Value::as_bool) == Some(false)
-            || item.get("upgrade").map(|u| !u.is_null()).unwrap_or(false);
+            || item.get("supported_in_api").and_then(Value::as_bool) == Some(false);
         if hidden {
             continue;
         }
@@ -200,6 +262,9 @@ fn parse_codex_models(
         else {
             continue;
         };
+        if ranked.iter().any(|(_, _, row)| row.id == id) {
+            continue;
+        }
         let label = item
             .get("display_name")
             .or_else(|| item.get("displayName"))
@@ -236,14 +301,17 @@ fn parse_codex_models(
                 }
             }
         }
-        let default_effort = item
-            .get("default_reasoning_level")
-            .or_else(|| item.get("defaultReasoningEffort"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .or_else(|| cfg_effort.map(String::from));
+        let supported = |value: &&str| effort_levels.iter().any(|e| e == *value);
+        let default_effort = cfg_effort
+            .filter(supported)
+            .or_else(|| {
+                item.get("default_reasoning_level")
+                    .or_else(|| item.get("defaultReasoningEffort"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(supported)
+            })
+            .map(String::from);
 
         let is_default = item
             .get("is_default")
@@ -272,31 +340,63 @@ fn parse_codex_models(
     ranked.sort_by_key(|(prio, idx, _)| (*prio, *idx));
     let mut models: Vec<ModelOption> = ranked.into_iter().map(|(_, _, m)| m).collect();
 
-    if models.is_empty() {
-        return None;
-    }
+    // A well-formed but empty list is authoritative too. Do not offer
+    // suggestions for an account that returned no visible choices.
     // Config can survive a login/account change. Only honor a configured default
-    // still offered by this account. Older caches have priority but no default flag.
+    // still offered by this account. Priority sorts the menu. It must never
+    // select a paid model on behalf of an older CLI with no default flag.
     let preferred = models
         .iter()
         .position(|m| Some(m.id.as_str()) == cfg_model)
-        .or_else(|| models.iter().position(|m| m.is_default))
-        .unwrap_or(0);
+        .or_else(|| {
+            let mut flags = models.iter().enumerate().filter(|(_, m)| m.is_default);
+            let (index, _) = flags.next()?;
+            flags.next().is_none().then_some(index)
+        });
     for (i, model) in models.iter_mut().enumerate() {
-        model.is_default = i == preferred;
-    }
-    if all_efforts.is_empty() {
-        all_efforts = vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()];
+        model.is_default = Some(i) == preferred;
     }
     Some(DriverModelCatalog {
         models,
         effort_levels: all_efforts,
         permission_modes: codex_permission_modes(),
         supports_custom_model: true,
+        source: "cached",
+        checked_at_ms: None,
     })
 }
 
-fn default_codex_catalog(cfg_model: Option<&str>, cfg_effort: Option<&str>) -> DriverModelCatalog {
+// Only used when there is no host configuration, cache or live list. These
+// suggestions never imply access, override Automatic or invent effort levels.
+fn fallback_openai_catalog() -> DriverModelCatalog {
+    let models = [
+        ("gpt-6.3-astra", "GPT-6.3 Astra"),
+        ("gpt-6.2-sol", "GPT-6.2 Sol"),
+        ("gpt-6.1-terra", "GPT-6.1 Terra"),
+    ]
+    .into_iter()
+    .map(|(id, label)| ModelOption {
+        id: id.into(),
+        label: label.into(),
+        description: Some("Unconfirmed on this machine".into()),
+        effort_levels: Vec::new(),
+        default_effort: None,
+        is_default: false,
+    })
+    .collect();
+    DriverModelCatalog {
+        models,
+        effort_levels: Vec::new(),
+        permission_modes: codex_permission_modes(),
+        supports_custom_model: true,
+        source: "fallback",
+        checked_at_ms: None,
+    }
+}
+
+fn default_codex_catalog(cfg_model: Option<&str>, _cfg_effort: Option<&str>) -> DriverModelCatalog {
+    // Keep the legacy provider-wide hints for older clients. A selection
+    // always checks the specific model's advertised levels.
     let full_efforts = vec![
         "low".to_string(),
         "medium".to_string(),
@@ -310,8 +410,10 @@ fn default_codex_catalog(cfg_model: Option<&str>, cfg_effort: Option<&str>) -> D
             id: id.to_owned(),
             label: id.to_owned(),
             description: Some("Configured in Codex".into()),
-            effort_levels: full_efforts.clone(),
-            default_effort: cfg_effort.map(str::to_owned),
+            // A config file states a preference, not the model's supported
+            // efforts. In particular, private providers may have none.
+            effort_levels: Vec::new(),
+            default_effort: None,
             is_default: true,
         })
         .collect();
@@ -320,6 +422,8 @@ fn default_codex_catalog(cfg_model: Option<&str>, cfg_effort: Option<&str>) -> D
         effort_levels: full_efforts,
         permission_modes: codex_permission_modes(),
         supports_custom_model: true,
+        source: "configured",
+        checked_at_ms: None,
     }
 }
 
@@ -362,6 +466,21 @@ fn map_codex_permission_mode(
             json!({ "type": "readOnly" }),
         )),
         _ => None,
+    }
+}
+
+fn report_codex_model(tx: &mpsc::Sender<DriverEvent>, res: &Value) {
+    if let Some(model) = res["model"].as_str() {
+        let effort = res["reasoningEffort"]
+            .as_str()
+            .or_else(|| res["effort"].as_str());
+        let _ = tx.try_send(DriverEvent::SystemNotice {
+            category: "model".into(),
+            title: Some("Codex reported".into()),
+            body: effort
+                .map(|e| format!("{model} · {e}"))
+                .unwrap_or_else(|| model.into()),
+        });
     }
 }
 
@@ -789,11 +908,32 @@ impl AgentDriver for CodexDriver {
     }
 
     fn is_available(&self) -> bool {
-        binary_in_path(&self.resolved_binary())
+        // The fast catalog refresh runs after turns. Only compare versions
+        // when resolving a concrete process to start or diagnose.
+        if self.binary != "codex" {
+            return binary_in_path(&self.binary);
+        }
+        if let Some(bin) = codex_override() {
+            return binary_in_path(&bin);
+        }
+        codex_candidates().iter().any(|bin| binary_in_path(bin))
     }
 
     fn refresh_catalog(&self) -> Option<DriverModelCatalog> {
         Some(self.build_catalog())
+    }
+
+    async fn discover_catalog(&self) -> Option<DriverModelCatalog> {
+        let home = self.effective_codex_home();
+        let (model, effort, custom) = read_codex_config_defaults(&home.join("config.toml"));
+        if custom {
+            return None;
+        }
+        let mut cmd = Command::new(self.resolved_binary());
+        cmd.args(["app-server", "--listen", "stdio://"])
+            .env("CODEX_HOME", home);
+        let data = crate::catalog::query(cmd, crate::catalog::Request::Codex).await?;
+        parse_codex_models(&data, model.as_deref(), effort.as_deref())
     }
 
     fn diagnose(&self) -> DriverDiagnostic {
@@ -859,12 +999,9 @@ impl AgentDriver for CodexDriver {
                 .map(|m| m.len() > 2)
                 .unwrap_or(false);
 
-        let using_bundle_fallback = path_str.contains("/Applications/");
-        let detail = match (has_auth, using_bundle_fallback) {
-            (true, true) => {
-                "Authenticated (using bundled macOS Codex CLI fallback — PATH `codex` is broken)"
-                    .into()
-            }
+        let bundled = path_str.contains("/Applications/");
+        let detail = match (has_auth, bundled) {
+            (true, true) => "Authenticated · Using the bundled macOS Codex CLI".into(),
             (true, false) => "Authenticated".into(),
             (false, _) => "Installed — sign in with `codex login` or set OPENAI_API_KEY".into(),
         };
@@ -900,6 +1037,7 @@ impl AgentDriver for CodexDriver {
     ) -> Result<(Box<dyn DriverHandle>, mpsc::Receiver<DriverEvent>)> {
         let bin = self.resolved_binary();
         let mut cmd = Command::new(&bin);
+        cmd.envs(&ctx.variables);
         cmd.current_dir(&ctx.workspace_path)
             .args(["app-server", "--listen", "stdio://"])
             .stdin(Stdio::piped())
@@ -1052,33 +1190,51 @@ impl AgentDriver for CodexDriver {
             let home = self.effective_codex_home();
             let (model, effort, custom) = read_codex_config_defaults(&home.join("config.toml"));
             if !custom {
-                let request = handle
-                    .send_rpc_only(
-                        "model/list",
-                        json!({
-                            "limit": 100, "includeHidden": false
-                        }),
-                    )
-                    .await?;
-                let catalog = wait_handshake_response(
-                    &mut reader,
-                    request,
-                    "model/list",
-                    &child,
-                    &stderr_tail,
-                    Duration::from_secs(3),
-                )
-                .await
-                .ok()
-                .and_then(|response| {
-                    parse_codex_models(&response, model.as_deref(), effort.as_deref())
-                })
-                .unwrap_or_else(|| self.build_catalog());
-                *active_model.lock().await = catalog
-                    .models
-                    .into_iter()
-                    .find(|m| m.is_default)
-                    .map(|m| m.id);
+                let list = async {
+                    let mut cursor = Value::Null;
+                    let mut rows = Vec::new();
+                    for _ in 0..20 {
+                        let request = handle
+                            .send_rpc_only(
+                                "model/list",
+                                json!({
+                                    "limit": 100, "includeHidden": false, "cursor": cursor
+                                }),
+                            )
+                            .await
+                            .ok()?;
+                        let result = wait_handshake_response(
+                            &mut reader,
+                            request,
+                            "model/list",
+                            &child,
+                            &stderr_tail,
+                            Duration::from_secs(3),
+                        )
+                        .await
+                        .ok()?;
+                        rows.extend(result["data"].as_array()?.iter().cloned());
+                        cursor = result["nextCursor"].clone();
+                        if cursor.as_str().is_none_or(str::is_empty) {
+                            return parse_codex_models(
+                                &json!({"data":rows}),
+                                model.as_deref(),
+                                effort.as_deref(),
+                            );
+                        }
+                    }
+                    None
+                };
+                // Never replace a full host list with the first page. On
+                // failure, leave Automatic unset and defer to this process.
+                if let Ok(Some(live)) = tokio::time::timeout(Duration::from_secs(3), list).await {
+                    *active_model.lock().await = live
+                        .models
+                        .iter()
+                        .find(|m| m.is_default)
+                        .map(|m| m.id.clone());
+                    let _ = event_tx.send(DriverEvent::ProviderCatalog(live)).await;
+                }
             }
         }
 
@@ -1128,11 +1284,13 @@ impl AgentDriver for CodexDriver {
             )
             .await
             {
-                Ok(res) => res
-                    .pointer("/thread/id")
-                    .and_then(Value::as_str)
-                    .unwrap_or(native_id.as_str())
-                    .to_string(),
+                Ok(res) => {
+                    report_codex_model(&event_tx, &res);
+                    res.pointer("/thread/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(native_id.as_str())
+                        .to_string()
+                }
                 Err(resume_err) => {
                     // If the server is still alive (e.g. stale rollout missing), fall back cleanly to thread/start.
                     let exited = child.lock().await.try_wait().ok().flatten().is_some();
@@ -1156,6 +1314,7 @@ impl AgentDriver for CodexDriver {
                         Duration::from_secs(15),
                     )
                     .await?;
+                    report_codex_model(&event_tx, &res);
                     res.pointer("/thread/id")
                         .and_then(Value::as_str)
                         .map(String::from)
@@ -1177,6 +1336,7 @@ impl AgentDriver for CodexDriver {
                 Duration::from_secs(15),
             )
             .await?;
+            report_codex_model(&event_tx, &res);
             res.pointer("/thread/id")
                 .and_then(Value::as_str)
                 .map(String::from)
@@ -1237,6 +1397,17 @@ impl AgentDriver for CodexDriver {
                                     res.pointer("/thread/id").and_then(Value::as_str)
                                 {
                                     *tid_ref.lock().await = Some(tid.to_string());
+                                }
+                                if let Some(turn) = res.get("turn") {
+                                    // Some app servers report it on the turn, others on the response.
+                                    report_codex_model(
+                                        &tx_out,
+                                        if turn["model"].is_string() {
+                                            turn
+                                        } else {
+                                            &res
+                                        },
+                                    );
                                 }
                                 let _ = waiter.send(Ok(res));
                             }
@@ -1595,6 +1766,20 @@ impl AgentDriver for CodexDriver {
                                         })
                                         .await;
                                 }
+                                "subAgentActivity" => {
+                                    if item.get("agentThreadId").and_then(Value::as_str).is_some() {
+                                        let _ = tx_out
+                                            .send(DriverEvent::ToolCallStarted {
+                                                call_id,
+                                                name: "subAgentActivity".into(),
+                                                input: item.clone(),
+                                                parent_call_id: None,
+                                                tool_kind: Some("subagent".into()),
+                                                raw: Some(val.clone()),
+                                            })
+                                            .await;
+                                    }
+                                }
                                 "collabAgentToolCall" => {
                                     let tool_name = item
                                         .get("tool")
@@ -1603,6 +1788,7 @@ impl AgentDriver for CodexDriver {
                                         .to_string();
                                     let input = json!({
                                         "tool": tool_name,
+                                        "model": item.get("model"),
                                         "prompt": item.get("prompt").cloned().unwrap_or(Value::Null),
                                         "receiverThreadIds": item.get("receiverThreadIds").cloned().unwrap_or(Value::Null),
                                     });
@@ -1749,14 +1935,30 @@ impl AgentDriver for CodexDriver {
                                         })
                                         .await;
                                 }
+                                "subAgentActivity" => {
+                                    if item.get("agentThreadId").and_then(Value::as_str).is_some() {
+                                        let _ = tx_out
+                                            .send(DriverEvent::ToolCallOutput {
+                                                call_id,
+                                                output: item.clone(),
+                                                is_error: item["kind"] == "failed",
+                                                parent_call_id: None,
+                                                raw: Some(val.clone()),
+                                            })
+                                            .await;
+                                    }
+                                }
                                 "collabAgentToolCall" => {
                                     let status =
                                         item.get("status").and_then(Value::as_str).unwrap_or("");
-                                    let output = item
-                                        .get("agentsStates")
-                                        .or_else(|| item.get("result"))
-                                        .cloned()
-                                        .unwrap_or_else(|| item.clone());
+                                    // Keep receiver IDs even when the call starts before
+                                    // its thread exists or the result contains no state yet.
+                                    let output = json!({
+                                        "receiverThreadIds": item.get("receiverThreadIds"),
+                                        "agentsStates": item.get("agentsStates"),
+                                        "result": item.get("result"),
+                                        "status": status,
+                                    });
                                     let _ = tx_out
                                         .send(DriverEvent::ToolCallOutput {
                                             call_id,

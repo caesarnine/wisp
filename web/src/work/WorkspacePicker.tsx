@@ -1,3 +1,4 @@
+import { isReady } from "./model";
 import { deviceState } from "../utils/storage";
 import { useEffect, useState } from "react";
 import {
@@ -21,7 +22,9 @@ import {
   pickDefaultDriver,
 } from "../api";
 import { useStore } from "../store";
+import { LaunchFields, providerName } from "./ModelFields";
 import { useLaunch } from "./Launch";
+import { useCurrentView } from "./useCurrentView";
 import { useWork } from "./context";
 import {
   basename,
@@ -60,9 +63,7 @@ interface Listing {
   launch_path?: string;
 }
 
-export function isReady(d: DriverDescriptor) {
-  return d.health ? d.health === "ready" : d.available;
-}
+export { isReady } from "./model";
 
 export function HostPicker({
   node,
@@ -103,7 +104,7 @@ export function HostPicker({
                   : "";
           return (
             <option key={p.endpoint_id} value={p.endpoint_id} disabled={!!why}>
-              {p.label}
+              {machines.get(p.endpoint_id)?.profile.display_name || p.label}
               {why ? " · " + why : ""}
             </option>
           );
@@ -198,6 +199,7 @@ export function FolderPicker({
   onPick,
   onBack,
   fixedHost,
+  template,
   destination,
   proposal,
   forAgent,
@@ -208,6 +210,7 @@ export function FolderPicker({
   onPick: (choice: Destination) => void;
   onBack: () => void;
   fixedHost?: boolean;
+  template?: boolean;
   destination?: boolean;
   forAgent?: boolean;
   proposal?: Suggestion;
@@ -458,7 +461,7 @@ export function FolderPicker({
                     Create isolated worktree
                   </label>
                 )}
-                {!destination && isolated && !!list.bases?.length && (
+                {!template && !destination && isolated && !!list.bases?.length && (
                   <label>
                     Start from
                     <select
@@ -477,7 +480,7 @@ export function FolderPicker({
                     </select>
                   </label>
                 )}
-                {!destination && isolated && (
+                {!template && !destination && isolated && (
                   <input
                     aria-label="New branch"
                     className="w-input"
@@ -522,18 +525,38 @@ export const emptyChoice: Choice = { driver: "", model: "", effort: "", mode: ""
 
 export function useChoice(node: string, choice: Choice, preferred?: string) {
   const { getPeerDrivers, settings } = useStore();
-  const drivers = getPeerDrivers(node);
-  const ready = drivers.filter(isReady);
+  const { machines } = useWork();
+  const mode = machines.get(node)?.default_permission_mode || settings.default_permission_mode;
+  return resolveChoice(node, choice, getPeerDrivers(node), mode, preferred);
+}
+
+export function resolveChoice(
+  node: string,
+  choice: Choice,
+  drivers: DriverDescriptor[],
+  defaultMode: string,
+  preferred?: string
+) {
   const name = choice.driver || preferred || deviceState.getItem("wisp.driver." + node) || "";
+  // A simulator choice saved before installation must not take priority
+  // over a real agent. A failed sign-in must not send work to a demo.
+  const installed = drivers.some(
+    (d) => d.name !== "mock" && (d.available || d.health === "broken" || d.health === "needs_auth")
+  );
+  const allowDemo = (choice.driver || preferred) === "mock" || (!installed && (!name || name === "mock"));
+  const ready = drivers.filter((d) => isReady(d) && (allowDemo || d.name !== "mock"));
+  const fallback = pickDefaultDriver(ready);
   const agent =
     ready.find((d) => d.name === name) ||
-    (choice.driver ? undefined : ready.find((d) => d.name === pickDefaultDriver(ready)) || ready[0]);
+    (choice.driver ? undefined : ready.find((d) => d.name === fallback) || ready[0]);
   const modes = getPermissionModesFor(agent);
   const mode = modes.includes(choice.mode)
     ? choice.mode
-    : modes.includes(settings.default_permission_mode)
-      ? settings.default_permission_mode
-      : modes[0];
+    : modes.includes(defaultMode)
+      ? defaultMode
+      : modes.includes("auto")
+        ? "auto"
+        : modes[0] || "";
   return { drivers, agent, mode, modes };
 }
 
@@ -548,9 +571,7 @@ export function AgentOptions({
   onChange: (v: Choice) => void;
   preferred?: string;
 }) {
-  const { drivers, agent, mode, modes } = useChoice(node, value, preferred);
-  const effort = getEffortOptionsFor(agent, value.model);
-  const automatic = agent?.models?.find((m) => m.is_default);
+  const { drivers, agent, mode } = useChoice(node, value, preferred);
   return (
     <div className="agent-options">
       <label>
@@ -559,70 +580,29 @@ export function AgentOptions({
           aria-label="Agent"
           className="w-input"
           value={agent?.name || ""}
-          onChange={(e) => onChange({ ...emptyChoice, mode: value.mode, driver: e.target.value })}
+          onChange={(e) => onChange({ ...emptyChoice, driver: e.target.value })}
         >
           {!agent && (
             <option disabled value="">
-              {value.driver ? value.driver + " unavailable" : "None ready"}
+              {value.driver ? providerName(value.driver) + " unavailable" : "Choose an agent"}
             </option>
           )}
           {drivers.map((d) => (
             <option key={d.name} disabled={!isReady(d)} value={d.name}>
-              {d.name === "mock" ? "Mock · simulator" : d.name}
+              {providerName(d.name)}
               {!isReady(d) ? (d.health === "needs_auth" ? " · sign in" : " · setup") : ""}
             </option>
           ))}
         </select>
       </label>
-      <label>
-        Approvals
-        <select
-          aria-label="Approvals"
-          className="w-input"
-          value={mode}
-          onChange={(e) => onChange({ ...value, mode: e.target.value })}
-        >
-          {modes.map((m) => (
-            <option value={m} key={m}>
-              {formatPermissionLabel(m)}
-            </option>
-          ))}
-        </select>
-      </label>
-      {!!agent?.models?.length && (
-        <label>
-          Model
-          <select
-            aria-label="Model"
-            className="w-input"
-            value={value.model}
-            onChange={(e) => onChange({ ...value, model: e.target.value, effort: "" })}
-          >
-            <option value="">Automatic{automatic && " · " + formatModelDisplay(agent, automatic.id)}</option>
-            {agent.models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {formatModelDisplay(agent, m.id)}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
-      {!!effort.levels.length && (
-        <label>
-          Effort
-          <select
-            aria-label="Effort"
-            className="w-input"
-            value={value.effort}
-            onChange={(e) => onChange({ ...value, effort: e.target.value })}
-          >
-            <option value="">Default</option>
-            {effort.levels.map((l) => (
-              <option key={l}>{l}</option>
-            ))}
-          </select>
-        </label>
-      )}
+      <LaunchFields
+        key={node + "." + agent?.name}
+        agent={agent}
+        node={node}
+        value={value}
+        mode={mode}
+        onChange={onChange}
+      />
     </div>
   );
 }
@@ -639,15 +619,20 @@ export function Attach({
   const { current, open, projects, refresh, readOnly, machines } = useWork();
   const request = useLaunch("agent." + current?.id);
   const { activeSession, transport, spawnSession, showToast, closeWorkbench, peers } = useStore();
+  const view = useCurrentView([current?.id, activeSession?.session_id, activeSession?.generation].join(":"));
   const [to, choose] = useState<Destination | undefined>(
     () => existing && { node: existing.node, path: existing.path, isolated: false }
   );
-  const [choice, change] = useState<Choice>({ ...emptyChoice, mode: "ask" });
+  const [choice, change] = useState<Choice>(emptyChoice);
   const [title, name] = useState("");
   const [text, instruct] = useState(reference ? "@" + reference + " " : "");
   const [busy, setBusy] = useState(false);
   const [error, fail] = useState("");
   const [shared, allow] = useState(false);
+  useEffect(() => {
+    allow(false);
+    change(emptyChoice);
+  }, [to?.node, to?.path]);
   const project = projects.find((p) => current && inCollection(current.task, p));
   const { agent, mode } = useChoice(to?.node ?? activeSession?.owner_node ?? "", choice, project?.driver);
   if (!current || !activeSession) return null;
@@ -671,8 +656,23 @@ export function Attach({
     existing?.agents.length ||
     group.workspaces.find((w) => w.node === to.node && w.path === to.path)?.agents.length;
   const label = existing ? workspaceName(existing, group.workspaces) : basename(to.path);
-  const run = async (withAgent: boolean) => {
-    if (busy || readOnly(to.node) || !host || (!withAgent && !canAttach)) return;
+  const canShare =
+    to.node === activeSession.owner_node &&
+    (to.isolated || to.path !== activeSession.workspace_path) &&
+    canShareFolders(host, activeSession.driver) &&
+    !host?.executions?.[activeSession.session_id];
+  const hasInstructions = !!(title.trim() || text.trim());
+  const run = async (action: "worker" | "attach" | "access") => {
+    const withAgent = action === "worker";
+    if (
+      busy ||
+      readOnly(to.node) ||
+      !host ||
+      (withAgent && !agent) ||
+      (action === "access" && !canShare) ||
+      (!withAgent && (!canAttach || hasInstructions))
+    )
+      return;
     setBusy(true);
     fail("");
     try {
@@ -705,9 +705,9 @@ export function Attach({
           isolate_worktree: to.isolated,
           branch: to.branch,
         });
-        closeWorkbench();
+        if (view.current) closeWorkbench();
       } else {
-        await transport.work<Checkout>(to.node, {
+        const attached = await transport.work<Checkout>(to.node, {
           op: "attach",
           thread_id: group.id,
           path: to.path,
@@ -715,10 +715,18 @@ export function Attach({
           branch: to.branch,
           base: to.base,
         });
+        if (action === "access") {
+          // Attaching and authorizing are deliberately separate. Keep the
+          // existing grant until the operator reviews the actual checkout.
+          await refresh(to.node);
+          if (view.current)
+            open({ kind: "agent-folders", id: activeSession.session_id, suggested: attached.id });
+          return;
+        }
         showToast(label + " attached");
       }
       await refresh(to.node);
-      open(null);
+      if (view.current) open(null);
     } catch (err) {
       fail((err as Error).message);
     } finally {
@@ -730,7 +738,7 @@ export function Attach({
       className="w-work-body"
       onSubmit={(e) => {
         e.preventDefault();
-        void run(true);
+        void run("worker");
       }}
     >
       <div>
@@ -742,16 +750,56 @@ export function Attach({
         {to.isolated && (
           <p className="task-sub break-all">
             {to.branch || "New branch"} from{" "}
-            {to.base ? baseName(to.base) + " · " + to.base.revision.slice(0, 8) : "current commit"} · local changes
-            stay behind
+            {to.base ? baseName(to.base) + " · " + to.base.revision.slice(0, 8) : "current commit"} · local
+            changes stay behind
           </p>
         )}
         {!existing && (
-          <button type="button" className="w-btn w-btn-ghost" data-navigate-back onClick={() => choose(undefined)}>
+          <button
+            type="button"
+            className="w-btn w-btn-ghost"
+            data-navigate-back
+            onClick={() => choose(undefined)}
+          >
             Choose another folder
           </button>
         )}
       </div>
+      {!existing && canAttach && (
+        <section className="space-y-2">
+          <h3 className="w-work-heading">Use this folder</h3>
+          <div className="inline-decision">
+            <button
+              type="button"
+              className="w-btn"
+              disabled={busy || hasInstructions}
+              onClick={() => run("attach")}
+            >
+              Attach only
+            </button>
+            {canShare && (
+              <button
+                type="button"
+                className="w-btn"
+                disabled={busy || hasInstructions}
+                onClick={() => run("access")}
+              >
+                Attach &amp; review access
+              </button>
+            )}
+          </div>
+          <p className="task-sub">
+            {hasInstructions
+              ? "Clear the worker name and instructions to attach without starting an agent."
+              : canShare
+                ? "Attach only for browsing, or review which folders " +
+                  (group.names?.[activeSession.session_id] || activeSession.title || activeSession.driver) +
+                  " can edit. Access requires confirmation."
+                : "Attach only adds the folder for browsing. No agent receives access."}
+          </p>
+          <h3 className="w-work-heading">Start a worker</h3>
+        </section>
+      )}
       {!!taken && !to.isolated && (
         <label className="w-work-check">
           <input type="checkbox" checked={shared} onChange={(e) => allow(e.target.checked)} />
@@ -770,6 +818,7 @@ export function Attach({
       <label>
         Instructions
         <textarea
+          aria-label="Instructions"
           className="w-input"
           rows={3}
           value={text}
@@ -786,11 +835,6 @@ export function Attach({
       <AgentOptions node={to.node} value={choice} onChange={change} preferred={project?.driver} />
       {error && <p role="alert">{error}</p>}
       <div className="dialog-actions">
-        {!existing && canAttach && (
-          <button type="button" className="w-btn" disabled={busy} onClick={() => run(false)}>
-            Attach only
-          </button>
-        )}
         <button
           className="w-btn w-btn-primary"
           disabled={
@@ -804,21 +848,42 @@ export function Attach({
   );
 }
 
-export function AgentFolders({ agent, group }: { agent: SessionSummary; group: Group }) {
+export function AgentFolders({
+  agent,
+  group,
+  suggested,
+}: {
+  agent: SessionSummary;
+  group: Group;
+  suggested?: string;
+}) {
   const { machines, refresh, open, readOnly } = useWork();
   const { transport, showToast } = useStore();
   const node = agent.owner_node;
   const machine = machines.get(node);
   const [prior] = useState(() => machine?.agent_workspaces?.[agent.session_id]);
-  const [selected, choose] = useState(() => new Set(prior?.checkout_ids));
+  const [selected, choose] = useState(() => {
+    const ids = new Set(prior?.checkout_ids);
+    if (suggested) ids.add(suggested);
+    return ids;
+  });
+  const execution = machine?.executions?.[agent.session_id];
+  const pinned = execution && (execution.share_writes ? execution.checkouts.slice(1) : []);
+  const view = useCurrentView(agent.session_id + ":" + agent.generation);
   const [accepted, allow] = useState(false);
   const [busy, working] = useState(false);
   const [error, fail] = useState("");
   const locked = readOnly(node) || !canShareFolders(machine, agent.driver);
   const active = agent.state === "running" || !!agent.pending_approvals;
-  const available = group.workspaces.filter((w) => w.node === node && w.path !== agent.workspace_path);
+  const available = group.workspaces.filter(
+    (w) =>
+      w.node === node &&
+      w.path !== agent.workspace_path &&
+      (!pinned || pinned.includes(w.id) || prior?.checkout_ids.includes(w.id))
+  );
+  const missing = [...selected].filter((id) => !available.some((w) => w.id === id));
   const save = async () => {
-    if (locked || busy || active) return;
+    if (locked || busy || active || missing.length || (selected.size && !accepted)) return;
     working(true);
     fail("");
     try {
@@ -832,7 +897,7 @@ export function AgentFolders({ agent, group }: { agent: SessionSummary; group: G
       });
       await refresh(node);
       showToast("Workspace choices saved for " + job(agent, group));
-      open(null);
+      if (view.current) open(null);
     } catch (err) {
       fail((err as Error).message);
       await refresh(node);
@@ -844,14 +909,24 @@ export function AgentFolders({ agent, group }: { agent: SessionSummary; group: G
     <div className="w-work-body">
       <div>
         <strong>
-          {job(agent, group)} · {agent.driver} on {agent.owner_name}
+          {group.names?.[agent.session_id] || agent.title || agent.driver} · {agent.driver} on{" "}
+          {agent.owner_name}
         </strong>
         <p className="task-sub">Primary folder · {agent.workspace_path}</p>
       </div>
-      <p>
-        Choose folders for this agent’s next turn. It will reconnect with the same history and approval mode. Use a
-        linked agent for a different host.
-      </p>
+      {suggested ? (
+        <p role="status">
+          Workspace attached. Save to grant access on the next turn. Close to keep current permissions.
+        </p>
+      ) : (
+        <p>Choose folders for the next turn. The agent keeps its history and approval mode.</p>
+      )}
+      {pinned && (
+        <p className="task-sub">
+          This environment sets the allowed agent folders. Removing a required folder pauses new turns until
+          you restore access or start a new conversation.
+        </p>
+      )}
       {available.map((w) => {
         const others = w.agents.filter((s) => s.session_id !== agent.session_id).map((s) => job(s, group));
         return (
@@ -871,28 +946,26 @@ export function AgentFolders({ agent, group }: { agent: SessionSummary; group: G
             />
             <span>
               {workspaceName(w, available)} · {w.isolated ? "Isolated worktree" : "Shared folder"}
-              <span className="task-sub">{w.path}</span>
-              {others.length > 0 && <span className="task-sub">Also used by {others.join(", ")}</span>}
+              <span className="task-sub block">{w.path}</span>
+              {others.length > 0 && <span className="task-sub block">Also used by {others.join(", ")}</span>}
             </span>
           </label>
         );
       })}
-      {[...selected]
-        .filter((id) => !available.some((w) => w.id === id))
-        .map((id) => (
-          <button
-            key={id}
-            className="w-btn"
-            onClick={() => {
-              const next = new Set(selected);
-              next.delete(id);
-              choose(next);
-              allow(false);
-            }}
-          >
-            Remove missing folder · {id.slice(-6)}
-          </button>
-        ))}
+      {missing.map((id) => (
+        <button
+          key={id}
+          className="w-btn"
+          onClick={() => {
+            const next = new Set(selected);
+            next.delete(id);
+            choose(next);
+            allow(false);
+          }}
+        >
+          Remove missing folder · {id.slice(-6)}
+        </button>
+      ))}
       {selected.size > 0 && (
         <label className="w-work-check">
           <input type="checkbox" checked={accepted} onChange={(e) => allow(e.target.checked)} />
@@ -900,14 +973,15 @@ export function AgentFolders({ agent, group }: { agent: SessionSummary; group: G
         </label>
       )}
       <p className="task-sub">
-        Removing a folder stops Wisp from including it on future launches. The CLI’s own permissions still apply.
+        Removing a folder stops Wisp from including it on future launches. The CLI’s own permissions still
+        apply.
       </p>
       {active && <p role="status">Finish this turn and pending decisions before changing access.</p>}
       {error && <p role="alert">{error}</p>}
       <div className="dialog-actions">
         <button
           className="w-btn w-btn-primary"
-          disabled={locked || active || busy || (selected.size > 0 && !accepted)}
+          disabled={locked || active || busy || !!missing.length || (selected.size > 0 && !accepted)}
           onClick={save}
         >
           {busy ? "Saving…" : "Save workspaces"}

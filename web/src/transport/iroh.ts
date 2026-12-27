@@ -874,7 +874,13 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
 
   async forkSession(
     sessionId: string,
-    body: { title?: string | null; override_driver?: string | null; model?: string | null }
+    body: {
+      title?: string | null;
+      override_driver?: string | null;
+      model?: string | null;
+      effort?: string | null;
+      permission_mode?: string | null;
+    }
   ): Promise<SessionSummary> {
     const node = this.resolveNodeForSession(sessionId);
     const resp = await this.rpc(node, {
@@ -882,6 +888,8 @@ class IrohWasmTransport implements WispTransport, IrohTransportExtras {
       source_session_id: sessionId,
       title: body.title ?? null,
       override_driver: body.override_driver ?? null,
+      effort: body.effort ?? null,
+      permission_mode: body.permission_mode ?? null,
       model: body.model ?? null,
     });
     if (!resp.session) throw new Error("Fork returned empty session");

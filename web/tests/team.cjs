@@ -1,6 +1,18 @@
 // Real daemons and stdio bridges, with deterministic provider CLIs.
 // No API credentials or external repositories are required.
-const { runLab, activate, assert, until, field, button, noOverflow, fs, join, delay } = require("./lab.cjs");
+const {
+  showTasks,
+  runLab,
+  activate,
+  assert,
+  until,
+  field,
+  button,
+  noOverflow,
+  fs,
+  join,
+  delay,
+} = require("./lab.cjs");
 const { startDirect, pairPhone } = require("./direct-server.cjs");
 
 async function audit(page, name) {
@@ -102,19 +114,28 @@ runLab("team", async (lab) => {
     const phone = direct
       ? await pairPhone(lab, home, labHost, direct.url)
       : await page(home, 360, 740, "light", { serviceWorkers: "block" });
+    await showTasks(phone);
     const task = (p) => p.locator(".task-link").filter({ hasText: title }).first();
     const fold = (p, text) => p.locator(".team-fold > summary").filter({ hasText: text }).first();
     // Each gallery view starts from a fresh client of the same test host.
     // Take both themes without rewriting the page or the underlying records.
-    async function capture(name, title, mobile, interact) {
+    async function capture(name, taskTitle, mobile, interact) {
       if (!gallery) return;
       for (const theme of ["light", "dark"]) {
         const p = await page(home, mobile ? 390 : 1440, mobile ? 844 : 912, theme, {
           deviceScaleFactor: mobile ? 2 : 1.5,
           serviceWorkers: "block",
         });
+        await showTasks(p);
         const use = (target) => (mobile ? target.tap() : target.click());
-        await use(p.locator(".task-link").filter({ hasText: title }).first());
+        const lead = p.locator(".project-line .lead-link").filter({ hasText: "Kei" });
+        await lead.waitFor();
+        if (taskTitle === title) await use(lead);
+        else {
+          const expand = button(p, "Expand Web conversations");
+          if (await expand.count()) await use(expand);
+          await use(p.locator(".task-link").filter({ hasText: taskTitle }).first());
+        }
         const reset = await interact(p, use);
         await p.evaluate(() => document.fonts.ready);
         await p.mouse.move(0, 0);
@@ -180,7 +201,7 @@ runLab("team", async (lab) => {
     await audit(phone, "notes narrow");
     await shot(phone, "notes-narrow");
     const desktop = await page(home, 1320, 860, "dark");
-    await activate(task(desktop));
+    await activate(desktop.locator(".project-line .lead-link").filter({ hasText: "Kei" }));
     await activate(button(desktop, "Open worker").last());
     await activate(button(desktop, "Open requester").first());
     await button(desktop, "Open worker").first().waitFor();
@@ -192,8 +213,9 @@ runLab("team", async (lab) => {
     await shot(desktop, "assignment-desktop");
     for (const mobile of [false, true]) {
       await capture("memory", title, mobile, async (p, use) => {
-        await use(button(p, "Overview").first());
-        await use(fold(p, "Shared notes"));
+        if (mobile) await use(button(p, "Manager overview"));
+        await use(button(p, "Knowledge"));
+        await field(p.getByRole("dialog", { name: "Knowledge" }), "Notes for").selectOption("task");
         await use(button(p, "2 revisions"));
         await p.locator(".team-note").getByText("Escape should restore focus to the menu trigger.").waitFor();
         await p
@@ -372,6 +394,8 @@ runLab("team", async (lab) => {
       task: { title: other.title, project: "Web", project_id: "web" },
     });
     const second = await page(home, 375, 812);
+    await showTasks(second);
+    await button(second, "Expand Web conversations").tap();
     await second.locator(".task-link").filter({ hasText: other.title }).first().tap();
     const ask = field(second, "Message agent");
     await ask.fill("@Kei");
@@ -554,7 +578,10 @@ runLab("team", async (lab) => {
       await use(button(p, "Overview").first());
       await use(fold(p, "Follow-ups"));
       // The saved follow-up arrives before the checkout resolves its run IDs.
-      await p.locator(".team-follow-ups article .w-muted").filter({ hasText: /Build ·|Test ·/ }).waitFor();
+      await p
+        .locator(".team-follow-ups article .w-muted")
+        .filter({ hasText: /Build ·|Test ·/ })
+        .waitFor();
       await p.locator(".checkout-row").getByText("Passed", { exact: true }).nth(1).waitFor();
       await p.locator(".team-follow-ups").evaluate((el) => el.scrollIntoView({ block: "center" }));
     });

@@ -10,6 +10,9 @@ pub struct Task {
     /// Legacy assignments have a name only. Renaming a collection does not
     /// require migrating sessions or editing their workspace grants.
     pub project_id: Option<String>,
+    /// The catalog owner stays fixed when work runs on another machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_node: Option<String>,
     pub objective: String,
     pub summary: String,
     pub decisions: String,
@@ -69,6 +72,9 @@ pub struct Observation {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MachineProfile {
+    /// Human labels only. Routing and permissions always use the endpoint ID.
+    pub display_name: String,
+    pub group: String,
     pub description: String,
     pub capabilities: Vec<String>,
     pub notes: Vec<Observation>,
@@ -151,6 +157,18 @@ pub struct Draft {
     pub viewed: std::collections::BTreeMap<String, String>,
 }
 
+/// A random nonce makes the destination receipt recoverable from any client
+/// with access to this draft, even when those clients have different actor IDs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerChoice {
+    pub nonce: String,
+    pub driver: String,
+    pub model: String,
+    pub effort: String,
+    pub mode: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DraftAddress {
@@ -165,6 +183,8 @@ pub enum DraftAddress {
     },
     Spawn {
         node: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker: Option<WorkerChoice>,
     },
 }
 
@@ -423,6 +443,12 @@ pub struct LaunchFolder {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LaunchPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<crate::environments::EnvironmentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<crate::team::ManagerStart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<crate::team::LeadSelection>,
     pub title: String,
     pub driver: String,
     pub model: Option<String>,
@@ -433,6 +459,9 @@ pub struct LaunchPlan {
     #[serde(default)]
     pub project: String,
     pub project_id: Option<String>,
+    /// The catalog owner stays fixed when work runs on another machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_node: Option<String>,
     #[serde(default)]
     pub folders: Vec<LaunchFolder>,
     #[serde(default)]
@@ -446,6 +475,9 @@ impl LaunchPlan {
     pub fn allowed(&self, access: &PeerAccess) -> bool {
         access.spawn
             && access.prompt
+            && ((self.lead.is_none() && self.manager.is_none())
+                || access.workspace && access.manage)
+            && (self.environment.is_none() || access.workspace && access.manage)
             && (self.folders.is_empty() || access.workspace)
             && (!self.share_writes || access.manage)
     }
@@ -495,6 +527,15 @@ pub enum DiscussionOp {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkOp {
+    Environments {
+        command: crate::environments::EnvironmentOp,
+    },
+    Execution {
+        session_id: String,
+        generation: u64,
+        expected: u64,
+        action: crate::environments::ExecutionAction,
+    },
     Team {
         session_id: String,
         generation: u64,
@@ -540,6 +581,40 @@ pub enum WorkOp {
     Launch {
         request_id: String,
         plan: Option<Box<LaunchPlan>>,
+    },
+    /// Version 14. A separate operation makes older hosts reject the entire
+    /// request instead of silently ignoring setup or handoff requirements.
+    LaunchConfigured {
+        request_id: String,
+        plan: Option<Box<LaunchPlan>>,
+    },
+    /// A linked scratch worker. Requests share a draft-scoped receipt.
+    LaunchWorker {
+        request_id: String,
+        plan: Option<Box<LaunchPlan>>,
+    },
+    ProjectNotes {
+        project_id: String,
+        operation: Box<crate::team::RecordOp>,
+    },
+    Assignments {
+        after: Option<String>,
+    },
+    /// An acknowledgement is pinned to one failure occurrence. It never
+    /// retries an operation or changes the underlying machine result.
+    Acknowledge {
+        session_id: String,
+        checkout_id: Option<String>,
+        key: String,
+        expected: u64,
+        acknowledged: bool,
+    },
+    Decision {
+        assignment_id: String,
+        version: u64,
+        expected: u64,
+        #[serde(flatten)]
+        action: DecisionAction,
     },
     Handoff {
         command: HandoffOp,
@@ -656,6 +731,12 @@ pub enum WorkOp {
 
 impl WorkOp {
     pub fn mutates(&self) -> bool {
+        if let Self::Environments { command } = self {
+            return command.mutates();
+        }
+        if let Self::ProjectNotes { operation, .. } = self {
+            return operation.mutates();
+        }
         if let Self::Team { command, .. } = self {
             return command.mutates();
         }
@@ -682,11 +763,20 @@ impl WorkOp {
                     ..
                 }
                 | Self::RunStatus { .. }
+                | Self::Assignments { .. }
                 | Self::Overview
                 | Self::Artifacts { .. }
                 | Self::Receipt { .. }
         )
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum DecisionAction {
+    Resolve,
+    Reopen,
+    Reply { text: String },
 }
 
 /// Local policy can only narrow a paired role. Commands require explicit opt-in.
@@ -726,7 +816,19 @@ impl PeerAccess {
         match req {
             Agent { action } => action.allowed(self),
             Work { action } => match action {
+                WorkOp::Environments { command } => command.allowed(self),
+                WorkOp::Execution { action, .. } => action.allowed(self),
                 WorkOp::Team { command, .. } => command.allowed(self),
+                WorkOp::Assignments { .. } => self.workspace,
+                WorkOp::ProjectNotes { operation, .. } => {
+                    self.workspace && (!operation.mutates() || self.prompt)
+                }
+                WorkOp::Acknowledge { .. } => self.workspace && self.manage,
+                WorkOp::Decision { action, .. } => {
+                    self.workspace
+                        && self.manage
+                        && (!matches!(action, DecisionAction::Reply { .. }) || self.prompt)
+                }
                 WorkOp::Discussion {
                     command: DiscussionOp::List { .. },
                     ..
@@ -741,7 +843,9 @@ impl PeerAccess {
                     self.prompt
                         && (self.workspace || !message.as_ref().is_some_and(|m| m.attach_workspace))
                 }
-                WorkOp::Launch { plan, .. } => {
+                WorkOp::Launch { plan, .. }
+                | WorkOp::LaunchWorker { plan, .. }
+                | WorkOp::LaunchConfigured { plan, .. } => {
                     self.spawn && self.prompt && plan.as_ref().is_none_or(|plan| plan.allowed(self))
                 }
                 WorkOp::AgentWorkspaces { .. } => {

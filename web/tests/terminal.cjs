@@ -1,5 +1,5 @@
 // Real /bin/sh over a loopback daemon and an authorized second Iroh host.
-const { runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
 runLab("terminal", async ({ tmp, repo, daemon, pair, page, shot }) => {
   const dir = repo(join(tmp, "builder/service"));
   const host = await daemon("studio"),
@@ -20,6 +20,7 @@ runLab("terminal", async ({ tmp, repo, daemon, pair, page, shot }) => {
     await p.keyboard.press("Enter");
   };
   const phone = await page(host, 375, 812, "dark");
+  await showTasks(phone);
   // Retain test references to real browser sockets so we can drop just the
   // view. The host never receives a stop or an extra command.
   await phone.addInitScript(() => {

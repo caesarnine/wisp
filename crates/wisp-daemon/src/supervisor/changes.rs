@@ -40,6 +40,7 @@ impl Supervisor {
             let number = pr["number"].as_u64().unwrap_or_default();
             issues.push(json!({
                 "checkout_id":id, "id":format!("{id}:pr:{number}"), "source":"ci",
+                "occurrence":blake3::hash(&serde_json::to_vec(&(&pr["head"],failure))?).to_hex().to_string(),
                 "at":pr["at_ms"], "title":format!("PR #{number} · {name} failed"),
             }));
         }
@@ -47,6 +48,25 @@ impl Supervisor {
     }
 
     pub(super) async fn git(self: &Arc<Self>, id: &str, command: GitOp) -> Result<Value> {
+        self.guarded_git(id, command, None).await
+    }
+
+    pub(super) fn stored_pull(&self, id: &str, url: &str) -> Result<Value> {
+        self.store
+            .work_value::<Delivery>(&format!("delivery:{id}"))?
+            .unwrap_or_default()
+            .pulls
+            .into_iter()
+            .find(|pr| pr["url"] == url)
+            .context("Could not confirm the linked pull request.")
+    }
+
+    pub(super) async fn guarded_git(
+        self: &Arc<Self>,
+        id: &str,
+        command: GitOp,
+        run: Option<super::environments::Execution>,
+    ) -> Result<Value> {
         let checkout = self.checkout(id)?;
         let key = format!("delivery:{id}");
         let path = PathBuf::from(checkout.path);
@@ -104,7 +124,9 @@ impl Supervisor {
                 stamp,
                 change,
             } => {
-                if !is_safe_id(&request_id) {
+                if !is_safe_id(&request_id)
+                    || (run.is_none() && request_id.starts_with("publication_"))
+                {
                     bail!("Invalid Git action ID");
                 }
                 let sup = Arc::clone(self);
@@ -143,12 +165,16 @@ impl Supervisor {
                         Ok(())
                     })?;
                     if !fresh {
+                        if run.is_some() {
+                            bail!("Publication receipt already exists. Check the previous action before continuing.");
+                        }
                         return Ok(delivery
                             .outcomes
                             .into_iter()
                             .find(|r| r["id"] == request_id)
                             .context("Missing action receipt")?);
                     }
+                    if let Some(run)=run {sup.check_execution(&run)?;}
                     let actual =
                         tokio::task::spawn_blocking(move || changes::apply(&path, &stamp, change))
                             .await?;

@@ -54,6 +54,7 @@ export interface Pull {
 export type Check = {
   id: string;
   request_id: string;
+  execution?: string | null;
   name: string;
   command: string;
   status: string;

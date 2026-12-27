@@ -9,11 +9,41 @@ impl Supervisor {
         actor: &str,
         id: &str,
         plan: Option<Box<LaunchPlan>>,
+        worker: bool,
     ) -> Result<Value> {
         if !is_safe_id(id) {
             bail!("Invalid launch ID");
         }
-        let key = format!("launch:{actor}:{id}");
+        let key = if worker {
+            // Multiple operators can share a source draft. The random ID and
+            // revision identify one immutable request. Always check *this*
+            // caller's rights, including when only looking up the outcome.
+            let access = self.access(actor)?;
+            if !access.spawn || !access.prompt || id.len() < 32 {
+                bail!(
+                    "Starting and checking a worker requires a draft ID, spawn and prompt access."
+                );
+            }
+            if let Some(p) = plan.as_ref()
+                && (p.parent_session_id.is_none()
+                    || p.thread_id.is_none()
+                    || p.lead.is_some()
+                    || p.manager.is_some()
+                    || p.environment.is_some()
+                    || !p.folders.is_empty()
+                    || !p.attachments.is_empty()
+                    || p.share_writes
+                    || p.prompt.trim().is_empty()
+                    || p.project_id.is_some()
+                    || p.project_node.is_some()
+                    || !p.project.is_empty())
+            {
+                bail!("Choose a parent conversation and send text to a new scratch worker.");
+            }
+            format!("worker-launch:{id}")
+        } else {
+            format!("launch:{actor}:{id}")
+        };
         let lock = self.session_wake_lock(&key).await;
         let Some(plan) = plan else {
             let mut receipt = self
@@ -77,12 +107,13 @@ impl Supervisor {
         key: &str,
         id: &str,
         actor: &str,
-        plan: LaunchPlan,
+        mut plan: LaunchPlan,
         receipt: &mut Value,
     ) -> Result<()> {
         if !plan.allowed(&self.access(actor)?) {
             bail!("Check agent, prompt and workspace access on this machine.");
         }
+        let environment = self.apply_environment(actor, &mut plan).await?;
         if plan.thread_id.is_some() != plan.parent_session_id.is_some()
             || plan
                 .thread_id
@@ -97,12 +128,42 @@ impl Supervisor {
             || plan.title.len() > 1024
             || plan.project.len() > 1024
             || plan.project_id.as_ref().is_some_and(|id| !is_safe_id(id))
+            || plan
+                .project_node
+                .as_ref()
+                .is_some_and(|id| !is_safe_id(id) || plan.project_id.is_none())
         {
             bail!("Choose a short title and an existing project or leave it unfiled.");
         }
+        if let Some(lead) = &plan.lead {
+            if !root
+                || plan
+                    .project_node
+                    .as_ref()
+                    .is_some_and(|n| n != &self.node_id)
+                || plan.project_id.is_some() != !plan.project.is_empty()
+            {
+                bail!("Create a lead on the machine that owns the project.");
+            }
+            if let Some(id) = &plan.project_id
+                && !plan.manager.as_ref().is_some_and(|m| m.create_project)
+            {
+                self.project_key(id)?;
+            }
+            let d = self.directory()?;
+            if d.revision != lead.expected {
+                bail!("The lead changed. Refresh the project.");
+            }
+            if !matches!((&lead.identity_id,&lead.profile),
+                    (Some(id),None) if d.people.contains_key(id))
+                && !matches!((&lead.identity_id,&lead.profile),(None,Some(p)) if !p.name.trim().is_empty() && p.name.len()<=100)
+            {
+                bail!("Select a valid identity or give the lead a short name.");
+            }
+        }
         if plan.prompt.len() > 256 * 1024
             || plan.attachments.len() > 12
-            || (root && plan.prompt.trim().is_empty())
+            || (root && plan.prompt.trim().is_empty() && plan.lead.is_none())
         {
             bail!("Describe the task in up to 256 KiB with up to 12 attachments.");
         }
@@ -117,6 +178,9 @@ impl Supervisor {
         {
             bail!("This agent needs one primary and at least one supported additional folder.");
         }
+        let appointment = self.prepare_manager(&plan)?;
+        let mut policy = appointment.as_ref().map(|m| m.policy()).unwrap_or_default();
+        policy.environment = plan.environment;
         let mut folders = plan.folders.into_iter();
         let first = folders.next();
         let workspace = WorkspaceSpec {
@@ -136,7 +200,7 @@ impl Supervisor {
                 plan.permission_mode,
                 workspace,
                 None,
-                SessionPolicy::default(),
+                policy,
                 None,
                 first.as_ref().is_some_and(|f| f.isolated),
                 first.as_ref().and_then(|f| f.branch.clone()),
@@ -154,10 +218,15 @@ impl Supervisor {
         if root {
             let mut task = Task {
                 title: plan.title,
+                project_node: if plan.project.trim().is_empty() {
+                    None
+                } else {
+                    plan.project_node
+                },
                 project_id: if plan.project.trim().is_empty() {
                     None
                 } else {
-                    plan.project_id
+                    plan.project_id.clone()
                 },
                 project: plan.project.trim().into(),
                 objective: plan.prompt.chars().take(6500).collect(),
@@ -173,14 +242,26 @@ impl Supervisor {
                     .take(task.objective.chars().count() / 2)
                     .collect();
             }
-            self.store
-                .edit_work(&format!("task:{}", row.thread_id), |record: &mut Task| {
-                    if record.revision != 0 {
-                        bail!("Task notes were edited before launch. Check the brief.")
-                    };
-                    *record = task;
-                    Ok(())
-                })?;
+            if let Some(manager) = &appointment {
+                manager
+                    .publish(self, &row, task)
+                    .context("Conversation created. Manager not changed. Review the directory.")?;
+            } else {
+                self.store
+                    .edit_work(&format!("task:{}", row.thread_id), |record: &mut Task| {
+                        if record.revision != 0 {
+                            bail!("Task notes were edited before launch. Check the brief.")
+                        };
+                        *record = task;
+                        Ok(())
+                    })?;
+            }
+        }
+        if let Some(lead) = plan.lead
+            && appointment.is_none()
+        {
+            self.appoint(&row, plan.project_id.as_deref(), lead, None)
+                .context("Conversation created. Lead not changed. Review the project directory.")?;
         }
         let send = !plan.prompt.trim().is_empty() || !plan.attachments.is_empty();
         if send {
@@ -217,8 +298,11 @@ impl Supervisor {
             );
         }
         if plan.share_writes {
-            self.set_agent_workspaces(sid, row.generation, 0, additional, true)
+            self.set_agent_workspaces(sid, row.generation, 0, additional.clone(), true)
                 .await?;
+        }
+        if let Some(env) = environment {
+            self.configure_session(actor, &row, env, additional).await?;
         }
         if send {
             let queue = self
@@ -241,6 +325,7 @@ impl Supervisor {
                 .flatten()
                 .find(|r| r["id"] == id)
             {
+                receipt["prompt_status"] = r["status"].clone();
                 if r["status"] != "accepted" {
                     bail!(
                         "{}",
@@ -249,6 +334,8 @@ impl Supervisor {
                             .unwrap_or("Check the first prompt in the conversation.")
                     );
                 }
+            } else {
+                bail!("First prompt unconfirmed. Check the conversation before sending anything.");
             }
         }
         Ok(())

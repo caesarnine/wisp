@@ -1,7 +1,7 @@
 // Search a long pre-existing history without a live model. Only the synthetic
 // source events are seeded. Let the real host build and page its own index.
 const { DatabaseSync } = require("node:sqlite");
-const { runLab, activate, assert, button, field, join, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, activate, assert, button, field, join, noOverflow } = require("./lab.cjs");
 
 runLab("archive", async ({ daemon, page, shot }) => {
   const host = await daemon("archive");
@@ -92,6 +92,7 @@ runLab("archive", async ({ daemon, page, shot }) => {
   const restarted = await daemon("archive");
   for (const width of [320, 1366]) {
     const p = await page(restarted, width, width === 320 ? 668 : 860, width === 320 ? "light" : "dark");
+    await showTasks(p);
     const choose = (loc) => (width < 400 ? loc.tap() : activate(loc));
     await field(p, "Search tasks").fill(phrase);
     await choose(button(p, "Search messages"));

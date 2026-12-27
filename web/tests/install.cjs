@@ -1,7 +1,7 @@
 // Installability, worker navigation and offline recovery on real Chromium.
 // This tests the notification routing with a synthetic service worker
 // message. It never enables OS notifications or changes device settings.
-const { runLab, assert, button, field, freePort, until, noOverflow, delay } = require("./lab.cjs");
+const { showTasks, runLab, assert, button, field, freePort, until, noOverflow, delay } = require("./lab.cjs");
 runLab("install", async ({ daemon, page, shot }) => {
   const port = await freePort();
   let host = await daemon("studio", { port });
@@ -15,6 +15,7 @@ runLab("install", async ({ daemon, page, shot }) => {
   });
   await until(async () => (await host.call("sessions")).some((row) => row.pending_approvals === 1));
   const p = await page(host, 375, 812, "dark", { persistent: true });
+  await showTasks(p);
   await p.locator(".task-link").first().tap();
   await p.waitForURL(new RegExp(s.session_id));
   await field(p, "Message agent").fill("Keep me after sleep.");

@@ -1,5 +1,5 @@
 const { createServer } = require("node:http");
-const { runLab, assert, until, button, field, noOverflow, join } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow, join } = require("./lab.cjs");
 runLab("preview", async ({ tmp, repo, daemon, pair, page, shot, children }) => {
   const server = createServer((req, res) => {
     res.writeHead(200, { "content-type": "text/html", "set-cookie": "shouldNotReachTheDaemon=1" });
@@ -17,6 +17,7 @@ runLab("preview", async ({ tmp, repo, daemon, pair, page, shot, children }) => {
     const session = await worker.create({ title: "Test pricing page", workspace: { path: dir } });
     await until(async () => (await host.call("sessions")).find((s) => s.session_id === session.session_id));
     const p = await page(host, 390, 844, "light");
+    await showTasks(p);
     await p.locator(".task-link").first().tap();
     await button(p, "Overview").first().tap();
     const tab = (name) => button(p.locator("[aria-label=Workbench]"), name);

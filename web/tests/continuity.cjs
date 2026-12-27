@@ -1,4 +1,4 @@
-const { runLab, assert, until, button, field, noOverflow, delay } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow, delay } = require("./lab.cjs");
 
 runLab("continuity", async ({ daemon, pair, page, shot }) => {
   const main = await daemon("studio");
@@ -6,6 +6,7 @@ runLab("continuity", async ({ daemon, pair, page, shot }) => {
   await pair(main, worker);
   const s = await worker.create({ title: "Estimate monthly costs", workspace: { path: "" } });
   const p = await page(main, 320, 708, "light", { serviceWorkers: "block" });
+  await showTasks(p);
   const d = await page(worker, 1220, 760, "dark");
   const work = (action) => worker.work({ session_id: s.session_id, ...action });
   const remote = () => work({ op: "draft", scope: "agent", id: s.session_id });
@@ -95,8 +96,8 @@ runLab("continuity", async ({ daemon, pair, page, shot }) => {
   await shot(p, "queued");
   await d.reload();
   await d.getByText("After the answer", { exact: true }).first().waitFor();
-  await d.locator("[data-attention=blocked]").first().click();
-  await d.locator("dialog .w-work-row").first().click();
+  await button(d, "Inbox").click();
+  await button(d, "Review request").first().click();
   await d.locator("dialog").getByText("Debug", { exact: true }).first().click();
   await shot(d, "question");
   await d
@@ -178,6 +179,7 @@ runLab("continuity", async ({ daemon, pair, page, shot }) => {
 
   // The same race with content from another device is a genuine conflict.
   await d.reload();
+  await enter(d);
   await saved(d, "");
   await compose(d).fill("Desktop has notes");
   await until(async () => (await remote()).text === "Desktop has notes");

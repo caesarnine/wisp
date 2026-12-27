@@ -349,17 +349,21 @@ impl SupervisorRpc {
                         mode,
                         source,
                         attachments,
-                    } => Ok(RpcResponse::Event {
-                        event: sup
-                            .send_prompt_with_attachments(
-                                &session_id,
-                                text,
-                                mode,
-                                source,
-                                attachments,
-                            )
-                            .await?,
-                    }),
+                    } => {
+                        let _guard = sup.session_wake_lock(&session_id).await.lock_owned().await;
+                        Ok(RpcResponse::Event {
+                            event: sup
+                                .send_as_locked(
+                                    &session_id,
+                                    text,
+                                    mode,
+                                    &remote_id,
+                                    source,
+                                    attachments,
+                                )
+                                .await?,
+                        })
+                    }
                     RpcRequest::CompactSession {
                         session_id,
                         instructions,

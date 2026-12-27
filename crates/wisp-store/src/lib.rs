@@ -321,6 +321,48 @@ impl Store {
         Ok(v.map(|s| serde_json::from_str(&s)).transpose()?)
     }
 
+    /// Change a task and its directory entry as a single transaction. If
+    /// either revision is stale, neither change becomes visible.
+    pub fn edit_work_with_task<T, F>(&self, key: &str, thread: &str, edit: F) -> Result<T>
+    where
+        T: Default + serde::Serialize + serde::de::DeserializeOwned,
+        F: FnOnce(&mut T, &mut wisp_proto::work::Task) -> Result<()>,
+    {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = Self::edit_work_tx(&tx, key, |value| {
+            Self::edit_work_tx(&tx, &format!("task:{thread}"), |task| edit(value, task))?;
+            Ok(())
+        })?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// Publish a Manager's project, identity, default conversation and
+    /// initial brief together. A stale edit leaves all three records alone.
+    pub fn edit_manager<F>(&self, thread: &str, edit: F) -> Result<()>
+    where
+        F: FnOnce(
+            &mut wisp_proto::team::Directory,
+            &mut wisp_proto::work::Projects,
+            &mut wisp_proto::work::Task,
+        ) -> Result<()>,
+    {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::edit_work_tx(&tx, "agent_directory", |directory| {
+            Self::edit_work_tx(&tx, "project_catalog", |projects| {
+                Self::edit_work_tx(&tx, &format!("task:{thread}"), |task| {
+                    edit(directory, projects, task)
+                })?;
+                Ok(())
+            })?;
+            Ok(())
+        })?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn edit_work<T, F>(&self, key: &str, edit: F) -> Result<T>
     where
         T: Default + serde::Serialize + serde::de::DeserializeOwned,
@@ -328,6 +370,16 @@ impl Store {
     {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = Self::edit_work_tx(&tx, key, edit)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    fn edit_work_tx<T, F>(tx: &rusqlite::Transaction<'_>, key: &str, edit: F) -> Result<T>
+    where
+        T: Default + serde::Serialize + serde::de::DeserializeOwned,
+        F: FnOnce(&mut T) -> Result<()>,
+    {
         let prev: Option<String> = tx
             .query_row(
                 "SELECT value_json FROM kv_settings WHERE key=?1",
@@ -344,7 +396,6 @@ impl Store {
             "INSERT OR REPLACE INTO kv_settings(key,value_json) VALUES(?1,?2)",
             params![key, serde_json::to_string(&value)?],
         )?;
-        tx.commit()?;
         Ok(value)
     }
 

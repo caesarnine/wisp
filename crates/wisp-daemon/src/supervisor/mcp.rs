@@ -9,6 +9,7 @@ impl Supervisor {
     }
 
     pub(crate) async fn cleanup_mcp_session(&self, session_id: &str) {
+        self.restart_after_turn.lock().await.remove(session_id);
         self.mcp_tokens.lock().await.remove(session_id);
         if is_safe_id(session_id) {
             let cfg_path = self.data_dir.join("mcp").join(format!("{session_id}.json"));
@@ -158,6 +159,28 @@ impl Supervisor {
             bail!("Session moved or handoff in progress.");
         }
 
+        let access = caller.policy.coordination();
+        let allowed = match tool_name {
+            "wisp_send"
+            | "wisp_reply"
+            | "wisp_review"
+            | "wisp_post"
+            | "wisp_remember"
+            | "wisp_suggest_workspace"
+            | "wisp_share_artifact"
+            | "wisp_update_knowledge" => access.message,
+            "wisp_delegate" if args["target_session"].is_null() && args["target"].is_null() => {
+                access.spawn
+            }
+            "wisp_delegate" => access.assign,
+            "wisp_spawn" | "wisp_run" => access.spawn,
+            "wisp_steer" | "wisp_stop" | "wisp_withdraw" => access.control,
+            _ => true,
+        };
+        if !allowed {
+            bail!("This conversation's Wisp permissions do not allow {tool_name}.");
+        }
+
         match tool_name {
             "wisp_resolve" => self.resolve_address(&caller, &args).await,
             "wisp_watch" => {
@@ -205,7 +228,7 @@ impl Supervisor {
             "wisp_read" | "wisp_post" | "wisp_remember" | "wisp_follow" => {
                 self.agent_records(&caller, tool_name, args).await
             }
-            "wisp_search" | "wisp_agents" | "wisp_history" | "wisp_context" => {
+            "wisp_briefing" | "wisp_search" | "wisp_agents" | "wisp_history" | "wisp_context" => {
                 self.discover(&caller, tool_name, &args).await
             }
             "wisp_status" if !args["msg_id"].is_null() => {
@@ -346,6 +369,10 @@ impl Supervisor {
                         )
                         .await;
                 }
+                let limits = self.store.delegation_limits(session_id)?;
+                if !limits.permits(&target.owner_node) || limits.environments.is_some() {
+                    bail!("Use an allowed environment to run this Manager’s checks.");
+                }
                 let argv = serde_json::from_value(args["argv"].clone())?;
                 self.work_on(
                     &target.owner_node,
@@ -357,6 +384,11 @@ impl Supervisor {
                 .await
             }
             "wisp_spawn" => {
+                if self.store.delegation_limits(session_id)?
+                    != wisp_proto::team::DelegationLimits::default()
+                {
+                    bail!("Use wisp_delegate to reserve the Manager’s limited worker capacity.")
+                }
                 if self.store.active_assignment(session_id)?.is_some() {
                     bail!("Use wisp_delegate within your assignment's available slots.")
                 }
@@ -402,6 +434,12 @@ impl Supervisor {
                 // Spawned children inherit safe policy (reduced spawn permission by default).
                 let mut child_policy = caller.policy.clone();
                 child_policy.can_spawn = false;
+                // New ordinary children only see their own task. They never
+                // inherit a coordinator's explicit cross-project read grant.
+                child_policy.coordination = Some(wisp_proto::Coordination {
+                    read_projects: false,
+                    ..access
+                });
                 let msg_id = new_message_id();
                 child_policy.opening_message =
                     prompt.filter(|_| child_policy.replies_only).map(|text| {
@@ -614,7 +652,7 @@ impl Supervisor {
                     used_turns,
                     max_thread_turns: caller.policy.max_thread_turns,
                     max_hops: caller.policy.max_hops,
-                    can_spawn: caller.policy.can_spawn
+                    can_spawn: caller.policy.may_start_workers()
                         && self.store.active_assignment(session_id)?.is_none(),
                 };
                 let mut response = serde_json::to_value(&status)?;

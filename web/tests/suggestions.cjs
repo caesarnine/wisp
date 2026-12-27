@@ -1,10 +1,11 @@
-const { runLab, assert, until, button, field, join, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, join, noOverflow } = require("./lab.cjs");
 const { setupAgent } = require("./agent.cjs");
 runLab("suggestions", async (lab) => {
   const { daemon, repo, page, shot } = lab;
   const host = await daemon("studio", { env: setupAgent(lab) });
   const src = repo(join(host.home, "shared-sdk"));
   const phone = await page(host, 320, 660, "dark");
+  await showTasks(phone);
   const tap = (name) => button(phone, name).first().tap();
   await tap("New task");
   await field(phone, "Objective").fill("Suggest the SDK");

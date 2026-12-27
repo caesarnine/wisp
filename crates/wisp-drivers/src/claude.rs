@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use wisp_proto::{
     ApprovalDecision, CompactionPhase, DeltaChannel, DriverHealth, HarnessCommand,
     InteractivePromptKind, InteractiveQuestion, InteractiveQuestionOption, ModelOption, PlanItem,
@@ -77,111 +77,124 @@ impl ClaudeCodeDriver {
     }
 
     fn build_catalog(&self) -> DriverModelCatalog {
-        let mut efforts = vec![
-            "low".to_string(),
-            "medium".to_string(),
-            "high".to_string(),
-            "max".to_string(),
-        ];
+        self.catalog(None)
+    }
 
-        // Inspect ~/.claude/settings.json for any user-configured default model or effortLevel
-        let settings_path = self.effective_config_dir().join("settings.json");
-        let settings_json: Option<Value> = std::fs::read_to_string(&settings_path)
+    fn catalog(&self, rows: Option<&[Value]>) -> DriverModelCatalog {
+        let settings: Value = std::fs::read(self.effective_config_dir().join("settings.json"))
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok());
-        let configured_model = settings_json
-            .as_ref()
-            .and_then(|v| v.get("model"))
-            .and_then(Value::as_str)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let configured = settings["model"]
+            .as_str()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let configured_effort = settings_json
-            .as_ref()
-            .and_then(|v| v.get("effortLevel"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        if let Some(ref ce) = configured_effort {
-            if !efforts.iter().any(|e| e == ce) {
-                efforts.push(ce.clone());
+            .filter(|s| !s.is_empty());
+        let effort = settings["effortLevel"].as_str().map(str::trim);
+        let allowed = settings["availableModels"].as_array();
+        let permitted = |id: &str| {
+            allowed.is_none_or(|items| {
+                items.iter().any(|item| {
+                    let Some(alias) = item.as_str() else {
+                        return false;
+                    };
+                    alias == id
+                        || (matches!(alias, "opus" | "sonnet" | "haiku" | "fable")
+                            && id.starts_with(&format!("claude-{alias}-")))
+                })
+            })
+        };
+        let mut models = Vec::<ModelOption>::new();
+        let mut default_levels = Vec::<String>::new();
+        let mut add =
+            |id: &str, label: String, description: Option<String>, levels: Vec<String>| {
+                if id.is_empty() || !permitted(id) || models.iter().any(|m| m.id == id) {
+                    return;
+                }
+                let default_effort = effort
+                    .filter(|e| levels.iter().any(|l| l == e))
+                    .map(str::to_owned);
+                models.push(ModelOption {
+                    id: id.to_owned(),
+                    label,
+                    description,
+                    effort_levels: levels,
+                    default_effort,
+                    is_default: configured == Some(id),
+                });
+            };
+        if let Some(rows) = rows {
+            for row in rows {
+                let Some(id) = row["value"].as_str().map(str::trim) else {
+                    continue;
+                };
+                let levels = if row["supportsEffort"] == false {
+                    Vec::new()
+                } else {
+                    row["supportedEffortLevels"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                };
+                if id == "default" {
+                    default_levels = levels;
+                    continue;
+                }
+                let name = row["displayName"].as_str().unwrap_or(id);
+                let label = if matches!(name, "Opus" | "Sonnet" | "Haiku" | "Fable") {
+                    format!("Claude {name}")
+                } else {
+                    name.to_owned()
+                };
+                add(
+                    id,
+                    label,
+                    row["description"].as_str().map(str::to_owned),
+                    levels,
+                );
             }
-        }
-
-        let haiku_efforts = vec!["low".to_string(), "medium".to_string(), "high".to_string()];
-        let mut models = vec![
-            ModelOption {
-                id: "sonnet".into(),
-                label: "Claude Sonnet".into(),
-                description: Some("Balanced everyday coding".into()),
-                effort_levels: efforts.clone(),
-                default_effort: configured_effort.clone().or_else(|| Some("medium".into())),
-                is_default: configured_model.as_deref() == Some("sonnet"),
-            },
-            ModelOption {
-                id: "opus".into(),
-                label: "Claude Opus".into(),
-                description: Some("Deep reasoning & complex refactors".into()),
-                effort_levels: efforts.clone(),
-                default_effort: configured_effort.clone().or_else(|| Some("high".into())),
-                is_default: configured_model.as_deref() == Some("opus"),
-            },
-            ModelOption {
-                id: "haiku".into(),
-                label: "Claude Haiku".into(),
-                description: Some("Fast & lightweight tasks".into()),
-                effort_levels: haiku_efforts,
-                default_effort: Some("low".into()),
-                is_default: configured_model.as_deref() == Some("haiku"),
-            },
-            ModelOption {
-                id: "sonnet[1m]".into(),
-                label: "Claude Sonnet (1M)".into(),
-                description: Some("Extended 1M context window".into()),
-                effort_levels: efforts.clone(),
-                default_effort: configured_effort.clone().or_else(|| Some("medium".into())),
-                is_default: configured_model.as_deref() == Some("sonnet[1m]"),
-            },
-            ModelOption {
-                id: "opus[1m]".into(),
-                label: "Claude Opus (1M)".into(),
-                description: Some("Opus with 1M context window".into()),
-                effort_levels: efforts.clone(),
-                default_effort: configured_effort.clone().or_else(|| Some("high".into())),
-                is_default: configured_model.as_deref() == Some("opus[1m]"),
-            },
-            ModelOption {
-                id: "opusplan".into(),
-                label: "Opus Plan → Sonnet".into(),
-                description: Some("Opus for planning, Sonnet for coding".into()),
-                effort_levels: efforts.clone(),
-                default_effort: configured_effort.clone().or_else(|| Some("high".into())),
-                is_default: configured_model.as_deref() == Some("opusplan"),
-            },
-        ];
-
-        if let Some(cm) = configured_model {
-            if !models.iter().any(|m| m.id == cm) {
-                models.insert(
-                    0,
-                    ModelOption {
-                        id: cm.clone(),
-                        label: cm,
-                        description: Some("Configured in Claude settings".into()),
-                        effort_levels: efforts.clone(),
-                        default_effort: configured_effort,
-                        is_default: true,
-                    },
+        } else {
+            // Stable aliases follow the provider's current model versions. Avoid
+            // presenting context-window and planning shortcuts as other models.
+            default_levels = ["low", "medium", "high", "xhigh", "max"]
+                .map(String::from)
+                .to_vec();
+            for (id, label) in [
+                ("opus", "Claude Opus"),
+                ("sonnet", "Claude Sonnet"),
+                ("fable", "Claude Fable"),
+                ("haiku", "Claude Haiku"),
+            ] {
+                add(id, label.into(), None, Vec::new());
+            }
+            for value in allowed.into_iter().flatten().filter_map(Value::as_str) {
+                add(
+                    value,
+                    value.into(),
+                    Some("Allowed by Claude settings".into()),
+                    Vec::new(),
                 );
             }
         }
-
+        if rows.is_none()
+            && let Some(id) = configured.filter(|id| *id != "default")
+        {
+            add(
+                id,
+                id.into(),
+                Some("Configured in Claude settings".into()),
+                Vec::new(),
+            );
+        }
         DriverModelCatalog {
             models,
-            effort_levels: efforts,
+            effort_levels: default_levels,
             permission_modes: claude_permission_modes(),
-            supports_custom_model: true,
+            supports_custom_model: allowed.is_none(),
+            source: if rows.is_some() { "cli" } else { "fallback" },
+            checked_at_ms: None,
         }
     }
 }
@@ -217,7 +230,10 @@ struct PendingClaudePermission {
     permission_suggestions: Option<Vec<Value>>,
 }
 
+type ModelReplies = Arc<Mutex<HashMap<String, (String, oneshot::Sender<Result<()>>)>>>;
+
 struct ClaudeHandle {
+    model_replies: ModelReplies,
     stdin: Arc<Mutex<ChildStdin>>,
     child: Arc<Mutex<Child>>,
     pending_permissions: Arc<Mutex<HashMap<String, PendingClaudePermission>>>,
@@ -410,89 +426,44 @@ impl DriverHandle for ClaudeHandle {
         effort: Option<&str>,
         permission_mode: Option<&str>,
     ) -> Result<bool> {
-        let new_model = model.map(String::from);
-        let new_effort = effort.map(String::from);
-        let new_perm = permission_mode.map(String::from);
-
-        let model_changed = {
-            let mut m = self.active_model.lock().await;
-            let changed = *m != new_model;
-            *m = new_model.clone();
-            changed
-        };
-        let effort_changed = {
-            let mut e = self.active_effort.lock().await;
-            let changed = *e != new_effort;
-            *e = new_effort;
-            changed
-        };
-        let (perm_changed, prev_perm) = {
-            let mut p = self.active_permission_mode.lock().await;
-            let prev = p.clone();
-            let changed = *p != new_perm;
-            *p = new_perm.clone();
-            (changed, prev)
-        };
-
-        if !model_changed && !effort_changed && !perm_changed {
+        // A new --effort or --permission-mode must apply at startup. Never
+        // mutate the old process while changing multiple settings together.
+        if self.active_effort.lock().await.as_deref() != effort
+            || self.active_permission_mode.lock().await.as_deref() != permission_mode
+        {
+            return Ok(false);
+        }
+        let mut active = self.active_model.lock().await;
+        if active.as_deref() == model {
             return Ok(true);
         }
-
-        if model_changed {
-            let frame = json!({
-                "type": "control_request",
-                "request_id": format!("mdl_{}", ulid::Ulid::new()),
-                "request": {
-                    "subtype": "set_model",
-                    "model": new_model,
-                }
-            });
-            let mut line = serde_json::to_string(&frame)?;
-            line.push('\n');
+        let Some(model) = model else {
+            return Ok(false);
+        };
+        let id = format!("mdl_{}", ulid::Ulid::new());
+        let frame = json!({
+            "type":"control_request", "request_id": id,
+            "request":{"subtype":"set_model","model":model}
+        });
+        let (sender, reply) = oneshot::channel();
+        self.model_replies
+            .lock()
+            .await
+            .insert(id.clone(), (model.to_owned(), sender));
+        let response = tokio::time::timeout(Duration::from_secs(3), async {
             let mut stdin = self.stdin.lock().await;
-            stdin
-                .write_all(line.as_bytes())
-                .await
-                .context("writing set_model control_request to claude stdin")?;
+            stdin.write_all(format!("{frame}\n").as_bytes()).await?;
             stdin.flush().await?;
-        }
-
-        let mut perm_needs_recycle = false;
-        if perm_changed {
-            let was_bypass = prev_perm
-                .as_deref()
-                .map(|m| map_claude_permission_mode(m).1)
-                .unwrap_or(false);
-            let now_bypass = new_perm
-                .as_deref()
-                .map(|m| map_claude_permission_mode(m).1)
-                .unwrap_or(false);
-            if was_bypass || now_bypass {
-                perm_needs_recycle = true;
-            } else if let Some(ref pm) = new_perm {
-                let (mapped, _) = map_claude_permission_mode(pm);
-                let frame = json!({
-                    "type": "control_request",
-                    "request_id": format!("prm_{}", ulid::Ulid::new()),
-                    "request": {
-                        "subtype": "set_permission_mode",
-                        "mode": mapped,
-                    }
-                });
-                let mut line = serde_json::to_string(&frame)?;
-                line.push('\n');
-                let mut stdin = self.stdin.lock().await;
-                stdin
-                    .write_all(line.as_bytes())
-                    .await
-                    .context("writing set_permission_mode control_request to claude stdin")?;
-                stdin.flush().await?;
-            } else {
-                perm_needs_recycle = true;
-            }
-        }
-
-        Ok(!(effort_changed || perm_needs_recycle))
+            drop(stdin);
+            reply.await.context("Claude closed during model change")?
+        })
+        .await;
+        self.model_replies.lock().await.remove(&id);
+        response.context(
+            "Claude did not confirm the model change. The previous model is still selected.",
+        )??;
+        *active = Some(model.into());
+        Ok(true)
     }
 
     async fn compact(&self, instructions: Option<&str>) -> Result<()> {
@@ -554,6 +525,31 @@ impl AgentDriver for ClaudeCodeDriver {
 
     fn refresh_catalog(&self) -> Option<DriverModelCatalog> {
         Some(self.build_catalog())
+    }
+
+    async fn discover_catalog(&self) -> Option<DriverModelCatalog> {
+        // Safe mode retains account and model policies, without project hooks,
+        // third-party tools, installed plugins, or extra MCP servers at startup.
+        let mut cmd = Command::new(self.resolved_binary());
+        cmd.args([
+            "--safe-mode",
+            "--setting-sources",
+            "user",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ])
+        .env("CLAUDE_CONFIG_DIR", self.effective_config_dir())
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("DISABLE_AUTOUPDATER", "1");
+        let rows = crate::catalog::query(cmd, crate::catalog::Request::Claude).await?;
+        let rows = rows.as_array()?;
+        Some(self.catalog(Some(rows)))
     }
 
     fn diagnose(&self) -> DriverDiagnostic {
@@ -687,6 +683,7 @@ impl AgentDriver for ClaudeCodeDriver {
     ) -> Result<(Box<dyn DriverHandle>, mpsc::Receiver<DriverEvent>)> {
         let bin = self.resolved_binary();
         let mut cmd = Command::new(&bin);
+        cmd.envs(&ctx.variables);
         cmd.current_dir(&ctx.workspace_path)
             .args([
                 "-p",
@@ -801,6 +798,8 @@ impl AgentDriver for ClaudeCodeDriver {
         let tx_out = event_tx.clone();
         let child_out = Arc::clone(&child);
         let perms_out = Arc::clone(&pending_permissions);
+        let model_replies: ModelReplies = Default::default();
+        let replies_out = Arc::clone(&model_replies);
         let tail_out = Arc::clone(&stderr_tail);
         let emitted_out = Arc::clone(&emitted_error);
         let compact_flag_out = Arc::clone(&pending_manual_compact);
@@ -817,6 +816,40 @@ impl AgentDriver for ClaudeCodeDriver {
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
+                if val["type"] == "control_response"
+                    && let Some(id) = val.pointer("/response/request_id").and_then(Value::as_str)
+                    && let Some((requested, waiter)) = replies_out.lock().await.remove(id)
+                {
+                    let result = if val["response"]["subtype"] == "success" {
+                        Ok(())
+                    } else {
+                        Err(anyhow!(
+                            "Claude rejected the model change: {}",
+                            val["response"]["error"]
+                                .as_str()
+                                .unwrap_or("model unavailable")
+                        ))
+                    };
+                    let accepted = result.is_ok();
+                    if waiter.send(result).is_ok() && accepted {
+                        let reported = val
+                            .pointer("/response/response/model")
+                            .and_then(Value::as_str);
+                        let _ = tx_out.try_send(DriverEvent::SystemNotice {
+                            category: "model".into(),
+                            title: Some(
+                                if reported.is_some() {
+                                    "Claude reported"
+                                } else {
+                                    "Claude accepted"
+                                }
+                                .into(),
+                            ),
+                            body: reported.unwrap_or(&requested).into(),
+                        });
+                    }
+                    continue;
+                }
                 parse_claude_frame(
                     &val,
                     &mut state,
@@ -864,6 +897,7 @@ impl AgentDriver for ClaudeCodeDriver {
 
         Ok((
             Box::new(ClaudeHandle {
+                model_replies,
                 stdin: Arc::new(Mutex::new(stdin)),
                 child,
                 pending_permissions,
@@ -993,6 +1027,13 @@ async fn parse_claude_frame(
             match subtype {
                 "init" => {
                     if let Some(model) = val.get("model").and_then(Value::as_str) {
+                        let _ = tx
+                            .send(DriverEvent::SystemNotice {
+                                category: "model".into(),
+                                title: Some("Claude reported".into()),
+                                body: model.into(),
+                            })
+                            .await;
                         if state.known_context_window.is_none() {
                             state.known_context_window = Some(infer_claude_context_window(model));
                         }

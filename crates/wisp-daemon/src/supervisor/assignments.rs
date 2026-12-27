@@ -30,6 +30,12 @@ fn update(a: &Assignment, phase: Phase, summary: &str) -> Report {
 fn validate(a: &Assignment) -> Result<()> {
     if !a.id.starts_with("asn_")
         || !is_safe_id(&a.id)
+        || a.limits.as_ref().is_some_and(|l| {
+            !l.valid()
+                || !l.permits(&a.destination)
+                || (l.depth == 0 && a.slots > 0)
+                || l.workers <= a.slots
+        })
         || a.worker.is_some()
         || !is_safe_id(&a.requester.session_id)
         || !is_safe_id(&a.requester.thread_id)
@@ -47,6 +53,8 @@ fn validate(a: &Assignment) -> Result<()> {
         || a.report.phase != Phase::Preparing
         || a.report.version != 0
         || a.report.turn != 0
+        || a.report.forwarded_from.is_some()
+        || !a.report.choices.is_empty()
         || !a.report.evidence.is_empty()
         || !a.report.summary.is_empty()
     {
@@ -61,11 +69,73 @@ impl Supervisor {
         caller: &wisp_store::SessionRow,
         args: &Value,
     ) -> Result<Value> {
+        self.delegate_impl(caller, args, None).await
+    }
+
+    pub(super) fn direct_receipt(
+        &self,
+        sid: &str,
+        request: &wisp_proto::team::Direction,
+    ) -> Result<Value> {
+        if !is_safe_id(&request.request_id) {
+            bail!("Invalid request ID.");
+        }
+        let id = format!("asn_{}", digest((sid, &request.request_id))?);
+        let Some(job) = self.store.assignment(&id)? else {
+            return Ok(Value::Null);
+        };
+        if job.fingerprint != digest(("operator", request))? {
+            bail!(
+                "This draft was already assigned with different instructions. Review the requester’s work."
+            );
+        }
+        Ok(public(&job))
+    }
+
+    pub(super) async fn direct(
+        self: &Arc<Self>,
+        caller: &wisp_store::SessionRow,
+        request: wisp_proto::team::Direction,
+    ) -> Result<Value> {
+        if !is_safe_id(&request.node)
+            || request.session.is_some() != request.generation.is_some()
+            || (request.session.is_none()
+                && (request.driver.is_none() == request.environment.is_none()
+                    || request.address.is_some()))
+            || (request.environment.is_some()
+                && (request.session.is_some()
+                    || request.model.is_some()
+                    || request.permission_mode.is_some()
+                    || request.effort.is_some()))
+            || (request.session.is_some()
+                && (request.effort.is_some() || request.permission_mode.is_some()))
+        {
+            bail!("Review the agent and its machine before assigning work.");
+        }
+        let args = json!({
+            "request_id":request.request_id,"role":request.role,"objective":request.objective,
+            "acceptance":request.acceptance,"slots":request.slots,"driver":request.driver,
+            "model":request.model,"checkout_id":request.checkout_id,"environment":request.environment,
+            "target_session":request.session,
+            "node":request.session.is_none().then_some(&request.node)
+        });
+        self.delegate_impl(caller, &args, Some(&request)).await
+    }
+
+    async fn delegate_impl(
+        self: &Arc<Self>,
+        caller: &wisp_store::SessionRow,
+        args: &Value,
+        operator: Option<&wisp_proto::team::Direction>,
+    ) -> Result<Value> {
         let source = self.tag_local(caller.summary.clone());
         let sid = &source.session_id;
         let request = identifier(args, "request_id")?;
         let id = format!("asn_{}", digest((sid, request))?);
-        let fingerprint = digest(args)?;
+        let fingerprint = match operator {
+            Some(form) => digest(("operator", form))?,
+            None => digest(args)?,
+        };
         if let Some(a) = self.store.assignment(&id)? {
             if a.fingerprint != fingerprint {
                 bail!("request_id already used for different work")
@@ -73,6 +143,11 @@ impl Supervisor {
             return Ok(public(&a));
         }
         let parent = self.store.active_assignment(sid)?;
+        if operator.is_some_and(|form| form.parent_id.as_ref() != parent.as_ref().map(|a| &a.id)) {
+            bail!(
+                "The requester's active assignment changed. Review its current delegation allowance."
+            );
+        }
         if parent.is_none() && !caller.policy.can_spawn {
             bail!("This session cannot delegate.")
         }
@@ -95,6 +170,8 @@ impl Supervisor {
         {
             if [
                 "driver",
+                "environment",
+                "effort",
                 "checkout_id",
                 "identity_id",
                 "model",
@@ -122,9 +199,14 @@ impl Supervisor {
                         .into_iter()
                         .find(|s| s.session_id == session)
                         .context("Unknown target. Check wisp_agents.")?,
-                    None,
+                    operator.and_then(|form| form.address.clone()),
                 )
             };
+            if operator.is_some_and(|form| {
+                form.generation != Some(target.generation) || target.owner_node != form.node
+            }) {
+                bail!("The recipient moved. Review the agent before assigning.");
+            }
             let session = target.session_id.as_str();
             if session == sid || ancestors.iter().any(|id| id == session) {
                 bail!("Choose a different agent outside this delegation chain.")
@@ -135,6 +217,45 @@ impl Supervisor {
                     session: session.into(),
                     generation: target.generation,
                     address,
+                },
+            )
+        } else if !args["environment"].is_null() {
+            if [
+                "driver",
+                "model",
+                "effort",
+                "checkout_id",
+                "attach_workspace",
+                "new_task",
+                "identity_id",
+                "required_capabilities",
+                "permission_mode",
+            ]
+            .iter()
+            .any(|k| !args[k].is_null())
+            {
+                bail!("Use the environment's saved launch configuration without overrides.");
+            }
+            let reference: wisp_proto::environments::EnvironmentRef =
+                serde_json::from_value(args["environment"].clone())?;
+            if !is_safe_id(&reference.id) || reference.revision == 0 {
+                bail!("Select a saved environment revision.");
+            }
+            let node = required(args, "node", 256)?;
+            let host = self
+                .resolve_peer_query(node)
+                .await?
+                .map(|p| p.endpoint_id)
+                .unwrap_or_else(|| self.node_id.clone());
+            (
+                host,
+                WorkerSpec::Environment {
+                    environment: reference,
+                    operator: operator.is_some(),
+                    coordination: caller.policy.coordination,
+                    replies_only: caller.policy.replies_only,
+                    max_hops: caller.policy.max_hops,
+                    max_thread_turns: caller.policy.max_thread_turns,
                 },
             )
         } else {
@@ -166,6 +287,17 @@ impl Supervisor {
                 WorkerSpec::Start {
                     driver,
                     model: serde_json::from_value(args["model"].clone())?,
+                    effort: operator
+                        .and_then(|form| form.effort.clone())
+                        .or_else(|| args["effort"].as_str().map(str::to_owned)),
+                    permission_mode: operator.and_then(|form| form.permission_mode.clone()),
+                    coordination: caller
+                        .policy
+                        .coordination
+                        .map(|c| wisp_proto::Coordination {
+                            read_projects: false,
+                            ..c
+                        }),
                     checkout_id: serde_json::from_value(args["checkout_id"].clone())?,
                     changes,
                     new_task: args["new_task"].as_bool().unwrap_or(false),
@@ -176,8 +308,35 @@ impl Supervisor {
                 },
             )
         };
+        if operator.is_some_and(|form| form.node != destination) {
+            bail!("The destination changed. Review the host before assigning.");
+        }
+        let limits = self.store.delegation_limits(sid)?;
+        if !limits.permits(&destination) {
+            bail!("The Manager does not allow assignments to this machine.");
+        }
+        let recipe = match &spec {
+            WorkerSpec::Environment { environment, .. } => Some(environment),
+            _ => None,
+        };
+        if !matches!(&spec, WorkerSpec::Existing { .. })
+            && !limits.permits_launch(&destination, recipe)
+        {
+            bail!("Select an allowed environment for this Manager’s new workers.");
+        }
+        if slots > 0 && limits.depth < 2 {
+            bail!("No further delegation depth for this Manager.");
+        }
+        if limits.depth == 0 || limits.workers == 0 {
+            bail!("Delegation is disabled for this Manager.");
+        }
         let now = now_ms();
         let a = Assignment {
+            limits: limits.child(),
+            environment: match &spec {
+                WorkerSpec::Environment { environment, .. } => Some(environment.clone()),
+                _ => None,
+            },
             id,
             fingerprint,
             requester: Participant::from(&source),
@@ -193,6 +352,8 @@ impl Supervisor {
             created_at_ms: now,
             report: Report {
                 phase: Phase::Preparing,
+                forwarded_from: None,
+                choices: vec![],
                 version: 0,
                 turn: 0,
                 updated_at_ms: now,
@@ -206,6 +367,26 @@ impl Supervisor {
                 .work_on(&destination, wisp_proto::work::WorkOp::Describe)
                 .await
                 .context("Could not confirm destination support. No work sent.")?;
+            if a.limits.is_some() && info["delegation_version"] != 1 {
+                bail!(
+                    "Update this machine to enforce the Manager’s delegation limits. No work sent."
+                );
+            }
+            if a.environment.is_some() && info["environment_version"].as_u64().unwrap_or(0) < 1 {
+                bail!("Update the worker host for saved environments. No work sent.");
+            }
+            let restricted_worker = matches!(
+                &spec,
+                WorkerSpec::Start {
+                    coordination: Some(_),
+                    ..
+                }
+            );
+            if (operator.is_some() || !args["effort"].is_null() || restricted_worker)
+                && info["worker_options"] != true
+            {
+                bail!("Update the destination to use explicit assignment settings.");
+            }
             if info["agent_protocol"].as_u64().unwrap_or(0) < 1 {
                 bail!(
                     "Update Wisp on that host for tracked assignments. No work sent. Use wisp_send for a question."
@@ -214,6 +395,26 @@ impl Supervisor {
         }
         {
             let _guard = self.session_wake_lock(sid).await.lock_owned().await;
+            let current = self.store.get_session(sid)?.context("Unknown requester")?;
+            let access = current.policy.coordination();
+            if current.summary.archived_at_ms.is_some()
+                || self
+                    .store
+                    .work_value::<Task>(&format!("task:{}", current.summary.thread_id))?
+                    .is_some_and(|t| t.archived)
+            {
+                bail!("Restore the requester before assigning work.");
+            }
+            if access != caller.policy.coordination() {
+                bail!("Permissions changed. Review the assignment before sending.");
+            }
+            if !match &spec {
+                WorkerSpec::Existing { .. } => access.assign,
+                WorkerSpec::Start { .. } | WorkerSpec::Environment { .. } => access.spawn,
+            } || (slots > 0 && !access.spawn)
+            {
+                bail!("This requester's Wisp permissions do not allow this assignment.");
+            }
             if let Some(prior) = self.store.reserve_assignment(&a)? {
                 return Ok(public(&prior));
             }
@@ -279,6 +480,16 @@ impl Supervisor {
         let assigned = self
             .store
             .bind_worker(a.clone(), Participant::from(&session), false)?;
+        if let Some(reason) = prepared["setup_error"].as_str() {
+            if assigned.report.phase.active() {
+                self.store.update_assignment(
+                    &assigned,
+                    update(&assigned, Phase::Failed, reason),
+                    false,
+                )?;
+            }
+            return Ok(());
+        }
         if assigned.report.phase != Phase::Queued || self.store.outgoing_message(&a.id)?.is_some() {
             return Ok(());
         }
@@ -318,7 +529,93 @@ impl Supervisor {
             }
         }
         let mut address = None;
+        let mut configured = None;
+        if !matches!(&spec, WorkerSpec::Existing { .. })
+            && a.limits
+                .as_ref()
+                .is_some_and(|l| !l.permits_launch(&self.node_id, a.environment.as_ref()))
+        {
+            bail!("The selected environment is outside this assignment’s limits.")
+        }
+        if a.environment.as_ref()
+            != match &spec {
+                WorkerSpec::Environment { environment, .. } => Some(environment),
+                _ => None,
+            }
+        {
+            bail!("The assignment environment changed.");
+        }
         let session = match spec {
+            WorkerSpec::Environment {
+                environment,
+                operator,
+                coordination,
+                replies_only,
+                max_hops,
+                max_thread_turns,
+            } => {
+                let env = self
+                    .resolve_environment(actor, &environment, !operator)
+                    .await?;
+                let defaults = SessionPolicy::default();
+                let policy = SessionPolicy {
+                    environment: Some(environment),
+                    can_spawn: false,
+                    coordination: coordination.map(|c| wisp_proto::Coordination {
+                        read_projects: false,
+                        ..c
+                    }),
+                    replies_only,
+                    opening_message: replies_only.then(|| wisp_proto::OpeningMessage {
+                        node: actor.into(),
+                        sender: a.requester.session_id.clone(),
+                        msg_id: a.id.clone(),
+                        body: a.message(),
+                    }),
+                    max_hops: max_hops.min(defaults.max_hops),
+                    max_thread_turns: max_thread_turns.min(defaults.max_thread_turns),
+                    ..defaults
+                };
+                let primary = env.folders.first();
+                let workspace = WorkspaceSpec {
+                    path: primary.map(|f| f.path.clone()).unwrap_or_default(),
+                    repo_url: None,
+                };
+                let worker = self
+                    .spawn_session_with_opts_and_parent(
+                        Some(a.role.clone()),
+                        None,
+                        env.driver.clone(),
+                        env.model.clone(),
+                        env.effort.clone(),
+                        env.permission_mode.clone(),
+                        workspace,
+                        None,
+                        policy,
+                        None,
+                        primary.is_some_and(|p| p.isolated),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?;
+                self.store.edit_work(
+                    &format!("task:{}", worker.thread_id),
+                    |task: &mut Task| {
+                        *task = Task {
+                            title: a.role.clone(),
+                            objective: a.objective.clone(),
+                            revision: 1,
+                            anchor: worker.session_id.clone(),
+                            updated_at_ms: now_ms(),
+                            ..Task::default()
+                        };
+                        Ok(())
+                    },
+                )?;
+                configured = Some(env);
+                worker
+            }
             WorkerSpec::Existing {
                 session,
                 generation,
@@ -332,7 +629,7 @@ impl Supervisor {
                     && !self
                         .store
                         .get_session(&session)?
-                        .is_some_and(|row| row.policy.can_spawn)
+                        .is_some_and(|row| row.policy.may_start_workers())
                 {
                     bail!("Choose a coordinator with permission to spawn or set slots to zero.")
                 }
@@ -354,6 +651,9 @@ impl Supervisor {
             WorkerSpec::Start {
                 driver,
                 model,
+                effort,
+                permission_mode,
+                coordination,
                 checkout_id,
                 changes,
                 new_task,
@@ -399,6 +699,10 @@ impl Supervisor {
                 let defaults = SessionPolicy::default();
                 let policy = SessionPolicy {
                     can_spawn: false,
+                    coordination: coordination.map(|c| wisp_proto::Coordination {
+                        read_projects: false,
+                        ..c
+                    }),
                     replies_only,
                     opening_message: replies_only.then(|| wisp_proto::OpeningMessage {
                         node: actor.into(),
@@ -416,8 +720,8 @@ impl Supervisor {
                         (!new_task).then(|| a.requester.thread_id.clone()),
                         driver,
                         model,
-                        None,
-                        None,
+                        effort,
+                        permission_mode,
                         workspace,
                         None,
                         policy,
@@ -461,8 +765,52 @@ impl Supervisor {
         if let Some(a) = &address {
             self.check_address(&session, a)?;
         }
-        self.store
+        let bound = self
+            .store
             .bind_worker(a, Participant::from(&session), true)?;
+        drop(_lock);
+        if let Some(env) = configured {
+            let result = async {
+                let mut ids = vec![];
+                for folder in env.folders.iter().skip(1) {
+                    let attached = self
+                        .attach_checkout(
+                            session.thread_id.clone(),
+                            folder.path.clone(),
+                            folder.isolated,
+                            None,
+                            None,
+                        )
+                        .await?;
+                    ids.push(
+                        attached["id"]
+                            .as_str()
+                            .context("No checkout receipt.")?
+                            .to_owned(),
+                    );
+                }
+                if env.share_writes {
+                    self.set_agent_workspaces(
+                        &session.session_id,
+                        session.generation,
+                        0,
+                        ids.clone(),
+                        true,
+                    )
+                    .await?;
+                }
+                self.configure_session(actor, &session, env, ids).await
+            }
+            .await;
+            if let Err(err) = result {
+                self.store.update_assignment(
+                    &bound,
+                    update(&bound, Phase::Failed, &err.to_string()),
+                    false,
+                )?;
+                return Ok(json!({"worker":session,"setup_error":err.to_string()}));
+            }
+        }
         Ok(json!({"worker":session}))
     }
 
@@ -542,6 +890,7 @@ impl Supervisor {
     }
 
     fn announce_result(self: &Arc<Self>, a: Assignment) {
+        self.invalidate_work(&a.worker.as_ref().unwrap_or(&a.requester).session_id);
         let sup = self.clone();
         tokio::spawn(async move {
             let _lock = sup
@@ -638,6 +987,7 @@ impl Supervisor {
     /// an inbox turn. Only the durable final reply wakes the requester.
     pub(super) fn share_progress(self: &Arc<Self>, a: &Assignment) {
         let Some(worker) = &a.worker else { return };
+        self.invalidate_work(&worker.session_id);
         if worker.node != self.node_id || a.requester.node == self.node_id {
             return;
         }
@@ -750,6 +1100,20 @@ impl Supervisor {
                     self.announce_result(stopped.clone());
                 }
                 stopped
+            }
+            Phase::Running
+                if self.execution(target)?.is_some_and(|r| {
+                    r.assignment.as_deref() == Some(id)
+                        && matches!(
+                            r.state,
+                            super::environments::State::Verifying
+                                | super::environments::State::Monitoring
+                        )
+                }) =>
+            {
+                let run = self.execution(target)?.context("No running check.")?;
+                self.stop_execution_locked(&run)?;
+                self.store.assignment(id)?.context("Missing assignment")?
             }
             Phase::Running if s.state == SessionState::Running => {
                 let handle = self
@@ -879,6 +1243,20 @@ impl Supervisor {
             }
         }
         let mut data = public(&a);
+        if matches!(
+            a.report.phase,
+            Phase::Blocked | Phase::Failed | Phase::Unknown
+        ) {
+            data["decision"] = match tokio::time::timeout(
+                Duration::from_secs(4),
+                self.decision_status(a.clone(), MAX_ACTIVE),
+            )
+            .await
+            {
+                Ok(Ok(state)) => json!(state),
+                _ => json!("unavailable"),
+            };
+        }
         if let Some(error) = unavailable {
             data["unavailable"] = json!(error);
         }
@@ -893,9 +1271,67 @@ impl Supervisor {
             json!({"id":a.id,"parent_id":a.parent_id,"role":a.role,"requester":a.requester,
                 "worker":a.worker,"slots":a.slots,"phase":a.report.phase,"turn":a.report.turn,"objective":compact(&a.objective,250),
                 "acceptance":compact(&a.acceptance,350),"summary":compact(&a.report.summary,300),
-                "evidence_count":a.report.evidence.len(),"updated_at_ms":a.report.updated_at_ms})
+                "evidence_count":a.report.evidence.len(),"updated_at_ms":a.report.updated_at_ms,
+                "check_decision":matches!(a.report.phase,Phase::Blocked | Phase::Failed | Phase::Unknown)})
         }).collect::<Vec<_>>();
         Ok(json!({"assignments":assignments,"max_active":MAX_ACTIVE}))
+    }
+
+    pub(super) fn report_execution(
+        self: &Arc<Self>,
+        run: &super::environments::Execution,
+        phase: Phase,
+        reason: &str,
+    ) {
+        let Some(id) = &run.assignment else { return };
+        let result = (|| -> Result<()> {
+            let Some(a) = self.store.active_assignment(&run.session)? else {
+                return Ok(());
+            };
+            if a.id != *id || a.report.phase != Phase::Running {
+                return Ok(());
+            }
+            // A host verifies the configured commands. It does not infer
+            // fulfillment of a natural-language criterion from exit zero.
+            let phase = if phase == Phase::Completed
+                && run.pending.is_none()
+                && !a.acceptance.trim().is_empty()
+            {
+                Phase::Returned
+            } else {
+                phase
+            };
+            let message = if matches!(phase, Phase::Completed | Phase::Returned) {
+                let summary = run
+                    .pending
+                    .as_ref()
+                    .map(|p| &p.summary)
+                    .unwrap_or(&run.summary);
+                format!("{reason} {summary}")
+            } else {
+                reason.into()
+            };
+            let mut report = update(&a, phase, &message);
+            report.evidence = run.verified.clone();
+            for e in run.pending.iter().flat_map(|p| p.evidence.iter()) {
+                if report.evidence.len() < 12
+                    && !report.evidence.iter().any(|v| v.run_id == e.run_id)
+                {
+                    report.evidence.push(e.clone());
+                }
+            }
+            let current = self.store.update_assignment(&a, report, !phase.active())?;
+            if phase.active() {
+                self.share_progress(&current);
+            } else {
+                self.announce_result(current);
+            }
+            self.invalidate_work(&run.session);
+            Ok(())
+        })();
+        if let Err(err) = result {
+            warn!(id, ?err, "could not release verified result");
+        }
     }
 
     pub(super) async fn report_assignment(
@@ -927,6 +1363,36 @@ impl Supervisor {
             bail!("Wait for child results before reporting the final outcome.")
         }
         let mut report = update(&a, phase, summary);
+        if !args["choices"].is_null() {
+            let choices: Vec<String> = serde_json::from_value(args["choices"].clone())?;
+            if phase != Phase::Blocked
+                || !args["forwarded_from"].is_null()
+                || choices.len() > 4
+                || choices.iter().any(|c| {
+                    c.trim().is_empty() || c.len() > 120 || c.chars().any(char::is_control)
+                })
+            {
+                bail!(
+                    "Only the original blocked worker may suggest up to four short text answers."
+                );
+            }
+            report.choices = choices;
+        }
+        if !args["forwarded_from"].is_null() {
+            let child = self
+                .store
+                .assignment(identifier(args, "forwarded_from")?)?
+                .context("Unknown child assignment.")?;
+            if phase != Phase::Blocked
+                || child.report.phase != Phase::Blocked
+                || child.parent_id.as_ref() != Some(&a.id)
+                || child.requester.session_id != sid
+                || child.requester.node != self.node_id
+            {
+                bail!("Only an immediate child's blocked report can be passed up.");
+            }
+            report.forwarded_from = Some(child.id);
+        }
         if !args["evidence"].is_null() {
             let refs = args["evidence"]
                 .as_array()
@@ -972,6 +1438,11 @@ impl Supervisor {
                 };
                 report.evidence.push(reference);
             }
+        }
+        if phase == Phase::Completed && self.defer_completion(sid, &a.id, &report)? {
+            let mut receipt = public(&a);
+            receipt["checks_pending"] = json!(true);
+            return Ok(receipt);
         }
         let current = self.store.update_assignment(&a, report, !phase.active())?;
         if !phase.active() {

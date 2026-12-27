@@ -1,6 +1,6 @@
 // These are two real Wisp daemons. Only the driver and the lost browser
 // response are simulated. All edits, commits, worktrees and Iroh pulls are real.
-const { runLab, assert, until, button, field, noOverflow, fs, join } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow, fs, join } = require("./lab.cjs");
 
 runLab("transfer", async ({ daemon, pair, git, repo, write, page, shot }) => {
   const studio = await daemon("studio"),
@@ -31,6 +31,7 @@ runLab("transfer", async ({ daemon, pair, git, repo, write, page, shot }) => {
     parent_session_id: root.session_id,
   });
   const phone = await page(studio, 320, 714, "dark", { serviceWorkers: "block" });
+  await showTasks(phone);
   const dialog = phone.getByRole("dialog");
   const tap = (name) => button(dialog, name).tap();
   const task = async () => {

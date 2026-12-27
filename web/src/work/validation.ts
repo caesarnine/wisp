@@ -1,6 +1,13 @@
 import type { Check, HostedCheck, Load, Pull, Summary } from "./delivery";
 
-export const checkName = (r: Check) => (r.inputs.length > 1 ? "Integration · " + r.name : r.name);
+export const checkName = (r: Check) =>
+  r.execution
+    ? r.name === "Custom"
+      ? "Setup"
+      : "Verification"
+    : r.inputs.length > 1
+      ? "Integration · " + r.name
+      : r.name;
 
 export const failedCI = (check: HostedCheck) =>
   ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"].includes(check.status);
@@ -52,7 +59,12 @@ export function recentChecks(summary?: Summary) {
     summary?.validation?.items.filter((r) => {
       if (r.preview) return false;
       // The working directory and input order affect WISP_INPUT_n.
-      const id = JSON.stringify([r.name, r.name === "Custom" && r.command, r.inputs.map((i) => i.id)]);
+      const id = JSON.stringify([
+        r.execution,
+        r.name,
+        (r.execution || r.name === "Custom") && r.command,
+        r.inputs.map((i) => i.id),
+      ]);
       if (seen.has(id)) return false;
       seen.add(id);
       return true;

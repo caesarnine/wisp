@@ -11,9 +11,9 @@ impl Supervisor {
             self.drivers.descriptors()
         } else {
             let drivers = Arc::clone(&self.drivers);
-            let out = tokio::task::spawn_blocking(move || drivers.refresh_diagnostics())
-                .await
-                .unwrap_or_else(|_| self.drivers.descriptors());
+            let _ = tokio::task::spawn_blocking(move || drivers.refresh_diagnostics()).await;
+            self.drivers.discover_catalogs().await;
+            let out = self.drivers.descriptors();
             *last_finished = Some(Instant::now());
             out
         };
@@ -34,15 +34,27 @@ impl Supervisor {
         refreshed
     }
 
+    pub(crate) async fn discover_models(&self) {
+        let _guard = self.driver_refresh_lock.lock().await;
+        let drivers = Arc::clone(&self.drivers);
+        // Initial descriptor creation may invoke a CLI version check.
+        let _ = tokio::task::spawn_blocking(move || drivers.descriptors()).await;
+        if self.drivers.discover_catalogs().await {
+            self.publish_catalogs(self.drivers.descriptors()).await;
+        }
+    }
+
     /// Lightweight (<1ms, zero subprocesses) check of on-disk driver model/effort caches
     /// (e.g. `~/.codex/models_cache.json`). Broadcasts `DriversUpdated` across the mesh if changed.
     pub async fn sync_driver_catalogs_if_changed(&self) {
         let Some(refreshed) = self.drivers.refresh_catalogs_if_changed() else {
             return;
         };
-        let msg = WsServerMessage::DriversUpdated {
-            drivers: refreshed,
-        };
+        self.publish_catalogs(refreshed).await;
+    }
+
+    pub(super) async fn publish_catalogs(&self, refreshed: Vec<DriverDescriptor>) {
+        let msg = WsServerMessage::DriversUpdated { drivers: refreshed };
         let _ = self.bus.send(msg.clone());
         let _ = self.local_origin_bus.send(msg);
         if let Ok(peers) = self.list_peers().await {

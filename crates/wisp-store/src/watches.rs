@@ -95,6 +95,16 @@ impl Store {
             [sid],
         )
     }
+    /// Active watches have an independent host quota. Bound the history
+    /// loaded by the fleet view, even on long-lived installations.
+    pub fn recent_watches(&self) -> Result<Vec<Watch>> {
+        list(
+            &self.lock_conn(),
+            "active=1 OR id IN (SELECT id FROM watches WHERE active=0 ORDER BY created DESC LIMIT 24)
+             ORDER BY active DESC,created DESC",
+            [],
+        )
+    }
     pub fn task_watches(&self, thread: &str) -> Result<Vec<Watch>> {
         list(
             &self.lock_conn(),

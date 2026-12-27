@@ -1,3 +1,8 @@
+import { ExecutionStatus } from "./work/ExecutionStatus";
+import { ManagerRail, WorkerTrail } from "./work/Overview";
+import { managerRole } from "./work/Manager";
+import { Home } from "./work/Home";
+import { DelegationRail } from "./work/Reports";
 import { useTouchLayout } from "./work/viewport";
 import { DeliveryProvider } from "./work/delivery";
 import React, { Suspense, useEffect } from "react";
@@ -6,14 +11,12 @@ import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
 import { Setup } from "./components/Setup";
 import { MobileShell } from "./components/MobileShell";
-import { NewSessionCanvas } from "./components/NewSessionCanvas";
+import { NewSessionCanvas, SessionModals, WorkDialogs } from "./components/OptionalViews";
 import { SessionHeader } from "./components/SessionHeader";
-import { SessionModals } from "./components/SessionModals";
 import { Sidebar } from "./components/Sidebar";
 import { Timeline } from "./components/Timeline";
 import { WorkbenchDrawer } from "./components/WorkbenchDrawer";
 import { useWork, WorkProvider } from "./work/context";
-import { WorkDialogs } from "./work/Dialogs";
 import { TaskRoute } from "./work/TaskRoute";
 import { TaskBar, WorkShortcuts } from "./work/Navigation";
 import { StoreProvider, useStore } from "./store";
@@ -25,10 +28,11 @@ const LazyIrohConnectGate = IS_IROH_MODE
 
 function WispShell() {
   const isMobile = useTouchLayout();
-  const { start, readOnly, current, launchHosts, open } = useWork();
+  const { start, readOnly, machines, current, launchHosts, open, navigate, attention } = useWork();
   const hasFiles = !!current?.workspaces.length;
   const {
     activeSession,
+    mobileNewSheetOpen,
     sidebarCollapsed,
     setSidebarCollapsed,
     selectSession,
@@ -42,6 +46,29 @@ function WispShell() {
     setThreadSearchOpen,
     setMobileNewSheetOpen,
   } = useStore();
+  const manager = managerRole(
+    (activeSession && machines.get(activeSession.owner_node)) || undefined,
+    activeSession
+  );
+
+  // Native menus can be used with a collapsed or filtered sidebar.
+  // Navigation is deliberately one-way. No payload or privileged actions.
+  useEffect(() => {
+    function route(event: Event) {
+      if (document.querySelector("dialog[open], #wisp-auth-token")) return;
+      if (event.type === "wisp-open-inbox") navigate("inbox");
+      else if (event.type === "wisp-open-home") navigate("home");
+      else if (event.type === "wisp-open-machines") open({ kind: "machines" });
+      else if (event.type === "wisp-open-manager" && launchHosts.length) open({ kind: "manager" });
+      else return;
+      event.preventDefault();
+    }
+    const actions = ["wisp-open-inbox", "wisp-open-home", "wisp-open-machines", "wisp-open-manager"];
+    for (const action of actions) window.addEventListener(action, route);
+    return () => {
+      for (const action of actions) window.removeEventListener(action, route);
+    };
+  }, [navigate, open, launchHosts.length]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -148,6 +175,7 @@ function WispShell() {
   return (
     <div
       className="flex flex-col w-full overflow-hidden"
+      data-wisp-inbox-count={attention.filter((item) => item.kind !== "result").length}
       style={{ position: "relative", top: "var(--w-offset,0px)", height: "var(--w-viewport,100dvh)" }}
     >
       <TopBanners />
@@ -164,7 +192,13 @@ function WispShell() {
             {activeSession ? (
               <>
                 <SessionHeader />
-                <TaskBar />
+                {!manager && (
+                  <>
+                    <WorkerTrail />
+                    <TaskBar />
+                  </>
+                )}
+                <ExecutionStatus session={activeSession} />
                 <Timeline key={"timeline-" + activeSession.session_id} />
                 {readOnly(activeSession.owner_node) ? (
                   <p className="read-only">Read only · {activeSession.owner_name}</p>
@@ -172,10 +206,13 @@ function WispShell() {
                   <Composer key={"composer-" + activeSession.session_id} />
                 )}
               </>
-            ) : (
+            ) : mobileNewSheetOpen ? (
               <NewSessionCanvas />
+            ) : (
+              <Home />
             )}
           </main>
+          {manager ? <ManagerRail /> : <DelegationRail />}
           <WorkbenchDrawer />
         </div>
       )}
@@ -189,7 +226,7 @@ function WispShell() {
       <AuthGate />
       <CommandPalette />
       {connectModal && <Setup />}
-      <SessionModals />
+      {activeModal && <SessionModals />}
       <ToastHost />
     </div>
   );

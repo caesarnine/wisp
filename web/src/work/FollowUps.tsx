@@ -5,7 +5,7 @@ import type { SessionSummary } from "../types";
 import type { Assignment, Participant } from "./assignments";
 import { useWork } from "./context";
 import { uniqueId } from "./drafts";
-import { useDelivery } from "./delivery";
+import { useDelivery, stored, remember } from "./delivery";
 import { checkName } from "./validation";
 import { agentTitle, workspaceName, type Group } from "./model";
 
@@ -45,7 +45,7 @@ export interface FollowUp {
   revision?: string;
 }
 
-const states = {
+export const watchStates = {
   watching: "Waiting",
   sending: "Sending",
   unknown: "Delivery unknown",
@@ -63,6 +63,7 @@ const when = (at: number) =>
 export const pending = (w: FollowUp) => w.state === "watching" || w.state === "sending";
 
 export function FollowUps({
+  focused,
   session,
   group,
   items,
@@ -73,13 +74,14 @@ export function FollowUps({
 }: {
   session: SessionSummary;
   group: Group;
+  focused?: boolean;
   items: FollowUp[];
   jobs: Assignment[];
   assignments: Assignment[];
   request: <T>(session: SessionSummary, command: Record<string, unknown>) => Promise<T>;
   reload: () => void;
 }) {
-  const { machines, readOnly } = useWork();
+  const { machines, readOnly, refresh } = useWork();
   const { states: delivery } = useDelivery();
   const checksFor = (id: string) => delivery.get(id)?.data?.validation?.items || [];
   const { sessions, closeWorkbench, selectSession } = useStore();
@@ -108,26 +110,46 @@ export function FollowUps({
   const busyWorker = !!assigned && !tasks.length;
   const active = items.filter(pending);
   const past = items.filter((w) => !pending(w));
-  const [editing, edit] = useState(false);
-  const [event, choose] = useState<EventName>("deadline");
-  const [purpose, setPurpose] = useState("");
-  const [target, setTarget] = useState("");
-  const [batch, setBatch] = useState<string[]>([]);
-  const [runs, setRuns] = useState<string[]>([]);
-  const [duration, setDuration] = useState(3600);
-  const [maximum, setMaximum] = useState(1);
+  const key = "wisp.follow-up." + session.owner_node + "." + session.session_id + "." + session.generation;
+  const [draft] = useState(() =>
+    stored<{
+      purpose: string;
+      event: EventName;
+      target: string;
+      batch: string[];
+      runs: string[];
+      duration: number;
+      maximum: number;
+      id: string;
+    } | null>(key, null)
+  );
+  const [editing, edit] = useState(!!draft);
+  const [event, choose] = useState<EventName>(draft?.event ?? "deadline");
+  const [purpose, setPurpose] = useState(draft?.purpose ?? "");
+  const [target, setTarget] = useState(draft?.target ?? "");
+  const [batch, setBatch] = useState<string[]>(draft?.batch || []);
+  const [runs, setRuns] = useState<string[]>(draft?.runs || []);
+  const [duration, setDuration] = useState(draft?.duration ?? 3600);
+  const [maximum, setMaximum] = useState(draft?.maximum ?? 1);
   const [busy, setBusy] = useState(false);
   const [error, fail] = useState("");
   const [show, setShow] = useState(3);
-  const requestId = useRef("");
+  const requestId = useRef(draft?.id ?? "");
+  useEffect(() => {
+    if (editing)
+      remember(key, { event, purpose, target, batch, runs, duration, maximum, id: requestId.current });
+  }, [key, editing, event, purpose, target, batch, runs, duration, maximum]);
   const heading = useRef<HTMLElement>(null);
   const form = useRef<HTMLFormElement>(null);
   useEffect(() => {
     if (!editing || !form.current) return;
-    form.current.querySelector("select")?.focus({ preventScroll: true });
+    const details = form.current.closest("details");
+    if (details) details.open = true;
+    if (!draft) form.current.querySelector("select")?.focus({ preventScroll: true });
     form.current.scrollIntoView({ block: "nearest" });
   }, [editing]);
   function done() {
+    remember(key, null);
     edit(false);
     heading.current?.focus({ preventScroll: true });
     heading.current?.scrollIntoView({ block: "nearest" });
@@ -175,6 +197,7 @@ export function FollowUps({
       fail((err as Error).message + " Refresh to check the current state.");
     } finally {
       reload();
+      void refresh(owner.owner_node);
       setBusy(false);
     }
   }
@@ -206,6 +229,7 @@ export function FollowUps({
   if (!items.length && !canManage(session.owner_node)) return null;
   return (
     <details
+      open={focused || undefined}
       className="team-fold team-follow-ups"
       onToggle={(e) => {
         const el = e.currentTarget;
@@ -415,7 +439,7 @@ export function FollowUps({
                 <strong>
                   {c.run_ids?.length ? "Selected checks" : events[c.failures_only ? "failures" : c.event]}
                 </strong>
-                <span>{states[item.state]}</span>
+                <span>{watchStates[item.state]}</span>
               </header>
               <p>{item.request.purpose}</p>
               <div className="team-route w-muted">

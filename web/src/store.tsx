@@ -1,3 +1,4 @@
+import { notifyOnce } from "./utils/notices";
 import { retainPendingResponses } from "./work/responses";
 import { deviceState } from "./utils/storage";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
@@ -176,6 +177,14 @@ interface StoreContextValue {
   declineLanPair: (requestId: string) => Promise<void>;
   loginWithToken: (token: string) => Promise<void>;
   logoutRemote: () => Promise<void>;
+  fireOsNotification: (
+    title: string,
+    body: string,
+    tag: string,
+    sid: string,
+    link?: { assignment_id?: string; approval_id?: string },
+    occurrence?: string
+  ) => Promise<void>;
   reloadControlPlane: () => Promise<void>;
 }
 
@@ -407,32 +416,50 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const fireOsNotification = useCallback(async (title: string, body: string, tag: string, sid: string) => {
-    if (!alertsRef.current.enabled || typeof Notification === "undefined" || Notification.permission !== "granted")
-      return;
-    if (!document.hidden && document.hasFocus()) return;
-    const data = { session_id: sid, thread_id: sessionsRef.current.get(sid)?.thread_id };
-    const options = { body, tag, icon: "/assets/wisp-192.png", data };
-    try {
-      const sw = await navigator.serviceWorker?.getRegistration();
-      if (sw?.active) {
-        await sw.showNotification(title, options);
+  const fireOsNotification = useCallback(
+    async (
+      title: string,
+      body: string,
+      tag: string,
+      sid: string,
+      link?: { assignment_id?: string; approval_id?: string },
+      occurrence = ""
+    ) => {
+      if (
+        !alertsRef.current.enabled ||
+        typeof Notification === "undefined" ||
+        Notification.permission !== "granted"
+      )
         return;
-      }
-    } catch {
-      /* Try a window notification on desktop. */
-    }
-    try {
-      const n = new Notification(title, options);
-      n.onclick = () => {
-        window.focus();
-        window.dispatchEvent(new CustomEvent("wisp-notification", { detail: data }));
-        n.close();
-      };
-    } catch {
-      /* The device may not support notifications in a tab. */
-    }
-  }, []);
+      if (!document.hidden && document.hasFocus()) return;
+      const data = { session_id: sid, thread_id: sessionsRef.current.get(sid)?.thread_id, ...link };
+      const options = { body, tag, icon: "/assets/wisp-192.png", data };
+      await notifyOnce(JSON.stringify([sid, tag, occurrence]), async () => {
+        if (!alertsRef.current.enabled || (!document.hidden && document.hasFocus())) return false;
+        try {
+          const sw = await navigator.serviceWorker?.getRegistration();
+          if (sw?.active) {
+            await sw.showNotification(title, options);
+            return true;
+          }
+        } catch {
+          /* Try a window notification on desktop. */
+        }
+        try {
+          const n = new Notification(title, options);
+          n.onclick = () => {
+            window.focus();
+            window.dispatchEvent(new CustomEvent("wisp-notification", { detail: data }));
+            n.close();
+          };
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    },
+    []
+  );
 
   const setSidebarCollapsed = useCallback((c: boolean, manual = true) => {
     setSidebarCollapsedState(c);
@@ -701,6 +728,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
       activeSessionIdRef.current = sessionId;
       setActiveSessionId(sessionId);
+      if (sessionId) setMobileNewSheetOpen(false);
       setPromptMode("follow_up");
       setDiffFocusFile(null);
       setThreadSearchOpen(false);
@@ -952,9 +980,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       switch (msg.type) {
         case "session_updated": {
           const updated = msg.session;
+          if (msg.work_changed)
+            window.dispatchEvent(new CustomEvent("wisp-work-changed", { detail: updated.owner_node }));
           const prev = sessionsRef.current.get(updated.session_id);
-          if (prev && (updated.generation < prev.generation ||
-            (updated.generation === prev.generation && updated.last_seq < prev.last_seq))) return;
+          if (
+            prev &&
+            (updated.generation < prev.generation ||
+              (updated.generation === prev.generation && updated.last_seq < prev.last_seq))
+          )
+            return;
 
           if (
             prev &&
@@ -969,12 +1003,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
                 saveJsonSet("wisp-unread-done", next);
                 return next;
               });
-              fireOsNotification(
-                `${updated.title} is ready`,
-                `${updated.driver} finished on @${updated.owner_name}`,
-                `done:${updated.session_id}`,
-                updated.session_id
-              );
+              // Notify from the reconciled Inbox so an escalated blocker
+              // is not followed by a generic completion for every parent.
             }
           }
 
@@ -1018,12 +1048,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             refreshApprovals(ev.session_id);
             if (!seenApprovalsRef.current.has(ev.kind.approval_id)) {
               seenApprovalsRef.current.add(ev.kind.approval_id);
+              if (seenApprovalsRef.current.size > 2048)
+                seenApprovalsRef.current.delete(seenApprovalsRef.current.values().next().value!);
               if (alertsRef.current.chime) playChime();
-              fireOsNotification(
-                `Decision needed · ${ev.kind.tool}`,
+              void fireOsNotification(
+                "Decision needed",
                 "Review the request in Wisp.",
                 `appr:${ev.kind.approval_id}`,
-                ev.session_id
+                ev.session_id,
+                { approval_id: ev.kind.approval_id }
               );
             }
           } else if (ev.kind.type === "approval_resolved") {
@@ -1458,6 +1491,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     clientPeers,
     sessions,
     sessionsLoaded,
+    fireOsNotification,
     eventsBySession,
     toolDeltasBySession,
     approvalsBySession,

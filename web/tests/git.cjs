@@ -1,4 +1,4 @@
-const { runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
 const { setupProvider } = require("./provider.cjs");
 
 runLab("git", async (lab) => {
@@ -33,6 +33,7 @@ runLab("git", async (lab) => {
   const checkouts = Object.values((await host.work({ op: "overview" })).checkouts);
   for (const w of projects) w.id = checkouts.find((c) => c.path === w.dir).id;
   const phone = await page(host, 320, 720, "light", { serviceWorkers: "block" });
+  await showTasks(phone);
   const tap = (name) => button(phone, name).first().tap();
   const changes = phone.getByRole("region", { name: "Changes", exact: true });
   const click = (name) => button(changes, name).first().tap();
@@ -227,7 +228,7 @@ runLab("git", async (lab) => {
   assert.equal(failures[0].source, "ci");
   assert.equal(failures[0].checkout_id, web.id);
   const global = await page(host, 375, 812, "dark");
-  await global.getByRole("button", { name: /Needs attention · 1/ }).tap();
+  await button(global, "Inbox").tap();
   const ci = global.getByRole("button", { name: /Unit tests failed/ });
   await ci.waitFor();
   await ci.tap();

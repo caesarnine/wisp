@@ -220,7 +220,13 @@ export class HttpTransport implements WispTransport {
 
   forkSession(
     sessionId: string,
-    body: { title?: string | null; override_driver?: string | null; model?: string | null }
+    body: {
+      title?: string | null;
+      override_driver?: string | null;
+      model?: string | null;
+      effort?: string | null;
+      permission_mode?: string | null;
+    }
   ): Promise<SessionSummary> {
     return api<SessionSummary>(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {
       method: "POST",

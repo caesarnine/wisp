@@ -338,7 +338,7 @@ function FileView({
         <button
           className="flex-1 min-w-0 flex items-center gap-1 text-left w-mono"
           title={path + " · Find another file"}
-          aria-label="Find another file"
+          aria-label={"Find another file · " + path}
           onClick={() => setPaletteOpen("files")}
         >
           <span className="truncate">{path}</span>

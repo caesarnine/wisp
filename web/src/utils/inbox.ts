@@ -4,7 +4,6 @@ import type {
   EventRecord,
   HarnessCommand,
   InboxBucket,
-  NativeSubagent,
   PeerInfo,
   PlanItem,
   PortTunnelInfo,
@@ -12,91 +11,8 @@ import type {
   TokenUsage,
 } from "../types";
 
-const SUBAGENT_TOOL_NAMES = new Set([
-  "agent",
-  "task",
-  "spawn_agent",
-  "subagent",
-  "delegate",
-  "dispatch_agent",
-  "run_subagent",
-  "collab_agent",
-]);
-
-export function isSubagentToolName(name: string, toolKind?: string | null): boolean {
-  if ((toolKind || "").trim().toLowerCase() === "subagent") return true;
-  const n = (name || "").trim().toLowerCase();
-  if (SUBAGENT_TOOL_NAMES.has(n)) return true;
-  return n.endsWith("_subagent") || n.endsWith(":agent") || n.endsWith(":task");
-}
-
-function formatToolOutputText(val: unknown): string {
-  if (val === null || val === undefined) return "";
-  if (typeof val === "string") return val;
-  if (typeof val === "object") {
-    const obj = val as Record<string, unknown>;
-    if (typeof obj.output === "string") return obj.output;
-    if (typeof obj.text === "string") return obj.text;
-    if (typeof obj.result === "string") return obj.result;
-    if (typeof obj.stdout === "string") return obj.stdout;
-  }
-  try {
-    return JSON.stringify(val, null, 2);
-  } catch {
-    return String(val);
-  }
-}
-
-export function extractNativeSubagents(sessionId: string, events: EventRecord[]): NativeSubagent[] {
-  const byCall = new Map<string, NativeSubagent>();
-  const order: string[] = [];
-
-  for (const ev of events) {
-    const k = ev.kind;
-    if (k.type === "tool_call_started" && !k.parent_call_id && isSubagentToolName(k.name, k.tool_kind)) {
-      const inp = k.input || {};
-      const title = String(
-        inp.description || inp.title || inp.role || inp.name || inp.subagent_type || k.name || "Subagent"
-      )
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, 64);
-      const agentType = String(inp.subagent_type || inp.agent_type || inp.model || k.name || "subagent");
-      const prompt = String(inp.prompt || inp.task || inp.instructions || inp.input || "");
-      byCall.set(k.call_id, {
-        id: `${sessionId}:${k.call_id}`,
-        parentSessionId: sessionId,
-        callId: k.call_id,
-        title: title || "Subagent",
-        agentType,
-        prompt,
-        output: null,
-        status: "running",
-        startedAtMs: ev.timestamp_ms,
-        seq: ev.seq,
-        childEvents: [],
-      });
-      order.push(k.call_id);
-    } else if (k.type === "tool_call_output" && !k.parent_call_id) {
-      const sub = byCall.get(k.call_id);
-      if (sub) {
-        sub.output = formatToolOutputText(k.output);
-        sub.status = k.is_error ? "error" : "done";
-      }
-    } else if (
-      (k.type === "message_delta" || k.type === "tool_call_started" || k.type === "tool_call_output") &&
-      k.parent_call_id
-    ) {
-      const parent = byCall.get(k.parent_call_id);
-      if (parent) {
-        parent.childEvents = parent.childEvents || [];
-        parent.childEvents.push(ev);
-      }
-    }
-  }
-
-  return order.map((id) => byCall.get(id)!).filter(Boolean);
-}
+import { extractNativeSubagents } from "./native";
+export { extractNativeSubagents, isSubagentToolName } from "./native";
 
 export function getChildRowsForParent(
   parentId: string,

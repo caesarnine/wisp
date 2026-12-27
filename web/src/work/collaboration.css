@@ -792,3 +792,7 @@
 .ask-agent .dialog-actions > .w-btn-primary:only-of-type {
   margin-inline-start: auto;
 }
+
+.worker-preview { max-height: min(42dvh, 325px); overflow-y: auto; }
+.worker-preview > summary { cursor: pointer; color: var(--w-muted); padding: 4px 0; }
+.worker-preview > fieldset { min-width: 0; padding: 7px 0; }

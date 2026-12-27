@@ -1,7 +1,7 @@
 // Optional screenshots after the entire phone test. The same sessions,
 // commits and mock pull requests stay in place. Add neighboring objectives
 // to illustrate a populated sidebar. No DOM mock-ups or edited UI captures.
-const { button, field, until, delay, noOverflow, assert } = require("./lab.cjs");
+const { showTasks, button, field, until, delay, noOverflow, assert } = require("./lab.cjs");
 
 async function captureShowcase({ page, shot }, { studio, repos }) {
   const title = "Add subscription billing";
@@ -76,6 +76,7 @@ async function captureShowcase({ page, shot }, { studio, repos }) {
     await desktop.close();
 
     const mobile = await page(studio, 390, 844, theme, { deviceScaleFactor: 2 });
+    await showTasks(mobile);
     await button(mobile, "Edit project Payments").waitFor();
     await capture(mobile, "tasks-" + theme);
     await selectTask(mobile);

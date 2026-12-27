@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod antigravity;
+mod catalog;
 pub mod claude;
 pub mod codex;
 pub mod mock;
@@ -23,6 +24,8 @@ use wisp_proto::{
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DriverModelCatalog {
+    pub source: &'static str,
+    pub checked_at_ms: Option<i64>,
     pub models: Vec<ModelOption>,
     pub effort_levels: Vec<String>,
     pub permission_modes: Vec<String>,
@@ -64,6 +67,8 @@ pub struct McpInjectionContext {
 
 #[derive(Debug, Clone)]
 pub struct DriverStartContext {
+    /// Validated non-secret project variables. Credentials stay outside this context.
+    pub variables: std::collections::BTreeMap<String, String>,
     pub session_id: SessionId,
     pub workspace_path: PathBuf,
     pub native_session_id: Option<String>,
@@ -82,6 +87,7 @@ pub struct DriverStartContext {
 /// Normalized events emitted by any driver subprocess/simulator up to the actor supervisor.
 #[derive(Debug, Clone)]
 pub enum DriverEvent {
+    ProviderCatalog(DriverModelCatalog),
     NativeSessionBound {
         native_id: String,
     },
@@ -223,6 +229,12 @@ pub trait AgentDriver: Send + Sync {
         None
     }
 
+    /// Query the same executable used for turns, without sending a model prompt.
+    /// Called only at startup and on explicit refresh, never in a request to list sessions.
+    async fn discover_catalog(&self) -> Option<DriverModelCatalog> {
+        None
+    }
+
     /// Probe installation health, version, resolved binary path, and authentication status.
     fn diagnose(&self) -> DriverDiagnostic {
         let avail = self.is_available();
@@ -324,6 +336,17 @@ impl DriverRegistry {
         self.drivers.get(name).cloned()
     }
 
+    /// Validation must not start an agent or block on health checks. A cold
+    /// registry can use that driver's own lightweight fallback.
+    pub fn catalog(&self, driver: &str) -> Option<DriverModelCatalog> {
+        self.diagnostics
+            .read()
+            .ok()?
+            .get(driver)
+            .map(|d| d.catalog.clone())
+            .or_else(|| self.get(driver)?.refresh_catalog())
+    }
+
     /// Re-run live health & auth diagnostics across all registered drivers and update the cache.
     pub fn refresh_diagnostics(&self) -> Vec<DriverDescriptor> {
         let mut fresh = HashMap::new();
@@ -338,15 +361,62 @@ impl DriverRegistry {
         self.descriptors()
     }
 
+    /// Run independent, time-bounded catalog probes in parallel. The caller
+    /// serializes this with health checks. Keep the disk fallback on failure.
+    pub async fn discover_catalogs(&self) -> bool {
+        let mut probes = tokio::task::JoinSet::new();
+        for descriptor in self.descriptors() {
+            if descriptor.health != DriverHealth::Ready {
+                continue;
+            }
+            let Some(driver) = self.get(&descriptor.name) else {
+                continue;
+            };
+            probes.spawn(async move { (driver.name(), driver.discover_catalog().await) });
+        }
+        let mut changed = false;
+        while let Some(outcome) = probes.join_next().await {
+            if let Ok((name, Some(catalog))) = outcome {
+                changed |= self.set_provider_catalog(name, catalog);
+            }
+        }
+        changed
+    }
+
+    pub fn set_provider_catalog(&self, name: &str, mut catalog: DriverModelCatalog) -> bool {
+        let Ok(mut entries) = self.diagnostics.write() else {
+            return false;
+        };
+        let Some(diag) = entries.get_mut(name) else {
+            return false;
+        };
+        catalog.source = "cli";
+        if diag.catalog.source == "cli"
+            && diag.catalog.models == catalog.models
+            && diag.catalog.effort_levels == catalog.effort_levels
+            && diag.catalog.supports_custom_model == catalog.supports_custom_model
+            && diag.catalog.permission_modes == catalog.permission_modes
+        {
+            return false;
+        }
+        catalog.checked_at_ms = Some(wisp_proto::now_ms());
+        diag.catalog = catalog;
+        true
+    }
+
     /// Sub-millisecond check of on-disk model/effort catalogs across all drivers (no subprocesses).
     /// Updates the in-memory diagnostic cache and returns `Some(descriptors)` only if any catalog changed.
     pub fn refresh_catalogs_if_changed(&self) -> Option<Vec<DriverDescriptor>> {
         let mut updates: Vec<(String, DriverModelCatalog)> = Vec::new();
         for name in &self.order {
-            if let Some(d) = self.drivers.get(name) {
-                if let Some(cat) = d.refresh_catalog() {
-                    updates.push((name.clone(), cat));
-                }
+            let live = self.diagnostics.read().ok().is_some_and(|cache| {
+                cache
+                    .get(name)
+                    .is_some_and(|entry| entry.catalog.source == "cli")
+            });
+            if !live && let Some(catalog) = self.drivers.get(name).and_then(|d| d.refresh_catalog())
+            {
+                updates.push((name.clone(), catalog));
             }
         }
         if updates.is_empty() {
@@ -356,7 +426,8 @@ impl DriverRegistry {
         if let Ok(mut cache) = self.diagnostics.write() {
             for (name, cat) in updates {
                 if let Some(diag) = cache.get_mut(&name) {
-                    if diag.catalog != cat {
+                    // A different desktop application may have just written its own list.
+                    if diag.catalog.source != "cli" && diag.catalog != cat {
                         diag.catalog = cat;
                         changed = true;
                     }
@@ -400,11 +471,16 @@ impl DriverRegistry {
             .filter_map(|name| self.drivers.get(name).map(|d| (name, d)))
             .map(|(name, d)| {
                 let cap = d.capabilities();
-                let diag = cache
+                let mut diag = cache
                     .as_ref()
                     .and_then(|c| c.get(name))
                     .cloned()
                     .unwrap_or_else(|| d.diagnose());
+                if !diag.available && diag.catalog.source == "fallback" {
+                    diag.catalog.models.clear();
+                    diag.catalog.effort_levels.clear();
+                    diag.catalog.source = "";
+                }
                 DriverDescriptor {
                     name: d.name().to_string(),
                     description: cap.description.to_string(),
@@ -420,6 +496,8 @@ impl DriverRegistry {
                     install_command: diag.install_command,
                     upgrade_command: diag.upgrade_command,
                     login_command: diag.login_command,
+                    model_source: diag.catalog.source.to_owned(),
+                    model_checked_at_ms: diag.catalog.checked_at_ms,
                     models: diag.catalog.models,
                     effort_levels: diag.catalog.effort_levels,
                     permission_modes: diag.catalog.permission_modes,

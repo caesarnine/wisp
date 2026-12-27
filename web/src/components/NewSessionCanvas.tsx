@@ -1,3 +1,5 @@
+import { EnvironmentField, environmentChoice } from "../work/EnvironmentField";
+import type { EnvironmentRef } from "../work/model";
 import { deviceState, tabState } from "../utils/storage";
 import { launchChoice, readObjective, rememberAgent, rememberObjective } from "../work/objective";
 import { finishLaunchContext, useLaunchContext } from "../work/launchContext";
@@ -16,7 +18,8 @@ import {
   Settings2,
   X,
 } from "lucide-react";
-import { formatPermissionLabel } from "../api";
+import { approvalLabel, driverLabel, modelLabel } from "../work/ModelFields";
+import { formatEffortLabel } from "../api";
 import { useStore } from "../store";
 import { useWork } from "../work/context";
 import {
@@ -29,7 +32,16 @@ import {
   useChoice,
   type Destination,
 } from "../work/WorkspacePicker";
-import { assignment, basename, folderLabel, canShareFolders, type Checkout } from "../work/model";
+import { useRecipients, type Recipient } from "../work/recipients";
+import {
+  assignment,
+  basename,
+  folderLabel,
+  canShareFolders,
+  validAddress,
+  type Overview,
+  type Checkout,
+} from "../work/model";
 import { uploadFiles } from "../utils/files";
 import { useLaunch } from "../work/Launch";
 import { draftFor } from "../work/drafts";
@@ -54,13 +66,24 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
     spawnSession,
     setConnectModal,
     setMobileNewSheetOpen,
+    selectSession,
+    closeWorkbench,
     showToast,
     sidebarCollapsed,
     setSidebarCollapsed,
     settings,
     reloadControlPlane,
   } = useStore();
-  const { newProject, projects, machines, launchHosts: eligible, refresh, errors } = useWork();
+  const {
+    newProject,
+    newEnvironment,
+    projects,
+    machines,
+    launchHosts: eligible,
+    refresh,
+    errors,
+    readOnly,
+  } = useWork();
   const [savedContext] = useState(readObjective);
   const [projectId, fileUnder] = useState(newProject || savedContext?.projectId || "");
   const lastStart = useRef(newProject);
@@ -68,9 +91,16 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
     if (lastStart.current !== newProject) fileUnder(newProject);
     lastStart.current = newProject;
   }, [newProject]);
-  const project = projects.find((p) => p.id === projectId);
-  const [host, setHost] = useState(savedContext?.node || "");
-  const launchFolder = useLaunchContext(!savedContext && !newProject);
+  const project = projects.find((p) => (p.key || p.id) === projectId);
+  const [host, setHost] = useState(savedContext?.node || newEnvironment?.node || "");
+  const [environment, setEnvironment] = useState<EnvironmentRef | undefined>(
+    savedContext
+      ? savedContext.environment
+      : newEnvironment
+        ? { id: newEnvironment.id, revision: newEnvironment.revision }
+        : undefined
+  );
+  const launchFolder = useLaunchContext(!savedContext && !newProject && !newEnvironment);
   const preferred = launchFolder.local
     ? hostPeers.find((p) => p.is_local)?.endpoint_id
     : project?.host || deviceState.getItem("wisp.last-host");
@@ -83,10 +113,15 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
   const peer = eligible.find((p) => p.endpoint_id === node);
   const machine = machines.get(node);
   const [intent, choose] = useState(savedContext?.choice || emptyChoice);
-  const { agent, mode } = useChoice(node, intent, project?.driver);
-  const choice = agent
-    ? launchChoice(node, agent, mode, intent.driver === agent.name ? intent : undefined)
-    : intent;
+  const recipe = machine?.environments?.items.find(
+    (item) => item.id === environment?.id && item.revision === environment?.revision
+  );
+  const { agent, mode } = useChoice(node, recipe ? environmentChoice(recipe) : intent, project?.driver);
+  const choice = recipe
+    ? environmentChoice(recipe)
+    : agent
+      ? launchChoice(node, agent, mode, intent.driver === agent.name ? intent : undefined)
+      : intent;
   const [selected, attach] = useState<Destination[] | undefined>(savedContext?.folders);
   const suggested =
     peer?.is_local && isLocalhostOrigin() && transport.mode !== "iroh"
@@ -96,8 +131,10 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
           ? machine?.launch_path
           : undefined
       : undefined;
-  const defaults: Destination[] = suggested ? [{ node, path: suggested, isolated: settings.default_worktree }] : [];
-  const folders = selected ?? defaults;
+  const defaults: Destination[] = suggested
+    ? [{ node, path: suggested, isolated: settings.default_worktree }]
+    : [];
+  const folders = environment ? [] : (selected ?? defaults);
   const shared =
     folders[0] &&
     !folders[0].isolated &&
@@ -165,7 +202,7 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
     if (!host) setHost(node);
     if (!intent.driver) choose(choice);
     if (!selected) attach(folders);
-    rememberObjective({ node, host: label, folders, choice, projectId });
+    rememberObjective({ node, host: label, folders, choice, projectId, environment });
   }, [
     ready,
     busy,
@@ -183,6 +220,7 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
     choice.effort,
     choice.mode,
     folderKey,
+    environment,
     projectId,
   ]);
   useEffect(() => {
@@ -202,9 +240,88 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
     updateFiles((old) => [...old, ...added]);
     fail("");
   };
+  const [dismissed, dismiss] = useState(false);
+  const [highlight, highlightRow] = useState(0);
+  const mention = !dismissed && prompt.match(/^\s*@([^\s]*)(?:\s+([\s\S]*))?$/);
+  const { leads, others } = useRecipients(undefined, !!mention);
+  const lead =
+    project &&
+    leads.find((t) => t.session.owner_node === project.owner && t.address?.scope === "project:" + project.id);
+  const matches = mention
+    ? [...leads, ...others]
+        .filter((t) => t.title.toLowerCase().includes(mention[1].toLowerCase()))
+        .slice(0, 6)
+    : [];
+  const highlighted = Math.min(highlight, matches.length - 1);
+
+  // A typed @name is never permission to start a new process. Resolve a
+  // concrete conversation and move only the text, leaving Send to the user.
+  async function continueWith(target: Recipient) {
+    if (sending.current || !ready || launchRequest.pending) return;
+    const s = target.session;
+    const node = s.owner_node;
+    const text = mention ? mention[2] || "" : prompt;
+    sending.current = true;
+    status("Checking…");
+    fail("");
+    try {
+      if (files.length)
+        throw Error("This task has attachments. Keep them here or remove them before moving the text.");
+      if (readOnly(node) || errors.has(node))
+        throw Error("Reconnect to " + s.owner_name + " with prompt access first.");
+      const host = await transport.work<Overview>(node, { op: "overview" });
+      if (host.access?.prompt === false || host.tasks[s.thread_id]?.archived)
+        throw Error("This conversation can’t receive a message.");
+      if (target.address && !validAddress(s.session_id, target.address, host)) {
+        await refresh(node);
+        throw Error("This lead changed. Review the new destination first.");
+      }
+      if (text.trim()) {
+        const buffer = draftFor(transport, node, s.session_id, "agent", (host.work_version || 0) >= 2);
+        await buffer.sync();
+        const { value, conflict, outbox, error, sending } = buffer.snapshot();
+        if (
+          conflict ||
+          outbox ||
+          error ||
+          sending ||
+          value.address ||
+          value.comments.length ||
+          value.attachments.length ||
+          value.text.trim()
+        )
+          throw Error("There’s already a draft in " + target.title + ". Your new text is still here.");
+        if (!buffer.edit({ text }) || !(await buffer.flush()))
+          throw Error("Couldn’t confirm the draft. Check the conversation before retrying.");
+      }
+      type("");
+      rememberObjective();
+      finishLaunchContext();
+      tabState.removeItem("wisp.new-prompt");
+      closeWorkbench();
+      setMobileNewSheetOpen(false);
+      await selectSession(s.session_id);
+      if (text.trim())
+        showToast("Draft ready for " + (target.address?.name || s.title) + " · Review before sending");
+    } catch (err) {
+      fail((err as Error).message);
+    } finally {
+      sending.current = false;
+      status("");
+    }
+  }
+  const restrictedModel = !!(
+    agent &&
+    choice.model &&
+    !agent.supports_custom_model &&
+    !agent.models?.some((model) => model.id === choice.model)
+  );
   const canLaunch =
+    !restrictedModel &&
+    !mention &&
     ready &&
     !launchFolder.pending &&
+    (!environment || (recipe && machine?.access?.manage && (!recipe.requires_commands || machine.can_run))) &&
     (!shared || confirmedPath === directPath) &&
     peer &&
     agent &&
@@ -218,7 +335,18 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
     (!!prompt.trim() || files.length) &&
     !busy;
   const launch = async () => {
-    if (sending.current || !canLaunch || !agent) return;
+    if (sending.current || busy || launchRequest.pending) return;
+    if (!canLaunch || !agent) {
+      // Enter can arrive while IndexedDB is restoring files or a peer
+      // is connecting. Never send later with unreviewed attachments.
+      if (prompt.trim() || files.length)
+        showToast(
+          !ready || launchFolder.pending || !machine
+            ? "Still loading your workspace and draft. Review them, then send again."
+            : "Check the selected agent and workspace before sending."
+        );
+      return;
+    }
     sending.current = true;
     fail("");
     const text = prompt.trim() || "Review the attached " + (files.length > 1 ? "files" : "file");
@@ -229,9 +357,10 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
       const attachments = await uploadFiles(transport, node, files);
       status("Starting…");
       if ((machine.work_version || 0) >= 7) {
-        rememberAgent(node, choice);
+        if (!recipe) rememberAgent(node, choice);
         await launchRequest.launch(node, {
           title,
+          environment,
           driver: agent.name,
           model: choice.model || null,
           effort: choice.effort || null,
@@ -393,7 +522,23 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
         <section className="new-center">
           {!mobile && <WispLogo size={40} />}
           <h1>What are you working on?</h1>
-          <p className="new-subtitle">Ask a question, plan a feature or start coding.</p>
+          <p className="new-subtitle">
+            {leads.length
+              ? "Start a task or type @ to reach an existing agent."
+              : "Ask a question, plan a feature or start coding."}
+          </p>
+          {lead && !mention && !launchRequest.pending && (
+            <button
+              type="button"
+              disabled={!ready || !!busy}
+              className="w-btn w-btn-sm continue-lead"
+              onClick={() => void continueWith(lead)}
+            >
+              <span className="truncate">
+                Continue with {lead.address?.name} · {lead.session.owner_name}
+              </span>
+            </button>
+          )}
           {launchRequest.notice}
           <form
             inert={launchRequest.pending}
@@ -416,7 +561,11 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
               placeholder="Describe the task…"
               value={prompt}
               disabled={!!busy}
-              onChange={(e) => type(e.target.value)}
+              onChange={(e) => {
+                if (!e.target.value.trimStart().startsWith("@")) dismiss(false);
+                highlightRow(0);
+                type(e.target.value);
+              }}
               onPaste={(e) => {
                 if (e.clipboardData.files.length) {
                   e.preventDefault();
@@ -424,6 +573,27 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
                 }
               }}
               onKeyDown={(e) => {
+                if (mention && !e.nativeEvent.isComposing && !e.shiftKey) {
+                  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                    e.preventDefault();
+                    if (matches.length)
+                      highlightRow(
+                        (highlighted + (e.key === "ArrowUp" ? -1 : 1) + matches.length) % matches.length
+                      );
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    dismiss(true);
+                    return;
+                  }
+                  if (e.key === "Enter" && (!mobile || e.ctrlKey || e.metaKey)) {
+                    e.preventDefault();
+                    if (matches[highlighted]) void continueWith(matches[highlighted]);
+                    return;
+                  }
+                }
                 if (
                   e.key === "Enter" &&
                   !e.nativeEvent.isComposing &&
@@ -435,6 +605,36 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
                 }
               }}
             />
+            {mention && (
+              <div className="existing-agents">
+                <span className="task-sub">
+                  {matches.length ? "Open an existing conversation · Draft text only" : "No matching agents"}
+                </span>
+                {matches.map((t, i) => (
+                  <button
+                    key={t.key}
+                    type="button"
+                    className="w-work-row"
+                    data-highlighted={i === highlighted}
+                    disabled={!ready || !!busy}
+                    onClick={() => void continueWith(t)}
+                  >
+                    <span className="truncate">{t.title}</span>
+                    <span className="task-sub">{t.session.driver}</span>
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="w-btn w-btn-sm w-btn-ghost"
+                  onClick={() => {
+                    dismiss(true);
+                    field.current?.focus();
+                  }}
+                >
+                  Keep as new task
+                </button>
+              </div>
+            )}
             {!!files.length && (
               <div className="draft-files">
                 {files.map(({ id, file }) => (
@@ -460,9 +660,9 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
                       <button
                         type="button"
                         className="new-folder-path"
-                        aria-label={"Edit workspace " + name + " on " + machine}
                         onClick={() => pick(f)}
                       >
+                        <span className="sr-only">Edit workspace </span>
                         {f.isolated ? <GitBranch size={14} /> : <FolderGit2 size={14} />}
                         <span className="truncate">{name}</span>
                         <small className="truncate">
@@ -547,46 +747,79 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
               >
                 <Paperclip size={17} />
               </button>
-              <button
-                type="button"
-                className="w-btn w-btn-ghost"
-                onClick={() => pick(true)}
-                disabled={
-                  !peer || launchFolder.pending || (!!machine && !machine.work_version && folders.length > 0)
-                }
-              >
-                <FolderPlus size={16} />
-                Add workspace
-              </button>
+              {!environment && (
+                <button
+                  type="button"
+                  className="w-btn w-btn-ghost"
+                  onClick={() => pick(true)}
+                  disabled={
+                    !!environment ||
+                    !peer ||
+                    launchFolder.pending ||
+                    (!!machine && !machine.work_version && folders.length > 0)
+                  }
+                >
+                  <FolderPlus size={16} />
+                  Add workspace
+                </button>
+              )}
               <span className="flex-1" />
               <button
                 type="submit"
                 className="w-btn w-btn-primary start-task"
-                aria-label="Send objective"
+                aria-label={
+                  mobile
+                    ? "Send objective"
+                    : "Send objective · " +
+                      (busy || (agent?.name === "mock" ? "Run simulator" : "Start task"))
+                }
                 disabled={!canLaunch}
               >
-                {busy || (!mobile && "Start task")}
+                {busy || (!mobile && (agent?.name === "mock" ? "Run simulator" : "Start task"))}
                 <ArrowUp size={17} />
               </button>
             </div>
           </form>
-          <div className="new-controls">
+          {environment && !options && (
+            <div className="active-recipe">
+              <EnvironmentField
+                node={node}
+                value={environment}
+                onChange={(e) => {
+                  setEnvironment(e && { id: e.id, revision: e.revision });
+                  choose(emptyChoice);
+                  attach([]);
+                }}
+              />
+            </div>
+          )}
+          {restrictedModel && (
+            <div className="model-warning" role="alert">
+              {choice.model} is no longer offered on this machine.{" "}
+              {recipe ? "Update the environment or choose another one." : "Choose a model in Agent settings."}
+            </div>
+          )}
+          <div className="new-controls" inert={launchRequest.pending}>
             <button
               type="button"
-              className="w-btn w-btn-ghost"
-              aria-label="Agent settings"
+              className="w-btn w-btn-ghost agent-settings-toggle"
               aria-expanded={options}
               onClick={() => configure(!options)}
             >
               <Settings2 size={15} />
-              <span className="truncate">
-                {agent?.name === "mock" ? "Mock · simulator" : agent?.name || "Choose agent"}
-              </span>
-              <span className="truncate w-muted">{label || "No machine"}</span>
-              <span className="w-muted">{formatPermissionLabel(mode)}</span>
+              <span className="sr-only">Agent settings · </span>
+              <span className="truncate">{agent ? driverLabel(agent.name) : "Choose agent"}</span>
+              <span className="truncate w-muted">· {label || "No machine"}</span>
+              {agent && (
+                <span className="truncate">
+                  · {modelLabel(agent, choice.model)}
+                  {choice.effort && " · " + formatEffortLabel(choice.effort)}
+                </span>
+              )}
+              <span className="w-muted">· {approvalLabel(agent?.name, mode)}</span>
               <ChevronDown size={13} />
             </button>
-            {!mobile && !options && folders.length < 2 && machine?.work_version && (
+            {!environment && !mobile && !options && folders.length < 2 && machine?.work_version && (
               <span className="task-sub">
                 {folders.length ? "First workspace starts the agent" : "Private scratch folder"}
               </span>
@@ -598,6 +831,7 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
                 node={node}
                 onChange={(v) => {
                   setHost(v);
+                  setEnvironment(undefined);
                   choose(emptyChoice);
                   attach([]);
                 }}
@@ -605,7 +839,20 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
               {folders.length > 0 && (
                 <p className="task-sub">Changing the machine clears this workspace selection.</p>
               )}
-              <AgentOptions node={node} value={choice} onChange={choose} preferred={project?.driver} />
+              <EnvironmentField
+                node={node}
+                value={environment}
+                allowEmpty
+                onChange={(e) => {
+                  setHost(node);
+                  setEnvironment(e && { id: e.id, revision: e.revision });
+                  choose(emptyChoice);
+                  attach([]);
+                }}
+              />
+              {!environment && (
+                <AgentOptions node={node} value={choice} onChange={choose} preferred={project?.driver} />
+              )}
               {projects.length > 0 && (
                 <label>
                   Project
@@ -617,7 +864,7 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
                   >
                     <option value="">Unfiled</option>
                     {projects.map((p) => (
-                      <option value={p.id} key={p.id}>
+                      <option value={p.key || p.id} key={p.key || p.id}>
                         {p.label || p.name}
                       </option>
                     ))}
@@ -682,7 +929,11 @@ export function NewSessionCanvas({ mobile = false }: { mobile?: boolean }) {
           )}
           {(!agent || agent.name === "mock") && !!peer && (
             <div className="setup-help">
-              <span>{agent ? "The simulator can show how Wisp works." : "No agent is ready yet."}</span>
+              <span>
+                {agent
+                  ? "Simulator selected. No provider will receive this task."
+                  : "Choose an available agent in Agent settings."}
+              </span>
               <button type="button" onClick={() => setConnectModal({ tab: "agents" })}>
                 Set up an agent
               </button>

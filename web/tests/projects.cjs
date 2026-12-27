@@ -1,6 +1,6 @@
 // Upgrade a catalog lazily. A partial rename cannot strand tasks even when
 // the response to a write is lost or another device edits the same project.
-const { runLab, assert, button, field, until, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, assert, button, field, until, noOverflow } = require("./lab.cjs");
 runLab("projects", async ({ page, daemon, pair, shot }) => {
   const host = await daemon("studio");
   const tasks = [];
@@ -16,6 +16,7 @@ runLab("projects", async ({ page, daemon, pair, shot }) => {
   const view = () => host.work({ op: "overview" });
   const initial = await view();
   const phone = await page(host, 360, 700, "light", { serviceWorkers: "block" });
+  await showTasks(phone);
   const dialog = phone.locator("dialog");
   await button(phone, "Edit project Legacy").tap();
   const name = field(dialog, "Project name");

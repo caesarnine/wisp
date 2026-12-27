@@ -1,4 +1,4 @@
-const { runLab, assert, until, button, field, fs, join, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, fs, join, noOverflow } = require("./lab.cjs");
 const { setupAgent } = require("./agent.cjs");
 
 runLab("folders", async (lab) => {
@@ -7,6 +7,7 @@ runLab("folders", async (lab) => {
   repo(join(host.home, "payments-api"), { "plan.json": "{}" });
   repo(join(host.home, "web-app"), { "plan.json": '{"id": 1}', "pricing.cjs": "module.exports = {}" });
   const p = await page(host, 375, 754);
+  await showTasks(p);
   const tap = (name) => button(p, name).first().tap();
   await tap("New task");
   await field(p, "Objective").fill("Check both folders");

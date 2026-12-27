@@ -19,7 +19,7 @@ export const blankProject = (name = "", order = 0): Project => ({
 
 function projectFields(project: Collection | undefined, order: number) {
   if (!project || project.legacy) return blankProject(project?.name, project?.order ?? order);
-  const { owner, legacy, label, ...fields } = project;
+  const { owner, legacy, label, key, ...fields } = project;
   return fields;
 }
 
@@ -30,8 +30,9 @@ export function ProjectEditor({ existing: initial }: { existing?: Collection }) 
   // refresh, including a partial upgrade of a name-only assignment.
   const [opened] = useState(initial);
   const [draft, set] = useState<Project>(() => projectFields(initial, nextOrder(projects)));
-  const existing = projects.find((p) => p.id === draft.id) || initial || opened;
-  const [node] = useState(
+  const existing =
+    projects.find((p) => p.id === draft.id && (!opened || p.owner === opened.owner)) || initial || opened;
+  const [node, chooseOwner] = useState(
     () =>
       opened?.owner ||
       hostPeers.find(
@@ -115,7 +116,7 @@ export function ProjectEditor({ existing: initial }: { existing?: Collection }) 
       if (existing && existing.name !== name)
         for (const group of groups.values()) {
           if (inCollection(group.task, existing) && !group.task.project_id) {
-            await save(group, { project: existing.name, project_id: draft.id });
+            await save(group, { project: existing.name, project_id: draft.id, project_node: node });
           }
         }
       const order = !offset ? draft.order : projects[position].order + Math.sign(offset);
@@ -147,6 +148,36 @@ export function ProjectEditor({ existing: initial }: { existing?: Collection }) 
   }
   return (
     <form className="w-work-body" onSubmit={submit}>
+      {!existing && hostPeers.length > 1 && (
+        <label>
+          Project machine
+          <select
+            aria-label="Project machine"
+            className="w-input"
+            value={node}
+            onChange={(e) => {
+              const id = e.target.value;
+              chooseOwner(id);
+              setVersion(machines.get(id)?.projects?.revision);
+            }}
+          >
+            {hostPeers.map((host) => (
+              <option
+                key={host.endpoint_id}
+                value={host.endpoint_id}
+                disabled={
+                  !machines.get(host.endpoint_id)?.projects ||
+                  readOnly(host.endpoint_id) ||
+                  machines.get(host.endpoint_id)?.access?.prompt === false
+                }
+              >
+                {host.label}
+              </option>
+            ))}
+          </select>
+          <span className="task-sub">Keeps the lead and shared notes. Jobs can run on other machines.</span>
+        </label>
+      )}
       <label>
         Project name
         <input
@@ -158,6 +189,15 @@ export function ProjectEditor({ existing: initial }: { existing?: Collection }) 
           onChange={(e) => update({ name: e.target.value })}
         />
       </label>
+      {existing && !existing.legacy && (
+        <button
+          type="button"
+          className="w-btn"
+          onClick={() => open({ kind: "lead", project: existing.key || existing.id })}
+        >
+          Project lead · {machines.get(node)?.name || "Unavailable"}
+        </button>
+      )}
       {existing && projects.length > 1 && (
         <div className="flex gap-2 items-center">
           <span className="flex-1">
@@ -356,7 +396,7 @@ export function Organize({ group }: { group: Group }) {
           await refresh(node);
         }
         // Hold on to an acknowledged project if the task save conflicts.
-        target = { ...draft, project: next.name, project_id: next.id };
+        target = { ...draft, project: next.name, project_id: next.id, project_node: node };
         set(target);
         create(false);
       }
@@ -415,15 +455,15 @@ export function Organize({ group }: { group: Group }) {
             disabled={disabled}
             aria-label="Project"
             className="w-input"
-            value={project?.id ?? ""}
+            value={project?.key ?? project?.id ?? ""}
             onChange={(e) => {
-              const next = projects.find((p) => p.id === e.target.value);
+              const next = projects.find((p) => (p.key || p.id) === e.target.value);
               set({ ...draft, ...assignment(next) });
             }}
           >
             <option value="">Unfiled</option>
             {projects.map((p) => (
-              <option key={p.id} value={p.id}>
+              <option key={p.key || p.id} value={p.key || p.id}>
                 {p.label || p.name}
               </option>
             ))}

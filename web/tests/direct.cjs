@@ -1,6 +1,6 @@
 // Real WebAssembly, WebSocket relay and daemon, all bound to loopback.
 // Build wasm first. Set IROH_RELAY_BIN to an iroh-relay 1.6 executable.
-const { runLab, assert, until, button, field, noOverflow, join, fs } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow, join, fs } = require("./lab.cjs");
 const { startDirect } = require("./direct-server.cjs");
 
 runLab("direct", async (lab) => {
@@ -84,6 +84,14 @@ runLab("direct", async (lab) => {
       await noOverflow(p);
       await connect.tap();
       await connect.waitFor({ state: "hidden" });
+      // The pairing dialog closes before the phone has its first inventory.
+      // Wait for the task to arrive on Home before trying to navigate.
+      await p
+        .locator(".home-page")
+        .getByText(role === "viewer" ? "Renewals" : review.title, { exact: true })
+        .first()
+        .waitFor();
+      await showTasks(p);
       await p.locator(".task-link").first().waitFor();
       return p;
     };
@@ -206,12 +214,13 @@ runLab("direct", async (lab) => {
     await button(viewer.getByRole("dialog"), "Close").tap();
     await field(viewer, "Search tasks").fill("");
     assert(await button(viewer, "New task").isDisabled());
-    await button(viewer, "Machines").tap();
+    await button(viewer, "More").tap();
     await button(viewer, "Agent setup").tap();
     await viewer.getByText("Setup needs a connected machine with terminal access.").waitFor();
     for (const label of ["Install", "Sign in", "Upgrade", "Upgrade all"])
       assert.equal(await button(viewer, label).count(), 0);
     await button(viewer.getByRole("dialog"), "Close").tap();
+    await showTasks(viewer);
     await viewer.locator(".task-link").filter({ hasText: "Review subscriptions" }).first().tap();
     await viewer.getByText("Read only · studio").waitFor();
     assert.equal(await viewer.locator(".phone-conversation textarea").count(), 0);

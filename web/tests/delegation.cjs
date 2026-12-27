@@ -1,4 +1,16 @@
-const { runLab, activate, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
+const {
+  showTasks,
+  runLab,
+  activate,
+  assert,
+  until,
+  button,
+  field,
+  noOverflow,
+  delay,
+  fs,
+  join,
+} = require("./lab.cjs");
 runLab("delegation", async ({ daemon, pair, tmp, repo, git, write, page, shot }) => {
   const src = repo(join(tmp, "studio", "api"), { "tax.ts": "const rate = 10;\n" });
   const base = join(tmp, "builder", "api");
@@ -22,6 +34,7 @@ runLab("delegation", async ({ daemon, pair, tmp, repo, git, write, page, shot })
   const outgoing = async () => (await events(studio, s)).filter((e) => e.kind.type === "envelope_sent");
   const task = (p) => p.locator(".task-link").filter({ hasText: s.title }).first();
   const phone = await page(studio, 375, 812, "light", { serviceWorkers: "block" });
+  await showTasks(phone);
   // Open the inbox before the lazy team controls above it arrive.
   let releaseTeam;
   const ready = new Promise((resolve) => (releaseTeam = resolve));

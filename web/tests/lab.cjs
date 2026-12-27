@@ -59,6 +59,8 @@ async function runLab(name, exercise) {
   const env = {
     HOME: tmp,
     PATH: bin + ":/usr/bin:/bin",
+    // Keep provider discovery inside the lab even on a Mac with bundled apps.
+    WISP_CODEX_BIN: "codex",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",
     GIT_AUTHOR_NAME: "Wisp Test",
@@ -85,8 +87,27 @@ async function runLab(name, exercise) {
   };
   const shots = process.env.WISP_SHOTS;
   if (shots) fs.mkdirSync(shots, { recursive: true });
-  const shot = async (page, label) => {
+  const shot = async (page, label, { audit = false } = {}) => {
     if (shots) await page.screenshot({ path: join(shots, label + ".png"), animations: "disabled" });
+    const axe = process.env.WISP_AXE_PATH;
+    if (axe && (audit || process.env.WISP_AXE_VIEWS) && !label.includes("-failure-")) {
+      if (!(await page.evaluate(() => !!window.axe))) await page.evaluate(fs.readFileSync(axe, "utf8"));
+      const violations = await page.evaluate(async () => {
+        const report = await window.axe.run(document, {
+          runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "best-practice"] },
+          resultTypes: ["violations"],
+        });
+        return report.violations.map((rule) => [
+          rule.id,
+          rule.impact,
+          rule.nodes.slice(0, 3).map((n) => [n.html.slice(0, 150), n.failureSummary.slice(0, 210)]),
+        ]);
+      });
+      if (violations.length) {
+        console.log("View issues", label, JSON.stringify(violations));
+        errors.push("Accessibility issues in " + label);
+      } else console.log("View passed", label);
+    }
   };
   const daemon = async (label, opts = {}) => {
     const home = join(tmp, label);
@@ -139,7 +160,7 @@ async function runLab(name, exercise) {
   };
   const page = async (host, width = 390, height = 844, theme = "light", opts = {}) => {
     const m = width < 768;
-    const { persistent, ...options } = opts;
+    const { persistent, sharedContext, initScript, ...options } = opts;
     const settings = { viewport: { width, height }, hasTouch: m, isMobile: m, colorScheme: theme, ...options };
     if (persistent)
       profile = await chromium.launchPersistentContext(join(tmp, "test-profile"), {
@@ -147,7 +168,11 @@ async function runLab(name, exercise) {
         executablePath: process.env.CHROME_BIN || undefined,
         headless: true,
       });
-    const p = persistent ? profile.pages()[0] : await browser.newPage(settings);
+    const p = persistent
+      ? profile.pages()[0]
+      : sharedContext
+        ? await (await browser.newContext(settings)).newPage()
+        : await browser.newPage(settings);
     pages.push(p);
     if (process.env.WISP_WEB_DIST && host.info) {
       // Use a fresh local Vite production build while iterating on the UI.
@@ -170,10 +195,19 @@ async function runLab(name, exercise) {
       });
     }
     p.setDefaultTimeout(7500);
+    p.on("requestfailed", (r) => {
+      if (new URL(r.url()).pathname.startsWith("/assets/"))
+        console.warn("Asset request failed", new URL(r.url()).pathname, r.failure()?.errorText);
+    });
+    p.on("console", (entry) => {
+      if (entry.type() === "error" && /module|script|asset|MIME/.test(entry.text()))
+        console.warn("Browser error", entry.text().slice(0, 320));
+    });
     p.on("pageerror", (e) => {
       errors.push(String(e));
       console.error(e);
     });
+    if (initScript) await p.addInitScript(initScript);
     await p.goto(host.url, { waitUntil: "domcontentloaded" });
     return p;
   };
@@ -207,10 +241,59 @@ async function runLab(name, exercise) {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
-const button = (p, name) => p.getByRole("button", { name, exact: true });
+// A few controls also announce their current value or live count. Match
+// the whole action, with only the declared suffix allowed to vary.
+function button(p, name) {
+  if (name === "Inbox") return p.getByRole("button", { name: /^Inbox(?:\s*\d+)?$/ });
+  if (name === "Machines") return p.getByRole("button", { name: /^Machines(?:\s*\d+ online)?$/ });
+  if (
+    /^(Agent settings|Control|Command palette|Switch agent|Send objective|Changes|Find another file|Overview)$|^(Expand |Collapse |Changes in |Open files in |Review )/.test(
+      name
+    )
+  ) {
+    const escaped = String(name).replace(/[.*+?^$()|[\]{}\\]/g, "\\$&");
+    return p.getByRole("button", { name: new RegExp("^" + escaped + "(?:\\s*·(?:\\s.*)?)?$") });
+  }
+  return p.getByRole("button", { name, exact: true });
+}
 const field = (p, name) => p.getByLabel(name, { exact: true });
 const noOverflow = async (p) =>
   assert(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "Body overflow");
 // Touch paths use tap. Desktop coverage can exercise keyboard-only activation.
 const activate = (locator) => (process.env.WISP_KEYBOARD ? locator.press("Enter") : locator.click());
-module.exports = { activate, runLab, api, freePort, until, button, field, noOverflow, delay, assert, fs, join };
+async function toggleCheck(locator, checked = true) {
+  if (process.env.WISP_KEYBOARD) {
+    if ((await locator.isChecked()) !== checked) await locator.press("Space");
+  } else await locator.setChecked(checked);
+  assert.equal(await locator.isChecked(), checked);
+}
+// The phone starts on Home. Task navigation lives on the Managers tab.
+// Always use the real tab so Back and reload have a return destination.
+async function showTasks(page) {
+  const phone = await page.evaluate(
+    () => matchMedia("(max-width:767px), (pointer:coarse) and (max-width:1100px)").matches
+  );
+  if (phone && !(await page.locator(".task-nav").isVisible())) {
+    const managers = button(page.locator(".tab-bar"), "Managers");
+    if (await page.evaluate(() => navigator.maxTouchPoints)) await managers.tap();
+    else await activate(managers);
+    await page.waitForURL(/#managers$/);
+  }
+  await page.locator(".task-nav").waitFor();
+}
+module.exports = {
+  showTasks,
+  activate,
+  toggleCheck,
+  runLab,
+  api,
+  freePort,
+  until,
+  button,
+  field,
+  noOverflow,
+  delay,
+  assert,
+  fs,
+  join,
+};

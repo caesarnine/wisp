@@ -6,8 +6,10 @@
   let last = "";
   let attention;
   const send = () => {
-    const text = attention?.querySelector(".row-count")?.textContent || "";
-    // A filtered list displays "2 of 5". The Dock always uses the global count.
+    // Use the global count even with no sidebar. Older hosts display
+    // "2 of 5" when filtered, so keep reading the last number there.
+    const text = attention?.getAttribute("data-wisp-inbox-count") ??
+      attention?.querySelector(".row-count")?.textContent ?? "";
     const count = Number(text.match(/\d+$/)?.[0] || 0);
     const dark = document.documentElement.dataset.theme === "dark";
     const state = JSON.stringify({ dark, count });
@@ -19,11 +21,13 @@
   const changes = new MutationObserver(send);
   const watch = () => {
     if (attention?.isConnected) return;
-    const next = root.querySelector("[data-attention]");
+    const next = root.querySelector("[data-wisp-inbox-count]") || root.querySelector("[data-attention]");
     if (next === attention) return;
     attention = next;
     changes.disconnect();
-    if (attention) changes.observe(attention, { childList: true, characterData: true, subtree: true });
+    if (attention) changes.observe(attention, attention.hasAttribute("data-wisp-inbox-count")
+      ? { attributes: true, attributeFilter: ["data-wisp-inbox-count"] }
+      : { childList: true, characterData: true, subtree: true });
     send();
   };
   new MutationObserver(watch).observe(root, { childList: true, subtree: true });
@@ -49,6 +53,10 @@
       case "changes": return key("d", true);
       case "sidebar": return key("\\");
       case "shortcuts": return key("?", true, false);
+    }
+    const destination = { attention: "inbox", home: "home", manager: "manager", machines: "machines" }[action];
+    if (destination && root.querySelector("[data-wisp-inbox-count]")) {
+      return !window.dispatchEvent(new Event("wisp-open-" + destination, { cancelable: true }));
     }
     const target = {
       attention: "[data-attention]",

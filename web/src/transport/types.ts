@@ -117,7 +117,13 @@ export interface WispTransport {
   resolveApproval(sessionId: string, approvalId: string, decision: ApprovalDecision): Promise<void>;
   forkSession(
     sessionId: string,
-    body: { title?: string | null; override_driver?: string | null; model?: string | null }
+    body: {
+      title?: string | null;
+      override_driver?: string | null;
+      model?: string | null;
+      effort?: string | null;
+      permission_mode?: string | null;
+    }
   ): Promise<SessionSummary>;
   moveSession(
     sessionId: string,

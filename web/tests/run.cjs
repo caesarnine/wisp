@@ -5,8 +5,33 @@ const { join, resolve } = require("node:path");
 const { existsSync, mkdirSync } = require("node:fs");
 
 const root = resolve(__dirname, "../..");
+const management = [
+  "management",
+  "environments",
+  "workspace-access",
+  "inbox",
+  "notifications",
+  "lifecycle",
+  "fleet",
+];
 const groups = {
-  core: ["navigation", "cli", "decisions", "ownership", "checkout", "objective", "launch", "projects", "workflows"],
+  management,
+  core: [
+    "navigation",
+    "cli",
+    "decisions",
+    "ownership",
+    "checkout",
+    "objective",
+    "launch",
+    "projects",
+    "leads",
+    "providers",
+    "catalogs",
+    "direct-work",
+    "worker-receipts",
+    "workflows",
+  ],
   daily: [
     "files",
     "locations",
@@ -23,14 +48,61 @@ const groups = {
     "messages",
     "discussions",
     "delegation",
+    "native",
+    "project-journey",
   ],
-  delivery: ["transfer", "moved-draft", "git", "merge", "branches", "checks", "reruns", "receipts", "billing"],
-  refinement: ["back", "setup", "install", "large", "scale", "archive", "accessibility", "site", "benchmark", "capture"],
-  direct: ["direct", "pairing", "reconnect", "capture", "merge", "billing", "collaboration", "team"],
-  webkit: ["direct", "billing", "messages", "discussions", "collaboration", "delegation", "team", "site"],
+  delivery: [
+    "transfer",
+    "moved-draft",
+    "git",
+    "merge",
+    "branches",
+    "checks",
+    "reruns",
+    "receipts",
+    "billing",
+  ],
+  refinement: [
+    "back",
+    "setup",
+    "install",
+    "large",
+    "scale",
+    "archive",
+    "accessibility",
+    "site",
+    "benchmark",
+    "capture",
+  ],
+  direct: [
+    "direct",
+    "pairing",
+    "reconnect",
+    "management",
+    "capture",
+    "merge",
+    "billing",
+    "collaboration",
+    "team",
+    "project-journey",
+  ],
+  webkit: [
+    ...management,
+    "providers",
+    "catalogs",
+    "direct",
+    "billing",
+    "messages",
+    "discussions",
+    "collaboration",
+    "delegation",
+    "team",
+    "project-journey",
+    "site",
+  ],
 };
 const requested = process.argv.slice(2);
-if (!requested.length) requested.push("core", "daily", "delivery", "refinement");
+if (!requested.length) requested.push("core", "management", "daily", "delivery", "refinement");
 const suites = requested.includes("all") ? Object.keys(groups) : requested;
 for (const group of suites)
   if (!Object.hasOwn(groups, group)) {
@@ -70,7 +142,7 @@ for (const group of suites)
     const name = group + "/" + spec;
     total++;
     const child = { ...env };
-    if (group === "direct" || group === "webkit") child.WISP_DIRECT = "1";
+    if (group === "direct" || (group === "webkit" && groups.direct.includes(spec))) child.WISP_DIRECT = "1";
     if (group === "webkit")
       Object.assign(child, { WISP_ENGINE: "webkit", WISP_TEMPORARY: "1", WISP_KEYBOARD: "1" });
     if (env.WISP_SHOTS) {

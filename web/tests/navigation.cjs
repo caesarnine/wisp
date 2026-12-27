@@ -1,5 +1,5 @@
 // WISP_PREVIOUS_BIN can point to an actual 0.3.0 build for upgrade coverage.
-const { runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
 runLab("navigation", async ({ tmp, daemon, repo, page, shot }) => {
   const dir = repo(join(tmp, "studio/service"));
   const other = repo(join(tmp, "studio/other/service"));
@@ -53,6 +53,7 @@ runLab("navigation", async ({ tmp, daemon, repo, page, shot }) => {
   await button(p.locator(".task-nav"), "New task").click();
   const objective = field(p, "Objective");
   await objective.fill("Research proration policies");
+  await until(() => button(p, "Send objective").isEnabled(), "Draft and workspace ready");
   await objective.press("Enter");
   await p.getByText("Research proration policies", { exact: true }).first().waitFor();
   await until(async () =>
@@ -134,6 +135,7 @@ runLab("navigation", async ({ tmp, daemon, repo, page, shot }) => {
       width < 768 ? 780 : 820,
       width === 375 || width === 768 ? "dark" : "light"
     );
+    await showTasks(phone);
     await task(phone, research.title).waitFor();
     await noOverflow(phone);
     await shot(phone, "tasks-" + width);
@@ -156,6 +158,7 @@ runLab("navigation", async ({ tmp, daemon, repo, page, shot }) => {
     await phone.close();
   }
   const start = await page(next, 390, 844);
+  await showTasks(start);
   await button(start, "New task").tap();
   await field(start, "Objective").fill("Design a pricing table");
   await field(start, "Choose files").setInputFiles({
@@ -204,7 +207,9 @@ runLab("navigation", async ({ tmp, daemon, repo, page, shot }) => {
   await sheet.waitFor({ state: "detached" });
   await start.reload();
   await button(start, "Edit project Core platform").waitFor();
-  assert.equal((await recent.locator(".task-link").first().innerText()).includes(newTask.title), true);
+  // Filing a conversation moves it from unfiled recents into its project.
+  assert.equal(await recent.locator(".task-link").filter({ hasText: newTask.title }).count(), 0);
+  assert.equal(await start.locator(".collection .task-link").filter({ hasText: newTask.title }).count(), 1);
   const projectRows = start.locator(".collection .project-line .nav-link");
   assert.match(await projectRows.first().innerText(), /Core platform/);
   assert.match(await projectRows.nth(1).innerText(), /Research/);
@@ -231,6 +236,7 @@ runLab("navigation", async ({ tmp, daemon, repo, page, shot }) => {
   await until(async () => (await next.call("sessions")).filter((s) => s.pending_approvals).length === 8);
   for (const width of [320, 1440]) {
     const client = await page(next, width, 850);
+    await showTasks(client);
     const search = field(client, "Search tasks");
     await search.fill("invoices");
     await client.locator("[data-attention]").filter({ hasText: "1 of 8" }).first().waitFor();

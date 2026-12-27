@@ -1,3 +1,4 @@
+import { approvalLabel, modelLabel } from "./ModelFields";
 import { useCurrentView } from "./useCurrentView";
 import { useEffect, useRef, useState } from "react";
 import { Check, ChevronRight, FileDiff, Send } from "lucide-react";
@@ -27,7 +28,7 @@ import {
 } from "./handoff";
 
 type Props = TransferProps & { mode: "clean" | "copy"; file?: string };
-const initial = { ...emptyChoice, mode: "ask" };
+const initial = emptyChoice;
 const scratch: Selection = { id: "scratch", label: "Private scratch", paths: [], destination: "" };
 
 export function SendWork({ source, group, start, mode, back, file }: Props) {
@@ -432,7 +433,7 @@ export function SendWork({ source, group, start, mode, back, file }: Props) {
             {group.task.title} → {target?.label}
           </strong>
           <p className="task-sub">
-            {agent?.name} · {choice.model || "Default model"} · {permission} approvals
+            {agent?.name} · {modelLabel(agent, choice.model)} · {approvalLabel(agent?.name, permission)}
           </p>
           <p className="task-sub">Original agents and checkouts stay available.</p>
         </div>

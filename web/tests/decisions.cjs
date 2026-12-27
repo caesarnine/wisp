@@ -1,6 +1,6 @@
 // Two pending decisions in one objective. Override just the shell request
 // metadata to represent a tool aimed at another attached checkout.
-const { runLab, assert, button, field, join, until, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, assert, button, field, join, until, noOverflow } = require("./lab.cjs");
 runLab("decisions", async ({ daemon, page, repo, shot, tmp }) => {
   const api = repo(join(tmp, "studio/api/service"));
   const other = repo(join(tmp, "studio/site/service"));
@@ -48,6 +48,7 @@ runLab("decisions", async ({ daemon, page, repo, shot, tmp }) => {
     await p.keyboard.press("Escape");
     await dialog.waitFor({ state: "hidden" });
   };
+  await showTasks(p);
   await button(p, "Filter tasks").tap();
   await select(other);
   await dialog.getByText("site/service", { exact: true }).waitFor();
@@ -78,7 +79,7 @@ runLab("decisions", async ({ daemon, page, repo, shot, tmp }) => {
   await until(async () => (await host.call("sessions")).filter((s) => s.pending_approvals).length === 1);
   assert.equal(submissions, 1);
   await p.reload();
-  await p.locator("[data-attention]").filter({ hasText: "1" }).first().waitFor();
+  await p.locator(".tab-bar button span").filter({ hasText: /^1$/ }).waitFor();
   assert.equal(submissions, 1);
   console.log(
     "Two scoped decisions, exact command, correct filtered shortcut, restored note and answer, one submission."

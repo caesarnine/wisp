@@ -1,3 +1,4 @@
+import { Coverage } from "./Reports";
 import { AgentActivity } from "./Delegation";
 import { useSaveTask } from "./Projects";
 import { useEffect, useState, useRef, useLayoutEffect } from "react";
@@ -47,6 +48,14 @@ export function useOpenAttention() {
   const { check, dismissCheck } = useDelivery();
   const { closeWorkbench, openWorkbench, selectSession, setMobileNewSheetOpen } = useStore();
   return (item: Attention, advance = false) => {
+    if (item.execution) {
+      open({ kind: "execution", id: item.execution.id });
+      return;
+    }
+    if (item.report) {
+      open({ kind: "report", id: item.report.id });
+      return;
+    }
     if (item.approval) {
       open({ kind: "decision", id: item.id, advance });
       return;
@@ -65,7 +74,8 @@ export function useOpenAttention() {
 }
 
 export function AttentionList() {
-  const { matching, attention, setScope } = useWork();
+  const { matching, attention, setScope, open, assignments } = useWork();
+  const checking = assignments.some((a) => a.checkingDecision);
   const jump = useOpenAttention();
   const { setFilterMachine, setFilterQuery, filterQuery, setFilterRepo } = useStore();
   return (
@@ -96,14 +106,28 @@ export function AttentionList() {
       <p className="w-muted" role="status">
         {matching.length} matching · {attention.length} total
       </p>
-      {(["approval", "failure", "result"] as const).map((kind) => {
+      <Coverage />
+      {assignments.length > 0 && (
+        <button className="w-btn w-btn-ghost" onClick={() => open({ kind: "work" })}>
+          All assignments · {assignments.length}
+        </button>
+      )}
+      {(["approval", "report", "failure", "review", "result"] as const).map((kind) => {
         const items = matching.filter((item) => item.kind === kind);
         if (!items.length) return null;
         return (
           <section key={kind}>
             <h3 className="w-work-heading">
-              {kind === "result" ? "Results to review" : kind === "failure" ? "Failed" : "Decisions"} ·{" "}
-              {items.length}
+              {kind === "result"
+                ? "Unread updates"
+                : kind === "review"
+                  ? "Ready for review"
+                  : kind === "failure"
+                    ? "Failed"
+                    : kind === "report"
+                      ? "Blocked work"
+                      : "Decisions"}{" "}
+              · {items.length}
             </h3>
             {items.map((item) => {
               const { id, session, group, title, source, workspace } = item;
@@ -120,7 +144,11 @@ export function AttentionList() {
               return (
                 <button key={id} className="w-work-row" onClick={() => jump(item, true)}>
                   <span className="flex items-center gap-2">
-                    <strong className="flex-1">{group.task.title}</strong>
+                    <strong className="flex-1">
+                      {item.report
+                        ? (group.task.project || group.task.title) + " · " + item.report.role
+                        : group.task.title}
+                    </strong>
                     {kind === "result" ? <Check size={15} /> : <ChevronRight size={15} />}
                   </span>
                   <span className="block text-xs w-muted">
@@ -134,7 +162,9 @@ export function AttentionList() {
         );
       })}
       {!matching.length && (
-        <div className="nav-empty">{attention.length ? "No matching items" : "You’re all caught up"}</div>
+        <div className="nav-empty">
+          {checking ? "Checking decisions…" : attention.length ? "No matching items" : "You’re all caught up"}
+        </div>
       )}
     </div>
   );
@@ -148,13 +178,15 @@ export function MachineInfo({ peer }: { peer: PeerInfo }) {
     <button className="w-work-row w-profile" onClick={() => open({ kind: "machine", id: peer.endpoint_id })}>
       <span className="flex items-center gap-2">
         <Settings2 size={15} />
-        <strong className="flex-1">{peer.label}</strong>
+        <strong className="flex-1">{profile?.display_name || peer.label}</strong>
         {readOnly(peer.endpoint_id) ? "Read only" : peer.is_local || peer.online ? "Online" : "Offline"}{" "}
         <ChevronRight size={13} />
       </span>
       <span className="block w-muted text-xs mt-1">
         {errors.get(peer.endpoint_id) ||
-          [profile?.description, ...(profile?.capabilities ?? [])].filter(Boolean).join(" · ") ||
+          [profile?.display_name && "@" + peer.label, profile?.description, ...(profile?.capabilities ?? [])]
+            .filter(Boolean)
+            .join(" · ") ||
           "Profile and access"}
       </span>
     </button>
@@ -372,11 +404,11 @@ export function TaskBar({ mobile = false }: { mobile?: boolean }) {
       {multi && (
         <button
           className="w-btn w-btn-ghost w-btn-sm switch-agent"
-          aria-label="Switch agent"
           aria-haspopup="dialog"
           title={"Switch agent · " + current.active.length + " on this task"}
           onClick={() => open({ kind: "agents" })}
         >
+          <span className="sr-only">Switch agent · </span>
           {mobile ? (
             <>
               <span className="switch-identity">

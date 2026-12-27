@@ -1,9 +1,11 @@
-import type { PendingApproval, SessionSummary } from "../types";
+import type { AssignmentRow, ReportPage } from "./assignments";
+import type { DriverDescriptor, PendingApproval, SessionSummary } from "../types";
 
 export interface Task {
   title: string;
   project: string;
   project_id?: string | null;
+  project_node?: string | null;
   objective: string;
   summary: string;
   decisions: string;
@@ -16,6 +18,8 @@ export interface Task {
 }
 
 export interface Profile {
+  display_name?: string;
+  group?: string;
   description: string;
   capabilities: string[];
   revision: number;
@@ -35,6 +39,7 @@ export interface Project {
 
 export interface Collection extends Project {
   owner: string;
+  key?: string;
   legacy?: boolean;
   label?: string;
 }
@@ -67,6 +72,13 @@ export interface LiveTerminal {
   ports?: number[];
 }
 
+interface Acknowledgment {
+  key: string;
+  actor: string;
+  acknowledged: boolean;
+  revision: number;
+  at_ms: number;
+}
 interface Issue {
   source: "command" | "ci";
   id: string;
@@ -82,17 +94,149 @@ export interface Suggestion {
   name: string;
   reason: string;
 }
+export interface ResourceRef {
+  node: string;
+  id: string;
+}
+export interface DelegationLimits {
+  workers: number;
+  depth: number;
+  machines?: string[] | null;
+  environments?: ResourceRef[] | null;
+}
+export interface ManagerPreferences {
+  limits?: DelegationLimits;
+  avatar: number;
+  environments: ResourceRef[];
+  supervisor?: ResourceRef | null;
+}
+export type EnvironmentRef = { id: string; revision: number };
+export interface EnvironmentSummary extends EnvironmentRef {
+  name: string;
+  description: string;
+  driver: string;
+  model?: string | null;
+  effort?: string | null;
+  permission_mode?: string | null;
+  tools: string[];
+  isolated: boolean;
+  folder_count: number;
+  setup: number;
+  checks: number;
+  credentials: number;
+  allow_agents: boolean;
+  requires_commands: boolean;
+  retries: number;
+  publish: boolean;
+}
+export interface Execution {
+  id: string;
+  environment: EnvironmentRef;
+  name: string;
+  generation: number;
+  state: string;
+  reason: string;
+  revision: number;
+  started_at_ms: number;
+  updated_at_ms: number;
+  checkouts: string[];
+  setup: string[];
+  verification: string[];
+  attempts: number;
+  retries: number;
+  check_count: number;
+  publishing: boolean;
+  share_writes?: boolean;
+  active_run?: string | null;
+  assignment?: string | null;
+  verified_at_ms?: number | null;
+  review_actor?: string | null;
+  archive_merged: boolean;
+  publish_target: string;
+  publish_base: string;
+  inputs: {
+    id: string;
+    path: string;
+    revision?: string | null;
+    branch?: string | null;
+    head?: string | null;
+  }[];
+  pr?: {
+    url: string;
+    number: number;
+    head: string;
+    state: string;
+    review?: string;
+    checks: { name: string; status: string; url?: string }[];
+    at_ms: number;
+    branch: string;
+    base: string;
+  } | null;
+}
+
+// An execution is pinned to an immutable environment revision. Keep its
+// history and drafts available, but do not invite a prompt the host must reject.
+export function environmentNotice(host?: Overview, run?: Execution) {
+  if (!host || !run) return "";
+  if (!host.environments) return "Check workspace access on this machine.";
+  const template = host.environments.items.find(
+    (e) => e.id === run.environment.id && e.revision === run.environment.revision
+  );
+  if (!template) return "Environment changed · Start a new conversation with reviewed settings.";
+  if (template.requires_commands && !host.can_run) return "Command access is required on this machine.";
+  if ((template.publish || template.credentials || run.share_writes) && !host.access?.manage)
+    return "Management access is required for this environment.";
+  if (run.share_writes !== undefined && host.agent_workspaces) {
+    const expected = run.share_writes ? run.checkouts.slice(1) : [];
+    const granted = host.agent_workspaces[run.id]?.checkout_ids || [];
+    if (expected.length !== granted.length || expected.some((id) => !granted.includes(id)))
+      return "Folder access changed · Review Agent workspaces or start a new conversation.";
+  }
+  return "";
+}
+
+export interface Automation {
+  id: string;
+  owner: string;
+  purpose: string;
+  created: number;
+  expires: number;
+  state: import("./FollowUps").FollowUp["state"];
+  wakes: number;
+}
+
 export interface Overview {
+  automations?: Automation[] | null;
+  delegation_version?: number;
+  environment_version?: number;
+  lifecycle_version?: number;
+  environments?: { revision: number; items: EnvironmentSummary[] };
+  executions?: Record<string, Execution>;
   suggestions?: Suggestion[];
   issues?: Issue[];
+  acknowledgments?: Record<string, Acknowledgment>;
   terminals?: LiveTerminal[];
   interrupted?: Record<string, number>;
   can_terminal?: boolean;
   can_capture?: boolean;
   work_version?: number;
+  host_version?: string;
+  default_permission_mode?: string;
+  current_turn?: Record<
+    string,
+    { model?: string | null; effort?: string | null; permission?: string | null }
+  >;
   agent_protocol?: number;
+  assignment_revision?: number;
+  reports?: ReportPage;
+  report_error?: string;
+  reports_checked_at_ms?: number;
   agent_names?: Record<string, string>;
   addresses?: {
+    revision?: number;
+    names?: Record<string, string>;
+    purposes?: Record<string, string>;
+    managers?: Record<string, ManagerPreferences>;
     bindings: Record<string, string>;
     inboxes: Record<string, string>;
     leads: Record<string, string>;
@@ -151,10 +295,13 @@ export function groupTasks(sessions: Map<string, SessionSummary>, machines: Map<
         saved.set(id, task);
     }
   }
-  const named = new Map<string, Project>();
+  const named = new Map<string, Project | undefined>();
   const attached = new Map<string, Workspace[]>();
   for (const machine of machines.values()) {
-    for (const project of machine.projects?.items ?? []) named.set(project.id, project);
+    for (const project of machine.projects?.items ?? []) {
+      named.set(machine.node_id + ":" + project.id, project);
+      named.set(project.id, named.has(project.id) ? undefined : project);
+    }
     for (const item of Object.values(machine.checkouts ?? {})) {
       const refs = attached.get(item.thread_id) ?? [];
       refs.push({ ...item, node: machine.node_id, host: machine.name, agents: [] });
@@ -173,10 +320,14 @@ export function groupTasks(sessions: Map<string, SessionSummary>, machines: Map<
     // Time-sortable IDs keep siblings in a stable order while agents stream.
     members.sort((a, b) => a.session_id.localeCompare(b.session_id));
     const original = saved.get(id);
-    const project = original?.project_id && named.get(original.project_id);
+    const project =
+      original?.project_id &&
+      named.get((original.project_node ? original.project_node + ":" : "") + original.project_id);
     const task = project && original ? { ...original, project: project.name } : original;
     const root =
-      members.find((s) => s.session_id === task?.anchor) ?? members.find((s) => !s.parent_session_id) ?? members[0];
+      members.find((s) => s.session_id === task?.anchor) ??
+      members.find((s) => !s.parent_session_id) ??
+      members[0];
     // A skewed host clock or two IDs from one millisecond can put a child
     // before its parent. Keep the original task anchor at the top.
     if (root !== members[0]) members.unshift(...members.splice(members.indexOf(root), 1));
@@ -240,6 +391,28 @@ export function groupTasks(sessions: Map<string, SessionSummary>, machines: Map<
     });
   }
   return groups;
+}
+
+export function managerRole(machine?: Overview, session?: SessionSummary | null) {
+  const dir = machine?.addresses;
+  const id = session && dir?.bindings?.[session.session_id];
+  if (!id || !session || !dir || (dir.inboxes[id] && dir.inboxes[id] !== session.session_id)) return;
+  const scope = Object.keys(dir.leads).find(
+    (key) => dir.leads[key] === id && (key === "personal" || key.startsWith("project:"))
+  );
+  if (!scope) return;
+  return {
+    id,
+    scope,
+    personal: scope === "personal",
+    name: dir.names?.[id] || session.title,
+    purpose: dir.purposes?.[id],
+    settings: dir.managers?.[id],
+  };
+}
+
+export function isReady(d: DriverDescriptor) {
+  return d.health ? d.health === "ready" : d.available;
 }
 
 export function canShareFolders(host?: Overview, driver?: string) {
@@ -313,7 +486,7 @@ export function collections(groups: Map<string, Group>, machines: Map<string, Ov
   const all = new Map<string, Collection>();
   for (const host of machines.values())
     for (const project of host.projects?.items ?? []) {
-      all.set(project.id, { ...project, owner: host.node_id });
+      all.set(host.node_id + ":" + project.id, { ...project, owner: host.node_id });
     }
   // A file path, branch and machine name never determine membership. Even
   // two independently named collections called "Billing" retain separate IDs.
@@ -325,13 +498,27 @@ export function collections(groups: Map<string, Group>, machines: Map<string, Ov
   };
   for (const p of all.values()) index(p);
   const pending = new Map<string, string>();
+  const byId = new Map<string, Collection[]>();
+  function indexId(p: Collection) {
+    const entries = byId.get(p.id) || [];
+    entries.push(p);
+    if (entries.length > 1) for (const project of entries) project.key = project.owner + ":" + project.id;
+    byId.set(p.id, entries);
+  }
+  for (const p of all.values()) indexId(p);
   for (const { task, root } of groups.values()) {
     if (!task.project) continue;
     if (!task.project_id) pending.set(task.project, root.owner_node);
-    else if (!all.has(task.project_id)) {
-      const orphan = { ...missingProject(task.project_id, task.project), owner: root.owner_node };
-      all.set(orphan.id, orphan);
+    else if (
+      task.project_node ? !all.has(task.project_node + ":" + task.project_id) : !byId.has(task.project_id)
+    ) {
+      const orphan = {
+        ...missingProject(task.project_id, task.project),
+        owner: task.project_node || root.owner_node,
+      };
+      all.set(orphan.owner + ":" + orphan.id, orphan);
       index(orphan);
+      indexId(orphan);
     }
   }
   for (const [name, owner] of pending) {
@@ -371,7 +558,11 @@ function missingProject(id: string, name: string) {
 }
 
 export function inCollection(task: Task, project: Collection) {
-  if (task.project_id) return task.project_id === project.id;
+  if (task.project_id)
+    return (
+      task.project_id === project.id &&
+      (task.project_node ? task.project_node === project.owner : !project.key)
+    );
   return task.project === project.name && (!project.label || project.id.startsWith("legacy:"));
 }
 
@@ -379,6 +570,7 @@ export function assignment(project?: Collection) {
   return {
     project: project?.name ?? "",
     project_id: project && !project.id.startsWith("legacy:") ? project.id : null,
+    project_node: project && !project.id.startsWith("legacy:") ? project.owner : null,
   };
 }
 
@@ -449,16 +641,17 @@ export function namedAddress(
   query: string
 ) {
   const d = host?.addresses;
-  const id = d?.bindings[s.session_id];
+  const id = d?.bindings?.[s.session_id];
   const name = host?.agent_names?.[s.session_id];
   if (!d || !id || !name || s.archived_at_ms || host?.tasks[s.thread_id]?.archived) return;
-  const preferred = d.inboxes[id] === s.session_id;
+  const preferred = d.inboxes?.[id] === s.session_id;
   const q = query.toLowerCase();
   const roles: [string, string][] = [];
   if (group && group.root.owner_node === s.owner_node) {
     roles.push(["task:" + group.id, "Task lead"]);
-    if (group.task.project_id) roles.push(["project:" + group.task.project_id, "Project lead"]);
   }
+  if (group?.task.project_id && (group.task.project_node || group.root.owner_node) === s.owner_node)
+    roles.push(["project:" + group.task.project_id, "Project lead"]);
   roles.push(["personal", "Personal lead"]);
   const projects = host?.projects?.items || [];
   const aliases: [string, string, boolean][] = [
@@ -472,7 +665,7 @@ export function namedAddress(
   const direct = name.toLowerCase();
   const byName = direct.includes(q) || (q.startsWith("agent:") && ("agent:" + direct).startsWith(q));
   const lead = aliases
-    .filter(([key, label, scoped]) => d.leads[key] === id && (scoped || label.toLowerCase().includes(q)))
+    .filter(([key, label, scoped]) => d.leads?.[key] === id && (scoped || label.toLowerCase().includes(q)))
     .sort((a, b) => Number(b[1].toLowerCase() === q) - Number(a[1].toLowerCase() === q))[0];
   if (!lead && !byName) return;
   const useLead = lead && (!byName || (direct !== q && lead[1].toLowerCase() === q));
@@ -481,14 +674,56 @@ export function namedAddress(
   };
   const label = useLead ? lead[1] : name;
   const exact = label.toLowerCase() === q || direct === q;
-  return { address, label, rank: (exact ? 0 : 4) + (preferred ? 0 : d.inboxes[id] ? 2 : 1) };
+  return { address, label, rank: (exact ? 0 : 4) + (preferred ? 0 : d.inboxes?.[id] ? 2 : 1) };
+}
+
+// Match resolve_local on the host. A disabled, moved or ambiguous endpoint
+// is never substituted with another conversation, even in a fresh browser.
+export function resolveLead(
+  host: Overview | undefined,
+  scope: string,
+  sessions: Map<string, SessionSummary>,
+  groups: Map<string, Group>
+) {
+  const dir = host?.addresses;
+  const identity = dir?.leads?.[scope];
+  const preferred = identity && dir?.inboxes?.[identity];
+  const candidates: SessionSummary[] = [];
+  if (identity && dir && host)
+    for (const [sid, id] of Object.entries(dir.bindings || {})) {
+      if (identity !== id || (preferred && sid !== preferred)) continue;
+      const s = sessions.get(sid);
+      if (
+        !s ||
+        s.owner_node !== host.node_id ||
+        s.archived_at_ms ||
+        s.state === "moved" ||
+        s.state === "migrating" ||
+        host.tasks[s.thread_id]?.archived ||
+        groups.get(s.thread_id)?.task.archived
+      )
+        continue;
+      candidates.push(s);
+    }
+  const session = candidates.length === 1 ? candidates[0] : undefined;
+  const name = identity && (dir?.names?.[identity] || (session && host?.agent_names?.[session.session_id]));
+  const address: NamedAddress | undefined =
+    identity && name && session
+      ? { identity_id: identity, name, scope, generation: session.generation, preferred: !!preferred }
+      : undefined;
+  return { session, name, identity, candidates, address, scope };
 }
 
 export function validAddress(sid: string, a: NamedAddress, host?: Overview) {
   const d = host?.addresses;
-  return !!d && d.bindings[sid] === a.identity_id && host?.agent_names?.[sid] === a.name &&
-    (!a.preferred || d.inboxes[a.identity_id] === sid) && (!a.scope || d.leads[a.scope] === a.identity_id) &&
-    (!a.scope?.startsWith("project:") || !!host?.projects?.items.some((p) => "project:" + p.id === a.scope));
+  return (
+    !!d &&
+    d.bindings?.[sid] === a.identity_id &&
+    host?.agent_names?.[sid] === a.name &&
+    (!a.preferred || d.inboxes?.[a.identity_id] === sid) &&
+    (!a.scope || d.leads?.[a.scope] === a.identity_id) &&
+    (!a.scope?.startsWith("project:") || !!host?.projects?.items.some((p) => "project:" + p.id === a.scope))
+  );
 }
 
 export function agentTitle(s: Pick<SessionSummary, "session_id" | "title">, host?: Overview) {
@@ -546,7 +781,10 @@ export function includesQuery(text: string, query: string) {
 
 export interface Attention {
   id: string;
-  kind: "approval" | "failure" | "result";
+  kind: "approval" | "failure" | "result" | "report" | "review";
+  report?: AssignmentRow;
+  execution?: Execution;
+  acknowledgment?: Acknowledgment;
   group: Group;
   session: SessionSummary;
   approval?: PendingApproval;
@@ -625,13 +863,63 @@ export function attentionItems(
   groups: Map<string, Group>,
   approvals: Map<string, PendingApproval[]>,
   unread: Set<string>,
-  machines: Map<string, Overview>
+  machines: Map<string, Overview>,
+  reports: AssignmentRow[] = [],
+  forwarded = new Set<string>()
 ) {
   const items: Attention[] = [];
+  // Assignment reports are shared across devices. Keep "read" separate from
+  // "resolved" and hide transient completion badges for the reporting turn.
+  const covered = new Set<string>();
+  for (const report of reports) {
+    const participant = report.worker || report.requester;
+    const group = groups.get(participant.thread_id) || groups.get(report.requester.thread_id);
+    if (!group) continue;
+    const session = group.members.find((s) => s.session_id === participant.session_id) || group.root;
+    if (
+      session.session_id === participant.session_id &&
+      session.updated_at_ms <= report.report.updated_at_ms + 15000
+    )
+      covered.add(session.session_id);
+    if (forwarded.has(report.id) || report.checkingDecision || report.decision?.resolved) continue;
+    const review = report.report.phase === "completed";
+    if (review && (group.task.archived || !group.active.length)) continue;
+    items.push({
+      id: report.id,
+      kind: review ? "review" : "report",
+      report,
+      group,
+      session,
+      title: report.report.summary || report.objective || report.role,
+      at: report.report.updated_at_ms,
+    });
+  }
   for (const group of groups.values())
     for (const session of group.active) {
       const id = session.session_id;
       const pending = approvals.get(id) ?? [];
+      const host = machines.get(session.owner_node);
+      const run = host?.executions?.[id];
+      if (run && run.generation === session.generation && !pending.length && !session.pending_approvals) {
+        const reviewedByReport =
+          run.assignment &&
+          reports.some(
+            (row) => row.id === run.assignment && (row.report.phase !== "completed" || run.state === "review")
+          );
+        const problem = ["setup_failed", "interrupted", "needs_input"].includes(run.state);
+        if ((problem || run.state === "review") && !reviewedByReport && session.state !== "failed") {
+          items.push({
+            id: "execution:" + id,
+            kind: problem ? "failure" : "review",
+            execution: run,
+            group,
+            session,
+            title: problem ? run.reason : environmentNotice(host, run) || run.reason,
+            at: run.updated_at_ms,
+          });
+        }
+        if (!["working", "ready"].includes(run.state) && session.state !== "failed") covered.add(id);
+      }
       for (const approval of pending) {
         const targets = decisionTargets(group, session, approval);
         items.push({
@@ -648,7 +936,7 @@ export function attentionItems(
       }
       if (!pending.length && (session.pending_approvals || session.state === "waiting_approval")) {
         items.push({ id, kind: "approval", group, session, title: "Awaiting decision", at: session.updated_at_ms });
-      } else if (wasInterrupted(session, machines)) {
+      } else if (wasInterrupted(session, machines) && !covered.has(id)) {
         items.push({
           id,
           kind: "failure",
@@ -657,7 +945,7 @@ export function attentionItems(
           title: "Turn interrupted by a host restart",
           at: session.updated_at_ms,
         });
-      } else if (session.state === "failed") {
+      } else if (session.state === "failed" && !covered.has(id)) {
         items.push({
           id,
           kind: "failure",
@@ -666,7 +954,7 @@ export function attentionItems(
           title: session.last_summary || "Agent failed",
           at: session.updated_at_ms,
         });
-      } else if (unread.has(id) && !pending.length && session.state !== "running") {
+      } else if (unread.has(id) && !covered.has(id) && !pending.length && session.state !== "running") {
         items.push({
           id,
           kind: "result",
@@ -682,12 +970,38 @@ export function attentionItems(
       const link = machine.checkouts?.[issue.checkout_id];
       const group = link && groups.get(link.thread_id);
       if (!group?.active.length) continue;
-      const workspace = group.workspaces.find((w) => w.id === issue.checkout_id && w.node === machine.node_id);
+      const workspace = group.workspaces.find(
+        (w) => w.id === issue.checkout_id && w.node === machine.node_id
+      );
       if (!workspace) continue;
       const session =
         workspace.agents.find((s) => s.session_id === issue.session_id) || workspace.agents[0] || group.root;
+      const run = machine.executions?.[session.session_id];
+      if (
+        issue.source === "ci" &&
+        run?.pr?.number &&
+        issue.id === issue.checkout_id + ":pr:" + run.pr.number &&
+        run.state !== "stopped"
+      )
+        continue;
       items.push({ ...issue, kind: "failure", group, workspace, session });
     }
-  const rank = { approval: 0, failure: 1, result: 2 };
+  for (const item of items) {
+    if (
+      item.kind === "failure" ||
+      (item.kind === "review" &&
+        item.execution &&
+        environmentNotice(machines.get(item.session.owner_node), item.execution))
+    ) {
+      const node = item.workspace?.node || item.session.owner_node;
+      const ack = machines.get(node)?.acknowledgments?.[item.id];
+      // An older overview must never dismiss a new failure on the same agent.
+      const key = item.execution
+        ? item.id + ":" + item.session.generation + ":" + item.execution.revision
+        : "turn:" + item.id + ":" + item.session.generation + ":" + item.session.last_seq;
+      if (item.source || ack?.key === key) item.acknowledgment = ack;
+    }
+  }
+  const rank = { approval: 0, report: 1, failure: 2, review: 3, result: 4 };
   return items.sort((a, b) => rank[a.kind] - rank[b.kind] || a.at - b.at || a.id.localeCompare(b.id));
 }

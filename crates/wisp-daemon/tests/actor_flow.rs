@@ -30,16 +30,23 @@ async fn approval_atomic_sync_and_cold_wake_envelope() -> Result<()> {
 
     // 1. Spawn Session A and send a prompt that triggers a blocking approval
     let ses_a = sup
-        .spawn_session(
+        .spawn_session_on_opts(
+            None,
             Some("Builder".into()),
             None,
             "mock".into(),
+            None,
+            None,
+            Some("ask".into()),
             WorkspaceSpec {
                 path: ".".into(),
                 repo_url: None,
             },
             None,
             SessionPolicy::default(),
+            None,
+            false,
+            None,
         )
         .await?;
 
@@ -193,6 +200,27 @@ async fn stale_codex_default_failure_retry_and_streaming() -> Result<()> {
             .map(|m| m.id)
             .collect::<Vec<_>>()
     };
+    // An obsolete config and an unmarked cache cannot authorize a model
+    // substitution. Priority sorts visible choices without selecting one.
+    let cache = driver.refresh_catalog().unwrap();
+    assert_eq!(
+        cache
+            .models
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert!(default().is_empty());
+    std::fs::write(
+        home.join("models_cache.json"),
+        r#"{"models":[{"slug":"first","isDefault":true},{"slug":"second","isDefault":true}]}"#,
+    )?;
+    assert!(default().is_empty(), "two defaults are ambiguous");
+    std::fs::write(
+        home.join("models_cache.json"),
+        r#"{"models":[{"slug":"second"},{"slug":"first","isDefault":true}]}"#,
+    )?;
     assert_eq!(default(), ["first"]);
     std::fs::write(&config, "model = \"second\"")?;
     assert_eq!(default(), ["second"]);

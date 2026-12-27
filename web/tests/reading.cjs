@@ -1,4 +1,4 @@
-const { runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
 
 // Use the real app against a loopback daemon. Only the old event response
 // and stream of assistant deltas are synthetic, so the fixture is repeatable.
@@ -51,6 +51,7 @@ runLab("reading", async ({ daemon, page, shot }) => {
   ]) {
     history.length = base;
     const p = await page(host, width, height, width === 1366 ? "light" : "dark", { serviceWorkers: "block" });
+    await showTasks(p);
     let socket;
     await p.routeWebSocket(/\/ws$/, (ws) => {
       socket = ws;

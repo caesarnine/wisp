@@ -117,31 +117,33 @@ impl AntigravityDriver {
             .join("antigravity-models.json")
     }
 
-    fn build_catalog(&self, live_slugs: Option<&[String]>) -> DriverModelCatalog {
-        let (cfg_model, cfg_effort, _) = self.read_settings_defaults();
-
-        if let Some(slugs) = live_slugs {
-            if !slugs.is_empty() {
-                let cache_path = Self::catalog_cache_path();
-                if let Some(parent) = cache_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if let Ok(raw) = serde_json::to_string_pretty(&slugs) {
-                    let _ = std::fs::write(&cache_path, raw);
-                }
-                return catalog_from_slugs(slugs, cfg_model.as_deref(), cfg_effort.as_deref());
+    fn build_catalog(&self, live: Option<AgyModels>) -> DriverModelCatalog {
+        let (model, effort, _) = self.read_settings_defaults();
+        let cache_path = Self::catalog_cache_path();
+        if let Some(list) = live {
+            // Keep the cache readable by older hosts. An empty array also
+            // supersedes any suggestions left by a previous login.
+            if let Some(parent) = cache_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
             }
-        }
-
-        if let Ok(raw) = std::fs::read_to_string(Self::catalog_cache_path()) {
-            if let Ok(cached) = serde_json::from_str::<Vec<String>>(&raw) {
-                if !cached.is_empty() {
-                    return catalog_from_slugs(&cached, cfg_model.as_deref(), cfg_effort.as_deref());
-                }
+            if let Ok(raw) = serde_json::to_string_pretty(&list.slugs) {
+                let _ = std::fs::write(&cache_path, raw);
             }
+            let mut catalog = catalog_from_slugs(
+                &list.slugs,
+                list.default.as_deref().or(model.as_deref()),
+                effort.as_deref(),
+            );
+            catalog.source = "cli";
+            catalog.checked_at_ms = Some(wisp_proto::now_ms());
+            return catalog;
         }
-
-        default_antigravity_catalog(cfg_model.as_deref(), cfg_effort.as_deref())
+        if let Ok(raw) = std::fs::read_to_string(cache_path)
+            && let Ok(slugs) = serde_json::from_str::<Vec<String>>(&raw)
+        {
+            return catalog_from_slugs(&slugs, model.as_deref(), effort.as_deref());
+        }
+        default_antigravity_catalog(model.as_deref(), effort.as_deref())
     }
 }
 
@@ -214,6 +216,7 @@ fn split_combined_model_slug(raw: &str) -> (String, Option<String>) {
 
 fn humanize_antigravity_slug(id: &str) -> String {
     match id {
+        "gemini-helium" => "Gemini Helium".into(),
         "gemini-4-neon" => "Gemini 4 Neon".into(),
         "gemini-4-carbon" => "Gemini 4 Carbon".into(),
         "gemini-4-hydrogen" => "Gemini 4 Hydrogen".into(),
@@ -262,7 +265,6 @@ pub(crate) fn catalog_from_slugs(
     let default_base = cfg_model.map(|m| split_combined_model_slug(m).0);
     let mut order: Vec<String> = Vec::new();
     let mut efforts_by_base: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut all_efforts: Vec<String> = Vec::new();
 
     for raw in slugs {
         let trimmed = raw.trim();
@@ -280,51 +282,25 @@ pub(crate) fn catalog_from_slugs(
                     list.push(eff.clone());
                 }
             }
-            if !all_efforts.iter().any(|e| e == &eff) {
-                all_efforts.push(eff);
-            }
         }
     }
 
-    all_efforts.sort_by_key(|e| effort_rank(e));
-    let fallback_efforts = vec![
-        "low".to_string(),
-        "medium".to_string(),
-        "high".to_string(),
-        "xhigh".to_string(),
-    ];
-
     let models: Vec<ModelOption> = order
         .into_iter()
-        .enumerate()
-        .map(|(idx, id)| {
+        .map(|id| {
             let mut effs = efforts_by_base.remove(&id).unwrap_or_default();
             effs.sort_by_key(|e| effort_rank(e));
             let is_orch = is_orchestrator_model(&id);
-            let effort_levels = if is_orch {
-                Vec::new()
-            } else if effs.is_empty() {
-                fallback_efforts.clone()
-            } else {
-                effs
-            };
-            let default_effort = if is_orch {
-                None
-            } else {
-                cfg_effort
-                    .map(String::from)
-                    .or_else(|| {
-                        if effort_levels.iter().any(|e| e == "medium") {
-                            Some("medium".into())
-                        } else {
-                            effort_levels.first().cloned()
-                        }
-                    })
-            };
-            let is_default = default_base
-                .as_deref()
-                .map(|b| b == id)
-                .unwrap_or(idx == 0);
+            let effort_levels = if is_orch { Vec::new() } else { effs };
+            let is_default = default_base.as_deref() == Some(id.as_str());
+            let default_effort = cfg_effort
+                .map(String::from)
+                .or_else(|| {
+                    cfg_model
+                        .filter(|_| is_default)
+                        .and_then(|m| split_combined_model_slug(m).1)
+                })
+                .filter(|e| effort_levels.contains(e));
             ModelOption {
                 label: humanize_antigravity_slug(&id),
                 description: if is_orch {
@@ -342,13 +318,12 @@ pub(crate) fn catalog_from_slugs(
 
     DriverModelCatalog {
         models,
-        effort_levels: if all_efforts.is_empty() {
-            fallback_efforts
-        } else {
-            all_efforts
-        },
+        // An automatic choice without a known model has no guaranteed levels.
+        effort_levels: Vec::new(),
         permission_modes: antigravity_permission_modes(),
         supports_custom_model: true,
+        source: "cached",
+        checked_at_ms: None,
     }
 }
 
@@ -356,122 +331,85 @@ fn default_antigravity_catalog(
     cfg_model: Option<&str>,
     cfg_effort: Option<&str>,
 ) -> DriverModelCatalog {
-    let efforts = vec![
-        "low".to_string(),
-        "medium".to_string(),
-        "high".to_string(),
-        "xhigh".to_string(),
+    // These are only suggestions when a host has no agy list. Never merge
+    // them into a provider response that restricted this account's choices.
+    let mut slugs = vec![
+        "gemini-4-carbon".into(),
+        "gemini-4-neon".into(),
+        "gemini-helium".into(),
     ];
-    let default_base = cfg_model.map(|m| split_combined_model_slug(m).0);
-    let models = vec![
-        ModelOption {
-            id: "gemini-4-neon".into(),
-            label: "Gemini 4 Neon".into(),
-            description: Some("Frontier reasoning & agentic coding".into()),
-            effort_levels: efforts.clone(),
-            default_effort: cfg_effort.map(String::from).or_else(|| Some("medium".into())),
-            is_default: default_base.as_deref().map(|m| m == "gemini-4-neon").unwrap_or(true),
-        },
-        ModelOption {
-            id: "gemini-4-carbon".into(),
-            label: "Gemini 4 Carbon".into(),
-            description: Some("Fast everyday coding & iteration".into()),
-            effort_levels: efforts.clone(),
-            default_effort: cfg_effort.map(String::from).or_else(|| Some("medium".into())),
-            is_default: default_base.as_deref() == Some("gemini-4-carbon"),
-        },
-        ModelOption {
-            id: "gemini-4-hydrogen".into(),
-            label: "Gemini 4 Hydrogen".into(),
-            description: Some("Lightweight rapid edits".into()),
-            effort_levels: vec!["low".into(), "medium".into(), "high".into()],
-            default_effort: Some("low".into()),
-            is_default: default_base.as_deref() == Some("gemini-4-hydrogen"),
-        },
-        ModelOption {
-            id: "gemini-pro-orchestrator-neon".into(),
-            label: "Orchestrator (Neon)".into(),
-            description: Some("Dual planner + executor orchestrator".into()),
-            effort_levels: Vec::new(),
-            default_effort: None,
-            is_default: default_base.as_deref() == Some("gemini-pro-orchestrator-neon"),
-        },
-        ModelOption {
-            id: "gemini-pro-orchestrator".into(),
-            label: "Orchestrator (Carbon)".into(),
-            description: Some("Balanced dual planner + executor".into()),
-            effort_levels: Vec::new(),
-            default_effort: None,
-            is_default: default_base.as_deref() == Some("gemini-pro-orchestrator"),
-        },
-        ModelOption {
-            id: "gemini-3.8-flash".into(),
-            label: "Gemini 3.8 Flash".into(),
-            description: Some("Fast Gemini Flash model".into()),
-            effort_levels: vec!["low".into(), "medium".into(), "high".into()],
-            default_effort: Some("medium".into()),
-            is_default: default_base.as_deref() == Some("gemini-3.8-flash"),
-        },
-    ];
-    DriverModelCatalog {
-        models,
-        effort_levels: efforts,
-        permission_modes: antigravity_permission_modes(),
-        supports_custom_model: true,
+    if let Some(id) = cfg_model {
+        slugs.insert(0, id.to_owned());
     }
+    let mut fallback = catalog_from_slugs(&slugs, cfg_model, cfg_effort);
+    fallback.source = "fallback";
+    fallback
 }
 
-/// Extract model slugs from `agy models` stdout (supports both JSON output and plain line/table output).
-fn parse_agy_models_output(stdout: &str) -> Vec<String> {
+#[derive(Default, Debug, PartialEq)]
+struct AgyModels {
+    slugs: Vec<String>,
+    default: Option<String>,
+}
+
+/// Keep a valid, empty menu distinct from an unrecognized response.
+/// The first line need not be the account's default.
+fn parse_agy_models_output(stdout: &str) -> Option<AgyModels> {
     let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
+    let mut list = AgyModels::default();
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        let arr = val
+        let items = val
             .as_array()
             .or_else(|| val.get("models").and_then(Value::as_array))
-            .or_else(|| val.get("availableModels").and_then(Value::as_array));
-        if let Some(items) = arr {
-            let mut slugs = Vec::new();
-            for item in items {
-                let slug = item
-                    .as_str()
-                    .or_else(|| item.get("id").and_then(Value::as_str))
-                    .or_else(|| item.get("modelId").and_then(Value::as_str))
-                    .or_else(|| item.get("slug").and_then(Value::as_str));
-                if let Some(s) = slug.map(str::trim).filter(|s| !s.is_empty()) {
-                    slugs.push(s.to_string());
-                }
+            .or_else(|| val.get("availableModels").and_then(Value::as_array))?;
+        list.default = val
+            .get("defaultModel")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let mut recognized = items.is_empty();
+        for item in items {
+            let slug = item
+                .as_str()
+                .or_else(|| item.get("id").and_then(Value::as_str))
+                .or_else(|| item.get("modelId").and_then(Value::as_str))
+                .or_else(|| item.get("slug").and_then(Value::as_str));
+            let Some(slug) = slug.map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            recognized = true;
+            if item.get("hidden").and_then(Value::as_bool) == Some(true) {
+                continue;
             }
-            if !slugs.is_empty() {
-                return slugs;
-            }
-        }
-    }
-
-    let mut slugs = Vec::new();
-    for line in trimmed.lines() {
-        let l = line.trim().trim_start_matches(['*', '-', '•', ' ']);
-        if l.is_empty()
-            || l.starts_with("MODEL")
-            || l.starts_with("Available")
-            || l.starts_with("---")
-        {
-            continue;
-        }
-        if let Some(token) = l.split_whitespace().next() {
-            let clean = token.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | ',' | ':'));
-            if clean.contains('-')
-                && clean
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+            if item
+                .get("isDefault")
+                .or_else(|| item.get("default"))
+                .and_then(Value::as_bool)
+                == Some(true)
             {
-                slugs.push(clean.to_string());
+                list.default = Some(slug.to_owned());
             }
+            list.slugs.push(slug.to_owned());
+        }
+        return recognized.then_some(list);
+    }
+    for line in trimmed.lines() {
+        let row = line.trim().trim_start_matches(['*', '-', '•', ' ']);
+        let Some(token) = row.split_whitespace().next() else {
+            continue;
+        };
+        let slug = token.trim_matches(['`', '"', '\'', ',', ':']);
+        if slug.contains('-')
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        {
+            if row.to_ascii_lowercase().contains("(default)") {
+                list.default = Some(slug.to_owned());
+            }
+            list.slugs.push(slug.to_owned());
         }
     }
-    slugs
+    (!list.slugs.is_empty()).then_some(list)
 }
 
 #[async_trait]
@@ -587,11 +525,10 @@ impl AgentDriver for AntigravityDriver {
         .unwrap_or(false);
 
         let models_probe = run_probe_cmd_env(&path_str, &["models"], &env_refs, 6000);
-        let (probe_authed, live_slugs) = match models_probe {
+        let (probe_authed, live_models) = match models_probe {
             Some(ref out) if out.status.success() => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
-                let slugs = parse_agy_models_output(&stdout);
-                (true, if slugs.is_empty() { None } else { Some(slugs) })
+                (true, parse_agy_models_output(&stdout))
             }
             Some(ref out) => {
                 let combined = format!(
@@ -611,7 +548,7 @@ impl AgentDriver for AntigravityDriver {
         };
 
         let authed = probe_authed || has_api_env || token_file_exists;
-        let catalog = self.build_catalog(live_slugs.as_deref());
+        let catalog = self.build_catalog(live_models);
         let upgrade_note = version
             .as_deref()
             .filter(|v| is_newer_version(v, RECOMMENDED_ACP_VERSION))
@@ -733,6 +670,31 @@ mod tests {
 
         assert_eq!(cat.models[2].id, "gemini-4-carbon");
         assert_eq!(cat.models[2].effort_levels, vec!["high"]);
+    }
+
+    #[test]
+    fn agy_models_preserve_empty_lists_and_explicit_defaults() {
+        assert_eq!(parse_agy_models_output("auth required"), None);
+        assert_eq!(
+            parse_agy_models_output(r#"{"models":[]}"#),
+            Some(AgyModels::default())
+        );
+        let plain = parse_agy_models_output(
+            "Available models:\n - gemini-4-neon-high\n * gemini-helium (default)",
+        )
+        .unwrap();
+        let structured = parse_agy_models_output(r#"{"availableModels":[
+            "gemini-4-neon-high", {"id":"gemini-helium","isDefault":true}, {"id":"other","hidden":true}
+        ]}"#).unwrap();
+        assert_eq!(plain, structured);
+        let catalog = catalog_from_slugs(&plain.slugs, plain.default.as_deref(), None);
+        assert_eq!(catalog.models.len(), 2);
+        assert!(!catalog.models[0].is_default);
+        assert!(catalog.models[1].is_default);
+        assert!(catalog.models[1].effort_levels.is_empty());
+        let unknown = catalog_from_slugs(&plain.slugs, None, None);
+        assert!(unknown.models.iter().all(|m| !m.is_default));
+        assert!(unknown.effort_levels.is_empty());
     }
 
     #[test]

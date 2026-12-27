@@ -347,8 +347,10 @@ impl Supervisor {
                         for s in sessions {
                             if s.state != SessionState::Moved && s.owner_node == peer_id {
                                 let _ = sup.store.upsert_directory_summary(&s);
-                                let _ =
-                                    sup.bus.send(WsServerMessage::SessionUpdated { session: s });
+                                let _ = sup.bus.send(WsServerMessage::SessionUpdated {
+                                    session: s,
+                                    work_changed: false,
+                                });
                             }
                         }
 
@@ -361,7 +363,7 @@ impl Supervisor {
                                 },
                             };
                             match &msg {
-                                WsServerMessage::SessionUpdated { session } => {
+                                WsServerMessage::SessionUpdated { session, .. } => {
                                     if session.owner_node != peer_id {
                                         continue;
                                     }

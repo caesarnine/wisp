@@ -1,12 +1,23 @@
+import { workerAssignment } from "../work/assignments";
+import { ProviderMark, approvalLabel, effortLabel, modelLabel, SessionChoices } from "../work/ModelFields";
 import { AddressBar, useAddress } from "../work/Delegation";
 import { useSaveTask } from "../work/Projects";
-import { namedAddress, type NamedAddress, agentTitle, agentWorkspaces, fileReference, workspaceName, type Workspace } from "../work/model";
+import {
+  environmentNotice,
+  namedAddress,
+  type NamedAddress,
+  agentTitle,
+  agentWorkspaces,
+  fileReference,
+  workspaceName,
+  type Workspace,
+} from "../work/model";
 import { useWork } from "../work/context";
 import { useDraft } from "../work/drafts";
 import { MovedDrafts } from "../work/MovedDrafts";
 import { DraftNotice } from "../work/DraftNotice";
 import { AttachmentChip, useComposerFiles } from "./ComposerFiles";
-import { Paperclip } from "lucide-react";
+import { GitFork, Paperclip, Plus, Search, Users } from "lucide-react";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   formatEffortLabel,
@@ -18,7 +29,7 @@ import {
   getPermissionModesFor,
 } from "../api";
 import { useStore } from "../store";
-import type { PlanItem } from "../types";
+import type { PlanItem, SessionSummary } from "../types";
 import { extractLatestPlan, extractSessionCommands } from "../utils/inbox";
 import {
   ArrowUp,
@@ -168,10 +179,11 @@ function PlanBar({
   );
 }
 
-export function Composer({ mobile = false }: { mobile?: boolean }) {
+export function Composer({ mobile = false, recipient }: { mobile?: boolean; recipient?: SessionSummary }) {
   const {
     transport,
-    activeSession,
+    activeSession: selectedSession,
+    selectSession,
     settings,
     sessions,
     eventsBySession,
@@ -190,6 +202,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
   } = useStore();
 
   const [openPicker, setOpenPicker] = useState<null | "model" | "effort" | "permission">(null);
+  const [extras, showExtras] = useState(false);
   const [acItems, setAcItems] = useState<AutocompleteItem[]>([]);
   const [acSelected, setAcSelected] = useState(0);
   const [acRange, setAcRange] = useState<{ start: number; end: number } | null>(null);
@@ -202,8 +215,10 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
   const filesCacheRef = useRef<Map<string, { ts: number; files: string[] }>>(new Map());
   const speechRef = useRef<{ stop: () => void } | null>(null);
 
+  const activeSession = recipient || selectedSession;
   const sid = activeSession?.session_id || "";
-  const { machines, readOnly, errors, current, start } = useWork();
+  const { machines, readOnly, errors, start, groups, open, assignments } = useWork();
+  const current = activeSession ? groups.get(activeSession.thread_id) : undefined;
   const { wsConnected, wsEverOpened } = useStore();
   const saveTask = useSaveTask();
   const requestId = useRef(0);
@@ -228,10 +243,17 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
   const { buffer, queue, value } = draftState;
   const { text: draft, comments: composerComments, attachments: readyAttachments } = value;
   const { add: handleImageFiles, pending, blocked } = useComposerFiles(buffer);
-  const route = useAddress(buffer);
-  const routeTarget = route.address;
+  const route = useAddress(buffer, recipient);
+  // A second operator can clear the shared draft after accepting the
+  // same worker. Keep this tab’s recovery controls available independently.
+  const routeTarget = !!route.address || !!route.launch.pending;
   const sending = route.sending || !!draftState.sending;
-  const locked = sending || !!route.pending || !!draftState.outbox || owner?.access?.prompt === false;
+  const locked =
+    sending ||
+    !!route.pending ||
+    route.launch.pending ||
+    !!draftState.outbox ||
+    owner?.access?.prompt === false;
   const setSessionDraft = (_: string, text: string) => buffer.edit({ text });
   const removeComposerComment = (id: string) =>
     buffer.edit({ comments: composerComments.filter((c) => c.id !== id) });
@@ -289,11 +311,24 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
     const onDown = (e: MouseEvent) => {
       if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
         setOpenPicker(null);
+        showExtras(false);
       }
     };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && (openPicker || extras)) {
+        e.preventDefault();
+        setOpenPicker(null);
+        showExtras(false);
+        textareaRef.current?.focus();
+      }
+    };
+    document.addEventListener("keydown", escape);
     document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, []);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [openPicker, extras]);
 
   // Reserve the previous row while measuring. Otherwise the transient
   // one-line height clamps the transcript's scrollTop before a long draft
@@ -336,11 +371,28 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
 
   if (!activeSession) return null;
 
+  const addressee =
+    route.agent && route.address?.type === "session"
+      ? machines.get(route.agent.owner_node)?.agent_names?.[route.agent.session_id] || route.agent.title
+      : machines.get(activeSession.owner_node)?.agent_names?.[activeSession.session_id] ||
+        workerAssignment(assignments, activeSession)?.role ||
+        activeSession.driver;
   const isRunning = activeSession.state === "running";
   const isMoved = activeSession.state === "moved" && !routeTarget;
-  const queueing = isRunning || activeSession.state === "waiting_approval" || queued.length > 0;
-  const effectivePerm = (activeSession.permission_mode || settings.default_permission_mode || "auto").trim();
-  const permDeviates = effectivePerm !== settings.default_permission_mode;
+  const execution = owner?.executions?.[sid];
+  const run = execution?.generation === activeSession.generation ? execution : undefined;
+  const runState = run?.state;
+  const notice = environmentNotice(owner, run);
+  const preparationBlocked =
+    !routeTarget &&
+    (!!notice || (!!runState && ["preparing", "setup_failed", "monitoring"].includes(runState)));
+  const verifying = !!runState && ["verifying", "repairing", "publishing"].includes(runState);
+  const queueing = verifying || isRunning || activeSession.state === "waiting_approval" || queued.length > 0;
+  const pendingTurn = (isRunning || activeSession.state === "waiting_approval") && owner?.current_turn?.[sid];
+  const effectivePerm = activeSession.permission_mode?.trim() || "";
+  const permDeviates =
+    effectivePerm !==
+    (machines.get(activeSession.owner_node)?.default_permission_mode || settings.default_permission_mode);
 
   // A project or another agent's checkout isn't an implicit folder grant.
   const roots = agentWorkspaces(current, activeSession);
@@ -409,6 +461,7 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
         for (const s of sessions.values()) {
           if (
             s.archived_at_ms ||
+            groups.get(s.thread_id)?.task.archived ||
             s.session_id === sid ||
             readOnly(s.owner_node) ||
             machines.get(s.owner_node)?.access?.prompt === false
@@ -428,18 +481,29 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
             });
           }
         }
-        const rank = (item: AutocompleteItem) => item.type === "session" ? (item.rank ?? 10) : 11;
-        immediate.sort((a,b) => rank(a) - rank(b));
-        for (const p of fullName ? [] : hostPeers) {
+        for (const p of hostPeers) {
           if (
             (p.is_local || p.online) &&
             !readOnly(p.endpoint_id) &&
             machines.get(p.endpoint_id)?.access?.spawn !== false &&
+            machines.get(p.endpoint_id)?.access?.prompt !== false &&
             fuzzyScore(p.label, query) !== null
           ) {
             immediate.push({ type: "spawn", endpointId: p.endpoint_id, nodeLabel: p.label });
           }
         }
+        const rank = (item: AutocompleteItem) => {
+          const q = query.trim().toLowerCase();
+          if (item.type === "spawn")
+            return item.nodeLabel.toLowerCase() === q
+              ? -1
+              : q && item.nodeLabel.toLowerCase().startsWith(q)
+                ? 7
+                : 11;
+          if (item.type === "session") return item.rank ?? (q && item.title.toLowerCase() === q ? 5 : 10);
+          return 12;
+        };
+        immediate.sort((a, b) => rank(a) - rank(b));
       }
       const trimmed = immediate.slice(0, 6);
       setAcItems(trimmed);
@@ -493,8 +557,16 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
     if (!range) return;
 
     if (item.type === "slash") {
-      setSessionDraft(sid, `${item.cmd} `);
-      textareaRef.current?.focus();
+      const editor = textareaRef.current;
+      const addition = item.cmd + (/^\s/.test(draft.slice(range.end)) ? "" : " ");
+      editor?.focus({ preventScroll: true });
+      editor?.setSelectionRange(range.start, range.end);
+      // A native replacement participates in the textarea's Undo history.
+      if (!editor || !document.execCommand?.("insertText", false, addition)) {
+        setSessionDraft(sid, draft.slice(0, range.start) + addition + draft.slice(range.end));
+        const end = range.start + addition.length;
+        requestAnimationFrame(() => editor?.setSelectionRange(end, end));
+      }
       return;
     }
     if (item.type === "file") {
@@ -614,6 +686,8 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
 
   const executeSlash = async (trimmed: string): Promise<boolean> => {
     const [cmd, ...rest] = trimmed.split(/\s+/);
+    if (recipient && ["/overview", "/files", "/diff", "/terminal", "/preview"].includes(cmd.toLowerCase()))
+      await selectSession(sid);
     const arg = rest.join(" ").trim();
     switch (cmd.toLowerCase()) {
       case "/compact":
@@ -669,7 +743,8 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
     e?.preventDefault();
     // Let people type while the overview loads, but don't submit through
     // the legacy path before the host has advertised draft support.
-    if (!owner || locked || offline || isMoved || blocked || draftState.conflict) return;
+    if (!owner || locked || offline || isMoved || blocked || preparationBlocked || draftState.conflict)
+      return;
     const trimmed = draft.trim();
     if (!trimmed && composerComments.length === 0 && readyAttachments.length === 0) return;
 
@@ -695,7 +770,8 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
     if (trimmed) sections.push(trimmed);
     const payloadText = sections.join("\n\n") || "Review the attached files.";
     if (!routeTarget) {
-      await buffer.send(payloadText, isRunning ? promptMode : "follow_up");
+      const sent = await buffer.send(payloadText, isRunning ? promptMode : "follow_up");
+      if (sent && recipient && textareaRef.current) await selectSession(sid);
       if (!mobile) requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
       return;
     }
@@ -713,13 +789,46 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
       style={{ borderColor: "var(--w-border)", background: "var(--w-bg)" }}
     >
       <div className="max-w-[760px] mx-auto relative">
+        {recipient && mobile && !routeTarget && (
+          <button
+            type="button"
+            className="dock-model w-btn w-btn-ghost"
+            onClick={() => open({ kind: "provider", id: sid })}
+          >
+            <span className="sr-only">Agent settings · </span>
+            <ProviderMark driver={activeSession.driver} />
+            <span className="truncate">
+              {modelLabel(driverDesc, activeSession.model)} ·{" "}
+              {approvalLabel(activeSession.driver, effectivePerm)}
+            </span>
+            <ChevronDown size={13} />
+          </button>
+        )}
+        {recipient && preparationBlocked && run && (
+          <button
+            type="button"
+            className="turn-configuration"
+            onClick={() => open({ kind: "execution", id: sid })}
+          >
+            {notice || run.reason} · Details
+          </button>
+        )}
         {/* Pinned collapsible Plan / Todo Bar */}
         {latestPlan && <PlanBar plan={latestPlan} mobile={mobile} />}
 
+        {pendingTurn && !routeTarget && (
+          <p className="turn-configuration" role="status">
+            Current turn · {modelLabel(driverDesc, pendingTurn.model)} ·{" "}
+            {pendingTurn.effort ? formatEffortLabel(pendingTurn.effort) + " · " : ""}
+            {approvalLabel(activeSession.driver, pendingTurn.permission)}. New settings apply next turn.
+          </p>
+        )}
         <DraftNotice buffer={buffer} />
         {shared && (activeSession?.generation || 0) > 1 && <MovedDrafts current={buffer} />}
         {pending}
-        {owner?.access?.prompt === false && <p className="task-sub">This machine has not granted prompt access.</p>}
+        {owner?.access?.prompt === false && (
+          <p className="task-sub">This machine has not granted prompt access.</p>
+        )}
         <span role="status" className="sr-only">
           {draftState.outcome}
         </span>
@@ -748,11 +857,18 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   </details>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  {!isRunning && activeSession.state !== "waiting_approval" && (
-                    <button type="button" className="w-btn w-btn-ghost" onClick={() => changeQueue("resume", q.id)}>
-                      Run
-                    </button>
-                  )}
+                  {!isRunning &&
+                    !verifying &&
+                    !preparationBlocked &&
+                    activeSession.state !== "waiting_approval" && (
+                      <button
+                        type="button"
+                        className="w-btn w-btn-ghost"
+                        onClick={() => changeQueue("resume", q.id)}
+                      >
+                        Run
+                      </button>
+                    )}
                   {isRunning && driverDesc?.mid_turn_steer && (
                     <button
                       type="button"
@@ -1001,11 +1117,13 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
               }}
               rows={1}
               placeholder={
-                mobile
-                  ? `Message ${activeSession.driver}…`
-                  : isRunning
-                    ? `Queue follow-up or steer ${activeSession.driver}…`
-                    : `Message ${activeSession.driver}, /command, or @file…`
+                recipient && !routeTarget && !isRunning
+                  ? `Ask ${addressee} anything…`
+                  : mobile
+                    ? `Message ${addressee}…`
+                    : isRunning
+                      ? `Queue follow-up or steer ${addressee}…`
+                      : `Message ${addressee}, /command, or @file…`
               }
               className={`w-full resize-none bg-transparent border-0 w-unstyled-input leading-relaxed placeholder:text-[var(--w-muted)] ${
                 mobile ? "text-[16px]" : "text-[13.5px]"
@@ -1018,71 +1136,118 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
             ref={pickerRef}
             className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-0.5 flex-wrap relative"
           >
-            {/* Left: Model / Effort / Approvals pickers + discrete image attach (Desktop) or Mic + Image (Mobile) */}
-            {!mobile ? (
-              <div className="flex items-center gap-1 flex-wrap">
-                {/* Model picker */}
-                <button
-                  type="button"
-                  onClick={() => setOpenPicker(openPicker === "model" ? null : "model")}
-                  className="w-btn w-btn-ghost w-btn-xs gap-1 max-w-[220px]"
-                  title={activeSession.model ? `Model: ${activeSession.model}` : "Choose model"}
-                  aria-expanded={openPicker === "model"}
-                >
-                  <Sparkles size={11} className="w-muted shrink-0" />
-                  <span className="truncate">
-                    {formatModelDisplay(driverDesc, activeSession.model) === "Default"
-                      ? "Default model"
-                      : formatModelDisplay(driverDesc, activeSession.model)}
-                  </span>
-                  <ChevronDown size={10} className="w-muted shrink-0" />
+            {extras && (
+              <div className="composer-more" onClick={() => showExtras(false)}>
+                <button type="button" className="nav-link" onClick={() => fileInputRef.current?.click()}>
+                  <Paperclip size={16} />
+                  Attach file
                 </button>
-
-                {/* Effort picker */}
-                {(effortOpts.levels.length > 0 || activeSession.effort) && (
+                {!routeTarget && (owner?.work_version || 0) >= 13 && (
                   <button
                     type="button"
-                    onClick={() => setOpenPicker(openPicker === "effort" ? null : "effort")}
-                    className="w-btn w-btn-ghost w-btn-xs gap-1"
-                    aria-expanded={openPicker === "effort"}
-                    title="Reasoning effort"
+                    className="nav-link"
+                    onClick={() => open({ kind: "direct", id: sid })}
                   >
-                    <span>
-                      {activeSession.effort || effortOpts.defaultEffort
-                        ? formatEffortLabel(activeSession.effort || effortOpts.defaultEffort)
-                        : "Effort"}
-                    </span>
-                    <ChevronDown size={10} className="w-muted" />
+                    <GitFork size={16} />
+                    Delegate work
                   </button>
                 )}
-
-                {/* Approvals picker */}
                 <button
                   type="button"
-                  onClick={() => setOpenPicker(openPicker === "permission" ? null : "permission")}
-                  className="w-btn w-btn-ghost w-btn-xs gap-1"
-                  style={{
-                    color:
-                      effectivePerm === "bypass"
-                        ? "var(--w-red)"
-                        : permDeviates
-                          ? "var(--w-amber)"
-                          : "var(--w-text-secondary)",
-                    background:
-                      effectivePerm === "bypass"
-                        ? "var(--w-red-soft)"
-                        : permDeviates
-                          ? "var(--w-amber-soft)"
-                          : undefined,
-                  }}
-                  aria-expanded={openPicker === "permission"}
-                  title="Approvals mode for this session"
+                  className="nav-link"
+                  onClick={() => open({ kind: "messages", host: node })}
                 >
-                  <Zap size={11} />
-                  <span>{formatPermissionLabel(effectivePerm)}</span>
-                  <ChevronDown size={10} />
+                  <Search size={16} />
+                  Search messages
                 </button>
+                {recipient && (
+                  <button type="button" className="nav-link" onClick={() => void selectSession(sid)}>
+                    <Users size={16} />
+                    Open {addressee}
+                  </button>
+                )}
+              </div>
+            )}
+            {!mobile ? (
+              <div className="flex items-center gap-1 flex-wrap">
+                <button
+                  className="w-btn w-btn-ghost w-btn-icon w-btn-xs"
+                  type="button"
+                  aria-label="More composer actions"
+                  aria-expanded={extras}
+                  onClick={() => {
+                    setOpenPicker(null);
+                    showExtras(!extras);
+                  }}
+                >
+                  <Plus size={16} />
+                </button>
+                {!routeTarget && (
+                  <>
+                    {/* Model picker */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        showExtras(false);
+                        setOpenPicker(openPicker === "model" ? null : "model");
+                      }}
+                      className="w-btn w-btn-ghost w-btn-xs gap-1 max-w-[220px]"
+                      title={activeSession.model ? `Model: ${activeSession.model}` : "Choose model"}
+                      aria-expanded={openPicker === "model"}
+                    >
+                      <ProviderMark driver={activeSession.driver} size={14} />
+                      <span className="truncate">{modelLabel(driverDesc, activeSession.model)}</span>
+                      <ChevronDown size={10} className="w-muted shrink-0" />
+                    </button>
 
+                    {/* Effort picker */}
+                    {(effortOpts.levels.length > 0 || activeSession.effort) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          showExtras(false);
+                          setOpenPicker(openPicker === "effort" ? null : "effort");
+                        }}
+                        className="w-btn w-btn-ghost w-btn-xs gap-1"
+                        aria-expanded={openPicker === "effort"}
+                        title="Reasoning effort"
+                      >
+                        <span>{effortLabel(driverDesc, activeSession.model, activeSession.effort)}</span>
+                        <ChevronDown size={10} className="w-muted" />
+                      </button>
+                    )}
+
+                    {/* Approvals picker */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        showExtras(false);
+                        setOpenPicker(openPicker === "permission" ? null : "permission");
+                      }}
+                      className="w-btn w-btn-ghost w-btn-xs gap-1"
+                      style={{
+                        color:
+                          effectivePerm === "bypass"
+                            ? "var(--w-red)"
+                            : permDeviates
+                              ? "var(--w-amber)"
+                              : "var(--w-text-secondary)",
+                        background:
+                          effectivePerm === "bypass"
+                            ? "var(--w-red-soft)"
+                            : permDeviates
+                              ? "var(--w-amber-soft)"
+                              : undefined,
+                      }}
+                      aria-expanded={openPicker === "permission"}
+                      title="Approvals mode for this session"
+                    >
+                      <Zap size={11} />
+                      <span>{approvalLabel(activeSession.driver, effectivePerm)}</span>
+                      <ChevronDown size={10} />
+                    </button>
+                  </>
+                )}
                 {/* Attach image button */}
                 <button
                   type="button"
@@ -1095,141 +1260,36 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                 </button>
 
                 {/* Popover menu */}
-                {openPicker && (
+                {!routeTarget && openPicker && (
                   <div
-                    className="absolute bottom-9 left-2 w-64 rounded-lg border p-1.5 z-40 max-h-72 overflow-y-auto"
+                    className="absolute bottom-full left-2 w-80 max-w-[95%] rounded-lg border p-1.5 z-40 max-h-[min(440px,52dvh)] overflow-y-auto"
                     style={{
                       background: "var(--w-bg-panel)",
                       borderColor: "var(--w-border-strong)",
                       boxShadow: "var(--w-shadow)",
                     }}
                   >
-                    {openPicker === "model" && (
-                      <>
-                        <div className="px-2 py-1 text-[11px] font-medium w-muted">
-                          Model · {activeSession.driver}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setOpenPicker(null);
-                            updateSessionConfig(sid, { model: null });
-                          }}
-                          className="flex items-center gap-2 w-full px-2 py-1.5 rounded text-xs hover:bg-[var(--w-bg-hover)] text-left"
-                        >
-                          <span className="w-3.5">{!activeSession.model && <Check size={12} />}</span>
-                          <span>Default</span>
-                        </button>
-                        {activeSession.model &&
-                          !(driverDesc?.models || []).some((m) => m.id === activeSession.model) && (
-                            <div
-                              className="flex items-start gap-2 w-full px-2 py-1.5 rounded text-xs"
-                              style={{ background: "var(--w-bg-active)" }}
-                            >
-                              <span className="w-3.5 mt-0.5 shrink-0">
-                                <Check size={12} />
-                              </span>
-                              <span className="min-w-0">
-                                <span className="block font-medium truncate">
-                                  {formatModelDisplay(driverDesc, activeSession.model)}
-                                </span>
-                                <span className="block text-[10px] w-mono w-muted truncate" title={activeSession.model}>
-                                  {activeSession.model}
-                                </span>
-                              </span>
-                            </div>
-                          )}
-                        {(driverDesc?.models || []).map((m) => (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() => {
-                              setOpenPicker(null);
-                              updateSessionConfig(sid, { model: m.id });
-                            }}
-                            className="flex items-start gap-2 w-full px-2 py-1.5 rounded text-xs hover:bg-[var(--w-bg-hover)] text-left"
-                          >
-                            <span className="w-3.5 mt-0.5">{activeSession.model === m.id && <Check size={12} />}</span>
-                            <span className="min-w-0">
-                              <span className="block font-medium">{m.label}</span>
-                              {m.description && <span className="block text-[10.5px] w-muted">{m.description}</span>}
-                            </span>
-                          </button>
-                        ))}
-                        {driverDesc?.supports_custom_model !== false && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setOpenPicker(null);
-                              setActiveModal({ kind: "custom_model", sessionId: sid });
-                            }}
-                            className="flex items-center gap-2 w-full px-2 py-1.5 rounded text-xs hover:bg-[var(--w-bg-hover)] text-left w-muted"
-                          >
-                            <span className="w-3.5" />
-                            <span>Custom model ID…</span>
-                          </button>
-                        )}
-                      </>
-                    )}
-
-                    {openPicker === "effort" && (
-                      <>
-                        <div className="px-2 py-1 text-[11px] font-medium w-muted">Reasoning Effort</div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setOpenPicker(null);
-                            updateSessionConfig(sid, { effort: null });
-                          }}
-                          className="flex items-center gap-2 w-full px-2 py-1.5 rounded text-xs hover:bg-[var(--w-bg-hover)] text-left"
-                        >
-                          <span className="w-3.5">{!activeSession.effort && <Check size={12} />}</span>
-                          <span>Default</span>
-                        </button>
-                        {effortOpts.levels.map((lv) => (
-                          <button
-                            key={lv}
-                            type="button"
-                            onClick={() => {
-                              setOpenPicker(null);
-                              updateSessionConfig(sid, { effort: lv });
-                            }}
-                            className="flex items-center gap-2 w-full px-2 py-1.5 rounded text-xs hover:bg-[var(--w-bg-hover)] text-left"
-                          >
-                            <span className="w-3.5">{activeSession.effort === lv && <Check size={12} />}</span>
-                            <span>{formatEffortLabel(lv)}</span>
-                          </button>
-                        ))}
-                      </>
-                    )}
-
-                    {openPicker === "permission" && (
-                      <>
-                        <div className="px-2 py-1 text-[11px] font-medium w-muted">Approvals</div>
-                        {permModes.map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => {
-                              setOpenPicker(null);
-                              updateSessionConfig(sid, { permission_mode: m });
-                            }}
-                            className="flex items-start gap-2 w-full px-2 py-1.5 rounded text-xs hover:bg-[var(--w-bg-hover)] text-left"
-                          >
-                            <span className="w-3.5 mt-0.5">{effectivePerm === m && <Check size={12} />}</span>
-                            <span className="min-w-0">
-                              <span className="block font-medium">{formatPermissionLabel(m)}</span>
-                              <span className="block text-[10.5px] w-muted">{formatPermissionDesc(m)}</span>
-                            </span>
-                          </button>
-                        ))}
-                      </>
-                    )}
+                    <SessionChoices
+                      key={sid + openPicker}
+                      session={activeSession}
+                      agent={driverDesc}
+                      section={openPicker}
+                      close={() => setOpenPicker(null)}
+                    />
                   </div>
                 )}
               </div>
             ) : (
               <div className="flex items-center gap-1">
+                <button
+                  className="w-btn w-btn-ghost w-btn-icon w-9 h-9"
+                  type="button"
+                  aria-label="More composer actions"
+                  aria-expanded={extras}
+                  onClick={() => showExtras(!extras)}
+                >
+                  <Plus size={17} />
+                </button>
                 <button
                   type="button"
                   onClick={toggleVoiceDictation}
@@ -1292,13 +1352,22 @@ export function Composer({ mobile = false }: { mobile?: boolean }) {
                   !!route.warning ||
                   offline ||
                   isMoved ||
+                  preparationBlocked ||
                   blocked ||
                   !!draftState.conflict ||
                   (!draft.trim() && composerComments.length === 0 && !readyAttachments.length)
                 }
                 className={`w-btn w-btn-primary ${mobile ? "h-9 px-3.5" : "w-btn-sm px-2.5"}`}
                 aria-label={route.include ? "Review message and changes" : "Send message"}
-                title={offline ? "Reconnect before sending" : !owner ? "Checking host access…" : undefined}
+                title={
+                  offline
+                    ? "Reconnect before sending"
+                    : !owner
+                      ? "Checking host access…"
+                      : preparationBlocked
+                        ? notice || run?.reason
+                        : undefined
+                }
               >
                 {sending ? <Loader2 className="w-spin" size={16} /> : <ArrowUp size={mobile ? 18 : 14} />}
                 {!mobile && (

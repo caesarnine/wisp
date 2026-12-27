@@ -24,8 +24,32 @@ pub enum AgentOp {
         run_id: Option<String>,
         limit: u32,
     },
+    Briefing {
+        origin: crate::assignments::Participant,
+        since_ms: i64,
+        limit: u32,
+        query: String,
+        project_id: Option<String>,
+    },
     Brief {
         origin: crate::assignments::Participant,
+    },
+    ProjectMember {
+        origin: crate::assignments::Participant,
+        project_id: String,
+    },
+    ProjectBoard {
+        origin: crate::assignments::Participant,
+        project_id: String,
+        home: String,
+        source_seq: u64,
+        operation: Option<Box<RecordOp>>,
+    },
+    AssignmentBoard {
+        origin: crate::assignments::Participant,
+        assignment_id: String,
+        source_seq: u64,
+        operation: Option<Box<RecordOp>>,
     },
     Records {
         origin: crate::assignments::Participant,
@@ -40,6 +64,13 @@ pub enum AgentOp {
     Inspect {
         id: String,
         requester: String,
+    },
+    /// Read only the state of a decision for the requester's own report.
+    DecisionStatus {
+        id: String,
+        requester: String,
+        version: u64,
+        remaining: u8,
     },
     Progress {
         id: String,
@@ -89,6 +120,10 @@ pub enum AgentOp {
 
 impl AgentOp {
     pub fn mutates(&self) -> bool {
+        if let Self::ProjectBoard { operation, .. } | Self::AssignmentBoard { operation, .. } = self
+        {
+            return operation.as_ref().is_some_and(|op| op.mutates());
+        }
         if let Self::Records { operation, .. } = self {
             return operation.mutates();
         }
@@ -96,6 +131,8 @@ impl AgentOp {
             self,
             Self::CommandStatus { .. }
                 | Self::Observe { .. }
+                | Self::ProjectMember { .. }
+                | Self::Briefing { .. }
                 | Self::Brief { .. }
                 | Self::Checks { .. }
         ) {
@@ -109,12 +146,17 @@ impl AgentOp {
                 | Self::History { .. }
                 | Self::Receipt { .. }
                 | Self::Inspect { .. }
+                | Self::DecisionStatus { .. }
         )
     }
 
     pub fn allowed(&self, access: &PeerAccess) -> bool {
         match self {
-            Self::Records { .. }
+            Self::Briefing { .. }
+            | Self::AssignmentBoard { .. }
+            | Self::Records { .. }
+            | Self::ProjectBoard { .. }
+            | Self::ProjectMember { .. }
             | Self::Observe { .. }
             | Self::Brief { .. }
             | Self::Checks { .. } => access.workspace && access.prompt,
@@ -127,7 +169,7 @@ impl AgentOp {
             }
             Self::CommandStatus { .. } => access.prompt && access.workspace && access.commands,
             Self::Stop { .. } => access.prompt && access.manage,
-            Self::Inspect { .. } => access.prompt && access.workspace,
+            Self::Inspect { .. } | Self::DecisionStatus { .. } => access.prompt && access.workspace,
             Self::Progress { .. } => access.prompt && access.workspace,
             Self::Receipt { .. } | Self::Withdraw { .. } => access.prompt,
             Self::Resolve { .. }

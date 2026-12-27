@@ -1,4 +1,4 @@
-const { runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
+const { showTasks, runLab, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
 
 runLab("files", async ({ tmp, repo, write, daemon, page, shot }) => {
   const api = repo(join(tmp, "studio/api/service"), {
@@ -19,6 +19,7 @@ runLab("files", async ({ tmp, repo, write, daemon, page, shot }) => {
   const links = Object.values((await host.work({ op: "overview" })).checkouts);
   const checkout = (path) => links.find((w) => w.path === path).id;
   const phone = await page(host, 320, 740, "light", { serviceWorkers: "block" });
+  await showTasks(phone);
   await phone.locator(".task-link").filter({ hasText: lead.title }).first().tap();
   await button(phone, "Files").tap();
   const files = phone.locator(".file-results");

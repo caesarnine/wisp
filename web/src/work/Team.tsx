@@ -5,8 +5,17 @@ import type { SessionSummary } from "../types";
 import { useWork } from "./context";
 import { agentTitle, type Group } from "./model";
 import { FollowUps, pending, type FollowUp } from "./FollowUps";
+import { ManagerOptions } from "./ManagerOptions";
 import { SharedNotes } from "./SharedNotes";
-import { orderedAssignments, type Participant, type Assignment, type AssignmentRow } from "./assignments";
+import {
+  orderedAssignments,
+  relatedAssignments,
+  reportOrigin,
+  reportState,
+  type Participant,
+  type Assignment,
+  type AssignmentRow,
+} from "./assignments";
 import "./team.css";
 
 interface Profile {
@@ -29,20 +38,6 @@ interface Snapshot {
   scopes: Partial<Record<string, string>>;
 }
 
-const phases: Record<string, string> = {
-  preparing: "Preparing",
-  queued: "Queued",
-  running: "Working",
-  needs_approval: "Needs a decision",
-  waiting: "Waiting for replies",
-  stopping: "Stopping",
-  returned: "Turn ended",
-  completed: "Reported done",
-  blocked: "Blocked",
-  failed: "Failed",
-  stopped: "Stopped",
-  unknown: "Outcome unknown",
-};
 const active = (item: Assignment) =>
   ["preparing", "queued", "running", "needs_approval", "waiting", "stopping"].includes(item.report.phase);
 const reveal = (e: React.SyntheticEvent<HTMLDetailsElement>) => {
@@ -69,9 +64,17 @@ function useTeamRequest() {
 
 // Query once per participating host, while the overview is actually open.
 // Reports may be mirrored on the requester and the worker. Show one version.
-export default function Team({ group, session }: { group: Group; session: SessionSummary }) {
+export default function Team({
+  group,
+  session,
+  focus,
+}: {
+  group: Group;
+  session: SessionSummary;
+  focus?: "knowledge" | "instructions" | "automations";
+}) {
   const request = useTeamRequest();
-  const { machines } = useWork();
+  const { machines, assignments: fleet, open } = useWork();
   const [snapshots, setSnapshots] = useState(new Map<string, Snapshot>());
   const [errors, setErrors] = useState<string[]>([]);
   const [tick, setTick] = useState(0);
@@ -109,7 +112,10 @@ export default function Team({ group, session }: { group: Group; session: Sessio
       disposed = true;
     };
   }, [version, request, tick]);
-  const assignments = orderedAssignments(snapshots.values());
+  const assignments = orderedAssignments([
+    { assignments: relatedAssignments(fleet, { thread: group.id }) },
+    ...snapshots.values(),
+  ]);
   const watches = Array.from(snapshots.values())
     .flatMap((row) => row.watches || [])
     .sort((a, b) => b.created_at_ms - a.created_at_ms);
@@ -130,10 +136,19 @@ export default function Team({ group, session }: { group: Group; session: Sessio
   if (!owners.size) return null;
   return (
     <div className="team-tools">
-      <LeadLinks group={group} session={session} snapshots={snapshots} />
-      {assignments.length > 0 && <Assignments items={assignments} reload={reload} />}
-      {data?.watches && (
+      {!focus && <LeadLinks group={group} session={session} snapshots={snapshots} />}
+      {focus && !data && !errors.length && <p role="status">Checking the Manager…</p>}
+      {!focus && assignments.length > 0 && (
+        <>
+          <button className="w-btn" onClick={() => open({ kind: "work", thread: group.id })}>
+            <GitFork size={15} /> View delegation tree
+          </button>
+          <Assignments items={assignments} reload={reload} />
+        </>
+      )}
+      {(!focus || focus === "automations") && data?.watches && (
         <FollowUps
+          focused={!!focus}
           key={"follow-ups-" + session.session_id}
           session={session}
           group={group}
@@ -144,11 +159,20 @@ export default function Team({ group, session }: { group: Group; session: Sessio
           reload={reload}
         />
       )}
-      {data && (
-        <Identity key={session.session_id} data={data} session={session} group={group} reload={reload} />
+      {(!focus || focus === "instructions") && data && (
+        <Identity
+          focused={!!focus}
+          key={session.session_id}
+          data={data}
+          session={session}
+          group={group}
+          reload={reload}
+        />
       )}
-      {data && (
+      {focus === "instructions" && data && <ManagerOptions session={session} reload={reload} />}
+      {(!focus || focus === "knowledge") && data && (
         <SharedNotes
+          focused={!!focus}
           session={session}
           group={group}
           scopes={data.scopes}
@@ -267,6 +291,7 @@ function Assignments({ items, reload }: { items: AssignmentRow[]; reload: () => 
       </span>
     );
   }
+  const byId = new Map(items.map((row) => [row.id, row]));
   const visible = expanded ? items : items.filter((a, i) => i < 3 || active(a));
   const hidden = items.length - visible.length;
   return (
@@ -278,6 +303,7 @@ function Assignments({ items, reload }: { items: AssignmentRow[]; reload: () => 
         </button>
       </div>
       {visible.map((a) => {
+        const origin = reportOrigin(a, byId);
         const decision = attention.find((d) => d.approval && d.session.session_id === a.worker?.session_id);
         const from = sessions.get(a.requester.session_id);
         const access = machines.get(a.requester.node)?.access;
@@ -295,13 +321,13 @@ function Assignments({ items, reload }: { items: AssignmentRow[]; reload: () => 
             className="team-fold assignment"
             data-nested={a.depth > 0}
             style={a.depth ? { marginInlineStart: Math.min(3, a.depth) * 11 } : undefined}
-            data-phase={a.report.phase}
+            data-phase={origin.decision?.resolved ? "completed" : a.report.phase}
             onToggle={reveal}
           >
             <summary>
               <GitFork size={14} />
               <strong>{a.role}</strong>
-              <span>{phases[a.report.phase] || a.report.phase}</span>
+              <span>{reportState(a, origin)}</span>
               <ChevronRight size={15} />
             </summary>
             <div className="team-stack">
@@ -335,6 +361,15 @@ function Assignments({ items, reload }: { items: AssignmentRow[]; reload: () => 
                 <p className="w-muted">Agent report only. No recorded check attached.</p>
               )}
               <div className="team-line">
+                {machines.get((origin.worker || origin.requester).node)?.reports && (
+                  <button
+                    type="button"
+                    className="w-btn w-btn-sm"
+                    onClick={() => open({ kind: "report", id: origin.id })}
+                  >
+                    {origin.id === a.id ? "Open report" : "Original question"}
+                  </button>
+                )}
                 {decision && (
                   <button
                     className="w-btn w-btn-sm"
@@ -396,6 +431,7 @@ function Assignments({ items, reload }: { items: AssignmentRow[]; reload: () => 
 
 const empty: Profile = { name: "", purpose: "", instructions: "" };
 function Identity({
+  focused,
   session: s,
   group,
   data,
@@ -404,6 +440,7 @@ function Identity({
   session: SessionSummary;
   group: Group;
   data: Snapshot;
+  focused?: boolean;
   reload: () => void;
 }) {
   const { readOnly, machines, refresh } = useWork();
@@ -446,7 +483,7 @@ function Identity({
     }
   }
   return (
-    <details className="team-fold" onToggle={reveal}>
+    <details className="team-fold" open={focused || undefined} onToggle={reveal}>
       <summary>
         <ContactRound size={15} />
         Agent identity
@@ -578,7 +615,7 @@ function Identity({
         {p && !form && (
           <>
             <div>
-              <h4 className="w-work-heading">Lead for</h4>
+              <h3 className="w-work-heading">Lead for</h3>
               {(["task", "project", "personal"] as const).map((scope) => {
                 const key = data.scopes[scope];
                 if (!key || (scope !== "personal" && s.owner_node !== group.root.owner_node)) return null;
@@ -631,7 +668,7 @@ function Identity({
             )}
             {other.length > 0 && (
               <div>
-                <h4 className="w-work-heading">Other conversations</h4>
+                <h3 className="w-work-heading">Other conversations</h3>
                 {other.map(([sid]) => (
                   <button
                     key={sid}

@@ -154,64 +154,6 @@ impl PiDriver {
             }
         }
 
-        let curated = [
-            (
-                "anthropic/claude-sonnet-4-6",
-                "Claude Sonnet 4.6 (anthropic)",
-                "Balanced coding model",
-                "medium",
-            ),
-            (
-                "anthropic/claude-opus-4-6",
-                "Claude Opus 4.6 (anthropic)",
-                "Deep reasoning",
-                "high",
-            ),
-            (
-                "anthropic/claude-haiku-4-5",
-                "Claude Haiku 4.5 (anthropic)",
-                "Fast & lightweight",
-                "low",
-            ),
-            (
-                "openai/gpt-5.4",
-                "GPT-5.4 (openai)",
-                "OpenAI flagship",
-                "medium",
-            ),
-            (
-                "openai-codex/gpt-5.3-codex",
-                "GPT-5.3 Codex (openai-codex)",
-                "Agentic coding",
-                "medium",
-            ),
-            (
-                "google/gemini-2.5-pro",
-                "Gemini 2.5 Pro (google)",
-                "Google Gemini Pro",
-                "medium",
-            ),
-            (
-                "google/gemini-2.5-flash",
-                "Gemini 2.5 Flash (google)",
-                "Fast multimodal",
-                "low",
-            ),
-        ];
-
-        for (id, label, desc, def_eff) in curated {
-            if !models.iter().any(|m| m.id == id) {
-                models.push(ModelOption {
-                    id: id.into(),
-                    label: label.into(),
-                    description: Some(desc.into()),
-                    effort_levels: thinking_levels.clone(),
-                    default_effort: default_thinking.clone().or_else(|| Some(def_eff.into())),
-                    is_default: default_full.as_deref() == Some(id),
-                });
-            }
-        }
-
         if let Some(df) = default_full {
             if !models.iter().any(|m| m.id == df) {
                 models.insert(
@@ -233,6 +175,8 @@ impl PiDriver {
             effort_levels: thinking_levels,
             permission_modes: Vec::new(),
             supports_custom_model: true,
+            source: "configured",
+            checked_at_ms: None,
         }
     }
 }
@@ -481,6 +425,56 @@ impl AgentDriver for PiDriver {
         Some(self.build_catalog())
     }
 
+    async fn discover_catalog(&self) -> Option<DriverModelCatalog> {
+        let mut command = Command::new(self.resolved_binary());
+        command
+            .args([
+                "--mode",
+                "rpc",
+                "--no-session",
+                "--no-extensions",
+                "--no-skills",
+                "--no-themes",
+                "--no-prompt-templates",
+            ])
+            .env("PI_CODING_AGENT_DIR", self.effective_agent_dir());
+        let data = crate::catalog::query(command, crate::catalog::Request::Pi).await?;
+        let mut catalog = self.build_catalog();
+        let mut discovered = Vec::<ModelOption>::new();
+        for row in data.as_array()? {
+            let (Some(provider), Some(model)) = (row["provider"].as_str(), row["id"].as_str())
+            else {
+                continue;
+            };
+            let id = format!("{provider}/{model}");
+            if discovered.iter().any(|m| m.id == id) {
+                continue;
+            }
+            let configured = catalog.models.iter().find(|m| m.id == id);
+            let levels = if row["reasoning"] == true {
+                catalog.effort_levels.clone()
+            } else {
+                vec![]
+            };
+            let name = row["name"].as_str().unwrap_or(model);
+            discovered.push(ModelOption {
+                id,
+                label: format!("{name} ({provider})"),
+                description: None,
+                is_default: configured.is_some_and(|m| m.is_default),
+                default_effort: configured
+                    .and_then(|m| m.default_effort.clone())
+                    .filter(|e| levels.contains(e)),
+                effort_levels: levels,
+            });
+        }
+        if discovered.is_empty() {
+            return None;
+        }
+        catalog.models = discovered;
+        Some(catalog)
+    }
+
     fn diagnose(&self) -> DriverDiagnostic {
         let install_cmd = Some(
             "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@latest".to_string(),
@@ -554,6 +548,7 @@ impl AgentDriver for PiDriver {
     ) -> Result<(Box<dyn DriverHandle>, mpsc::Receiver<DriverEvent>)> {
         let bin = self.resolved_binary();
         let mut cmd = Command::new(&bin);
+        cmd.envs(&ctx.variables);
         cmd.current_dir(&ctx.workspace_path)
             .args(["--mode", "rpc"])
             .stdin(Stdio::piped())

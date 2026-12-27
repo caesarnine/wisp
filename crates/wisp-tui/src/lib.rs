@@ -630,7 +630,7 @@ fn handle_ws_notice(app: &mut App, notice: WsNotice, ctx: &InputCtx<'_>) {
                     );
                 }
             }
-            WsServerMessage::SessionUpdated { session } => {
+            WsServerMessage::SessionUpdated { session, .. } => {
                 let sid = session.session_id.clone();
                 let is_active = app.active_session_id.as_deref() == Some(sid.as_str());
                 let prev_state = app
@@ -724,6 +724,8 @@ mod tests {
             approvals: true,
             mid_turn_steer: true,
             native_teleport: true,
+            model_source: String::new(),
+            model_checked_at_ms: None,
             models: vec![ModelOption {
                 id: "opus".into(),
                 label: "Claude Opus".into(),
@@ -917,6 +919,8 @@ mod tests {
             approvals: true,
             mid_turn_steer: true,
             native_teleport: true,
+            model_source: String::new(),
+            model_checked_at_ms: None,
             models: vec![ModelOption {
                 id: "opus".into(),
                 label: "Claude Opus".into(),
@@ -952,6 +956,8 @@ mod tests {
             approvals: true,
             mid_turn_steer: true,
             native_teleport: true,
+            model_source: String::new(),
+            model_checked_at_ms: None,
             models: vec![ModelOption {
                 id: "gpt-5.4".into(),
                 label: "GPT-5.4".into(),

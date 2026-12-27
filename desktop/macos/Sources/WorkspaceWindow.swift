@@ -254,8 +254,8 @@ final class WorkspaceWindow: NSWindowController, NSWindowDelegate, NSToolbarDele
 
     @objc private func toolbarAction(_ item: NSToolbarItem) {
         switch item.itemIdentifier.rawValue {
-        case "Back": web.view.goBack()
-        case "Forward": web.view.goForward()
+        case "Back": web.stepHistory(by: -1)
+        case "Forward": web.stepHistory(by: 1)
         case "Search": search()
         case "Browser": if ready { NSWorkspace.shared.open(destination) }
         case "Window": app?.openWindow()

@@ -41,6 +41,8 @@ export interface DriverDescriptor {
   upgrade_command?: string | null;
   login_command?: string | null;
   models?: ModelOption[];
+  model_source?: string;
+  model_checked_at_ms?: number | null;
   effort_levels?: string[];
   permission_modes?: string[];
   supports_custom_model?: boolean;
@@ -442,7 +444,7 @@ export interface PendingLanPairRequest {
 
 export type WsServerMessage =
   | { type: "event"; event: EventRecord }
-  | { type: "session_updated"; session: SessionSummary }
+  | { type: "session_updated"; session: SessionSummary; work_changed?: boolean }
   | { type: "session_deleted"; session_id: string }
   | { type: "peer_updated"; peer: PeerInfo }
   | { type: "peer_removed"; endpoint_id: string }
@@ -463,6 +465,9 @@ export interface NativeSubagent {
   id: string;
   parentSessionId: string;
   callId: string;
+  callIds: string[];
+  parentCallId?: string;
+  threadId?: string;
   title: string;
   agentType: string;
   prompt: string;
@@ -479,7 +484,7 @@ export type ChildRowItem =
 
 export type InspectTarget =
   | { kind: "linked"; sessionId: string }
-  | { kind: "subagent"; parentSessionId: string; callId: string };
+  | { kind: "subagent"; parentSessionId: string; callId: string; threadId?: string };
 
 export type WorkbenchTab = "task" | "files" | "diff" | "terminal" | "preview" | "inspect";
 

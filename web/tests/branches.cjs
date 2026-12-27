@@ -1,6 +1,6 @@
 // Branch selection is a local operation. A moving ref fails before worktree
 // creation. No current checkout is changed to satisfy an isolation request.
-const { runLab, assert, button, field, join, fs, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, assert, button, field, join, fs, noOverflow } = require("./lab.cjs");
 runLab("branches", async ({ daemon, repo, git, write, shot, page }) => {
   const host = await daemon("studio");
   const path = repo(join(host.home, "payments"), { "fees.py": "fee = 1\n" });
@@ -11,6 +11,7 @@ runLab("branches", async ({ daemon, repo, git, write, shot, page }) => {
   const main = git(path, "rev-parse", "HEAD");
   write(join(path, "fees.py"), "fee = 3\n");
   const p = await page(host, 320, 700, "dark");
+  await showTasks(p);
   const tap = (name) => button(p, name).first().tap();
   await tap("New task");
   await field(p, "Objective").fill("Fix the release");

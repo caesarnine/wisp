@@ -6,6 +6,7 @@ import type { Choice, Destination } from "./WorkspacePicker";
 // A not-yet-sent objective belongs to this tab. A saved selection is context
 // for the prompt, never a grant to edit another folder or an action to replay.
 interface ObjectiveContext {
+  environment?: { id: string; revision: number };
   node: string;
   host?: string;
   folders: Destination[];
@@ -66,8 +67,11 @@ export function launchChoice(node: string, agent: DriverDescriptor, mode: string
       /* Use the host's default. */
     }
   }
-  const model = agent.models?.find((m) => m.id === selection.model)?.id || "";
+  // Keep the exact preference if a refresh removes the model. The caller
+  // offers a replacement explicitly instead of launching Automatic.
+  const model = typeof selection.model === "string" ? selection.model : "";
   const levels = getEffortOptionsFor(agent, model).levels;
-  const effort = (model || !selection.model) && levels.includes(selection.effort || "") ? selection.effort! : "";
+  const effort =
+    (model || !selection.model) && levels.includes(selection.effort || "") ? selection.effort! : "";
   return { driver: agent.name, model, effort, mode };
 }

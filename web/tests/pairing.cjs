@@ -1,6 +1,6 @@
 // Exercise failure states before and after a real browser-direct pairing.
 // Observe only transaction outcomes and paired-machine counts.
-const { runLab, assert, button, field, noOverflow } = require("./lab.cjs");
+const { showTasks, runLab, assert, button, field, noOverflow } = require("./lab.cjs");
 const { startDirect } = require("./direct-server.cjs");
 
 runLab("pairing", async (lab) => {
@@ -47,6 +47,7 @@ runLab("pairing", async (lab) => {
     await lab.shot(p, "save-failed");
     await connect.tap();
     const task = p.locator(".task-link").filter({ hasText: "Check the receipt" }).first();
+    await showTasks(p);
     await task.waitFor({ timeout: 15000 });
     assert.equal(await clients(), 1);
 
@@ -71,10 +72,12 @@ runLab("pairing", async (lab) => {
     assert.equal(await task.count(), 0);
     await lab.shot(p, "storage-unavailable");
     await connect.tap();
+    await showTasks(p);
     await task.waitFor();
     assert.equal(await clients(), 2);
     await p.evaluate(() => sessionStorage.removeItem("block-database"));
     await p.reload();
+    await showTasks(p);
     await task.waitFor({ timeout: 15000 });
     assert.equal(await clients(), 2);
     assert.equal(await link.count(), 0);
@@ -90,10 +93,12 @@ runLab("pairing", async (lab) => {
     await noOverflow(recovery);
     await lab.shot(recovery, "interrupted-save");
     await button(recovery, "Connect to @studio").tap();
+    await showTasks(recovery);
     await recovery.locator(".task-link").first().waitFor({ timeout: 15000 });
     assert.equal(await clients(), 3);
     await p.evaluate(() => sessionStorage.setItem("wisp-iroh-saving", "1"));
     await p.reload();
+    await showTasks(p);
     await task.waitFor({ timeout: 15000 });
     assert.equal(await p.evaluate(() => sessionStorage.getItem("wisp-iroh-saving")), null);
     assert.equal(await clients(), 3);

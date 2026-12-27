@@ -141,6 +141,7 @@ struct AcpHandle {
     rpc_waiters: RpcWaiterMap,
     available_modes: Arc<Mutex<Vec<String>>>,
     active_permission_mode: Arc<Mutex<Option<String>>>,
+    overrides: Mutex<(Option<String>, Option<String>)>,
     last_usage: Arc<Mutex<Option<TokenUsage>>>,
     tx: mpsc::Sender<DriverEvent>,
     intentional_shutdown: Arc<AtomicBool>,
@@ -192,37 +193,63 @@ impl AcpHandle {
             return Ok(());
         };
         let avail = self.available_modes.lock().await.clone();
-        let chosen = if avail.is_empty() || avail.iter().any(|m| m == mapped) {
-            mapped.to_string()
-        } else if mapped == "auto" && avail.iter().any(|m| m == "accept-edits") {
-            tracing::warn!(
-                requested = mapped,
-                fallback = "accept-edits",
-                "ACP agent did not advertise `auto` mode; falling back to `accept-edits`"
+        if !avail.is_empty() && !avail.iter().any(|m| m == mapped) {
+            bail!(
+                "The agent does not offer {mode} permissions. Available modes: {}",
+                avail.join(", ")
             );
-            "accept-edits".to_string()
-        } else if avail.iter().any(|m| m == "default") {
-            tracing::warn!(
-                requested = mapped,
-                fallback = "default",
-                "ACP agent did not advertise requested mode; falling back to `default`"
-            );
-            "default".to_string()
-        } else {
-            return Ok(());
-        };
+        }
+        self.call_rpc(
+            "session/set_mode",
+            json!({"sessionId":sid,"modeId":mapped}),
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(|(_, reason)| anyhow!("Cannot apply {mode} permissions: {reason}"))?;
+        Ok(())
+    }
 
-        let id = self.alloc_id();
-        let frame = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "session/set_mode",
-            "params": {
-                "sessionId": sid,
-                "modeId": chosen,
-            }
-        });
-        self.write_json(&frame).await
+    fn report_model(&self, config: &Value) {
+        let option = |id: &str| {
+            config["configOptions"]
+                .as_array()
+                .and_then(|items| items.iter().find(|x| x["id"] == id))
+                .and_then(|item| item["currentValue"].as_str())
+        };
+        if let Some(model) = option("model").or_else(|| {
+            config
+                .pointer("/models/currentModelId")
+                .and_then(Value::as_str)
+        }) {
+            let _ = self.tx.try_send(DriverEvent::SystemNotice {
+                category: "model".into(),
+                title: Some("Agent reported".into()),
+                body: option("thought_level")
+                    .map(|e| format!("{model} · {e}"))
+                    .unwrap_or_else(|| model.into()),
+            });
+        }
+    }
+
+    async fn configure(&self, sid: &str, key: &str, value: &str) -> Result<()> {
+        let response = self
+            .call_rpc(
+                "session/set_config_option",
+                json!({"sessionId":sid,"configId":key,"value":value}),
+                Duration::from_secs(5),
+            )
+            .await
+            .map_err(|(_, reason)| anyhow!("Cannot set {key} to {value}: {reason}"))?;
+        if let Some(chosen) = response["configOptions"]
+            .as_array()
+            .and_then(|items| items.iter().find(|x| x["id"] == key))
+            .and_then(|item| item["currentValue"].as_str())
+            && chosen != value
+        {
+            bail!("The agent selected {chosen} instead of {value}. Refresh the available models.");
+        }
+        self.report_model(&response);
+        Ok(())
     }
 }
 
@@ -373,63 +400,29 @@ impl DriverHandle for AcpHandle {
             return Ok(false);
         };
 
-        let prev_perm = {
-            let mut p = self.active_permission_mode.lock().await;
-            let prev = p.clone();
-            *p = permission_mode.map(String::from);
-            prev
-        };
-
-        if self.bypass_requires_recycle {
-            let was_bypass = prev_perm
-                .as_deref()
-                .map(|m| m.eq_ignore_ascii_case("bypass") || m.eq_ignore_ascii_case("full_access"))
-                .unwrap_or(false);
-            let now_bypass = permission_mode
-                .map(|m| m.eq_ignore_ascii_case("bypass") || m.eq_ignore_ascii_case("full_access"))
-                .unwrap_or(false);
-            if was_bypass != now_bypass {
-                return Ok(false);
-            }
+        let mut current = self.overrides.lock().await;
+        let mut permission = self.active_permission_mode.lock().await;
+        if (current.0.is_some() && model.is_none())
+            || (current.1.is_some() && effort.is_none())
+            || (permission.is_some() && permission_mode.is_none())
+            || (self.bypass_requires_recycle
+                && (permission.as_deref() == Some("bypass")) != (permission_mode == Some("bypass")))
+        {
+            return Ok(false);
         }
-
-        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
-            let id = self.alloc_id();
-            let frame = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "session/set_config_option",
-                "params": {
-                    "sessionId": sid,
-                    "configId": "model",
-                    "value": m,
-                }
-            });
-            self.write_json(&frame).await?;
+        let model_changed = current.0.as_deref() != model;
+        if let Some(m) = model.filter(|_| model_changed) {
+            self.configure(&sid, "model", m).await?;
         }
-        let is_orchestrator = model
-            .map(|m| m.to_ascii_lowercase().contains("orchestrator"))
-            .unwrap_or(false);
-        if !is_orchestrator {
-            if let Some(e) = effort.map(str::trim).filter(|s| !s.is_empty()) {
-                let id = self.alloc_id();
-                let frame = json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "method": "session/set_config_option",
-                    "params": {
-                        "sessionId": sid,
-                        "configId": "thought_level",
-                        "value": e,
-                    }
-                });
-                self.write_json(&frame).await?;
-            }
+        if let Some(e) = effort.filter(|e| model_changed || current.1.as_deref() != Some(*e)) {
+            self.configure(&sid, "thought_level", e).await?;
         }
-        if let Some(pm) = permission_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(pm) = permission_mode.filter(|pm| permission.as_deref() != Some(*pm)) {
             self.apply_mode_if_supported(&sid, pm).await?;
         }
-        Ok(model.is_some() || effort.is_some() || permission_mode.is_some())
+        *permission = permission_mode.map(str::to_owned);
+        *current = (model.map(str::to_owned), effort.map(str::to_owned));
+        Ok(true)
     }
 
     async fn compact(&self, instructions: Option<&str>) -> Result<()> {
@@ -523,6 +516,7 @@ pub(crate) async fn start_acp_session(
     ctx: DriverStartContext,
 ) -> Result<(Box<dyn DriverHandle>, mpsc::Receiver<DriverEvent>)> {
     let mut cmd = Command::new(&cfg.binary);
+    cmd.envs(&ctx.variables);
     cmd.args(&cfg.args)
         .current_dir(&ctx.workspace_path)
         .stdin(Stdio::piped())
@@ -1088,6 +1082,7 @@ pub(crate) async fn start_acp_session(
         rpc_waiters,
         available_modes,
         active_permission_mode: Arc::new(Mutex::new(ctx.permission_mode.clone())),
+        overrides: Mutex::new((ctx.model.clone(), ctx.effort.clone())),
         last_usage: last_usage_shared,
         tx: tx.clone(),
         intentional_shutdown,
@@ -1217,7 +1212,7 @@ pub(crate) async fn start_acp_session(
         })
         .await;
 
-    // Record advertised modeIds so we downgrade gracefully if e.g. `auto` is absent on Linux containers
+    // Reject unsupported modes before dispatching the first prompt.
     if let Some(arr) = open_res
         .pointer("/modes/availableModes")
         .and_then(Value::as_array)
@@ -1234,46 +1229,24 @@ pub(crate) async fn start_acp_session(
         *handle.available_modes.lock().await = ids;
     }
 
-    // Apply initial model / effort / permission mode cleanly
-    if let Some(ref m) = ctx.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let id = handle.alloc_id();
-        let _ = handle
-            .write_json(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "session/set_config_option",
-                "params": {
-                    "sessionId": bound_sid,
-                    "configId": "model",
-                    "value": m,
-                }
-            }))
-            .await;
+    let configure = async {
+        if let Some(model) = ctx.model.as_deref() {
+            handle.configure(&bound_sid, "model", model).await?;
+        } else {
+            handle.report_model(&open_res);
+        }
+        if let Some(level) = ctx.effort.as_deref() {
+            handle.configure(&bound_sid, "thought_level", level).await?;
+        }
+        if let Some(mode) = ctx.permission_mode.as_deref() {
+            handle.apply_mode_if_supported(&bound_sid, mode).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    if let Err(err) = configure.await {
+        let _ = handle.shutdown().await;
+        return Err(err);
     }
-    if let Some(ref e) = ctx.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let id = handle.alloc_id();
-        let _ = handle
-            .write_json(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "session/set_config_option",
-                "params": {
-                    "sessionId": bound_sid,
-                    "configId": "thought_level",
-                    "value": e,
-                }
-            }))
-            .await;
-    }
-    if let Some(pm) = ctx
-        .permission_mode
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let _ = handle.apply_mode_if_supported(&bound_sid, pm).await;
-    }
-
     Ok((Box::new(handle), rx))
 }
 
@@ -1313,6 +1286,8 @@ impl AgentDriver for AcpDriver {
                 "plan".into(),
             ],
             supports_custom_model: true,
+            source: "configured",
+            checked_at_ms: None,
         };
         if let Some((bin, args)) = self.resolve_launch() {
             let resolved = resolve_binary_path(&bin)

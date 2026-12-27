@@ -367,6 +367,28 @@ async function main() {
   if (args[0] === "--version") return console.log(claude ? "2.1.0 (fixture)" : "codex-cli 0.130.0");
   if (args[0] === "auth") return emit({ loggedIn: true });
   if (!args.includes(claude ? "stream-json" : "app-server")) return;
+  if (!process.env.WISP_SESSION_ID) {
+    // A catalog query has no session, MCP token or user request.
+    assert(!process.env.WISP_MCP_TOKEN);
+    for await (const line of createInterface({ input: process.stdin })) {
+      const frame = JSON.parse(line);
+      if (claude) {
+        assert.equal(frame.request.subtype, "initialize");
+        return emit({
+          type: "control_response",
+          response: {
+            subtype: "success",
+            request_id: frame.request_id,
+            response: { models: [{ value: "sonnet", displayName: "Sonnet" }] },
+          },
+        });
+      }
+      assert(["initialize", "initialized", "model/list"].includes(frame.method));
+      if (frame.id !== undefined) emit({ id: frame.id, result: { data: [] } });
+      if (frame.method === "model/list") return;
+    }
+    return;
+  }
   const call = await connect();
   const uuid = () => require("node:crypto").randomUUID();
   let active;

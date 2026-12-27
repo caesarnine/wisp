@@ -424,7 +424,7 @@ export function XtermSessionView({
                 <button
                   type="button"
                   aria-pressed={ctrl}
-                  aria-label="Control"
+                  aria-label="Control · Ctrl"
                   onPointerDown={(e) => e.preventDefault()}
                   onClick={() => {
                     ctrlRef.current = !ctrl;

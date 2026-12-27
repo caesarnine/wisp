@@ -40,65 +40,107 @@ async function daemon(name) {
 }
 let browser;
 let page;
-const shot = name => process.env.WISP_SHOTS && page.screenshot({path:join(process.env.WISP_SHOTS,name+".png")});
+const shot = (name) =>
+  process.env.WISP_SHOTS && page.screenshot({ path: join(process.env.WISP_SHOTS, name + ".png") });
 async function exercise() {
   const laptop = await daemon("laptop");
   const cluster = await daemon("staging");
-  const { ticket } = await api(laptop.url+"/api/pair", {role:"server"});
-  await api(cluster.url+"/api/join", {ticket});
-  const cli = (...args) => JSON.parse(execFileSync(binary, ["--daemon", cluster.url, ...args],
-    {env:{HOME:tmp,PATH:"/usr/bin:/bin"},encoding:"utf8"}));
-  assert.equal(cli("profile","--description","Staging worker").profile.description,"Staging worker");
-  assert.equal(cli("access",laptop.node_id.slice(0,14)).commands,false);
-  assert.equal(cli("access",laptop.node_id,"--allow","commands").commands,true);
-  const create = props => api(laptop.url+"/api/sessions", {
-    driver:"mock", workspace:{path:repo}, permission_mode:"ask", ...props,
+  const { ticket } = await api(laptop.url + "/api/pair", { role: "server" });
+  await api(cluster.url + "/api/join", { ticket });
+  const cli = (...args) =>
+    JSON.parse(
+      execFileSync(binary, ["--daemon", cluster.url, ...args], {
+        env: { HOME: tmp, PATH: "/usr/bin:/bin" },
+        encoding: "utf8",
+      })
+    );
+  assert.equal(cli("profile", "--description", "Staging worker").profile.description, "Staging worker");
+  assert.equal(cli("access", laptop.node_id.slice(0, 14)).commands, false);
+  assert.equal(cli("access", laptop.node_id, "--allow", "commands").commands, true);
+  const create = (props) =>
+    api(laptop.url + "/api/sessions", {
+      driver: "mock",
+      workspace: { path: repo },
+      permission_mode: "ask",
+      ...props,
+    });
+  const root = await create({ title: "Trace slow requests" });
+  const child = await create({
+    title: "Inspect logs",
+    thread_id: root.thread_id,
+    parent_session_id: root.session_id,
   });
-  const root = await create({title:"Trace slow requests"});
-  const child = await create({title:"Inspect logs", thread_id:root.thread_id, parent_session_id:root.session_id});
-  const remote = await create({title:"Check database", thread_id:root.thread_id, parent_session_id:child.session_id,
-    node_id:cluster.node_id, initial_prompt:"Run a deploy check"});
-  browser = await chromium.launch({executablePath:process.env.CHROME_BIN, headless:true});
+  const remote = await create({
+    title: "Check database",
+    thread_id: root.thread_id,
+    parent_session_id: child.session_id,
+    node_id: cluster.node_id,
+    initial_prompt: "Run a deploy check",
+  });
+  browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, headless: true });
   // Render a long edit against the pending test decision without authorizing
   // the fixture. The unmodified request is handled in the desktop test below.
-  const phone = await browser.newPage({viewport:{width:393,height:852}, isMobile:true, hasTouch:true, serviceWorkers:"block"});
+  const phone = await browser.newPage({
+    viewport: { width: 393, height: 852 },
+    isMobile: true,
+    hasTouch: true,
+    serviceWorkers: "block",
+  });
   phone.setDefaultTimeout(8000);
-  const oldText = Array.from({length: 31}, (_, i) => "old line " + i).join("\n");
-  const newText = "a".repeat(240) + "\n" + Array.from({length:60}, (_, i) => "new line " + i).join("\n");
-  await phone.route("**/api/sessions/" + remote.session_id + "/approvals", async route => {
+  const oldText = Array.from({ length: 31 }, (_, i) => "old line " + i).join("\n");
+  const newText = "a".repeat(240) + "\n" + Array.from({ length: 60 }, (_, i) => "new line " + i).join("\n");
+  await phone.route("**/api/sessions/" + remote.session_id + "/approvals", async (route) => {
     const response = await route.fetch();
     const approvals = await response.json();
-    await route.fulfill({response, json: approvals.map(a => ({
-      ...a, tool:"Edit", summary:"report.txt", prompt_kind:{kind:"tool_permission"},
-      args:{ file_path:join(repo,"report.txt"), old_string:oldText, new_string:newText, replace_all:true },
-    }))});
+    await route.fulfill({
+      response,
+      json: approvals.map((a) => ({
+        ...a,
+        tool: "Edit",
+        summary: "report.txt",
+        prompt_kind: { kind: "tool_permission" },
+        args: {
+          file_path: join(repo, "report.txt"),
+          old_string: oldText,
+          new_string: newText,
+          replace_all: true,
+        },
+      })),
+    });
   });
   await phone.goto(laptop.url);
-  await phone.locator("[data-attention=blocked]").first().click();
-  await phone.locator("dialog .w-work-row").first().click();
-  const preview = phone.getByRole("region", {name:"Proposed changes"});
+  await phone.getByRole("button", { name: "Review request", exact: true }).first().click();
+  const preview = phone.getByRole("region", { name: "Proposed changes" });
   await preview.waitFor();
   assert.match(await preview.textContent(), /Replace all matches/);
   assert.match(await preview.textContent(), /old line 30/);
   assert.match(await preview.textContent(), /new line 59/);
-  assert(await preview.evaluate(el => [el, ...el.querySelectorAll("div")].every(d => d.scrollWidth <= d.clientWidth + 1)));
-  await phone.getByRole("button",{name:"Raw JSON"}).click();
-  await phone.getByRole("button",{name:"Hide JSON"}).waitFor();
+  assert(
+    await preview.evaluate((el) =>
+      [el, ...el.querySelectorAll("div")].every((d) => d.scrollWidth <= d.clientWidth + 1)
+    )
+  );
+  await phone.getByRole("button", { name: "Raw JSON" }).click();
+  await phone.getByRole("button", { name: "Hide JSON" }).waitFor();
   await phone.close();
-  page = await browser.newPage({viewport:{width:1440,height:900}});
+  page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const errors = [];
-  page.on("pageerror", err => { errors.push(err); console.error(err); });
+  page.on("pageerror", (err) => {
+    errors.push(err);
+    console.error(err);
+  });
   page.setDefaultTimeout(8000);
-  const button = name => page.getByRole("button", {name,exact:true});
-  const text = name => page.getByText(name, {exact:true}).first();
+  const button = (name) => require("./lab.cjs").button(page, name);
+  const text = (name) => page.getByText(name, { exact: true }).first();
   await page.goto(laptop.url);
   await page.locator(".task-link").filter({ hasText: "Trace slow requests" }).first().click();
-  await page.locator("[data-attention=blocked]").waitFor();
+  await button("Inbox").click();
+  await button("Review request").first().waitFor();
   await shot("inbox");
-  await page.locator("[data-attention=blocked]").first().click();
-  await page.locator("dialog .w-work-row").first().click();
+  await button("Review request").first().click();
   await page.locator("dialog").getByText("Allow once",{exact:true}).click();
   await page.locator("dialog").waitFor({state:"detached"});
+  await page.locator(".task-link").filter({ hasText: "Trace slow requests" }).first().click();
   assert.match(await page.locator(".w-agents button[aria-current=true]").first().innerText(), /laptop/);
   const tabs = page.locator(".w-task-bar .w-agents button");
   const composer = page.locator("main textarea").last();
@@ -184,6 +226,7 @@ async function exercise() {
   await page.locator(".phone-title").waitFor();
   if (await button("Back to conversation").count()) await button("Back to conversation").click();
   await button("Back to tasks").click();
+  await require("./lab.cjs").showTasks(page);
   await page.locator(".collection").filter({ hasText: "Checkout" }).waitFor();
   await page.locator(".task-link").filter({ hasText: "Trace slow requests" }).first().click();
   await shot("mobile");

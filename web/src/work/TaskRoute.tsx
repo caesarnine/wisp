@@ -1,4 +1,3 @@
-import { isTouchLayout } from "./viewport";
 import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { dismissStep, useTopLayer } from "./back";
 import { useStore } from "../store";
@@ -9,7 +8,11 @@ import { useWork } from "./context";
 // command, approve a request, attach a directory or contain a pairing ticket.
 const tools: WorkbenchTab[] = ["task", "files", "diff", "terminal", "preview"];
 function route() {
-  return /^(#task=|#agent=|#new$)/.test(location.hash) ? location.hash : "";
+  return /^(#task=|#agent=|#new$|#inbox$|#managers$|#more$|#assignment=|#decision=|#approval=)/.test(
+    location.hash
+  )
+    ? location.hash
+    : "";
 }
 
 export function TaskRoute() {
@@ -32,9 +35,20 @@ export function TaskRoute() {
     paletteOpen,
     activeModal,
   } = useStore();
-  const { current, groups, open, panel } = useWork();
+  const { current, groups, open, panel, page, setPage, pending } = useWork();
   const top = useTopLayer();
   const hasLayer = !!(panel || paletteOpen || connectModal || activeModal || top);
+  const [approval, waitForApproval] = useState<string>();
+  useEffect(() => {
+    if (!approval) return;
+    if (pending.some((p) => p.approval.approval_id === approval)) {
+      open({ kind: "decision", id: approval });
+      waitForApproval(undefined);
+    }
+    // A notification may be stale. Never auto-open an unrelated request.
+    const stop = window.setTimeout(() => waitForApproval(undefined), 8000);
+    return () => window.clearTimeout(stop);
+  }, [pending, approval, open]);
   const [navigation, redraw] = useReducer((n) => n + 1, 0);
   const layer = useRef<string | null>(null);
   const releasing = useRef(false);
@@ -49,11 +63,23 @@ export function TaskRoute() {
   const requested = !!(task || target);
   const destination = task && groups.get(task);
   useEffect(() => {
-    function focus(data?: { session_id?: string; thread_id?: string }) {
-      if (!data?.session_id || !/^[\w-]{1,128}$/.test(data.session_id)) return;
+    function focus(data?: {
+      session_id?: string;
+      thread_id?: string;
+      assignment_id?: string;
+      approval_id?: string;
+    }) {
+      if (!data?.assignment_id && (!data?.session_id || !/^[\w-]{1,128}$/.test(data.session_id))) return;
       const target = new URLSearchParams();
-      if (data.thread_id) target.set("task", data.thread_id);
-      target.set("agent", data.session_id);
+      if (data.assignment_id && /^[\w-]{1,128}$/.test(data.assignment_id))
+        target.set("assignment", data.assignment_id);
+      else {
+        if (data.approval_id && /^[\w-]{1,128}$/.test(data.approval_id))
+          target.set("approval", data.approval_id);
+        if (data.thread_id) target.set("task", data.thread_id);
+        if (!data.session_id || !/^[\w-]{1,128}$/.test(data.session_id)) return;
+        target.set("agent", data.session_id);
+      }
       open(null);
       setConnectModal(null);
       setActiveModal(null);
@@ -115,7 +141,46 @@ export function TaskRoute() {
         destination.root);
     const tab = query.get("tool") as WorkbenchTab;
     void selectSession(agent ? agent.session_id : null);
-    setMobileNewSheetOpen(incoming === "#new" && isTouchLayout());
+    setMobileNewSheetOpen(incoming === "#new");
+    const report = query.get("assignment") || query.get("decision");
+    const approvalId = query.get("approval");
+    // The landing tab is part of this entry, not a device preference.
+    // Keep it across reloads of #new, conversations and workbench panels.
+    const origin = history.state?.wispPage;
+    const valid = origin === "home" || origin === "managers" || origin === "more" || origin === "inbox";
+    const landing =
+      agent || incoming === "#new"
+        ? valid
+          ? origin
+          : report || approvalId
+            ? "inbox"
+            : "managers"
+        : incoming === "#managers"
+          ? "managers"
+          : incoming === "#more"
+            ? "more"
+            : incoming === "#inbox" || report || approvalId
+              ? "inbox"
+              : "home";
+    setPage(landing);
+    if (report || approvalId) {
+      // Seed an ordinary return destination for a link opened in a fresh
+      // tab. A reload must restore the report, and Back must dismiss it.
+      layer.current = null;
+      const base = agent
+        ? "#" +
+          new URLSearchParams({
+            task: agent.thread_id,
+            agent: agent.session_id,
+            ...(tools.includes(tab) ? { tool: tab } : {}),
+          })
+        : "#inbox";
+      try {
+        history.replaceState({ wispPage: landing }, "", location.pathname + location.search + base);
+      } catch {}
+      if (report && /^[\w-]{1,128}$/.test(report)) open({ kind: "report", id: report });
+      if (approvalId && /^[\w-]{1,128}$/.test(approvalId)) waitForApproval(approvalId);
+    }
     if (agent && tools.includes(tab)) openWorkbench(tab);
     else closeWorkbench();
     go(null);
@@ -131,13 +196,36 @@ export function TaskRoute() {
         })
       : mobileNewSheetOpen
         ? "#new"
-        : "";
+        : page === "home"
+          ? ""
+          : "#" + page;
+  const layerRoute =
+    panel?.kind === "report" || panel?.kind === "decision"
+      ? "#" +
+        new URLSearchParams({
+          [panel.kind === "report" ? "assignment" : "approval"]: panel.id,
+          ...(activeSession && current
+            ? {
+                task: current.id,
+                agent: activeSession.session_id,
+                ...(workbenchOpen && tools.includes(workbenchTab) ? { tool: workbenchTab } : {}),
+              }
+            : {}),
+        })
+      : next;
   useEffect(() => {
     if (incoming !== null || authRequired || location.hash.includes("join=")) return;
     const old = route();
     if (releasing.current) return;
     if (layer.current !== null) {
-      if (hasLayer && layer.current === next) return;
+      if (hasLayer && layer.current === next) {
+        if (old !== layerRoute && history.state?.wispLayer) {
+          try {
+            history.replaceState(history.state, "", location.pathname + location.search + layerRoute);
+          } catch {}
+        }
+        return;
+      }
       layer.current = null;
       if (history.state?.wispLayer) {
         releasing.current = true;
@@ -148,7 +236,12 @@ export function TaskRoute() {
     if (old === next) {
       if (hasLayer) {
         try {
-          if (!history.state?.wispLayer) history.pushState({ wispLayer: true }, "", location.href);
+          if (!history.state?.wispLayer)
+            history.pushState(
+              { wispLayer: true, wispPage: page },
+              "",
+              location.pathname + location.search + layerRoute
+            );
           layer.current = next;
         } catch {
           /* The visible controls are always available. */
@@ -163,25 +256,26 @@ export function TaskRoute() {
       old !== "#new" &&
       (!old ||
         next === "#new" ||
+        (!!next && !after.has("task") && !before.has("task") && history.state?.wispFrom !== next) ||
         after.get("task") !== before.get("task") ||
         (after.has("tool") && !before.has("tool")));
     const url = location.pathname + location.search + next;
     try {
-      if (deeper) history.pushState({ wispFrom: old }, "", url);
-      else if (history.state?.wispFrom === next) {
+      if (history.state?.wispFrom === next) {
         // The UI has already returned to its parent. Wait for this history
         // traversal before adding a dialog there. A redraw while the old URL
         // is still active would back out of the task (and even the page).
         releasing.current = true;
         history.back();
         return;
-      } else history.replaceState(next ? history.state : null, "", url);
+      } else if (deeper) history.pushState({ wispFrom: old, wispPage: page }, "", url);
+      else history.replaceState(next ? { ...history.state, wispPage: page } : null, "", url);
       if (hasLayer) redraw();
     } catch {
       releasing.current = false;
       /* A sandboxed browser may disable history writes. */
     }
-  }, [next, incoming, authRequired, navigation, hasLayer]);
+  }, [next, incoming, authRequired, navigation, hasLayer, layerRoute, page]);
   useEffect(() => {
     document.title = current?.task.title ? current.task.title + " · Wisp" : "Wisp";
   }, [current?.task.title]);

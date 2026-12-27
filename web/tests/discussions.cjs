@@ -1,5 +1,17 @@
 // Two hosts and two driver fixtures, all tool calls through Wisp's stdio bridge.
-const { runLab, activate, assert, until, button, field, noOverflow, delay, fs, join } = require("./lab.cjs");
+const {
+  showTasks,
+  runLab,
+  activate,
+  assert,
+  until,
+  button,
+  field,
+  noOverflow,
+  delay,
+  fs,
+  join,
+} = require("./lab.cjs");
 runLab("discussions", async ({ daemon, pair, tmp, bin, repo, git, write, page, shot }) => {
   fs.symlinkSync(process.execPath, join(bin, "node"));
   for (const driver of ["codex", "claude"]) {
@@ -39,6 +51,7 @@ runLab("discussions", async ({ daemon, pair, tmp, bin, repo, git, write, page, s
     assert.equal(book.items[0].anchor.snippet, "const renewal = Math.ceil(total);");
     const agentThread = book.items[0];
     const phone = await page(studio, 360, 780, "light", { serviceWorkers: "block" });
+    await showTasks(phone);
     const region = (p) => p.getByRole("region", { name: "Changes", exact: true });
     const openReview = async (p) => {
       const choose = (target) => (p.viewportSize().width < 768 ? target.tap() : activate(target));
@@ -80,6 +93,7 @@ runLab("discussions", async ({ daemon, pair, tmp, bin, repo, git, write, page, s
           const view = await page(studio, m ? 390 : 1440, m ? 844 : 912, theme, {
             deviceScaleFactor: m ? 2 : 1.5,
           });
+          await showTasks(view);
           await openReview(view);
           await activate(
             view

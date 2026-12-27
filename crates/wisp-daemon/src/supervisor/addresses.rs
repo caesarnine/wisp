@@ -48,6 +48,10 @@ impl Supervisor {
             "lead:personal" => add_lead("personal".into()),
             "lead:task" => add_lead(format!("task:{thread}")),
             "lead:project" => add_lead(self.board_key(thread, "", Scope::Project)?),
+            _ if target.starts_with("project-id:") => {
+                let id = target.trim_start_matches("project-id:");
+                add_lead(self.project_key(id)?);
+            }
             _ => {
                 let label = target.strip_prefix("project:").unwrap_or(target);
                 if !target.starts_with("agent:") {
@@ -176,17 +180,35 @@ impl Supervisor {
             ),
             _ => None,
         };
+        let mut resolved_target = target.to_string();
         if matches!(target, "lead:task" | "lead:project") {
-            let home = self.task_home(&self.tag_local(caller.summary.clone()))?;
-            if selected.as_ref().is_some_and(|n| n != &home) {
-                bail!("Resolve this lead on the task's home host.");
+            let source = self.tag_local(caller.summary.clone());
+            let home = self.task_home(&source)?;
+            let owner = if target == "lead:project" {
+                match self.project_reference(&source, &home).await {
+                    Ok((owner, id)) => {
+                        resolved_target = format!("project-id:{id}");
+                        owner
+                    }
+                    Err(err) => {
+                        return Ok(
+                            json!({"target":target,"status":"incomplete","recipient":null,"choices":[],
+                            "unavailable":[{"node":home,"reason":compact(&err.to_string(),240)}]}),
+                        );
+                    }
+                }
+            } else {
+                home
+            };
+            if selected.as_ref().is_some_and(|n| n != &owner) {
+                bail!("Resolve this lead on its owning host.");
             }
-            selected = Some(home);
+            selected = Some(owner);
         } else if target == "lead:personal" && selected.is_none() {
             selected = Some(self.node_id.clone());
         }
         let action = AgentOp::Resolve {
-            target: target.into(),
+            target: resolved_target,
             thread: caller.summary.thread_id.clone(),
         };
         let peers = self.list_peers().await?;
@@ -234,6 +256,13 @@ impl Supervisor {
                 Ok(Err(e)) => blocked(compact(&e.to_string(), 240)),
                 Err(_) => blocked("timeout or older peer".into()),
             }
+        }
+        if let Some(ref node) = selected
+            && !peers
+                .iter()
+                .any(|p| p.role.hosts_sessions() && &p.endpoint_id == node)
+        {
+            unavailable.push(json!({"node":node,"reason":"The owning host is not paired. No replacement was selected."}));
         }
         let status = if !unavailable.is_empty() {
             "incomplete"

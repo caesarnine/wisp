@@ -1,5 +1,15 @@
+import { responsibility, summarize } from "../src/work/briefing.ts";
 import { currentExcerpt, reviewAnchors } from "../src/work/reviewAnchors.ts";
-import { orderedAssignments } from "../src/work/assignments.ts";
+import {
+  fleetAssignments,
+  workerAssignment,
+  orderedAssignments,
+  readAssignments,
+  relatedAssignments,
+  reportOrigin,
+  reportState,
+} from "../src/work/assignments.ts";
+import { extractNativeSubagents } from "../src/utils/native.ts";
 import { checkRelation, freshness, hostedSummary, recentChecks } from "../src/work/validation.ts";
 import { agentFile, candidateFile, filePosition } from "../src/work/locations.ts";
 import test from "node:test";
@@ -9,8 +19,10 @@ import { BlobUrls } from "../src/transport/blobUrls.ts";
 import {
   assignment,
   taskProject,
+  resolveLead,
   attentionItems,
   decisionTargets,
+  environmentNotice,
   collections,
   fileReference,
   groupTasks,
@@ -64,6 +76,173 @@ test("nested assignments retain every level, recent receipts and participants on
   ]);
   assert.equal(rows[4].report.version, 3);
   assert.deepEqual(orderedAssignments(hosts.reverse()), rows);
+});
+
+test("project leads require one live conversation on the owning machine or an explicit inbox", () => {
+  const s = { owner_node: "build", session_id: "s", thread_id: "t", generation: 2 };
+  const sessions = new Map([
+    ["s", s],
+    ["alt", { ...s, session_id: "alt" }],
+  ]);
+  const addresses = {
+    leads: { "project:p": "agent" },
+    bindings: { s: "agent", alt: "agent" },
+    names: { agent: "Mira" },
+  };
+  const host = { node_id: "build", tasks: {}, addresses };
+  const resolve = () => resolveLead(host, "project:p", sessions, new Map());
+  assert.equal(resolve().session, undefined);
+  addresses.inboxes = { agent: "s" };
+  assert.equal(resolve().session, s);
+  assert.equal(resolve().address.generation, 2);
+  for (const changes of [{ archived_at_ms: 1 }, { owner_node: "studio" }, { state: "moved" }]) {
+    sessions.set("s", { ...s, ...changes });
+    assert.equal(resolve().session, undefined);
+  }
+  sessions.set("s", s);
+  host.tasks.t = { archived: true };
+  assert.equal(resolve().session, undefined);
+});
+
+test("same project id on two independent hosts never redirects a filed task", () => {
+  const projects = collections(
+    new Map(),
+    new Map(
+      ["desk", "lab"].map((id) => [
+        id,
+        {
+          node_id: id,
+          name: id,
+          projects: { items: [{ id: "abc", name: "Mobile", order: 1 }] },
+        },
+      ])
+    )
+  );
+  assert.equal(projects.length, 2);
+  const task = assignment(projects.find((p) => p.owner === "lab"));
+  assert.equal(taskProject(task, projects), "Mobile · lab");
+  assert.deepEqual(
+    projects.filter((p) => inCollection(task, p)).map((p) => p.owner),
+    ["lab"]
+  );
+  assert.equal(projects.filter((p) => inCollection({ ...task, project_node: null }, p)).length, 0);
+});
+
+const participant = (node) => ({ node, session_id: node + "-session", thread_id: node + "-thread" });
+function blocked(id, requester, worker, parent_id, forwarded_from) {
+  return {
+    id,
+    requester: participant(requester),
+    worker: participant(worker),
+    parent_id,
+    created_at_ms: 1,
+    report: { version: 1, phase: "blocked", summary: "Round up?", forwarded_from },
+  };
+}
+
+test("follow only explicit blocked forwarding links and keep all branches visible", () => {
+  const first = blocked("1", "studio", "build", null, "2");
+  const second = blocked("2", "build", "runner", "1", "3");
+  const last = blocked("3", "runner", "lab", "2");
+  const sameText = blocked("4", "build", "test", "1");
+  const separate = blocked("5", "x", "y");
+  const rows = orderedAssignments([{ assignments: [separate, last, sameText, first, second] }]);
+  const lookup = new Map(rows.map((a) => [a.id, a]));
+  assert.equal(reportOrigin(first, lookup).id, "3");
+  assert.equal(reportOrigin(sameText, lookup).id, "4");
+  for (const replacement of [
+    undefined,
+    { ...last, parent_id: "x" },
+    { ...last, requester: participant("x") },
+    { ...last, report: { phase: "failed" } },
+  ]) {
+    lookup.set("3", replacement);
+    assert.equal(reportOrigin(first, lookup).id, "2");
+  }
+  for (const scope of [{ id: "3" }, { thread: "studio-thread" }, { thread: "lab-thread" }]) {
+    assert.deepEqual(
+      relatedAssignments(rows, scope).map((a) => a.id),
+      ["1", "2", "3", "4"]
+    );
+  }
+  const a = blocked("a", "x", "y", "b", "b");
+  const b = blocked("b", "y", "x", "a", "a");
+  const cyclic = orderedAssignments([{ assignments: [a, b] }]);
+  assert.equal(cyclic.length, 2);
+  assert.equal(
+    reportOrigin(
+      a,
+      new Map([
+        ["a", a],
+        ["b", b],
+      ])
+    ).id,
+    "a"
+  );
+});
+
+test("paging uses the first revision and accepts only a matching decision from the owner", async () => {
+  const first = blocked("a", "x", "y");
+  const next = blocked("b", "x", "z");
+  const ignored = blocked("c", "w", "z");
+  const resolved = { version: 1, resolved: true };
+  const cursors = [];
+  const work = async (_, { after }) => {
+    cursors.push(after);
+    return after
+      ? { revision: 8, assignments: [next, ignored], decisions: { b: resolved } }
+      : { revision: 7, assignments: [first], decisions: { a: resolved }, next: "a" };
+  };
+  const reports = await readAssignments({ work }, "x");
+  assert.equal(reports.revision, 7);
+  assert.deepEqual(cursors, [undefined, "a"]);
+  assert.deepEqual(reports.assignments, [first, next]);
+  assert.deepEqual(reports.decisions, {});
+  const partial = new Map([["x", { reports }]]);
+  const pending = fleetAssignments(partial, new Set(["y"]));
+  assert.equal(reportState(pending[0]), "Checking decision");
+  assert.equal(reportState(pending[1]), "Blocked", "Unreachable hosts still show known issues");
+  assert.equal(reportState(fleetAssignments(partial)[0]), "Blocked");
+  const fleet = new Map([
+    ["x", { reports }],
+    ["y", { reports: { assignments: [first], decisions: { a: resolved } } }],
+  ]);
+  assert.deepEqual(
+    fleetAssignments(fleet).map((a) => a.decision),
+    [resolved, undefined]
+  );
+  first.report.version++;
+  assert.equal(fleetAssignments(fleet)[0].decision, undefined);
+  await assert.rejects(readAssignments({ work: () => ({ assignments: [], next: "stuck" }) }, "x"), /cursor/);
+});
+
+test("provider workers use thread identities and keep nested tool activity with the parent", () => {
+  const call = (id, name, input, parent_call_id) => ({
+    kind: { type: "tool_call_started", name, call_id: id, input, parent_call_id, tool_kind: "subagent" },
+  });
+  const output = (id, output) => ({ kind: { type: "tool_call_output", call_id: id, output } });
+  const spawn = call("create", "spawn_agent", { receiverThreadIds: ["child"], prompt: "Review" });
+  const activity = call("run", "subAgentActivity", { agentThreadId: "child", agentPath: "review" });
+  const wait = call("wait", "wait_agent", { receiverThreadIds: ["child"] });
+  const events = [
+    spawn,
+    output("create", { agentsStates: { child: { status: "running" } } }),
+    activity,
+    wait,
+  ];
+  assert.equal(extractNativeSubagents("x", events)[0].status, "running");
+  const agents = extractNativeSubagents("x", [
+    ...events,
+    output("wait", { child: { status: "completed", message: "OK" } }),
+  ]);
+  assert.equal(agents.length, 1);
+  assert.equal(agents[0].output, "OK");
+  assert.deepEqual(agents[0].callIds, ["create", "run", "wait"]);
+  const child = call("two", "Agent", { prompt: "Check" }, "one");
+  const nested = extractNativeSubagents("y", [call("one", "Agent", {}), child, output("two", "OK")]);
+  assert.equal(nested[0].childEvents[0], child);
+  assert.equal(nested[1].parentCallId, "one");
+  assert.equal(nested[1].output, "OK");
 });
 
 test("direct thumbnails share downloads while mounted and release idle data under pressure", async () => {
@@ -208,7 +387,7 @@ test("same-name projects keep IDs and do not duplicate old name-only assignments
   );
   assert.equal(taskProject(task, projects), "Legacy · Name only");
   const selected = assignment(projects.find((p) => p.owner === "stage" && !p.legacy));
-  assert.deepEqual(selected, { project_id: "stage", project: "Legacy" });
+  assert.deepEqual(selected, { project_id: "stage", project_node: "stage", project: "Legacy" });
   assert.deepEqual(
     matches(selected).map((p) => p.id),
     ["stage"]
@@ -407,4 +586,148 @@ test("received patches use the transfer revision and disambiguate copies on one 
   assert.equal(workspaceName(first, [first, other]), "Patch abcd1234");
   assert.equal(workspaceName(first, [first, second]), "Patch abcd1234 · 02ab3c");
   assert.notEqual(workspaceName(first, [first, second]), workspaceName(second, [first, second]));
+});
+
+test("the worker breadcrumb follows the active assignment on this exact machine and generation", () => {
+  const session = { session_id: "lab-session", owner_node: "lab", generation: 7 };
+  const row = (id, phase, generation, created_at_ms) => {
+    const job = blocked(id, "studio", "lab");
+    job.created_at_ms = created_at_ms;
+    job.report.phase = phase;
+    job.worker.generation = generation;
+    return job;
+  };
+  const active = row("assigned", "waiting", 7, 1);
+  const recent = row("recent", "returned", 7, 2);
+  const elsewhere = row("moved", "running", 7, 5);
+  elsewhere.worker.node = "remote";
+  const past = row("past", "needs_approval", 6, 4);
+  assert.equal(workerAssignment([elsewhere, past], session), undefined);
+  assert.equal(workerAssignment([recent, elsewhere, past, active], session), active);
+  assert.equal(workerAssignment([active, recent], session), active);
+  active.report.phase = "completed";
+  assert.equal(workerAssignment([active, recent], session), recent);
+});
+
+test("a nested question stays with its actual requester if a link names an older conversation", () => {
+  const root = blocked("review", "studio", "lab", undefined, "rounding");
+  const nested = blocked("rounding", "lab", "builder", "review");
+  root.worker.generation = 3;
+  nested.requester.generation = 3;
+  nested.requester.title = "Reviewer";
+  const rows = new Map([
+    [root.id, root],
+    [nested.id, nested],
+  ]);
+  const hosts = new Map([
+    [
+      "studio",
+      {
+        addresses: {
+          bindings: { "studio-session": "payments" },
+          inboxes: { payments: "newer-conversation" },
+          leads: { "project:api": "payments" },
+          names: { payments: "Payments" },
+        },
+      },
+    ],
+  ]);
+  assert.equal(responsibility(nested, rows, hosts).label, "Payments");
+  assert.equal(reportOrigin(root, rows), nested);
+  nested.requester.generation++;
+  assert.equal(reportOrigin(root, rows), root);
+  assert.equal(responsibility(nested, rows, hosts).label, "Reviewer");
+  nested.requester.generation--;
+  nested.requester.thread_id = "another";
+  assert.equal(reportOrigin(root, rows), root);
+  assert.equal(responsibility(nested, rows, hosts).label, "Reviewer");
+});
+
+test("the digest groups old and current conversations by identity and respects independent machine clocks", () => {
+  const previous = { ...base, generation: 3, last_summary: "First conversation", updated_at_ms: 10 };
+  const current = { ...previous, session_id: "new", updated_at_ms: 30, last_summary: "Current result" };
+  const remote = { ...child, generation: 2, state: "idle", last_summary: "Checking", updated_at_ms: 500 };
+  const machines = new Map([
+    [
+      "studio",
+      { ...machine, addresses: { bindings: { root: "alice", new: "alice" } }, agent_names: { new: "Alice" } },
+    ],
+    ["stage", { ...staging, executions: { child: { state: "verifying", generation: 2 } } }],
+  ]);
+  const groups = new Map([["task", { active: [current, previous, remote], task: { title: "API" } }]]);
+  const snapshot = summarize(groups, [], [], machines, { studio: 2, stage: 100 });
+  assert.deepEqual(
+    snapshot.recent.map((item) => [item.label, item.summary]),
+    [["Alice", "Current result"]]
+  );
+  assert.deepEqual(snapshot.working, [{ session: remote, phase: "Running checks" }]);
+  assert.deepEqual(Object.fromEntries(snapshot.seen), { studio: 30, stage: 500 });
+  assert.deepEqual(summarize(groups, [], [], machines, Object.fromEntries(snapshot.seen)).recent, []);
+  machines.get("stage").executions.child.generation = 1;
+  assert.deepEqual(summarize(groups, [], [], machines, {}).working, []);
+});
+
+test("only this execution revision can be acknowledged, and a completed report owns one review", () => {
+  const session = { ...base, generation: 3, updated_at_ms: 101, last_seq: 10 };
+  const run = {
+    id: "root",
+    generation: 3,
+    state: "needs_input",
+    revision: 7,
+    updated_at_ms: 100,
+    reason: "Exit 1",
+  };
+  const ack = { acknowledged: true, revision: 2, key: "execution:root:3:7" };
+  const machines = new Map(hosts).set("studio", {
+    ...machine,
+    executions: { root: run },
+    acknowledgments: { "execution:root": ack },
+  });
+  const groups = groupTasks(sessionMap(session), machines);
+  const entries = (jobs = []) => attentionItems(groups, new Map(), new Set(["root"]), machines, jobs);
+  assert.equal(entries().length, 1);
+  assert.equal(entries()[0].acknowledgment, ack);
+  run.revision++;
+  assert.equal(entries()[0].acknowledgment, undefined);
+  run.state = "review";
+  run.assignment = "a";
+  const report = {
+    id: "a",
+    worker: { node: "studio", session_id: "root", thread_id: "task" },
+    report: { phase: "completed", summary: "Passed", updated_at_ms: 101 },
+  };
+  assert.deepEqual(
+    entries().map((item) => item.id),
+    ["execution:root"]
+  );
+  assert.deepEqual(
+    entries([report]).map((item) => item.id),
+    ["a"]
+  );
+  report.decision = { resolved: true };
+  assert.deepEqual(entries([report]), []);
+  run.state = "needs_input";
+  assert.deepEqual(
+    entries([report]).map((item) => item.id),
+    ["execution:root"]
+  );
+});
+
+test("an environment checks the exact writable subset without confusing check inputs with grants", () => {
+  const template = { id: "sdk", revision: 4 };
+  const run = { id: "review", environment: template, checkouts: ["main", "api", "web"], share_writes: true };
+  const host = {
+    environments: { items: [template] },
+    access: { manage: true },
+    agent_workspaces: { review: { checkout_ids: ["web", "api"] } },
+  };
+  assert.equal(environmentNotice(host, run), "");
+  assert.match(environmentNotice({ ...host, access: {} }, run), /Management access/);
+  host.agent_workspaces.review.checkout_ids = ["api", "different"];
+  assert.match(environmentNotice(host, run), /Folder access changed/);
+  host.agent_workspaces = {};
+  assert.match(environmentNotice(host, run), /Folder access changed/);
+  assert.equal(environmentNotice(host, { ...run, share_writes: false }), "");
+  host.environments.items = [{ ...template, revision: 5 }];
+  assert.match(environmentNotice(host, run), /Environment changed/);
 });

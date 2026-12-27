@@ -23,6 +23,122 @@ pub struct Directory {
     pub leads: BTreeMap<String, String>,
     /// Identity -> operator-selected delivery session, only needed when linked more than once.
     pub inboxes: BTreeMap<String, String>,
+    /// Optional presentation and routing preferences for named leads. A
+    /// pre-v14 lead with no preferences is already a fully usable Manager.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub managers: BTreeMap<String, ManagerPreferences>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ManagerPreferences {
+    pub avatar: u8,
+    pub limits: DelegationLimits,
+    /// References are descriptive. They never grant access to another host.
+    pub supervisor: Option<ResourceRef>,
+    pub environments: Vec<ResourceRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceRef {
+    pub node: String,
+    pub id: String,
+}
+
+/// Limits only narrow the agent and host grants. None inherits the default,
+/// while an empty list deliberately permits no destinations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DelegationLimits {
+    pub workers: u8,
+    pub depth: u8,
+    pub machines: Option<Vec<String>>,
+    pub environments: Option<Vec<ResourceRef>>,
+}
+
+impl Default for DelegationLimits {
+    fn default() -> Self {
+        Self {
+            workers: crate::assignments::MAX_ACTIVE,
+            depth: crate::assignments::MAX_ACTIVE,
+            machines: None,
+            environments: None,
+        }
+    }
+}
+
+impl DelegationLimits {
+    pub fn valid(&self) -> bool {
+        self.workers <= crate::assignments::MAX_ACTIVE
+            && self.depth <= crate::assignments::MAX_ACTIVE
+            && self.machines.as_ref().is_none_or(|items| {
+                items.len() <= 64 && items.iter().all(|node| crate::is_safe_id(node))
+            })
+            && self.environments.as_ref().is_none_or(|items| {
+                items.len() <= 64
+                    && items
+                        .iter()
+                        .all(|r| crate::is_safe_id(&r.node) && crate::is_safe_id(&r.id))
+            })
+    }
+    pub fn permits(&self, node: &str) -> bool {
+        self.machines
+            .as_ref()
+            .is_none_or(|items| items.iter().any(|id| id == node))
+    }
+    pub fn permits_launch(
+        &self,
+        node: &str,
+        environment: Option<&crate::environments::EnvironmentRef>,
+    ) -> bool {
+        self.permits(node)
+            && self.environments.as_ref().is_none_or(|items| {
+                items
+                    .iter()
+                    .any(|r| r.node == node && environment.is_some_and(|env| env.id == r.id))
+            })
+    }
+    pub fn intersect(mut self, other: &Self) -> Self {
+        fn common<T: PartialEq + Clone>(left: &mut Option<Vec<T>>, right: &Option<Vec<T>>) {
+            if let Some(r) = right {
+                match left {
+                    Some(l) => l.retain(|item| r.contains(item)),
+                    None => *left = Some(r.clone()),
+                }
+            }
+        }
+        self.workers = self.workers.min(other.workers);
+        self.depth = self.depth.min(other.depth);
+        common(&mut self.machines, &other.machines);
+        common(&mut self.environments, &other.environments);
+        self
+    }
+    pub fn child(&self) -> Option<Self> {
+        // Unrestricted requests retain the previous protocol representation.
+        if *self == Self::default() {
+            return None;
+        }
+        Some(Self {
+            depth: self.depth.saturating_sub(1),
+            ..self.clone()
+        })
+    }
+}
+
+/// The user explicitly creates a project or selects an existing one. A
+/// rotation can carry over a bounded handoff from the previous default.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagerStart {
+    pub catalog_revision: u64,
+    #[serde(default)]
+    pub create_project: bool,
+    pub preferences: ManagerPreferences,
+    pub previous: Option<String>,
+    #[serde(default)]
+    pub handoff: bool,
+    pub coordination: Option<crate::Coordination>,
 }
 
 /// Pin a resolved address to its concrete recipient. Revalidate at the
@@ -142,6 +258,28 @@ impl RecordOp {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum TeamOp {
     Snapshot,
+    Appoint {
+        lead: LeadSelection,
+        project_id: Option<String>,
+        /// Only provided for an explicit, unfiled root task on this machine.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_task_revision: Option<u64>,
+    },
+    ManagerSettings {
+        expected: u64,
+        identity_id: String,
+        preferences: ManagerPreferences,
+    },
+    Permissions {
+        expected: crate::Coordination,
+        value: crate::Coordination,
+    },
+    Direct {
+        request: Box<Direction>,
+    },
+    DirectReceipt {
+        request: Box<Direction>,
+    },
     Bind {
         expected: u64,
         identity_id: Option<String>,
@@ -156,6 +294,10 @@ pub enum TeamOp {
         scope: Scope,
         expected_scope: String,
         enabled: bool,
+    },
+    AssignmentRecords {
+        assignment_id: String,
+        operation: RecordOp,
     },
     Records {
         scope: Scope,
@@ -173,19 +315,61 @@ pub enum TeamOp {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeadSelection {
+    pub expected: u64,
+    pub identity_id: Option<String>,
+    pub profile: Option<Profile>,
+}
+
+/// An operator can pin a destination. Agent-supplied JSON cannot provide
+/// these credentials or set another worker's approval policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Direction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<crate::environments::EnvironmentRef>,
+    pub request_id: String,
+    pub role: String,
+    pub objective: String,
+    #[serde(default)]
+    pub acceptance: String,
+    #[serde(default)]
+    pub slots: u8,
+    pub parent_id: Option<String>,
+    pub node: String,
+    pub session: Option<String>,
+    pub generation: Option<u64>,
+    pub address: Option<Address>,
+    pub driver: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<String>,
+    pub checkout_id: Option<String>,
+}
+
 impl TeamOp {
     pub fn mutates(&self) -> bool {
         match self {
-            Self::Snapshot => false,
-            Self::Records { operation, .. } => operation.mutates(),
+            Self::Snapshot | Self::DirectReceipt { .. } => false,
+            Self::AssignmentRecords { operation, .. } | Self::Records { operation, .. } => {
+                operation.mutates()
+            }
             _ => true,
         }
     }
     pub fn allowed(&self, a: &PeerAccess) -> bool {
         a.workspace
             && match self {
-                Self::Snapshot => true,
-                Self::Records { operation, .. } => !operation.mutates() || a.prompt,
+                Self::Snapshot | Self::DirectReceipt { .. } => true,
+                Self::Appoint { .. } => a.manage,
+                Self::ManagerSettings { .. } | Self::Permissions { .. } | Self::Direct { .. } => {
+                    a.manage && a.spawn && a.prompt
+                }
+                Self::AssignmentRecords { operation, .. } | Self::Records { operation, .. } => {
+                    !operation.mutates() || a.prompt
+                }
                 Self::Bind { .. } | Self::Inbox { .. } | Self::Lead { .. } => a.manage,
                 Self::Watch { .. } | Self::Unwatch { .. } | Self::Stop { .. } => {
                     a.prompt && a.manage

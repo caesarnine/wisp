@@ -38,11 +38,11 @@ runLab("checkout", async ({ tmp, bin, write, env, repo, page, daemon, shot }) =>
   await noOverflow(phone);
   await shot(phone, "nested-checkout");
   await field(phone, "Objective").fill("Improve the second API");
-  await button(phone, "Edit workspace api on studio").tap();
+  await phone.getByRole("button", { name: /^Edit workspace api studio/ }).tap();
   await until(async () => (await field(phone, "Folder path").inputValue()) === second);
   await field(phone, "New branch").fill("billing");
   await button(phone, "Use worktree").tap();
-  await button(phone, "Edit workspace api on studio").tap();
+  await phone.getByRole("button", { name: /^Edit workspace api studio/ }).tap();
   await until(async () => (await field(phone, "New branch").inputValue()) === "billing");
   await button(phone, "Back").tap();
   assert.equal(await field(phone, "Objective").inputValue(), "Improve the second API");

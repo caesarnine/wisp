@@ -92,6 +92,16 @@ impl Supervisor {
 
     pub(super) async fn work_local(self: &Arc<Self>, actor: &str, action: WorkOp) -> Result<Value> {
         match action {
+            WorkOp::Environments { command } => self.environment_action(actor, command).await,
+            WorkOp::Execution {
+                session_id,
+                generation,
+                expected,
+                action,
+            } => {
+                self.execution_action(actor, &session_id, generation, expected, action)
+                    .await
+            }
             WorkOp::Team {
                 session_id,
                 generation,
@@ -139,7 +149,49 @@ impl Supervisor {
                 let store = self.store.clone();
                 tokio::task::spawn_blocking(move || store.search_messages(&query, before)).await?
             }
-            WorkOp::Launch { request_id, plan } => self.launch(actor, &request_id, plan).await,
+            WorkOp::ProjectNotes {
+                project_id,
+                operation,
+            } => self.operator_project_notes(actor, &project_id, *operation),
+            WorkOp::Assignments { after } => self.assignments_page(actor, after),
+            WorkOp::Acknowledge {
+                session_id,
+                checkout_id,
+                key,
+                expected,
+                acknowledged,
+            } => self.acknowledge_failure(
+                actor,
+                &session_id,
+                checkout_id.as_deref(),
+                &key,
+                expected,
+                acknowledged,
+            ),
+            WorkOp::Decision {
+                assignment_id,
+                version,
+                expected,
+                action,
+            } => {
+                self.decide_report(actor, assignment_id, version, expected, action)
+                    .await
+            }
+            WorkOp::Launch { request_id, plan } => {
+                if plan
+                    .as_ref()
+                    .is_some_and(|p| p.manager.is_some() || p.environment.is_some())
+                {
+                    bail!("Use the configured launch operation for Managers.");
+                }
+                self.launch(actor, &request_id, plan, false).await
+            }
+            WorkOp::LaunchConfigured { request_id, plan } => {
+                self.launch(actor, &request_id, plan, false).await
+            }
+            WorkOp::LaunchWorker { request_id, plan } => {
+                self.launch(actor, &request_id, plan, true).await
+            }
             WorkOp::AgentWorkspaces {
                 session_id,
                 generation,
@@ -246,7 +298,7 @@ impl Supervisor {
                 self.detach_checkout(&checkout_id)
             }
             WorkOp::Describe => Ok(json!({
-                "agent_protocol":1,
+                "agent_protocol":1,"worker_options":true,"delegation_version":1, "environment_version":1, "environments":self.environment_summaries(actor,true)?,
                 "node": self.node_name, "endpoint_id": self.node_id, "profile": self.machine_profile()?,
                 "restricted_inboxes":self.store.restricted_inboxes()?,
                 "can_message":self.access(actor)?.prompt && (actor==self.node_id || self.store.get_peer_role(actor)?.is_some_and(|r|r.can_mutate())),
@@ -288,8 +340,10 @@ impl Supervisor {
                 let mut addresses = json!(null);
                 if access.workspace {
                     let dir = self.directory()?;
-                    addresses =
-                        json!({"bindings":dir.bindings,"leads":dir.leads,"inboxes":dir.inboxes});
+                    addresses = json!({"bindings":dir.bindings,"leads":dir.leads,"inboxes":dir.inboxes,"revision":dir.revision,
+                        "managers":dir.managers,
+                        "purposes":dir.people.iter().map(|(id,p)|(id.clone(),p.purpose.clone())).collect::<HashMap<_,_>>(),
+                        "names":dir.people.iter().map(|(id,p)|(id.clone(),p.name.clone())).collect::<HashMap<_,_>>()});
                     for session in &sessions {
                         if let Some(id) = dir.bindings.get(&session.session_id)
                             && let Some(p) = dir.people.get(id)
@@ -305,6 +359,17 @@ impl Supervisor {
                         self.ci_issues(&w.id, &mut issues)?;
                     }
                 }
+                let interrupted = self.store.interrupted_turns()?;
+                let executions = if access.workspace {
+                    self.execution_summaries(&sessions)?
+                } else {
+                    Default::default()
+                };
+                let acknowledgments = if access.workspace {
+                    self.failure_receipts(&sessions, &interrupted, &issues, &executions)?
+                } else {
+                    json!({})
+                };
                 let keys: HashMap<_, _> = checkouts
                     .iter()
                     .map(|(id, ws)| (id, self.source_key(&ws.source)))
@@ -346,14 +411,23 @@ impl Supervisor {
                     .iter()
                     .map(|(k, (v, _))| (k.clone(), v.clone()))
                     .collect();
+                let automations = if access.workspace {
+                    self.automation_index()?
+                } else {
+                    json!(null)
+                };
+                let current_turn = self.restart_after_turn.lock().await.clone();
+                let environments = self.environment_summaries(actor, false)?;
                 Ok(
-                    json!({"tasks":tasks,"reviews":reviews,"profile":self.machine_profile()?,
+                    json!({"automations":automations,"current_turn":current_turn, "environment_version":1, "lifecycle_version":1, "environments":environments, "executions":executions, "tasks":tasks,"reviews":reviews,"profile":self.machine_profile()?,
                     "suggestions":self.store.workspace_suggestions()?,
-                    "issues":issues,"interrupted":self.store.interrupted_turns()?,
+                    "issues":issues,"acknowledgments":acknowledgments,"interrupted":interrupted,
                     "can_capture":!read_only && access.workspace && access.commands && access.tunnel && super::preview::browser().is_some(),
                     "can_terminal":self.can_terminal(actor),
                     "terminals":if self.can_terminal(actor) { self.terminals.list(None, None) } else { vec![] },
-                    "work_version":12,"agent_protocol":1,"agent_names":agent_names,"addresses":addresses,
+                    "work_version":14,"delegation_version":1,"agent_protocol":1,"host_version":env!("CARGO_PKG_VERSION"),
+                    "default_permission_mode":self.settings().default_permission_mode,
+                    "assignment_revision":if access.workspace { Some(self.store.assignment_revision()?) } else { None },"agent_names":agent_names,"addresses":addresses,
                     "restricted_inboxes":self.store.restricted_inboxes()?,"agent_workspaces":agent_workspaces,"source_keys":keys,"destinations":destinations,"access":access,"read_only":read_only,
                     "checkouts":checkouts,"scratch":scratch,"projects":self.projects()?,
                     "launch_path":super::checkouts::launch_path(),
@@ -376,6 +450,7 @@ impl Supervisor {
                 task.project = task.project.trim().to_owned();
                 if task.project.is_empty() {
                     task.project_id = None;
+                    task.project_node = None;
                 }
                 task.anchor = session_id.clone();
                 let saved = self.store.edit_work(
@@ -394,6 +469,17 @@ impl Supervisor {
                         if task.project_id.is_none() && task.project == prev.project {
                             task.project_id = prev.project_id.clone();
                         }
+                        if task.project_id == prev.project_id && task.project_node.is_none() {
+                            task.project_node = prev.project_node.clone();
+                        }
+                        if task.project_id.as_ref().is_some_and(|id| !is_safe_id(id))
+                            || task
+                                .project_node
+                                .as_ref()
+                                .is_some_and(|n| !is_safe_id(n) || task.project_id.is_none())
+                        {
+                            bail!("Choose a project from an available machine.");
+                        }
                         task.revision += 1;
                         task.updated_at_ms = now_ms();
                         *prev = task;
@@ -406,6 +492,14 @@ impl Supervisor {
                 Ok(json!(saved))
             }
             WorkOp::SaveProfile { mut profile } => {
+                profile.display_name = profile.display_name.trim().to_owned();
+                profile.group = profile.group.trim().to_owned();
+                if [&profile.group, &profile.display_name]
+                    .iter()
+                    .any(|s| s.len() > 100 || s.chars().any(char::is_control))
+                {
+                    bail!("Use a short single-line machine name and group (up to 100 bytes each).");
+                }
                 profile.capabilities = profile
                     .capabilities
                     .into_iter()

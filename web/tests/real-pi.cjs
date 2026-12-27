@@ -3,7 +3,7 @@
 // and resumes its native session. No external model or API key is used.
 const { createServer } = require("node:http");
 const { execFileSync } = require("node:child_process");
-const { runLab, assert, fs, join, until, button, field, delay } = require("./lab.cjs");
+const { showTasks, runLab, assert, fs, join, until, button, field, delay } = require("./lab.cjs");
 
 runLab("real-pi", async ({ tmp, bin, daemon, write, page, shot, pair }) => {
   const pi = process.env.WISP_TEST_PI;
@@ -135,7 +135,15 @@ runLab("real-pi", async ({ tmp, bin, daemon, write, page, shot, pair }) => {
     const studio = await daemon("studio", { env });
     const t0 = performance.now();
     const desktop = await page(studio, 1280, 800);
-    await button(desktop, "Agent settings").filter({ hasText: "pi" }).waitFor();
+    await button(desktop, "Start a task").click();
+    const settings = button(desktop, "Agent settings");
+    await settings.filter({ hasText: /Pi controls tools/ }).waitFor();
+    await settings.click();
+    const modes = field(desktop, "Approvals");
+    assert(await modes.isDisabled());
+    assert.deepEqual(await modes.locator("option").allTextContents(), ["Pi controls tools"]);
+    await shot(desktop, "pi-permissions");
+    await button(desktop, "Done").click();
     await field(desktop, "Objective").fill(
       title + "\nCreate price.cjs, check that 1900 cents converts to 19 dollars, and run it with Node."
     );
@@ -144,6 +152,7 @@ runLab("real-pi", async ({ tmp, bin, daemon, write, page, shot, pair }) => {
     const s = await until(async () => await summary());
     const sent = performance.now() - t0;
     assert.equal(s.driver, "pi");
+    assert.equal(s.permission_mode ?? null, null);
     assert(s.workspace_path.startsWith(home + "/"));
     assert(s.workspace_path.includes("/scratch/"));
     await until(() => turns === 1, "Pi did not reach the local provider", 22000);
@@ -160,6 +169,7 @@ runLab("real-pi", async ({ tmp, bin, daemon, write, page, shot, pair }) => {
     const original = await summary();
     assert(original.native_session_id);
     const review = await page(studio, 390, 844);
+    await showTasks(review);
     await review.locator(".task-link").filter({ hasText: title }).first().tap();
     await review.getByText(message, { exact: false }).first().waitFor();
     assert(review.url().includes(s.session_id));
@@ -168,6 +178,7 @@ runLab("real-pi", async ({ tmp, bin, daemon, write, page, shot, pair }) => {
     await studio.stop();
     const host = await daemon("studio", { env });
     const phone = await page(host, 375, 812, "dark");
+    await showTasks(phone);
     // Search after restart without waking a driver. The first new prompt
     // should resume the exact native session that answered the old question.
     await field(phone, "Search tasks").fill("monthly price");

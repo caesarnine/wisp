@@ -361,6 +361,17 @@ impl Supervisor {
         if !checkout_ids.is_empty() && !share_writes {
             bail!("Confirm access to the selected folders, including any shared writes.");
         }
+        // Revocation remains available. A later re-grant must stay within
+        // the pinned recipe, including when the agent is idle between checks.
+        if let Some(run) = self.execution(id)?
+            && checkout_ids
+                .iter()
+                .any(|id| !run.agent_folders().contains(id))
+        {
+            bail!(
+                "Choose only the agent folders approved for this environment. Start a new conversation to change the environment."
+            );
+        }
         let links = self.session_wake_lock("workspace-links").await;
         let _links = links.lock().await;
         self.verify_additional(&s, &checkout_ids)?;
@@ -386,6 +397,7 @@ impl Supervisor {
             )?;
             self.emit_local(event, sum);
         }
+        self.invalidate_work(id);
         Ok(json!(grant))
     }
 }

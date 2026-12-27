@@ -1,6 +1,6 @@
 // Twenty-four contributors in one thread. Updating an agent must not move
 // its siblings, split the objective, or carry a draft into another session.
-const { runLab, assert, button, field, noOverflow, join, until, delay } = require("./lab.cjs");
+const { showTasks, runLab, assert, button, field, noOverflow, join, until, delay } = require("./lab.cjs");
 runLab("scale", async ({ daemon, repo, page, shot }) => {
   const host = await daemon("studio");
   const folders = ["app", "search-index", "docs", "gateway", "analytics"].map((name) =>
@@ -148,6 +148,7 @@ runLab("scale", async ({ daemon, repo, page, shot }) => {
   await button(desktop, "Close panel").click();
   assert.deepEqual(await items.allTextContents(), stable);
   const phone = await page(host, 320, 680, "light");
+  await showTasks(phone);
   await tapTask(phone).tap();
   const switcher = button(phone, "Switch agent");
   await button(phone, "Back to tasks").tap();

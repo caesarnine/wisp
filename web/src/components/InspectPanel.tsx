@@ -4,6 +4,7 @@ import { driverShortTag, formatTime, formatToolDisplayName } from "../api";
 import { useStore } from "../store";
 import type { EventRecord } from "../types";
 import { renderMarkdownHtml } from "../utils/highlight";
+import { nativeSource } from "../utils/native";
 import { extractNativeSubagents } from "../utils/inbox";
 import { AlertTriangle, ArrowUp, ArrowUpRight, Check, CornerDownRight, Loader2, StatusGlyph } from "./Icons";
 
@@ -24,6 +25,7 @@ export function InspectPanel() {
   const {
     transport,
     inspectTarget,
+    openWorkbench,
     sessions,
     eventsBySession,
     selectSession,
@@ -51,13 +53,12 @@ export function InspectPanel() {
       .catch(() => {});
   }, [inspectTarget, eventsBySession, transport]);
 
-  const subagent = useMemo(() => {
-    if (!inspectTarget || inspectTarget.kind !== "subagent") return null;
-    const list = extractNativeSubagents(
+  const agents = useMemo(() => {
+    if (!inspectTarget || inspectTarget.kind !== "subagent") return [];
+    return extractNativeSubagents(
       inspectTarget.parentSessionId,
       eventsBySession.get(inspectTarget.parentSessionId) || []
     );
-    return list.find((s) => s.callId === inspectTarget.callId) || null;
   }, [inspectTarget, eventsBySession]);
 
   if (!inspectTarget) {
@@ -68,8 +69,17 @@ export function InspectPanel() {
     );
   }
 
-  // Case 1: Native in-harness Subagent (read-only trace + nested parent_call_id steps + honest "Steer parent ->")
   if (inspectTarget.kind === "subagent") {
+    const subagent = agents.find((s) =>
+      inspectTarget.threadId
+        ? s.threadId === inspectTarget.threadId
+        : s.callIds.includes(inspectTarget.callId)
+    );
+    const inside = nativeSource(sessions.get(inspectTarget.parentSessionId)?.driver);
+    const visit = (callId: string) =>
+      openWorkbench("inspect", {
+        inspect: { kind: "subagent", parentSessionId: inspectTarget.parentSessionId, callId },
+      });
     if (!subagent) {
       return <div className="p-4 text-xs w-muted">Subagent trace not found.</div>;
     }
@@ -130,11 +140,16 @@ export function InspectPanel() {
             </span>
           </div>
           <div className="text-[11px] w-muted">
-            In-harness subagent · Read-only trace · Started {formatTime(subagent.startedAtMs)}
+            {inside} · Read-only · {statusKind} · Started {formatTime(subagent.startedAtMs)}
           </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
+          {subagent.parentCallId && agents.some((s) => s.callId === subagent.parentCallId) && (
+            <button className="w-btn w-btn-sm" onClick={() => visit(subagent.parentCallId!)}>
+              ↑ Parent subagent
+            </button>
+          )}
           {subagent.prompt && (
             <div className="space-y-1">
               <div className="text-[11px] uppercase tracking-wider w-muted font-medium">Assigned task</div>
@@ -154,7 +169,20 @@ export function InspectPanel() {
               </div>
               <div className="space-y-1">
                 {childSteps.map((step, idx) =>
-                  step.kind === "tool" ? (
+                  step.kind === "tool" &&
+                  agents.some((s) => s.parentCallId === subagent.callId && s.callId === step.callId) ? (
+                    <button
+                      key={step.callId}
+                      className="w-btn w-btn-sm w-full"
+                      onClick={() => visit(step.callId)}
+                    >
+                      <CornerDownRight size={14} />
+                      <span className="truncate">
+                        {agents.find((s) => s.callId === step.callId)?.title}
+                      </span>{" "}
+                      · Inspect
+                    </button>
+                  ) : step.kind === "tool" ? (
                     <div
                       key={`${step.callId}:${idx}`}
                       className="flex items-center gap-2 px-2.5 py-1.5 rounded-md border text-[11.5px] w-mono"
@@ -197,7 +225,9 @@ export function InspectPanel() {
               />
             ) : (
               <div className="text-xs w-muted py-3">
-                Subagent is currently running inside the parent harness…
+                {subagent.status === "running"
+                  ? "Last reported running. Check with the parent for an update."
+                  : "The provider returned no text for this worker."}
               </div>
             )}
           </div>
@@ -207,7 +237,7 @@ export function InspectPanel() {
           className="px-3.5 py-2.5 border-t flex items-center justify-between gap-2 shrink-0"
           style={{ borderColor: "var(--w-border)", background: "var(--w-bg-elev)" }}
         >
-          <span className="text-[11px] w-muted">Subagents report back to the parent session.</span>
+          <span className="text-[11px] w-muted">Instructions go through the parent.</span>
           <button
             type="button"
             onClick={async () => {
@@ -219,7 +249,7 @@ export function InspectPanel() {
             className="w-btn w-btn-primary w-btn-sm"
           >
             <CornerDownRight size={12} />
-            <span>Steer parent</span>
+            <span>Draft to parent</span>
           </button>
         </div>
       </div>

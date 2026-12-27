@@ -88,17 +88,23 @@ async fn iroh_mesh_pair_remote_spawn_envelope_and_live_migration() -> Result<()>
 
     // 3. From laptop, remotely spawn a session on server-1 that triggers an approval
     let remote_ses = laptop
-        .spawn_session_on(
+        .spawn_session_on_opts(
             Some("server-1".into()),
             Some("Remote Deploy".into()),
             None,
             "mock".into(),
+            None,
+            None,
+            Some("ask".into()),
             WorkspaceSpec {
                 path: ".".into(),
                 repo_url: None,
             },
             Some("Run bash deploy check on server-1".into()),
             SessionPolicy::default(),
+            None,
+            false,
+            None,
         )
         .await?;
     assert_eq!(remote_ses.owner_node, server.node_id);

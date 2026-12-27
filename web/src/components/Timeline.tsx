@@ -1,8 +1,10 @@
+import { ModelOptions } from "../work/ModelFields";
 import { MessageText } from "../work/MessageText";
 import { SearchReturn, useMessageJump } from "../work/MessageSearch";
 import { useResponseField } from "../work/responses";
 import { agentFile } from "../work/locations";
 import { agentTitle } from "../work/model";
+import { reportOrigin, reportState, type Assignment } from "../work/assignments";
 import { useDelivery, supported } from "../work/delivery";
 import { useBlobImage } from "./useBlobImage";
 import { tabState } from "../utils/storage";
@@ -15,7 +17,6 @@ import {
   copyText,
   driverShortTag,
   formatBytes,
-  formatModelDisplay,
   formatTime,
   formatTokensCompact,
   formatToolDisplayName,
@@ -32,7 +33,9 @@ import type {
   SessionSummary,
 } from "../types";
 import { buildEditInlineDiff, renderMarkdownHtml } from "../utils/highlight";
-import { computeSessionUsage, isSubagentToolName } from "../utils/inbox";
+import { nativeSource } from "../utils/native";
+import type { NativeSubagent } from "../types";
+import { computeSessionUsage, extractNativeSubagents, isSubagentToolName } from "../utils/inbox";
 import {
   AlertTriangle,
   ArrowDown,
@@ -78,6 +81,7 @@ type TimelineBlock =
       timestampMs: number;
       finishedAtMs?: number | null;
       childToolCount: number;
+      agent?: NativeSubagent;
     }
   | {
       key: string;
@@ -508,6 +512,7 @@ function buildTimelineBlocks(events: EventRecord[]): TimelineBlock[] {
         break;
       }
       case "system_notice": {
+        if (k.category === "model") break; // Kept in the model picker.
         raw.push({
           key: `sn:${ev.seq}`,
           kind: "system_notice",
@@ -1177,9 +1182,12 @@ function MigrationNote({ text }: { text: string }) {
 function RetryTurn({ session, events }: { session: SessionSummary; events: EventRecord[] }) {
   const { getPeerDrivers, updateSessionConfig, sendPrompt, showToast } = useStore();
   const [busy, setBusy] = useState(false);
-  const [model, setModel] = useState(session.model ?? "");
-  const driver = getPeerDrivers(session.owner_node).find(d => d.name === session.driver);
-  const prompt = events.findLast(e => e.kind.type === "prompt_accepted")?.kind;
+  const [override, setOverride] = useState<{ from: string; to: string }>();
+  const origin = JSON.stringify([session.session_id, session.model, session.effort, session.generation]);
+  const model = override?.from === origin ? override.to : (session.model ?? "");
+  useEffect(() => setOverride(undefined), [origin]);
+  const driver = getPeerDrivers(session.owner_node).find((d) => d.name === session.driver);
+  const prompt = events.findLast((e) => e.kind.type === "prompt_accepted")?.kind;
   // A received agent message must never be re-sent as an operator instruction.
   if (
     prompt?.type !== "prompt_accepted" ||
@@ -1191,13 +1199,12 @@ function RetryTurn({ session, events }: { session: SessionSummary; events: Event
   )
     return null;
   const options = driver?.models ?? [];
-  const automatic = options.find(m => m.is_default);
   async function retry() {
     if (busy || prompt?.type !== "prompt_accepted") return;
     setBusy(true);
     try {
       if (model !== (session.model ?? "")) {
-        await updateSessionConfig(session.session_id, { model: model || null, effort: null });
+        await updateSessionConfig(session.session_id, { model: model || null });
       } else if (!model && session.driver === "codex") {
         // Refresh an automatic choice after login or account changes.
         await updateSessionConfig(session.session_id, { model: null });
@@ -1205,19 +1212,28 @@ function RetryTurn({ session, events }: { session: SessionSummary; events: Event
       await sendPrompt(session.session_id, prompt.text, "follow_up", prompt.attachments);
     } catch (err) {
       showToast((err as Error).message);
-    } finally { setBusy(false); }
+    } finally {
+      setBusy(false);
+    }
   }
-  return <div className="mt-3 flex flex-wrap gap-2 items-center text-[var(--w-text)]">
-    {options.length > 0 && <select aria-label="Retry model" className="w-input min-w-0 max-w-full"
-      disabled={busy} value={model} onChange={e => setModel(e.target.value)}>
-      <option value="">Automatic{automatic ? " · " + formatModelDisplay(driver, automatic.id) : ""}</option>
-      {session.model && !options.some(m => m.id === session.model) && <option value={session.model}>{session.model}</option>}
-      {options.map(m => <option key={m.id} value={m.id}>{formatModelDisplay(driver, m.id)}</option>)}
-    </select>}
-    <button type="button" className="w-btn w-btn-primary" disabled={busy} onClick={retry}>
-      {busy ? "Retrying…" : "Retry prompt"}
-    </button>
-  </div>;
+  return (
+    <div className="mt-3 flex flex-wrap gap-2 items-center text-[var(--w-text)]">
+      {options.length > 0 && (
+        <select
+          aria-label="Retry model"
+          className="w-input min-w-0 max-w-full"
+          disabled={busy}
+          value={model}
+          onChange={(e) => setOverride({ from: origin, to: e.target.value })}
+        >
+          <ModelOptions agent={driver} model={session.model} />
+        </select>
+      )}
+      <button type="button" className="w-btn w-btn-primary" disabled={busy} onClick={retry}>
+        {busy ? "Retrying…" : "Retry prompt"}
+      </button>
+    </div>
+  );
 }
 
 function PermissionActions({
@@ -1423,11 +1439,31 @@ export function ApprovalDock({ session, approvals, standalone }: { session: Sess
   );
 }
 
-const MessageBody = React.memo(function MessageBody({ text, fileLinks }: { text: string; fileLinks: boolean }) {
-  return <div data-message-text className="w-prose" dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(text, fileLinks) }} />;
+const MessageBody = React.memo(function MessageBody({
+  text,
+  fileLinks,
+}: {
+  text: string;
+  fileLinks: boolean;
+}) {
+  return (
+    <div
+      data-message-text
+      className="w-prose"
+      dangerouslySetInnerHTML={{ __html: renderMarkdownHtml(text, fileLinks) }}
+    />
+  );
 });
 
-function ExchangeLink({ envelope, session }: { envelope: AgentEnvelope; session: SessionSummary }) {
+function ExchangeLink({
+  envelope,
+  session,
+  job,
+}: {
+  envelope: AgentEnvelope;
+  session: SessionSummary;
+  job?: Assignment;
+}) {
   const { open, machines } = useWork();
   const { sessions, selectSession, closeWorkbench } = useStore();
   if ((machines.get(session.owner_node)?.work_version ?? 0) < 12) return null;
@@ -1438,6 +1474,11 @@ function ExchangeLink({ envelope, session }: { envelope: AgentEnvelope; session:
   const assigned = envelope.msg_id.startsWith("asn_") || result || envelope.assignment?.kind === "steer";
   return (
     <div className="flex items-center flex-wrap gap-x-4">
+      {job && (
+        <button className="exchange-link" onClick={() => open({ kind: "report", id: job.id })}>
+          {job.report.evidence.length ? "Report & checks" : "View report"} <ChevronRight size={13} />
+        </button>
+      )}
       <button
         className="exchange-link"
         onClick={() => open({ kind: "exchange", session: session.session_id, message: envelope.msg_id })}
@@ -1467,7 +1508,6 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
     eventsBySession,
     toolDeltasBySession,
     approvalsBySession,
-    getPeerDrivers,
     openWorkbench,
     threadSearchOpen,
     threadSearchQuery,
@@ -1475,7 +1515,8 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
     setThreadSearchQuery,
   } = useStore();
 
-  const { open, readOnly: viewer, current, machines, jump } = useWork();
+  const { open, readOnly: viewer, current, machines, jump, assignments } = useWork();
+  const reports = useMemo(() => new Map(assignments.map((job) => [job.id, job])), [assignments]);
   const { reveal } = useDelivery();
   const { showToast } = useStore();
   const primaryWorkspace = current?.workspaces.find(
@@ -1523,8 +1564,24 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
   const toolDeltas = toolDeltasBySession.get(sessionId);
   const approvals = approvalsBySession.get(sessionId) || [];
 
-  const blocks = useMemo(() => buildTimelineBlocks(events), [events]);
-  const failure = activeSession?.state === "failed" ? blocks.findLast(b => b.kind === "error") : null;
+  const blocks = useMemo(() => {
+    const agents = new Map<string, NativeSubagent[]>();
+    for (const agent of extractNativeSubagents(sessionId, events)) {
+      const list = agents.get(agent.callId) || [];
+      list.push(agent);
+      agents.set(agent.callId, list);
+    }
+    return buildTimelineBlocks(events).flatMap<TimelineBlock>((block) => {
+      if (block.kind !== "tool" || !isSubagentToolName(block.name, block.toolKind)) return [block];
+      // Only the first operation on a provider thread gets a card.
+      return (agents.get(block.callId) || []).map((agent) => ({
+        ...block,
+        key: block.key + ":" + agent.id,
+        agent,
+      }));
+    });
+  }, [sessionId, events]);
+  const failure = activeSession?.state === "failed" ? blocks.findLast((b) => b.kind === "error") : null;
   const usage = useMemo(() => computeSessionUsage(events, activeSession), [events, activeSession]);
   const searchTerm = threadSearchOpen ? threadSearchQuery.trim().toLowerCase() : "";
   const matchingKeys = useMemo(() => {
@@ -1660,7 +1717,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
               {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
               <span className="font-medium">Reasoning</span>
             </span>
-            <span className="text-[11px] w-mono opacity-75">{open ? "hide" : `${b.text.length} chars`}</span>
+            <span className="text-[11px] w-mono">{open ? "hide" : `${b.text.length} chars`}</span>
           </button>
           {open && (
             <div
@@ -1865,8 +1922,11 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
     /* Tool invocation card */
     if (b.kind === "tool") {
       if (isSubagentToolName(b.name, b.toolKind)) {
-        const subTitle = String(b.input.description || b.input.title || b.input.role || b.name || "Subagent");
-        const status = b.output === null ? "working" : b.isError ? "error" : "done";
+        const subTitle =
+          b.agent?.title ||
+          String(b.input.description || b.input.title || b.input.role || b.name || "Subagent");
+        const status = b.agent?.status === "running" ? "working" : b.agent?.status || "done";
+        const inside = nativeSource(activeSession.driver);
         return (
           <button
             key={b.key}
@@ -1876,9 +1936,15 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
               background: "var(--w-bg-elev)",
               borderColor: "var(--w-border)",
             }}
+            aria-label={subTitle + " · " + inside + " · " + status + " subagent · Inspect"}
             onClick={() =>
               openWorkbench("inspect", {
-                inspect: { kind: "subagent", parentSessionId: activeSession.session_id, callId: b.callId },
+                inspect: {
+                  kind: "subagent",
+                  parentSessionId: activeSession.session_id,
+                  callId: b.callId,
+                  threadId: b.agent?.threadId,
+                },
               })
             }
             className="flex items-center justify-between gap-2 w-full text-left px-3.5 py-2.5 rounded-lg border hover:border-[var(--w-border-strong)] transition-colors"
@@ -1887,9 +1953,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
               <CornerDownRight size={13} className="w-muted shrink-0" />
               <StatusGlyph kind={status} size={13} />
               <span className="text-xs font-medium truncate">{subTitle}</span>
-              <span className="text-[11px] w-mono w-muted shrink-0">
-                subagent{b.childToolCount > 0 ? ` · ${b.childToolCount} tools` : ""}
-              </span>
+              <span className="text-[11px] w-mono w-muted shrink-0">{inside}</span>
             </div>
             <span className="text-[11.5px] w-muted shrink-0">Inspect →</span>
           </button>
@@ -1976,8 +2040,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
                 className="inline-flex items-center gap-1 text-[10.5px] w-mono px-1.5 py-0.5 rounded"
                 style={{
                   background: running ? "var(--w-green-soft)" : b.isError ? "var(--w-red-soft)" : "transparent",
-                  color: running ? "var(--w-green)" : b.isError ? "var(--w-red)" : "var(--w-green)",
-                  opacity: !running && !b.isError ? 0.8 : 1,
+                  color: b.isError && !running ? "var(--w-red)" : "var(--w-accent-text)",
                 }}
               >
                 {!running && !b.isError && <Check size={10} />}
@@ -2108,14 +2171,31 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
       const steer = b.envelope.assignment?.kind === "steer";
       const sender = b.envelope.from.session_id && sessions.get(b.envelope.from.session_id);
       const label = (s: SessionSummary) => agentTitle(s, machines.get(s.owner_node)) + " · " + s.owner_name;
-      const from = sender && sender.owner_node === b.envelope.from.node &&
-          (assignment || report || steer || machines.get(sender.owner_node)?.agent_names?.[sender.session_id])
-        ? label(sender)
-        : b.from;
+      const from =
+        sender &&
+        sender.owner_node === b.envelope.from.node &&
+        (assignment || report || steer || machines.get(sender.owner_node)?.agent_names?.[sender.session_id])
+          ? label(sender)
+          : b.from;
       const prefix = report && sender ? sender.title + " · " : "";
-      const text = b.direction === "received" && prefix && b.body.startsWith(prefix)
-        ? b.body.slice(prefix.length)
-        : b.body;
+      const job = report && b.envelope.correlation_id ? reports.get(b.envelope.correlation_id) : undefined;
+      const original =
+        b.direction === "received" && prefix && b.body.startsWith(prefix)
+          ? b.body.slice(prefix.length)
+          : b.body;
+      // The exchange retains the original envelope, including full run IDs.
+      // For a corresponding report, show its current shared decision and a
+      // link to the actual check instead of reprinting identifiers as prose.
+      const linked = job && job.report.summary && original.includes(job.report.summary) ? job : undefined;
+      const text = linked
+        ? [
+            linked.role + " · " + reportState(linked, reportOrigin(linked, reports)),
+            linked.report.summary,
+            ...linked.report.evidence.map(
+              (e) => "Recorded check · " + (e.exit_code == null ? "No exit code" : "Exit " + e.exit_code)
+            ),
+          ].join("\n")
+        : original;
       return (
         <div
           key={b.key}
@@ -2150,7 +2230,7 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
           <div data-message-text className="whitespace-pre-wrap break-words leading-relaxed">
             <MessageText text={text} />
           </div>
-          <ExchangeLink envelope={b.envelope} session={activeSession} />
+          <ExchangeLink envelope={b.envelope} session={activeSession} job={job} />
         </div>
       );
     }
@@ -2253,9 +2333,10 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
 
   if (!activeSession) return null;
 
-  const driverLabel = driverShortTag(activeSession.driver);
-  const driverDesc = getPeerDrivers(activeSession.owner_node).find((d) => d.name === activeSession.driver) || null;
-  const displayModel = activeSession.model ? formatModelDisplay(driverDesc, activeSession.model) : null;
+  const driverLabel =
+    machines.get(activeSession.owner_node)?.agent_names?.[activeSession.session_id] ||
+    driverShortTag(activeSession.driver);
+  const hasUsage = !!(usage.input || usage.output || usage.cacheRead || usage.costUsd);
 
   return (
     <div className="relative flex flex-col flex-1 min-h-0">
@@ -2361,34 +2442,31 @@ export function Timeline({ compactMobile = false }: { compactMobile?: boolean })
               </button>
             )}
 
-          {/* Working pulse indicator */}
-          {activeSession.state === "running" && (
-            <div className="flex items-center gap-2 text-xs w-muted py-1.5">
-              <Loader2 size={13} className="w-spin" style={{ color: "var(--w-green)" }} />
-              <span>{driverLabel} is working…</span>
-            </div>
-          )}
+            {/* Working pulse indicator */}
+            {activeSession.state === "running" && (
+              <div className="flex items-center gap-2 text-xs w-muted py-1.5">
+                <Loader2 size={13} className="w-spin" style={{ color: "var(--w-green)" }} />
+                <span>{driverLabel} is working…</span>
+              </div>
+            )}
 
-          {/* Calm Run Receipt Footer */}
-          {usage.turns > 0 && activeSession.state !== "running" && (
-            <div
-              className="flex items-center justify-between gap-2 pt-3 mt-2 border-t text-[11px] w-mono w-muted"
-              style={{ borderColor: "var(--w-border)" }}
-            >
-              <span className="truncate" title={activeSession.model || undefined}>
-                {driverLabel}
-                {displayModel ? ` · ${displayModel}` : ""}
-              </span>
-              <span className="shrink-0">
-                {usage.input + usage.output > 0 &&
-                  `${formatTokensCompact(usage.input)} in · ${formatTokensCompact(usage.output)} out`}
-                {usage.cacheRead > 0 && ` · ${formatTokensCompact(usage.cacheRead)} cached`}
-                {usage.costUsd > 0 && ` · $${usage.costUsd.toFixed(3)}`}
-              </span>
-            </div>
-          )}
+            {/* Calm Run Receipt Footer */}
+            {hasUsage && activeSession.state !== "running" && (
+              <div
+                className="flex items-center justify-between gap-2 pt-3 mt-2 border-t text-[11px] w-mono w-muted"
+                style={{ borderColor: "var(--w-border)" }}
+              >
+                <span className="truncate">{driverShortTag(activeSession.driver)} · Session usage</span>
+                <span className="shrink-0">
+                  {usage.input + usage.output > 0 &&
+                    `${formatTokensCompact(usage.input)} in · ${formatTokensCompact(usage.output)} out`}
+                  {usage.cacheRead > 0 && ` · ${formatTokensCompact(usage.cacheRead)} cached`}
+                  {usage.costUsd > 0 && ` · $${usage.costUsd.toFixed(3)}`}
+                </span>
+              </div>
+            )}
+          </div>
         </div>
-      </div>
 
         {/* Floating Jump to Latest button */}
         {!pinnedBottom && (

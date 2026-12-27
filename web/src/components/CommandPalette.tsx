@@ -470,7 +470,6 @@ function Palette({ findFiles }: { findFiles: boolean }) {
               id={"palette-item-" + i}
               role="option"
               aria-selected={i === index}
-              aria-label={[item.section, item.label, item.context].filter(Boolean).join(" · ")}
               onPointerMove={(e) => {
                 if (e.pointerType === "mouse") {
                   keyboard.current = false;
@@ -481,6 +480,7 @@ function Palette({ findFiles }: { findFiles: boolean }) {
               onClick={() => choose(item)}
             >
               {item.icon}
+              <span className="sr-only">{item.section} · </span>
               <span className="palette-title">
                 <strong className="truncate">{item.label}</strong>
                 {item.context && <small className="truncate">{item.context}</small>}

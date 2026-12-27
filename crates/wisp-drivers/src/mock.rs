@@ -137,6 +137,10 @@ impl AgentDriver for MockDriver {
         true
     }
 
+    fn refresh_catalog(&self) -> Option<DriverModelCatalog> {
+        Some(self.diagnose().catalog)
+    }
+
     fn diagnose(&self) -> DriverDiagnostic {
         let efforts = vec!["low".into(), "medium".into(), "high".into()];
         DriverDiagnostic {
@@ -178,6 +182,8 @@ impl AgentDriver for MockDriver {
                 effort_levels: efforts,
                 permission_modes: vec!["ask".into(), "auto".into(), "bypass".into()],
                 supports_custom_model: true,
+                source: "driver",
+                checked_at_ms: None,
             },
         }
     }

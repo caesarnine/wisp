@@ -1,39 +1,32 @@
+import { workerAssignment } from "../work/assignments";
+import { ExecutionStatus } from "../work/ExecutionStatus";
+import { managerRole, Portrait } from "../work/Manager";
+import { OverviewToggle, WorkerTrail } from "../work/Overview";
+import { driverLabel, approvalLabel, modelLabel, SessionChoices } from "../work/ModelFields";
 import { useWideLayout } from "../work/viewport";
 import { Overlay } from "./Overlay";
 import { useBackLayer } from "../work/back";
 import { taskProject, agentWorkspaces } from "../work/model";
 import { useEffect, useState } from "react";
 import { ArrowLeft, FileDiff, Files, Minimize2, MoreHorizontal, Plus, Settings2, Square } from "lucide-react";
-import {
-  formatEffortLabel,
-  formatPermissionLabel,
-  formatModelDisplay,
-  formatPermissionDesc,
-  formatTokensCompact,
-  getEffortOptionsFor,
-  getPermissionModesFor,
-} from "../api";
+import { formatTokensCompact } from "../api";
 import { useStore } from "../store";
 import { useWork } from "../work/context";
 import { workspaceName } from "../work/model";
 import { AttentionButton, TaskBar } from "../work/Navigation";
 import { computeSessionUsage } from "../utils/inbox";
-import { Check, X } from "./Icons";
+import { X } from "./Icons";
 import { Composer } from "./Composer";
 import { Timeline } from "./Timeline";
-import { Sidebar } from "./Sidebar";
-import { NewSessionCanvas } from "./NewSessionCanvas";
+import { MobileLanding } from "../work/Home";
+import { NewSessionCanvas } from "./OptionalViews";
 import { WorkbenchDrawer } from "./WorkbenchDrawer";
 
 function MobileConfigSheet({ onClose }: { onClose: () => void }) {
-  const { activeSession, eventsBySession, settings, getPeerDrivers, updateSessionConfig, compactSession } =
-    useStore();
+  const { activeSession, eventsBySession, getPeerDrivers, compactSession } = useStore();
   if (!activeSession) return null;
 
   const desc = getPeerDrivers(activeSession.owner_node).find((d) => d.name === activeSession.driver) || null;
-  const effortOpts = getEffortOptionsFor(desc, activeSession.model);
-  const permModes = getPermissionModesFor(desc);
-  const effectivePerm = activeSession.permission_mode || settings.default_permission_mode || "auto";
   const usage = computeSessionUsage(eventsBySession.get(activeSession.session_id) || [], activeSession);
   const totalTokens = usage.input + usage.output;
   const ctxPct =
@@ -107,102 +100,7 @@ function MobileConfigSheet({ onClose }: { onClose: () => void }) {
           </div>
         )}
 
-        {/* Model */}
-        <div className="space-y-1.5">
-          <div className="text-xs font-medium w-muted">Model</div>
-          <div className="grid grid-cols-1 gap-1.5">
-            <button
-              type="button"
-              onClick={() => updateSessionConfig(activeSession.session_id, { model: null })}
-              className="flex items-center justify-between px-3 py-2.5 rounded-lg border text-sm"
-              style={{
-                borderColor: !activeSession.model ? "var(--w-border-strong)" : "var(--w-border)",
-                background: !activeSession.model ? "var(--w-bg-active)" : "var(--w-bg-input)",
-              }}
-            >
-              <span>Default</span>
-              {!activeSession.model && <Check size={14} />}
-            </button>
-            {activeSession.model && !(desc?.models || []).some((m) => m.id === activeSession.model) && (
-              <div
-                className="flex items-center justify-between px-3 py-2.5 rounded-lg border text-sm text-left"
-                style={{
-                  borderColor: "var(--w-border-strong)",
-                  background: "var(--w-bg-active)",
-                }}
-              >
-                <div className="min-w-0">
-                  <div className="font-medium truncate">{formatModelDisplay(desc, activeSession.model)}</div>
-                  <div className="text-[11px] w-mono w-muted truncate">{activeSession.model}</div>
-                </div>
-                <Check size={14} className="shrink-0" />
-              </div>
-            )}
-            {(desc?.models || []).map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => updateSessionConfig(activeSession.session_id, { model: m.id })}
-                className="flex items-center justify-between px-3 py-2.5 rounded-lg border text-sm text-left"
-                style={{
-                  borderColor: activeSession.model === m.id ? "var(--w-border-strong)" : "var(--w-border)",
-                  background: activeSession.model === m.id ? "var(--w-bg-active)" : "var(--w-bg-input)",
-                }}
-              >
-                <span>{m.label}</span>
-                {activeSession.model === m.id && <Check size={14} />}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Effort */}
-        {effortOpts.levels.length > 0 && (
-          <div className="space-y-1.5">
-            <div className="text-xs font-medium w-muted">Reasoning effort</div>
-            <div className="flex flex-wrap gap-1.5">
-              {effortOpts.levels.map((lv) => (
-                <button
-                  key={lv}
-                  type="button"
-                  onClick={() => updateSessionConfig(activeSession.session_id, { effort: lv })}
-                  className="w-btn h-10 px-3"
-                  style={{
-                    borderColor: activeSession.effort === lv ? "var(--w-border-strong)" : undefined,
-                    background: activeSession.effort === lv ? "var(--w-bg-active)" : undefined,
-                  }}
-                >
-                  {formatEffortLabel(lv)}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Approvals */}
-        <div className="space-y-1.5">
-          <div className="text-xs font-medium w-muted">Approvals</div>
-          <div className="grid grid-cols-1 gap-1.5">
-            {permModes.map((m) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => updateSessionConfig(activeSession.session_id, { permission_mode: m })}
-                className="flex items-center justify-between px-3 py-2.5 rounded-lg border text-left"
-                style={{
-                  borderColor: effectivePerm === m ? "var(--w-border-strong)" : "var(--w-border)",
-                  background: effectivePerm === m ? "var(--w-bg-active)" : "var(--w-bg-input)",
-                }}
-              >
-                <div>
-                  <div className="text-sm font-medium">{formatPermissionLabel(m)}</div>
-                  <div className="text-xs w-muted">{formatPermissionDesc(m)}</div>
-                </div>
-                {effectivePerm === m && <Check size={14} />}
-              </button>
-            ))}
-          </div>
-        </div>
+        <SessionChoices key={activeSession.session_id} session={activeSession} agent={desc} leave={onClose} />
       </div>
     </Overlay>
   );
@@ -211,6 +109,7 @@ function MobileConfigSheet({ onClose }: { onClose: () => void }) {
 export function MobileShell() {
   const {
     activeSession: s,
+    getPeerDrivers,
     selectSession,
     openWorkbench,
     closeWorkbench,
@@ -218,10 +117,9 @@ export function MobileShell() {
     setActiveModal,
     setThreadSearchOpen,
     mobileNewSheetOpen,
-    settings,
     interruptSession,
   } = useStore();
-  const { current, readOnly, open, start, machines, launchHosts, projects } = useWork();
+  const { current, readOnly, open, start, machines, launchHosts, projects, assignments } = useWork();
   const wide = useWideLayout();
   const [expanded, expand] = useState(false);
   const split = wide && !expanded;
@@ -245,43 +143,53 @@ export function MobileShell() {
         <NewSessionCanvas mobile />
       </main>
     );
-  if (!s || !current)
-    return (
-      <main className="flex min-h-0 min-w-0 flex-1">
-        <h1 className="sr-only">Tasks</h1>
-        <Sidebar mobile />
-      </main>
-    );
+  if (!s || !current) return <MobileLanding />;
   const ws = agentWorkspaces(current, s)[0];
   const locked = readOnly(s.owner_node);
   const back = () => {
     closeWorkbench();
     void selectSession(null);
   };
+  const name = machines.get(s.owner_node)?.agent_names?.[s.session_id];
+  const title = current.task.title || current.root.title;
+  const manager = managerRole(machines.get(s.owner_node), s);
+  const assignment = workerAssignment(assignments, s);
+  const heading =
+    manager?.name || assignment?.role || (name && name !== title ? name + " · " + title : title);
   return (
     <main className="phone-task" data-split={split && workbenchOpen}>
-      <h1 className="sr-only">{current.task.title || current.root.title}</h1>
+      <h1 className="sr-only">{heading}</h1>
       <div className="phone-conversation" inert={workbenchOpen && !split}>
         <header className="phone-head">
           <button className="nav-icon" aria-label="Back to tasks" onClick={back}>
             <ArrowLeft size={20} />
           </button>
+          {manager && <Portrait index={manager.settings?.avatar} size={28} />}
           <button className="phone-title" onClick={() => open({ kind: "organize", id: current.id })}>
-            <strong className="truncate">{current.task.title || current.root.title}</strong>
+            <strong className="truncate">{heading}</strong>
             <span className="task-sub phone-context">
               <span className="truncate">
-                {ws
-                  ? workspaceName(ws, current.workspaces)
-                  : machines.get(s.owner_node)?.scratch?.includes(s.session_id)
-                    ? "Scratch"
-                    : "Detached"}
+                {manager || assignment
+                  ? driverLabel(s.driver)
+                  : ws
+                    ? workspaceName(ws, current.workspaces)
+                    : machines.get(s.owner_node)?.scratch?.includes(s.session_id)
+                      ? "Scratch"
+                      : "Detached"}
               </span>
-              <span className="truncate"> · {s.owner_name}</span>
-              {current.task.project && <span className="truncate"> · {taskProject(current.task, projects)}</span>}
+              <span className="truncate"> · {machines.get(s.owner_node)?.name || s.owner_name}</span>
+              {!manager && current.task.project && (
+                <span className="truncate"> · {taskProject(current.task, projects)}</span>
+              )}
             </span>
           </button>
           <AttentionButton compact />
-          <button className="nav-icon" aria-label="More options" aria-expanded={more} onClick={() => menu(!more)}>
+          <button
+            className="nav-icon"
+            aria-label="More options"
+            aria-expanded={more}
+            onClick={() => menu(!more)}
+          >
             <MoreHorizontal size={20} />
           </button>
         </header>
@@ -293,6 +201,46 @@ export function MobileShell() {
             <button className="w-btn" onClick={() => open({ kind: "messages" })}>
               Search all messages
             </button>
+            {(machines.get(s.owner_node)?.work_version || 0) >= 13 && (
+              <>
+                {!manager && !locked && (
+                  <button className="w-btn" onClick={() => open({ kind: "direct", id: s.session_id })}>
+                    Direct work
+                  </button>
+                )}
+                <button
+                  className="w-btn"
+                  onClick={() => {
+                    menu(false);
+                    open({ kind: "coordination", id: s.session_id });
+                  }}
+                >
+                  Agent permissions
+                </button>
+                <button
+                  className="w-btn"
+                  onClick={() => {
+                    menu(false);
+                    open({ kind: "work", thread: s.thread_id });
+                  }}
+                >
+                  View delegation tree
+                </button>
+              </>
+            )}
+            {manager && (
+              <>
+                <button className="w-btn" onClick={() => openWorkbench("files")}>
+                  Files
+                </button>
+                <button className="w-btn" onClick={() => openWorkbench("diff")}>
+                  Changes
+                </button>
+                <button className="w-btn" onClick={() => openWorkbench("task")}>
+                  Task details
+                </button>
+              </>
+            )}
             <button className="w-btn" onClick={() => open({ kind: "organize", id: current.id })}>
               Organize task
             </button>
@@ -324,17 +272,39 @@ export function MobileShell() {
             </button>
           </div>
         )}
-        <TaskBar mobile />
+        {manager ? (
+          <div className="mobile-overview">
+            <OverviewToggle mobile />
+            {!locked && (machines.get(s.owner_node)?.work_version || 0) >= 13 && (
+              <button
+                className="w-btn w-btn-ghost"
+                onClick={() => open({ kind: "direct", id: s.session_id })}
+              >
+                Direct work
+              </button>
+            )}
+          </div>
+        ) : (
+          <>
+            <WorkerTrail />
+            <TaskBar mobile />
+          </>
+        )}
+        <ExecutionStatus session={s} />
         <Timeline key={"timeline-" + s.session_id} compactMobile />
         <div className="mobile-tools">
           {locked ? (
             <span className="w-muted">Read only · {s.owner_name}</span>
           ) : (
-            <button className="w-btn w-btn-ghost" aria-label="Agent settings" onClick={() => settingsOpen(true)}>
+            <button className="w-btn w-btn-ghost agent-settings-toggle" onClick={() => settingsOpen(true)}>
               <Settings2 size={16} />
+              <span className="sr-only">Agent settings · </span>
               <span className="truncate">
-                {s.model || s.driver} ·{" "}
-                {formatPermissionLabel(s.permission_mode || settings.default_permission_mode)}
+                {modelLabel(
+                  getPeerDrivers(s.owner_node).find((d) => d.name === s.driver),
+                  s.model
+                )}{" "}
+                · {approvalLabel(s.driver, s.permission_mode)}
               </span>
             </button>
           )}
@@ -344,14 +314,26 @@ export function MobileShell() {
               Stop
             </button>
           )}
-          <button className="w-btn w-btn-ghost" onClick={() => openWorkbench("files")}>
-            <Files size={16} />
-            Files
-          </button>
-          <button className="w-btn w-btn-ghost" onClick={() => openWorkbench("diff")}>
-            <FileDiff size={16} />
-            Changes
-          </button>
+          {!manager && (
+            <>
+              <button
+                className="w-btn w-btn-ghost tool-shortcut"
+                aria-label="Files"
+                onClick={() => openWorkbench("files")}
+              >
+                <Files size={17} />
+                <span>Files</span>
+              </button>
+              <button
+                className="w-btn w-btn-ghost tool-shortcut"
+                aria-label="Changes"
+                onClick={() => openWorkbench("diff")}
+              >
+                <FileDiff size={17} />
+                <span>Changes</span>
+              </button>
+            </>
+          )}
         </div>
         {!locked && <Composer key={"composer-" + s.session_id} mobile />}
         {config && <MobileConfigSheet onClose={() => settingsOpen(false)} />}

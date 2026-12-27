@@ -217,6 +217,15 @@ impl Supervisor {
             SessionOwner::Remote(peer_id) => peer_id.clone(),
         };
 
+        // A reply is tied to an existing message and cannot be retargeted.
+        if opts.correlation_id.is_none()
+            && !self
+                .store
+                .delegation_limits(from_session_id)?
+                .permits(&target_endpoint)
+        {
+            bail!("The Manager does not allow messages to that machine.");
+        }
         if let Some(m) = &reviewed {
             if target_endpoint != m.target_node
                 || !self.list_sessions()?.iter().any(|s| {
@@ -455,6 +464,9 @@ impl Supervisor {
             return Ok(());
         }
 
+        if self.execution_busy(session_id)? {
+            return Ok(());
+        }
         // Atomically claim the next pending inbox entry ('pending' -> 'delivering')
         // so concurrent TurnCompleted + DeliverEnvelope callers cannot double-deliver.
         let envelope = loop {
