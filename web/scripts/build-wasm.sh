@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 WASM_CRATE="$ROOT_DIR/crates/wisp-wasm"
 OUT_DIR="$ROOT_DIR/web/src/wasm"
 
@@ -30,8 +30,21 @@ if [[ "$(uname -s)" == "Darwin" && -z "${CC_wasm32_unknown_unknown:-}" ]]; then
 fi
 
 echo "==> Building crates/wisp-wasm for wasm32-unknown-unknown (release)…"
-RUSTFLAGS='--cfg getrandom_backend="wasm_js"' \
+# Keep local checkout and registry paths out of the browser's panic messages.
+# Cargo's unit separator preserves paths containing spaces.
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+if [[ -d "$cargo_home" ]]; then
+  cargo_home="$(cd "$cargo_home" && pwd -P)"
+fi
+flags="${CARGO_ENCODED_RUSTFLAGS:-}"
+if [[ "$flags" != *getrandom_backend=* ]]; then
+  flags=$'--cfg\037getrandom_backend="wasm_js"'${flags:+$'\037'"$flags"}
+fi
+flags+=$'\037'"--remap-path-prefix=$ROOT_DIR=/wisp"
+flags+=$'\037'"--remap-path-prefix=$cargo_home=/cargo"
+CARGO_ENCODED_RUSTFLAGS="$flags" \
   cargo build \
+    --locked \
     --manifest-path "$WASM_CRATE/Cargo.toml" \
     --target wasm32-unknown-unknown \
     --release

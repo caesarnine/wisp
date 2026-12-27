@@ -260,7 +260,23 @@ const field = (p, name) => p.getByLabel(name, { exact: true });
 const noOverflow = async (p) =>
   assert(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "Body overflow");
 // Touch paths use tap. Desktop coverage can exercise keyboard-only activation.
-const activate = (locator) => (process.env.WISP_KEYBOARD ? locator.press("Enter") : locator.click());
+async function activate(locator) {
+  if (!process.env.WISP_KEYBOARD) return locator.click();
+  // press() can send Enter during a mount, before the new form has focused
+  // its editor. Wait for the target to settle, then send exactly one key.
+  await locator.waitFor({ state: "visible" });
+  await locator.scrollIntoViewIfNeeded();
+  await until(
+    async () => (await locator.isEnabled()) && (await locator.evaluate((el) => !el.closest("[inert]"))),
+    "Waiting for keyboard access to " + locator
+  );
+  await locator.focus();
+  const focused = await locator.evaluate(
+    (el) => new Promise((resolve) => requestAnimationFrame(() => resolve(document.activeElement === el)))
+  );
+  assert(focused, "Focus left " + locator + " before Enter");
+  await locator.press("Enter");
+}
 async function toggleCheck(locator, checked = true) {
   if (process.env.WISP_KEYBOARD) {
     if ((await locator.isChecked()) !== checked) await locator.press("Space");

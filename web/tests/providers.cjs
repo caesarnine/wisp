@@ -118,6 +118,8 @@ runLab("providers", async (lab) => {
   assert.equal(wire.model, "gpt-6.3-astra");
   assert.equal(wire.reviewer, "auto_review");
   assert.equal(wire.sandbox, "workspaceWrite");
+  const message = field(p, "Message agent");
+  await message.fill("Confirm the selected");
   await activate(p.locator('button[title="Choose model"]'));
   const row = (pattern) => p.locator(".model-row").filter({ hasText: pattern });
   await row("GPT-6.2 Sol").waitFor();
@@ -130,7 +132,12 @@ runLab("providers", async (lab) => {
   assert.equal(await row("GPT-6.1 Terra").count(), 0);
   await activate(row("GPT-6.2 Sol"));
   await until(async () => (await session(auto.title)).model === "gpt-6.2-sol");
-  await field(p, "Message agent").fill("Confirm the selected model");
+  // The host can commit the change before the picker closes in this tab.
+  await p.locator('button[title="Model: gpt-6.2-sol"][aria-expanded="false"]').waitFor();
+  assert.equal(await message.inputValue(), "Confirm the selected", "Switching models must keep the draft");
+  await message.press("End");
+  await message.pressSequentially(" model");
+  assert.equal(await message.inputValue(), "Confirm the selected model");
   await activate(button(p, "Send message"));
   await until(() => trace().some((r) => r.op === "turn/start" && r.model === "gpt-6.2-sol"));
   await activate(p.locator('button[title="Model: gpt-6.2-sol"]'));
@@ -150,13 +157,14 @@ runLab("providers", async (lab) => {
   const currentTurn = (await host.work({ op: "overview" })).current_turn[claude.session_id];
   assert.equal(currentTurn.permission, "auto");
   assert.equal(currentTurn.effort, "xhigh");
-  await p
-    .locator(".turn-configuration")
-    .filter({ hasText: /Current turn.*Auto/ })
-    .waitFor();
+  const running = p.locator(".turn-configuration").filter({ hasText: /Current turn.*Auto/ });
+  await running.waitFor();
   release();
   await until(async () => ["cold", "idle"].includes((await session(claude.title))?.state));
-  await field(p, "Message agent").fill("Use the narrower permission");
+  await running.waitFor({ state: "hidden" });
+  assert.equal(await message.inputValue(), "", "The new task must have its own draft");
+  await message.pressSequentially("Use the narrower permission");
+  assert.equal(await message.inputValue(), "Use the narrower permission");
   await activate(button(p, "Send message"));
   await until(() => trace().find((r) => r.op === "user" && r.permission === "manual"));
   await until(async () => (await session(claude.title)).state === "idle");

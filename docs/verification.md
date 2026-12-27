@@ -19,6 +19,14 @@ All 11 native checks passed on Apple silicon and again with the Intel test runne
 - All 25 client unit tests and three [installer tests](../web/tests/installer.test.mjs) passed. The installer checks the archive against its SHA-256 file and stops if a requested tag is unavailable. The [product page test](../web/tests/site.cjs) downloaded the actual release ZIP from a local server in Chromium and WebKit and verified its checksum.
 - Chromium and WebKit loaded [the hosted browser app](https://app.wisp.binal.pub/) at 390 and 1280 pixels, started WebAssembly and rejected a malformed pairing link. Chromium also recovered after an offline reload. The pairing page uses `no-transform` so the hosting proxy leaves the HTML unchanged. These checks used fresh profiles and never paired a real machine.
 
+### Published files
+
+The [Managers release](https://github.com/caesarnine/wisp/releases/tag/v0.5.0+managers.1) points to [d396682](https://github.com/caesarnine/wisp/tree/d3966820d9ba7d6007e90a407967c5d93ee5adf6). All ten files were downloaded from GitHub and checked against their SHA-256 digests. The ZIP matched the locally notarized copy. All 11 native checks passed on a fresh extraction in GitHub Actions. Gatekeeper accepted the downloaded app with quarantine set and its assessment cache disabled. The four CLI archives matched the [release build](https://github.com/caesarnine/wisp/actions/runs/52079968856). Each CLI and both architectures in the signed app contained all 38 files in `web/dist`.
+
+- Chromium and WebKit each downloaded the same ZIP from [the product page](https://wisp.binal.pub/). The live installer passed both latest and version-pinned installs in separate temporary homes on Apple silicon and under Rosetta.
+- The Apple silicon CLI from Actions passed 86 browser scenarios. The 119 layout checks found no page overflow, offscreen primary controls or axe violations. The keyboard tests now wait for the selected model to appear and verify that a draft survives a model change. Earlier WebKit runs could send input during the transition.
+- The browser build remaps local source and Cargo paths in Rust diagnostics. The live browser client matched the 42 current files. The deployment also retained 39 earlier files for open tabs.
+
 ## Managers, environments and Inbox
 
 [Follow the phone and desktop walkthrough](evidence/management/README.md) · [Full run list and timings](evidence/management/results.json) · [Run the tests](../web/tests/README.md) · [Upgrade notes](overhaul.md#upgrade-an-existing-host)
